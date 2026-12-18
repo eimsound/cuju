@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `premultiply`. That WGSL file is derived from Fuju's `shaders/wgsl/Fuju.wgsl`
+// (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks") and is
+// under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). The translated portions are
+// modified (translated from WGSL to Clever and adapted to a CPU renderer by the Cuju
+// contributors) and remain under Apache-2.0. Other code in this file is offered under the MIT
+// License. See `NOTICE` and section 1.1 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Linear float RGBA color operations, exact UNORM8 premultiplied Porter-Duff
+// `(ONE, ONE_MINUS_SRC_ALPHA)` blending, target clear/read/store/sample, and RGBA8 premul upload.
+
+const INV_255_F32: F32 = 1.0f32 / 255.0f32
+
+data Rgba(val r: F32, val g: F32, val b: F32, val a: F32)
+
+@noabort
+internal fun rgbaZero(): Rgba = Rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+@noabort
+internal fun rgbaPremultiply(r: F32, g: F32, b: F32, a: F32): Rgba =
+  Rgba(r * a, g * a, b * a, a)
+
+@noabort
+internal fun rgbaAdd(first: Rgba, second: Rgba): Rgba =
+  Rgba(first.r + second.r, first.g + second.g, first.b + second.b, first.a + second.a)
+
+@noabort
+internal fun rgbaScale(color: Rgba, factor: F32): Rgba =
+  Rgba(color.r * factor, color.g * factor, color.b * factor, color.a * factor)
+
+@noabort
+internal fun rgbaMix(first: Rgba, second: Rgba, t: F32): Rgba =
+  Rgba(
+    first.r + (second.r - first.r) * t,
+    first.g + (second.g - first.g) * t,
+    first.b + (second.b - first.b) * t,
+    first.a + (second.a - first.a) * t
+  )
+
+/// Exact `(saturate(value) * 255.0).round_ties_even() as u8` in pure `@noabort` arithmetic.
+@noabort
+internal fun roundToU8(value: F32): U8 {
+  val scaled = saturateF32(value) * 255.0f32
+  val floorValue = f32Floor(scaled)
+  val fraction = scaled - floorValue
+  val base = f32NonNegToU32(floorValue)
+  val rounded = if (fraction > 0.5f32 || (fraction == 0.5f32 && (base & 1u32) != 0u32)) {
+    base +% 1u32
+  } else {
+    base
+  }
+  minU32(rounded, 255u32).truncU8()
+}
+
+/// Fixed-point UNORM8 premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blend matching Vulkan
+/// `R8G8B8A8_UNORM` color-attachment blending.
+@noabort
+internal fun targetBlendPixel(
+  destination: &mut Slice<U8>,
+  width: U32,
+  x: U32,
+  y: U32,
+  source: Rgba
+) {
+  val pixelIndex = y.toU64() *% width.toU64() +% x.toU64()
+  val byteIndex = pixelIndex << 2u64
+  val alphaIndex = byteIndex +% 3u64
+  if (alphaIndex >= destination.len || alphaIndex < byteIndex) { return }
+
+  val sourceRed = roundToU8(source.r).toU32()
+  val sourceGreen = roundToU8(source.g).toU32()
+  val sourceBlue = roundToU8(source.b).toU32()
+  val sourceAlpha = roundToU8(source.a).toU32()
+  val keep = 255u32 -% sourceAlpha
+
+  val r = minU32(sourceRed +% ((destination[byteIndex].toU32() *% keep +% 127u32) / 255u32), 255u32)
+  val g =
+    minU32(
+      sourceGreen +% ((destination[byteIndex +% 1u64].toU32() *% keep +% 127u32) / 255u32),
+      255u32
+    )
+  val b =
+    minU32(
+      sourceBlue +% ((destination[byteIndex +% 2u64].toU32() *% keep +% 127u32) / 255u32),
+      255u32
+    )
+  val a =
+    minU32(sourceAlpha +% ((destination[alphaIndex].toU32() *% keep +% 127u32) / 255u32), 255u32)
+
+  destination[byteIndex] = r.truncU8()
+  destination[byteIndex +% 1u64] = g.truncU8()
+  destination[byteIndex +% 2u64] = b.truncU8()
+  destination[alphaIndex] = a.truncU8()
+}
+
+@noabort
+internal fun targetStorePixel(
+  destination: &mut Slice<U8>,
+  width: U32,
+  x: U32,
+  y: U32,
+  color: Rgba
+) {
+  val pixelIndex = y.toU64() *% width.toU64() +% x.toU64()
+  val byteIndex = pixelIndex << 2u64
+  val alphaIndex = byteIndex +% 3u64
+  if (alphaIndex >= destination.len || alphaIndex < byteIndex) { return }
+
+  destination[byteIndex] = roundToU8(color.r)
+  destination[byteIndex +% 1u64] = roundToU8(color.g)
+  destination[byteIndex +% 2u64] = roundToU8(color.b)
+  destination[alphaIndex] = roundToU8(color.a)
+}
+
+@noabort
+internal fun targetReadPixel(source: &Slice<U8>, width: U32, x: U32, y: U32): Rgba {
+  val pixelIndex = y.toU64() *% width.toU64() +% x.toU64()
+  val byteIndex = pixelIndex << 2u64
+  val alphaIndex = byteIndex +% 3u64
+  if (alphaIndex >= source.len || alphaIndex < byteIndex) { return rgbaZero() }
+
+  Rgba(
+    source[byteIndex].toU32().toF32() * INV_255_F32,
+    source[byteIndex +% 1u64].toU32().toF32() * INV_255_F32,
+    source[byteIndex +% 2u64].toU32().toF32() * INV_255_F32,
+    source[alphaIndex].toU32().toF32() * INV_255_F32
+  )
+}
+
+@noabort
+internal fun targetSampleClamped(
+  source: &Slice<U8>,
+  width: U32,
+  height: U32,
+  u: F32,
+  v: F32
+): Rgba {
+  if (!f32IsFinite(u) || !f32IsFinite(v) || width == 0u32 || height == 0u32) {
+    return rgbaZero()
+  }
+  val sampleX = u - 0.5f32
+  val sampleY = v - 0.5f32
+  val baseX = f32Floor(sampleX)
+  val baseY = f32Floor(sampleY)
+  val weightX = sampleX - baseX
+  val weightY = sampleY - baseY
+
+  val maxX = satSubU32(width, 1u32).truncI32()
+  val maxY = satSubU32(height, 1u32).truncI32()
+  val leftSigned = f32ToI32Sat(f32Clamp(baseX, -1.0f32, width.toF32()))
+  val topSigned = f32ToI32Sat(f32Clamp(baseY, -1.0f32, height.toF32()))
+  val left = clampI32(leftSigned, 0i32, maxX).truncU32()
+  val right = clampI32(leftSigned +% 1i32, 0i32, maxX).truncU32()
+  val top = clampI32(topSigned, 0i32, maxY).truncU32()
+  val bottom = clampI32(topSigned +% 1i32, 0i32, maxY).truncU32()
+
+  val topColor =
+    rgbaMix(
+      targetReadPixel(source, width, left, top),
+      targetReadPixel(source, width, right, top),
+      weightX
+    )
+  val bottomColor = rgbaMix(
+    targetReadPixel(source, width, left, bottom),
+    targetReadPixel(source, width, right, bottom),
+    weightX
+  )
+  rgbaMix(topColor, bottomColor, weightY)
+}
+
+@noabort
+fun targetClearAllImpl(
+  destination: &mut Slice<U8>,
+  width: U32,
+  height: U32,
+  redBits: U32,
+  greenBits: U32,
+  blueBits: U32,
+  alphaBits: U32
+) {
+  val r = roundToU8(F32.fromBits(redBits))
+  val g = roundToU8(F32.fromBits(greenBits))
+  val b = roundToU8(F32.fromBits(blueBits))
+  val a = roundToU8(F32.fromBits(alphaBits))
+  val totalPixels = minU64(width.toU64() *% height.toU64(), destination.len >> 2u64)
+  for (i in 0u64 until totalPixels) {
+    val byteIndex = i << 2u64
+    val alphaIndex = byteIndex +% 3u64
+    if (alphaIndex < destination.len) {
+      destination[byteIndex] = r
+      destination[byteIndex +% 1u64] = g
+      destination[byteIndex +% 2u64] = b
+      destination[alphaIndex] = a
+    }
+  }
+}
+
+@noabort
+fun targetClearRectImpl(
+  destination: &mut Slice<U8>,
+  width: U32,
+  height: U32,
+  rectangleX: I32,
+  rectangleY: I32,
+  rectangleWidth: I32,
+  rectangleHeight: I32,
+  redBits: U32,
+  greenBits: U32,
+  blueBits: U32,
+  alphaBits: U32
+) {
+  if (rectangleWidth <= 0i32 || rectangleHeight <= 0i32 || width == 0u32 || height == 0u32) {
+    return
+  }
+  val r = roundToU8(F32.fromBits(redBits))
+  val g = roundToU8(F32.fromBits(greenBits))
+  val b = roundToU8(F32.fromBits(blueBits))
+  val a = roundToU8(F32.fromBits(alphaBits))
+
+  val startXSigned = maxI64(rectangleX.toI64(), 0i64)
+  val startYSigned = maxI64(rectangleY.toI64(), 0i64)
+  val endXSigned = minI64(rectangleX.toI64() +% rectangleWidth.toI64(), width.toI64())
+  val endYSigned = minI64(rectangleY.toI64() +% rectangleHeight.toI64(), height.toI64())
+  if (endXSigned <= startXSigned || endYSigned <= startYSigned) { return }
+
+  val startX = startXSigned.truncU64()
+  val startY = startYSigned.truncU64()
+  val endX = endXSigned.truncU64()
+  val endY = endYSigned.truncU64()
+  val widthU64 = width.toU64()
+
+  for (y in startY until endY) {
+    val rowBase = y *% widthU64
+    for (x in startX until endX) {
+      val byteIndex = (rowBase +% x) << 2u64
+      val alphaIndex = byteIndex +% 3u64
+      if (alphaIndex < destination.len) {
+        destination[byteIndex] = r
+        destination[byteIndex +% 1u64] = g
+        destination[byteIndex +% 2u64] = b
+        destination[alphaIndex] = a
+      }
+    }
+  }
+}
+
+/// Premultiplies straight-alpha RGBA8 pixels during `update_texture` sub-rectangle upload.
+@noabort
+fun textureUploadPremulImpl(
+  source: &Slice<U8>,
+  destination: &mut Slice<U8>,
+  destinationWidth: U32,
+  x: U32,
+  y: U32,
+  width: U32,
+  height: U32
+) {
+  val rowBytes = width.toU64() << 2u64
+  val destinationStride = destinationWidth.toU64() << 2u64
+  for (row in 0u64 until height.toU64()) {
+    val sourceRowBase = row *% rowBytes
+    val destinationRowBase = (y.toU64() +% row) *% destinationStride +% (x.toU64() << 2u64)
+    for (column in 0u64 until width.toU64()) {
+      val sourceOffset = sourceRowBase +% (column << 2u64)
+      val destinationOffset = destinationRowBase +% (column << 2u64)
+      if (sourceOffset +% 3u64 < source.len && destinationOffset +% 3u64 < destination.len) {
+        val a = source[sourceOffset +% 3u64].toU32()
+        destination[destinationOffset] =
+          (((source[sourceOffset].toU32() *% a) +% 127u32) / 255u32).truncU8()
+        destination[destinationOffset +% 1u64] =
+          (((source[sourceOffset +% 1u64].toU32() *% a) +% 127u32) / 255u32).truncU8()
+        destination[destinationOffset +% 2u64] =
+          (((source[sourceOffset +% 2u64].toU32() *% a) +% 127u32) / 255u32).truncU8()
+        destination[destinationOffset +% 3u64] = source[sourceOffset +% 3u64]
+      }
+    }
+  }
+}
+
+test "roundToU8 ties-to-even and targetBlendPixel Porter-Duff" {
+  check(roundToU8(-0.5f32) == 0u8)
+  check(roundToU8(0.0f32) == 0u8)
+  check(roundToU8(1.0f32) == 255u8)
+  check(roundToU8(2.0f32) == 255u8)
+  check(roundToU8(0.5f32) == 128u8) // 127.5 rounds to even 128
+  check(roundToU8(1.5f32 / 255.0f32) == 2u8)
+  check(roundToU8(2.5f32 / 255.0f32) == 2u8)
+
+  var framebuffer = Bytes.zeros(4u64)
+  // Fill with opaque blue (0, 0, 1, 1)
+  targetBlendPixel(
+    framebuffer.sub(0u64, 4u64),
+    1u32,
+    0u32,
+    0u32,
+    Rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+  )
+  check(
+    framebuffer[0u64] == 0u8 &&
+      framebuffer[1u64] == 0u8 &&
+      framebuffer[2u64] == 255u8 &&
+      framebuffer[3u64] == 255u8
+  )
+  // Blend 50% red premultiplied (0.5, 0, 0, 0.5) over opaque blue
+  targetBlendPixel(
+    framebuffer.sub(0u64, 4u64),
+    1u32,
+    0u32,
+    0u32,
+    Rgba(0.5f32, 0.0f32, 0.0f32, 0.5f32)
+  )
+  check(
+    framebuffer[0u64] == 128u8 &&
+      framebuffer[1u64] == 0u8 &&
+      framebuffer[2u64] == 127u8 &&
+      framebuffer[3u64] == 255u8
+  )
+}

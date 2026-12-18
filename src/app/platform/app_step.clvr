@@ -1,0 +1,89 @@
+package cuju
+
+import self.app.effect.*
+import self.core.*
+
+// App glue: viewport / metadata values and one frame step over `UiRuntime`.
+
+data AppViewport(val widthPixels: U32, val heightPixels: U32, val scale: F32, val darkMode: Bool)
+
+data AppMeta(
+  val appId: String,
+  val title: String,
+  val version: String,
+  val minWidthPixels: U32,
+  val minHeightPixels: U32
+)
+
+@derive(Eq)
+data AppStepSummary(
+  val frameId: U64,
+  val flags: U32,
+  val clearColorRgba8: U32,
+  val nextFrameDelayMilliseconds: U64,
+  val effectCount: U32,
+  val memoHits: U32,
+  val patchHits: U32,
+  val fullRebuilds: U32
+)
+
+private fun appSliceToBytes(source: &Slice<U8>): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  output.append(source)
+  output
+}
+
+fun appViewportFromRuntime(runtime: &UiRuntime): AppViewport = AppViewport(
+  widthPixels = runtime.widthPx,
+  heightPixels = runtime.heightPx,
+  scale = validScale(
+    validScale(bitsToF32(runtime.scaleBits)) * validUserScale(bitsToF32(runtime.userScaleBits))
+  ),
+  darkMode = runtime.themeMode == ThemeMode.Dark
+)
+
+fun appMetaDefault(appId: String, title: String): AppMeta =
+  AppMeta(appId, title, "0.1.0", 320u32, 240u32)
+
+/// Wraps `uiStepCore` + `EffectQueue` draining into a single deterministic frame step.
+/// Pure Clever apps and the `cuju` CLI ABI shim invoke this without manual `FrameHeader` boilerplate.
+fun runAppStep(
+  runtime: &mut UiRuntime,
+  effects: &mut EffectQueue,
+  inputBytes: &Slice<U8>,
+  renderMode: U32,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  outputPlatformCommands: &mut Buf<U8>,
+  outputA11yBytes: &mut Buf<U8>,
+  outputEffectsBytes: &mut Buf<U8>,
+  view: once(&mut Ui).() -> Unit
+): AppStepSummary {
+  val inputBuffer = appSliceToBytes(inputBytes)
+  val retainedConfiguration = retainedConfigFromRenderMode(renderMode, false)
+  val frameResult = uiStepCore(
+    runtime,
+    inputBuffer,
+    renderMode,
+    retainedConfiguration.useMemo,
+    retainedConfiguration.usePatch,
+    retainedConfiguration.forceFullRebuild,
+    outputSceneBytes,
+    outputPaintSinkBytes,
+    outputPlatformCommands,
+    outputA11yBytes,
+    view
+  )
+  outputEffectsBytes.clear()
+  val effectCount = drainEffects(effects, outputEffectsBytes)
+  AppStepSummary(
+    frameId = frameResult.header.frameId,
+    flags = frameResult.header.flags,
+    clearColorRgba8 = frameResult.header.clearColorRgba8,
+    nextFrameDelayMilliseconds = frameResult.header.nextFrameDelayMs,
+    effectCount = effectCount,
+    memoHits = frameResult.memoHits,
+    patchHits = frameResult.patchHits,
+    fullRebuilds = frameResult.fullRebuilds
+  )
+}

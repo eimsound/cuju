@@ -1,0 +1,694 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Absolute and relative-panel smoke: edges, RTL, z-order, overlays and multi-root memo.
+
+private fun uiSmokeBuildMultiRootMemoInAbs(ui: &mut Ui) {
+  ui.absolute(Style(id = "abs_multi_memo", width = 200.0f32, height = 100.0f32)) {
+    memo("multi_abs_roots", true, 777u64) {
+      absoluteItem("mr_hi", absoluteAt(10.0f32, 10.0f32, 10i32)) {
+        val rectangle = allocRect(40.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xff00_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+      absoluteItem("mr_lo", absoluteAt(10.0f32, 10.0f32, 1i32)) {
+        val rectangle = allocRect(40.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0x00ff_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+  }
+}
+
+// Absolute: LTR/RTL, negative offsets, opposing-edge stretch, zIndex paint & hit-test
+internal fun uiSmokeAbsolute(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var absoluteRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var absoluteHighId = 0u64
+  var absoluteLowId = 0u64
+  var absoluteStretchId = 0u64
+  var absoluteStretchAvailableWidth = 0.0f32
+  var absoluteNegativeId = 0u64
+  val _ = uiStepFast(
+    absoluteRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    absolute(Style(id = "abs_ltr", width = 300.0f32, height = 200.0f32, pad = 10.0f32)) {
+      // Declared first with HIGHER zIndex = 10: must paint on top and win hit-test over low (z = 1)
+      absoluteItem("high", absoluteAt(20.0f32, 20.0f32, 10i32)) {
+        val rectangle = allocRect(80.0f32, 40.0f32)
+        absoluteHighId = childId("high_btn")
+        val arenaIndex = pushArenaNode(
+          absoluteHighId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+          absoluteHighId,
+          1u64,
+          rectangle,
+          NODE_NONE
+        )
+        val _ = paintQuad(rectangle, 0xff00_00ffu32, 0u32, 0.0f32, 0.0f32)
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+      absoluteItem("low", absoluteAt(20.0f32, 20.0f32, 1i32)) {
+        val rectangle = allocRect(80.0f32, 40.0f32)
+        absoluteLowId = childId("low_btn")
+        val arenaIndex = pushArenaNode(
+          absoluteLowId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+          absoluteLowId,
+          2u64,
+          rectangle,
+          NODE_NONE
+        )
+        val _ = paintQuad(rectangle, 0x00ff_00ffu32, 0u32, 0.0f32, 0.0f32)
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+      // Opposing-edge stretch: innerW = 280 -> start=15, end=25 => width = 240
+      absoluteItem(
+        "stretch",
+        absoluteEdges(start = Some(15.0f32), end = Some(25.0f32), bottom = Some(10.0f32))
+      ) {
+        absoluteStretchAvailableWidth = availableWidth()
+        val rectangle = allocRect(absoluteStretchAvailableWidth, 30.0f32)
+        absoluteStretchId = childId("stretch_box")
+        val arenaIndex = pushArenaNode(
+          absoluteStretchId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          absoluteStretchId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+      // Negative overhang offset
+      absoluteItem("neg", absoluteAt(-8.0f32, -4.0f32, 0i32)) {
+        val rectangle = allocRect(20.0f32, 12.0f32)
+        absoluteNegativeId = childId("neg_box")
+        val arenaIndex = pushArenaNode(
+          absoluteNegativeId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          absoluteNegativeId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+    }
+  }
+  val absoluteHitIndex = arenaHitTestInteractive(absoluteRuntime.prevArena, 40.0f32, 40.0f32)
+  if (
+    absoluteHitIndex == NODE_NONE ||
+      absoluteHitIndex.toU64() >= absoluteRuntime.prevArena.nodes.len ||
+      absoluteRuntime.prevArena.nodes[absoluteHitIndex.toU64()].nodeId != absoluteHighId
+  ) {
+    return 131u32
+  }
+  // Verify GPU scene paint order: quads[0] is window clear quad; green ("low", z=1) drawn BEFORE red ("high", z=10)
+  if (absoluteRuntime.prevScene.quads.len < 3u64) { return 132u32 }
+  val absoluteDrawn = uiSmokeDrawnScene(absoluteRuntime)
+  val lowQuad = absoluteDrawn.quads[1u64]
+  val highQuad = absoluteDrawn.quads[2u64]
+  if (
+    !(lowQuad.order < highQuad.order && bitsToF32(lowQuad.backgroundGreen) > 0.5f32 &&
+        bitsToF32(lowQuad.backgroundRed) < 0.1f32 && bitsToF32(highQuad.backgroundRed) > 0.5f32 &&
+        bitsToF32(highQuad.backgroundGreen) < 0.1f32)
+  ) {
+    return 133u32
+  }
+  val stretchIndex = arenaFindByNodeId(absoluteRuntime.prevArena, absoluteStretchId)
+  val negativeIndex = arenaFindByNodeId(absoluteRuntime.prevArena, absoluteNegativeId)
+  if (
+    stretchIndex == NODE_NONE || negativeIndex == NODE_NONE ||
+      stretchIndex.toU64() >= absoluteRuntime.prevArena.nodes.len ||
+      negativeIndex.toU64() >= absoluteRuntime.prevArena.nodes.len
+  ) {
+    return 134u32
+  }
+  val stretchRectangle =
+    rectFromBits(absoluteRuntime.prevArena.nodes[stretchIndex.toU64()].boundsBits)
+  val negativeRectangle =
+    rectFromBits(absoluteRuntime.prevArena.nodes[negativeIndex.toU64()].boundsBits)
+  // inner origin (10, 10), innerW = 280, innerH = 180
+  // stretch: x = 10 + 15 = 25, w = 240, y = 10 + 180 - 10 - 30 = 150
+  // neg: x = 10 - 8 = 2, y = 10 - 4 = 6
+  if (
+    (absoluteStretchAvailableWidth - 240.0f32).abs() > 1.0e-3f32 ||
+      stretchRectangle.x != 25.0f32 || stretchRectangle.y != 150.0f32 ||
+      stretchRectangle.width != 240.0f32 || negativeRectangle.x != 2.0f32 ||
+      negativeRectangle.y != 6.0f32
+  ) {
+    return 135u32
+  }
+
+  1u32
+}
+
+// Absolute RTL mirroring
+internal fun uiSmokeAbsoluteRtl(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var absoluteRtlRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var absoluteRtlStartId = 0u64
+  var absoluteRtlEndId = 0u64
+  val _ = uiStepFast(
+    absoluteRtlRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    withDirection(true) {
+      absolute(Style(id = "abs_rtl", width = 200.0f32, height = 100.0f32)) {
+        absoluteItem("s", absoluteEdges(start = Some(10.0f32), top = Some(5.0f32))) {
+          val rectangle = allocRect(40.0f32, 20.0f32)
+          absoluteRtlStartId = childId("s_b")
+          val arenaIndex = pushArenaNode(
+            absoluteRtlStartId,
+            NodeKind.Box,
+            NODE_FLAG_VISIBLE,
+            absoluteRtlStartId,
+            0u64,
+            rectangle,
+            NODE_NONE
+          )
+          recordChildMeta(arenaIndex, primitiveSpanEmpty())
+        }
+        absoluteItem("e", absoluteEdges(end = Some(15.0f32), top = Some(5.0f32))) {
+          val rectangle = allocRect(30.0f32, 20.0f32)
+          absoluteRtlEndId = childId("e_b")
+          val arenaIndex = pushArenaNode(
+            absoluteRtlEndId,
+            NodeKind.Box,
+            NODE_FLAG_VISIBLE,
+            absoluteRtlEndId,
+            0u64,
+            rectangle,
+            NODE_NONE
+          )
+          recordChildMeta(arenaIndex, primitiveSpanEmpty())
+        }
+      }
+    }
+  }
+  val rtlStartIndex = arenaFindByNodeId(absoluteRtlRuntime.prevArena, absoluteRtlStartId)
+  val rtlEndIndex = arenaFindByNodeId(absoluteRtlRuntime.prevArena, absoluteRtlEndId)
+  if (
+    rtlStartIndex == NODE_NONE || rtlEndIndex == NODE_NONE ||
+      rtlStartIndex.toU64() >= absoluteRtlRuntime.prevArena.nodes.len ||
+      rtlEndIndex.toU64() >= absoluteRtlRuntime.prevArena.nodes.len
+  ) {
+    return 136u32
+  }
+  val rtlStartRectangle =
+    rectFromBits(absoluteRtlRuntime.prevArena.nodes[rtlStartIndex.toU64()].boundsBits)
+  val rtlEndRectangle =
+    rectFromBits(absoluteRtlRuntime.prevArena.nodes[rtlEndIndex.toU64()].boundsBits)
+  // RTL width=200: start=10, w=40 => x = 200 - 10 - 40 = 150; end=15, w=30 => x = 15
+  if (rtlStartRectangle.x != 150.0f32 || rtlEndRectangle.x != 15.0f32) { return 137u32 }
+
+  1u32
+}
+
+// RelativePanel: panel & sibling anchors, spacing, RTL mirroring, cycle safety
+internal fun uiSmokeRelativePanel(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var relativeRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var firstItemId = 0u64
+  var secondItemId = 0u64
+  var thirdItemId = 0u64
+  var rtlFirstItemId = 0u64
+  var rtlSecondItemId = 0u64
+  val _ = uiStepFast(
+    relativeRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    relativePanel(
+      Style(id = "rp_ltr", width = 300.0f32, height = 140.0f32, gap = 12.0f32, rowGap = 8.0f32)
+    ) {
+      // Declare "b" before "a" to test topological sort inside Ui
+      relativeItem("b", RelativePlacement(endOf = "a", alignTopWith = "a")) {
+        val rectangle = allocRect(50.0f32, 20.0f32)
+        secondItemId = childId("b_box")
+        val arenaIndex = pushArenaNode(
+          secondItemId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          secondItemId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+      relativeItem("a", RelativePlacement(alignStartWithPanel = true, alignTopWithPanel = true)) {
+        val rectangle = allocRect(60.0f32, 30.0f32)
+        firstItemId = childId("a_box")
+        val arenaIndex = pushArenaNode(
+          firstItemId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          firstItemId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+      relativeItem("c", RelativePlacement(below = "a", alignHorizontalCenterWithPanel = true)) {
+        val rectangle = allocRect(100.0f32, 24.0f32)
+        thirdItemId = childId("c_box")
+        val arenaIndex = pushArenaNode(
+          thirdItemId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          thirdItemId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+    }
+    withDirection(true) {
+      relativePanel(Style(id = "rp_rtl", width = 200.0f32, height = 60.0f32, gap = 10.0f32)) {
+        relativeItem(
+          "ra",
+          RelativePlacement(alignStartWithPanel = true, alignTopWithPanel = true)
+        ) {
+          val rectangle = allocRect(40.0f32, 20.0f32)
+          rtlFirstItemId = childId("ra_box")
+          val arenaIndex = pushArenaNode(
+            rtlFirstItemId,
+            NodeKind.Box,
+            NODE_FLAG_VISIBLE,
+            rtlFirstItemId,
+            0u64,
+            rectangle,
+            NODE_NONE
+          )
+          recordChildMeta(arenaIndex, primitiveSpanEmpty())
+        }
+        relativeItem("rb", RelativePlacement(endOf = "ra", alignTopWith = "ra")) {
+          val rectangle = allocRect(30.0f32, 20.0f32)
+          rtlSecondItemId = childId("rb_box")
+          val arenaIndex = pushArenaNode(
+            rtlSecondItemId,
+            NodeKind.Box,
+            NODE_FLAG_VISIBLE,
+            rtlSecondItemId,
+            0u64,
+            rectangle,
+            NODE_NONE
+          )
+          recordChildMeta(arenaIndex, primitiveSpanEmpty())
+        }
+      }
+    }
+    // Cyclic & missing sibling safety inside Ui.relativePanel
+    relativePanel(Style(id = "rp_cycle", width = 120.0f32, height = 40.0f32)) {
+      relativeItem("cx", RelativePlacement(endOf = "cy", below = "nonexistent")) {
+        val _ = allocRect(30.0f32, 16.0f32)
+      }
+      relativeItem("cy", RelativePlacement(endOf = "cx")) {
+        val _ = allocRect(30.0f32, 16.0f32)
+      }
+    }
+  }
+  val firstItemIndex = arenaFindByNodeId(relativeRuntime.prevArena, firstItemId)
+  val secondItemIndex = arenaFindByNodeId(relativeRuntime.prevArena, secondItemId)
+  val thirdItemIndex = arenaFindByNodeId(relativeRuntime.prevArena, thirdItemId)
+  val rtlFirstItemIndex = arenaFindByNodeId(relativeRuntime.prevArena, rtlFirstItemId)
+  val rtlSecondItemIndex = arenaFindByNodeId(relativeRuntime.prevArena, rtlSecondItemId)
+  if (
+    firstItemIndex == NODE_NONE || secondItemIndex == NODE_NONE || thirdItemIndex == NODE_NONE ||
+      rtlFirstItemIndex == NODE_NONE || rtlSecondItemIndex == NODE_NONE ||
+      firstItemIndex.toU64() >= relativeRuntime.prevArena.nodes.len ||
+      secondItemIndex.toU64() >= relativeRuntime.prevArena.nodes.len ||
+      thirdItemIndex.toU64() >= relativeRuntime.prevArena.nodes.len ||
+      rtlFirstItemIndex.toU64() >= relativeRuntime.prevArena.nodes.len ||
+      rtlSecondItemIndex.toU64() >= relativeRuntime.prevArena.nodes.len
+  ) {
+    return 138u32
+  }
+  val firstItemRectangle =
+    rectFromBits(relativeRuntime.prevArena.nodes[firstItemIndex.toU64()].boundsBits)
+  val secondItemRectangle =
+    rectFromBits(relativeRuntime.prevArena.nodes[secondItemIndex.toU64()].boundsBits)
+  val thirdItemRectangle =
+    rectFromBits(relativeRuntime.prevArena.nodes[thirdItemIndex.toU64()].boundsBits)
+  val rtlFirstItemRectangle =
+    rectFromBits(relativeRuntime.prevArena.nodes[rtlFirstItemIndex.toU64()].boundsBits)
+  val rtlSecondItemRectangle =
+    rectFromBits(relativeRuntime.prevArena.nodes[rtlSecondItemIndex.toU64()].boundsBits)
+  // LTR: a=(0,0,60,30), b=(72,0,50,20), c=(100,38,100,24)
+  // RTL (w=200, gap=10): ra.x=160, rb.x=120
+  if (
+    firstItemRectangle.x != 0.0f32 || firstItemRectangle.y != 0.0f32 ||
+      secondItemRectangle.x != 72.0f32 || secondItemRectangle.y != 0.0f32 ||
+      thirdItemRectangle.x != 100.0f32 || thirdItemRectangle.y != 38.0f32 ||
+      rtlFirstItemRectangle.x != 160.0f32 || rtlSecondItemRectangle.x != 120.0f32
+  ) {
+    return 139u32
+  }
+
+  1u32
+}
+
+// Ui.absolute with zIndex inside beginOverlay()/endOverlay(): GPU paint order matches hit-test
+internal fun uiSmokeAbsoluteInOverlay(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var overlayAbsoluteRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var overlayHighId = 0u64
+  var overlayLowId = 0u64
+  val _ = uiStepFast(
+    overlayAbsoluteRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    beginOverlay()
+    absolute(Style(id = "ov_abs", width = 200.0f32, height = 100.0f32)) {
+      absoluteItem("ov_hi", absoluteAt(10.0f32, 10.0f32, 10i32)) {
+        val rectangle = allocRect(60.0f32, 30.0f32)
+        overlayHighId = childId("ov_hi_btn")
+        val arenaIndex = pushArenaNode(
+          overlayHighId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+          overlayHighId,
+          1u64,
+          rectangle,
+          NODE_NONE
+        )
+        val _ = paintQuad(rectangle, 0xff00_00ffu32, 0u32, 0.0f32, 0.0f32)
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+      absoluteItem("ov_lo", absoluteAt(10.0f32, 10.0f32, 1i32)) {
+        val rectangle = allocRect(60.0f32, 30.0f32)
+        overlayLowId = childId("ov_lo_btn")
+        val arenaIndex = pushArenaNode(
+          overlayLowId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+          overlayLowId,
+          2u64,
+          rectangle,
+          NODE_NONE
+        )
+        val _ = paintQuad(rectangle, 0x00ff_00ffu32, 0u32, 0.0f32, 0.0f32)
+        recordChildMeta(arenaIndex, primitiveSpanEmpty())
+      }
+    }
+    endOverlay()
+  }
+  val overlayHitIndex = arenaHitTestInteractive(overlayAbsoluteRuntime.prevArena, 25.0f32, 20.0f32)
+  if (
+    overlayHitIndex == NODE_NONE ||
+      overlayHitIndex.toU64() >= overlayAbsoluteRuntime.prevArena.nodes.len ||
+      overlayAbsoluteRuntime.prevArena.nodes[overlayHitIndex.toU64()].nodeId != overlayHighId
+  ) {
+    return 151u32
+  }
+  if (overlayAbsoluteRuntime.prevScene.quads.len < 3u64) { return 152u32 }
+  val overlayDrawn = uiSmokeDrawnScene(overlayAbsoluteRuntime)
+  val overlayLowQuad = overlayDrawn.quads[1u64]
+  val overlayHighQuad = overlayDrawn.quads[2u64]
+  if (
+    (overlayLowQuad.order >> 30u32) != 1u32 || (overlayHighQuad.order >> 30u32) != 1u32 ||
+      !(overlayLowQuad.order < overlayHighQuad.order) ||
+      !(bitsToF32(overlayLowQuad.backgroundGreen) > 0.5f32 &&
+          bitsToF32(overlayHighQuad.backgroundRed) > 0.5f32)
+  ) {
+    return 153u32
+  }
+
+  1u32
+}
+
+// Multi-root memo inside a z-reordered container: verify no nextSibling cycle on memo hit
+internal fun uiSmokeMultiRootMemo(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var multipleRootMemoRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    multipleRootMemoRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) { uiSmokeBuildMultiRootMemoInAbs(this) }
+  val secondResult = uiStepFast(
+    multipleRootMemoRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) { uiSmokeBuildMultiRootMemoInAbs(this) }
+  if (secondResult.memoHits == 0u32) { return 154u32 }
+  var visitedNodes = Buf<U32>()
+  arenaCollectPreorder(multipleRootMemoRuntime.prevArena, 0u32, visitedNodes)
+  if (visitedNodes.len == 0u64 || visitedNodes.len > multipleRootMemoRuntime.prevArena.nodes.len) {
+    return 155u32
+  }
+  // Explicitly verify every parent's nextSibling chain is strictly acyclic
+  for (parentIndex in 0u64 until multipleRootMemoRuntime.prevArena.nodes.len) {
+    var current = multipleRootMemoRuntime.prevArena.nodes[parentIndex].firstChild
+    var steps = 0u64
+    while (current != NODE_NONE && steps <= multipleRootMemoRuntime.prevArena.nodes.len) decreases (
+      multipleRootMemoRuntime.prevArena.nodes.len + 1u64 - steps
+    ) {
+      if (current.toU64() >= multipleRootMemoRuntime.prevArena.nodes.len) { return 156u32 }
+      current = multipleRootMemoRuntime.prevArena.nodes[current.toU64()].nextSibling
+      steps = steps + 1u64
+    }
+    if (current != NODE_NONE) { return 157u32 }
+  }
+
+  1u32
+}
+
+// RelativePanel opposing panel-edge stretching passes inner width/height into relativeItem body
+internal fun uiSmokeRelativeStretch(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var relativeStretchRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var stretchAvailableWidth = 0.0f32
+  var stretchAvailableHeight = 0.0f32
+  var betweenAvailableWidth = 0.0f32
+  var ownAvailableWidth = 0.0f32
+  var alignedId = 0u64
+  var alignedAvailableWidth = 0.0f32
+  var noneId = 0u64
+  var noneAvailableWidth = 999.0f32
+  var automaticId = 0u64
+  var boundarySingleEdgeWidth = 0.0f32
+  var verticalBetweenHeight = 0.0f32
+  var verticalNonStretchHeight = 0.0f32
+  var forwardSiblingWidth = 0.0f32
+  val _ = uiStepFast(
+    relativeStretchRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    relativePanel(Style(id = "rp_str", width = 300.0f32, height = 140.0f32, pad = 10.0f32)) {
+      relativeItem(
+        "full",
+        RelativePlacement(
+          alignStartWithPanel = true,
+          alignEndWithPanel = true,
+          alignTopWithPanel = true,
+          alignBottomWithPanel = true
+        )
+      ) {
+        stretchAvailableWidth = availableWidth()
+        stretchAvailableHeight = availableHeight()
+        val _ = allocRect(stretchAvailableWidth, stretchAvailableHeight)
+      }
+    }
+    relativePanel(Style(
+      id = "rp_between",
+      width = 300.0f32,
+      height = 60.0f32,
+      pad = 10.0f32,
+      gap = 8.0f32
+    )) {
+      relativeItem("first", RelativePlacement(alignStartWithPanel = true)) {
+        val _ = allocRect(40.0f32, 20.0f32)
+      }
+      relativeItem("last", RelativePlacement(alignEndWithPanel = true)) {
+        val _ = allocRect(50.0f32, 20.0f32)
+      }
+      relativeItem("between", RelativePlacement(endOf = "first", startOf = "last")) {
+        betweenAvailableWidth = availableWidth()
+        val _ = allocRect(betweenAvailableWidth, 20.0f32)
+      }
+      relativeItem("own", RelativePlacement(endOf = "first", below = "first")) {
+        ownAvailableWidth = availableWidth()
+        val _ = allocRect(20.0f32, 10.0f32)
+      }
+    }
+    relativePanel(Style(id = "rp_aligned", width = 300.0f32, height = 60.0f32, pad = 10.0f32)) {
+      relativeItem(
+        "centered",
+        RelativePlacement(
+          alignStartWithPanel = true,
+          alignEndWithPanel = true,
+          alignSelfHorizontal = Some(Align.Center)
+        )
+      ) {
+        alignedId = currentId()
+        alignedAvailableWidth = availableWidth()
+        val _ = allocRect(80.0f32, 20.0f32)
+      }
+    }
+    relativePanel(Style(id = "rp_full", width = 300.0f32, height = 60.0f32, gap = 8.0f32)) {
+      relativeItem("first", RelativePlacement(alignStartWithPanel = true)) {
+        val _ = allocRect(200.0f32, 20.0f32)
+      }
+      relativeItem("last", RelativePlacement(alignEndWithPanel = true)) {
+        val _ = allocRect(90.0f32, 20.0f32)
+      }
+      relativeItem("none", RelativePlacement(endOf = "first", startOf = "last")) {
+        noneId = currentId()
+        noneAvailableWidth = availableWidth()
+        val _ = allocRect(30.0f32, 20.0f32)
+      }
+    }
+    // Its own height is all this panel has: nothing to stretch to across it.
+    relativePanel(Style(id = "rp_auto", width = 300.0f32)) {
+      relativeItem(
+        "tall",
+        RelativePlacement(alignTopWithPanel = true, alignBottomWithPanel = true)
+      ) {
+        automaticId = currentId()
+        val _ = allocRect(30.0f32, 24.0f32)
+      }
+    }
+    // Single pinned edge near the far boundary must keep its own width (never false-stretch).
+    relativePanel(Style(id = "rp_single_edge", width = 300.0f32, height = 60.0f32)) {
+      relativeItem("edge", RelativePlacement(alignEndWithPanel = true)) {
+        val _ = allocRect(20.0f32, 20.0f32)
+      }
+      relativeItem("after_edge", RelativePlacement(endOf = "edge")) {
+        boundarySingleEdgeWidth = availableWidth()
+        val _ = allocRect(40.0f32, 20.0f32)
+      }
+    }
+    // Vertical sibling-to-sibling stretch vs non-Stretch alignment vs forward-referenced sibling.
+    relativePanel(Style(
+      id = "rp_vertical_and_forward",
+      width = 300.0f32,
+      height = 140.0f32,
+      gap = 10.0f32,
+      rowGap = 10.0f32
+    )) {
+      relativeItem("top_anchor", RelativePlacement(alignTopWithPanel = true)) {
+        val _ = allocRect(50.0f32, 20.0f32)
+      }
+      relativeItem("bottom_anchor", RelativePlacement(alignBottomWithPanel = true)) {
+        val _ = allocRect(50.0f32, 30.0f32)
+      }
+      relativeItem(
+        "middle_stretch",
+        RelativePlacement(below = "top_anchor", above = "bottom_anchor")
+      ) {
+        verticalBetweenHeight = availableHeight()
+        val _ = allocRect(50.0f32, verticalBetweenHeight)
+      }
+      relativeItem(
+        "middle_aligned_end",
+        RelativePlacement(
+          below = "top_anchor",
+          above = "bottom_anchor",
+          alignSelfVertical = Some(Align.End)
+        )
+      ) {
+        verticalNonStretchHeight = availableHeight()
+        val _ = allocRect(50.0f32, 24.0f32)
+      }
+      relativeItem(
+        "forward_pin",
+        RelativePlacement(endOf = "top_anchor", startOf = "declared_later")
+      ) {
+        forwardSiblingWidth = availableWidth()
+        val _ = allocRect(40.0f32, 20.0f32)
+      }
+      relativeItem("declared_later", RelativePlacement(alignEndWithPanel = true)) {
+        val _ = allocRect(60.0f32, 20.0f32)
+      }
+    }
+  }
+  if ((stretchAvailableWidth - 280.0f32).abs() > 1.0e-3f32 ||
+      (stretchAvailableHeight - 120.0f32).abs() > 1.0e-3f32) {
+    return 162u32
+  }
+  // 280 inside the padding, less 40 + 50 for the siblings and a gap of 8 on either side.
+  if ((betweenAvailableWidth - 174.0f32).abs() > 1.0e-3f32) { return 163u32 }
+  if ((ownAvailableWidth - 280.0f32).abs() > 1.0e-3f32) { return 164u32 }
+  if ((alignedAvailableWidth - 280.0f32).abs() > 1.0e-3f32) { return 165u32 }
+  val aligned = uiSmokeNodeRect(relativeStretchRuntime, alignedId) ?: return 166u32
+  if (aligned.x != 110.0f32 || aligned.width != 80.0f32) { return 167u32 }
+  val none = uiSmokeNodeRect(relativeStretchRuntime, noneId) ?: return 168u32
+  if (noneAvailableWidth != 0.0f32 || none.x != 208.0f32 || none.width != 0.0f32) { return 169u32 }
+  val automaticRectangle = uiSmokeNodeRect(relativeStretchRuntime, automaticId) ?: return 1621u32
+  if (automaticRectangle.height != 24.0f32) { return 1622u32 }
+  // Single pinned edge near panel end must NOT stretch (keeps full inner panel width 300).
+  if ((boundarySingleEdgeWidth - 300.0f32).abs() > 1.0e-3f32) { return 1623u32 }
+  // Vertical stretch between top(20) and bottom(30) with rowGap 10 on each side: 140 - 20 - 30 - 20 = 70.
+  if ((verticalBetweenHeight - 70.0f32).abs() > 1.0e-3f32) { return 1624u32 }
+  // Align.End with both vertical edges pinned must NOT stretch (keeps full inner panel height 140).
+  if ((verticalNonStretchHeight - 140.0f32).abs() > 1.0e-3f32) { return 1625u32 }
+  // Forward-referenced sibling ("declared_later") is not yet written: must NOT stretch (keeps 300).
+  if ((forwardSiblingWidth - 300.0f32).abs() > 1.0e-3f32) { return 1626u32 }
+
+  1u32
+}

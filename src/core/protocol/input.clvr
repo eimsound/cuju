@@ -1,0 +1,478 @@
+package cuju
+
+// Host -> Clever input events.
+
+@derive(Eq, Show)
+enum InputOp: U8 {
+  PointerMove = 1,
+  PointerDown = 2,
+  PointerUp = 3,
+  PointerLeave = 4,
+  PointerCancel = 5,
+  Scroll = 6,
+  KeyDown = 7,
+  KeyUp = 8,
+  TextInput = 9,
+  ImePreedit = 10,
+  Resize = 11,
+  Focus = 12,
+  Appearance = 13,
+  ClipboardData = 14,
+  NativeTextFieldEvent = 15,
+  Tick = 16,
+  A11yAction = 17,
+  CloseRequested = 18,
+  FileDialogResult = 19,
+  ImageDecoded = 20,
+  FontMetrics = 21,
+  BoldAdvances = 22,
+  RegularAdvances = 23
+}
+
+enum InputEvent {
+  PointerMove(val x: F32, val y: F32, val modifiers: U32),
+  PointerDown(
+    val x: F32,
+    val y: F32,
+    val button: PointerButton,
+    val clickCount: U32,
+    val modifiers: U32
+  ),
+  PointerUp(val x: F32, val y: F32, val button: PointerButton, val modifiers: U32),
+  PointerLeave,
+  PointerCancel,
+  Scroll(val x: F32, val y: F32, val dx: F32, val dy: F32, val modifiers: U32),
+  KeyDown(val keyCode: U32, val modifiers: U32, val repeat: U32),
+  KeyUp(val keyCode: U32, val modifiers: U32),
+  TextInput(val utf8: Bytes),
+  ImePreedit(val cursorStart: U32, val cursorEnd: U32, val utf8: Bytes),
+  Resize(val widthPixels: U32, val heightPixels: U32, val scaleBits: U32),
+  Focus(val focused: U32),
+  Appearance(val dark: U32, val highContrast: U32, val reducedMotion: U32, val accentRgba8: U32),
+  ClipboardData(val utf8: Bytes),
+  NativeTextFieldEvent(
+    val fieldId: U64,
+    val kind: NativeTextEventKind,
+    val selectionStart: U32,
+    val selectionEnd: U32,
+    val utf8: Bytes
+  ),
+  Tick(val timestampMilliseconds: U64),
+  A11yAction(val nodeId: U64, val action: A11yAction, val value: Bytes),
+  CloseRequested,
+  FileDialogResult(val requestId: U32, val accepted: U32, val path: Bytes),
+  ImageDecoded(
+    val requestId: U32,
+    val bitmapId: U32,
+    val width: U32,
+    val height: U32,
+    val succeeded: U32
+  ),
+  // Monospace cell widths of the host's fonts, in 1/1000 em
+  FontMetrics(
+    val regular: U32,
+    val regularWide: U32,
+    val bold: U32,
+    val boldWide: U32,
+    val emoji: U32
+  ),
+  // Proportional bold advances of the host's fonts, see `BOLD_ADVANCE_COUNT`
+  BoldAdvances(val thousandths: Buf<U32>),
+  // Proportional regular advances of the host's fonts, see `BOLD_ADVANCE_COUNT`
+  RegularAdvances(val thousandths: Buf<U32>)
+}
+
+data DecodedInputEvent(val event: InputEvent, val flags: U8, val nextOffset: U64)
+
+private fun inputOpOf(event: &InputEvent): InputOp = when (event) {
+  is InputEvent.PointerMove -> InputOp.PointerMove
+  is InputEvent.PointerDown -> InputOp.PointerDown
+  is InputEvent.PointerUp -> InputOp.PointerUp
+  InputEvent.PointerLeave -> InputOp.PointerLeave
+  InputEvent.PointerCancel -> InputOp.PointerCancel
+  is InputEvent.Scroll -> InputOp.Scroll
+  is InputEvent.KeyDown -> InputOp.KeyDown
+  is InputEvent.KeyUp -> InputOp.KeyUp
+  is InputEvent.TextInput -> InputOp.TextInput
+  is InputEvent.ImePreedit -> InputOp.ImePreedit
+  is InputEvent.Resize -> InputOp.Resize
+  is InputEvent.Focus -> InputOp.Focus
+  is InputEvent.Appearance -> InputOp.Appearance
+  is InputEvent.ClipboardData -> InputOp.ClipboardData
+  is InputEvent.NativeTextFieldEvent -> InputOp.NativeTextFieldEvent
+  is InputEvent.Tick -> InputOp.Tick
+  is InputEvent.A11yAction -> InputOp.A11yAction
+  InputEvent.CloseRequested -> InputOp.CloseRequested
+  is InputEvent.FileDialogResult -> InputOp.FileDialogResult
+  is InputEvent.ImageDecoded -> InputOp.ImageDecoded
+  is InputEvent.FontMetrics -> InputOp.FontMetrics
+  is InputEvent.BoldAdvances -> InputOp.BoldAdvances
+  is InputEvent.RegularAdvances -> InputOp.RegularAdvances
+}
+
+// Pointer movement, buttons and wheel
+private fun writePointerEvent(payload: &mut Buf<U8>, event: &InputEvent) {
+  when (event) {
+    is InputEvent.PointerMove -> {
+      writeF32Bits(payload, event.x)
+      writeF32Bits(payload, event.y)
+      writeU32Le(payload, event.modifiers)
+    }
+    is InputEvent.PointerDown -> {
+      writeF32Bits(payload, event.x)
+      writeF32Bits(payload, event.y)
+      writeU32Le(payload, event.button.discriminant)
+      writeU32Le(payload, event.clickCount)
+      writeU32Le(payload, event.modifiers)
+    }
+    is InputEvent.PointerUp -> {
+      writeF32Bits(payload, event.x)
+      writeF32Bits(payload, event.y)
+      writeU32Le(payload, event.button.discriminant)
+      writeU32Le(payload, event.modifiers)
+    }
+    is InputEvent.Scroll -> {
+      writeF32Bits(payload, event.x)
+      writeF32Bits(payload, event.y)
+      writeF32Bits(payload, event.dx)
+      writeF32Bits(payload, event.dy)
+      writeU32Le(payload, event.modifiers)
+    }
+    else -> {}
+  }
+}
+
+// Keys, committed text, IME preedit, clipboard and native text fields
+private fun writeTextEvent(payload: &mut Buf<U8>, event: &InputEvent) {
+  when (event) {
+    is InputEvent.KeyDown -> {
+      writeU32Le(payload, event.keyCode)
+      writeU32Le(payload, event.modifiers)
+      writeU32Le(payload, event.repeat)
+    }
+    is InputEvent.KeyUp -> {
+      writeU32Le(payload, event.keyCode)
+      writeU32Le(payload, event.modifiers)
+    }
+    is InputEvent.TextInput -> {
+      writeBytesPrefixed(payload, event.utf8)
+    }
+    is InputEvent.ImePreedit -> {
+      writeU32Le(payload, event.cursorStart)
+      writeU32Le(payload, event.cursorEnd)
+      writeBytesPrefixed(payload, event.utf8)
+    }
+    is InputEvent.ClipboardData -> {
+      writeBytesPrefixed(payload, event.utf8)
+    }
+    is InputEvent.NativeTextFieldEvent -> {
+      writeU64Le(payload, event.fieldId)
+      writeU32Le(payload, event.kind.discriminant)
+      writeU32Le(payload, event.selectionStart)
+      writeU32Le(payload, event.selectionEnd)
+      writeBytesPrefixed(payload, event.utf8)
+    }
+    else -> {}
+  }
+}
+
+// Window size, focus, appearance, fonts and clock
+private fun writeWindowEvent(payload: &mut Buf<U8>, event: &InputEvent) {
+  when (event) {
+    is InputEvent.Resize -> {
+      writeU32Le(payload, event.widthPixels)
+      writeU32Le(payload, event.heightPixels)
+      writeU32Le(payload, event.scaleBits)
+    }
+    is InputEvent.Focus -> {
+      writeU32Le(payload, event.focused)
+    }
+    is InputEvent.Appearance -> {
+      writeU32Le(payload, event.dark)
+      writeU32Le(payload, event.highContrast)
+      writeU32Le(payload, event.reducedMotion)
+      writeU32Le(payload, event.accentRgba8)
+    }
+    is InputEvent.Tick -> {
+      writeU64Le(payload, event.timestampMilliseconds)
+    }
+    is InputEvent.FontMetrics -> {
+      writeU32Le(payload, event.regular)
+      writeU32Le(payload, event.regularWide)
+      writeU32Le(payload, event.bold)
+      writeU32Le(payload, event.boldWide)
+      writeU32Le(payload, event.emoji)
+    }
+    is InputEvent.BoldAdvances -> {
+      val advances = event.thousandths.share()
+      for (advance in advances) {
+        writeU32Le(payload, advance)
+      }
+    }
+    is InputEvent.RegularAdvances -> {
+      val advances = event.thousandths.share()
+      for (advance in advances) {
+        writeU32Le(payload, advance)
+      }
+    }
+    else -> {}
+  }
+}
+
+// Accessibility actions and replies to platform requests
+private fun writeServiceEvent(payload: &mut Buf<U8>, event: &InputEvent) {
+  when (event) {
+    is InputEvent.A11yAction -> {
+      writeU64Le(payload, event.nodeId)
+      writeU32Le(payload, event.action.discriminant)
+      writeBytesPrefixed(payload, event.value)
+    }
+    is InputEvent.FileDialogResult -> {
+      writeU32Le(payload, event.requestId)
+      writeU32Le(payload, event.accepted)
+      writeBytesPrefixed(payload, event.path)
+    }
+    is InputEvent.ImageDecoded -> {
+      writeU32Le(payload, event.requestId)
+      writeU32Le(payload, event.bitmapId)
+      writeU32Le(payload, event.width)
+      writeU32Le(payload, event.height)
+      writeU32Le(payload, event.succeeded)
+    }
+    else -> {}
+  }
+}
+
+fun encodeInputEvent(output: &mut Buf<U8>, event: &InputEvent) {
+  var payload = Bytes()
+  val operation = inputOpOf(event)
+  when (operation) {
+    InputOp.PointerLeave, InputOp.PointerCancel, InputOp.CloseRequested -> {}
+    InputOp.PointerMove, InputOp.PointerDown, InputOp.PointerUp, InputOp.Scroll ->
+      writePointerEvent(payload, event)
+    InputOp.KeyDown, InputOp.KeyUp, InputOp.TextInput, InputOp.ImePreedit,
+    InputOp.ClipboardData, InputOp.NativeTextFieldEvent ->
+      writeTextEvent(payload, event)
+    InputOp.Resize, InputOp.Focus, InputOp.Appearance, InputOp.Tick, InputOp.FontMetrics,
+    InputOp.BoldAdvances, InputOp.RegularAdvances ->
+      writeWindowEvent(payload, event)
+    InputOp.A11yAction, InputOp.FileDialogResult, InputOp.ImageDecoded ->
+      writeServiceEvent(payload, event)
+  }
+  writeRecord(output, operation.discriminant, 0u8, payload)
+}
+
+// Pointer movement, buttons and wheel
+private fun takePointerEvent(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  operation: InputOp
+): InputEvent? =
+  when (operation) {
+    InputOp.PointerMove -> {
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val modifiers = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.PointerMove(x, y, modifiers)
+    }
+    InputOp.PointerDown -> {
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val buttonRaw = takeU32(bytes, cursor, end) ?: return null
+      val button = PointerButton.fromDiscriminant(buttonRaw) ?: return null
+      val clickCount = takeU32(bytes, cursor, end) ?: return null
+      val modifiers = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.PointerDown(x, y, button, clickCount, modifiers)
+    }
+    InputOp.PointerUp -> {
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val buttonRaw = takeU32(bytes, cursor, end) ?: return null
+      val button = PointerButton.fromDiscriminant(buttonRaw) ?: return null
+      val modifiers = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.PointerUp(x, y, button, modifiers)
+    }
+    InputOp.Scroll -> {
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val dx = takeF32(bytes, cursor, end) ?: return null
+      val dy = takeF32(bytes, cursor, end) ?: return null
+      val modifiers = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.Scroll(x, y, dx, dy, modifiers)
+    }
+    else -> null
+  }
+
+// Keys, committed text, IME preedit, clipboard and native text fields
+private fun takeTextEvent(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  operation: InputOp
+): InputEvent? =
+  when (operation) {
+    InputOp.KeyDown -> {
+      val keyCode = takeU32(bytes, cursor, end) ?: return null
+      val modifiers = takeU32(bytes, cursor, end) ?: return null
+      val repeat = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.KeyDown(keyCode, modifiers, repeat)
+    }
+    InputOp.KeyUp -> {
+      val keyCode = takeU32(bytes, cursor, end) ?: return null
+      val modifiers = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.KeyUp(keyCode, modifiers)
+    }
+    InputOp.TextInput -> {
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      InputEvent.TextInput(utf8)
+    }
+    InputOp.ImePreedit -> {
+      val cursorStart = takeU32(bytes, cursor, end) ?: return null
+      val cursorEnd = takeU32(bytes, cursor, end) ?: return null
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      InputEvent.ImePreedit(cursorStart, cursorEnd, utf8)
+    }
+    InputOp.ClipboardData -> {
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      InputEvent.ClipboardData(utf8)
+    }
+    InputOp.NativeTextFieldEvent -> {
+      val fieldId = takeU64(bytes, cursor, end) ?: return null
+      val kindRaw = takeU32(bytes, cursor, end) ?: return null
+      val kind = NativeTextEventKind.fromDiscriminant(kindRaw) ?: return null
+      val selectionStart = takeU32(bytes, cursor, end) ?: return null
+      val selectionEnd = takeU32(bytes, cursor, end) ?: return null
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      InputEvent.NativeTextFieldEvent(fieldId, kind, selectionStart, selectionEnd, utf8)
+    }
+    else -> null
+  }
+
+// Window size, focus, appearance, fonts and clock
+private fun takeWindowEvent(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  operation: InputOp
+): InputEvent? =
+  when (operation) {
+    InputOp.Resize -> {
+      val widthPixels = takeU32(bytes, cursor, end) ?: return null
+      val heightPixels = takeU32(bytes, cursor, end) ?: return null
+      val scaleBits = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.Resize(widthPixels, heightPixels, scaleBits)
+    }
+    InputOp.Focus -> {
+      val focused = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.Focus(focused)
+    }
+    InputOp.Appearance -> {
+      val dark = takeU32(bytes, cursor, end) ?: return null
+      val highContrast = takeU32(bytes, cursor, end) ?: return null
+      val reducedMotion = takeU32(bytes, cursor, end) ?: return null
+      val accentRgba8 = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.Appearance(dark, highContrast, reducedMotion, accentRgba8)
+    }
+    InputOp.Tick -> {
+      val timestampMilliseconds = takeU64(bytes, cursor, end) ?: return null
+      InputEvent.Tick(timestampMilliseconds)
+    }
+    InputOp.FontMetrics -> {
+      val regular = takeU32(bytes, cursor, end) ?: return null
+      val regularWide = takeU32(bytes, cursor, end) ?: return null
+      val bold = takeU32(bytes, cursor, end) ?: return null
+      val boldWide = takeU32(bytes, cursor, end) ?: return null
+      val emoji = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.FontMetrics(regular, regularWide, bold, boldWide, emoji)
+    }
+    InputOp.BoldAdvances -> {
+      var thousandths = Buf<U32>()
+      for (i in 0u64 until (end -% cursor) / 4u64) {
+        thousandths.push(takeU32(bytes, cursor, end) ?: return null)
+      }
+      InputEvent.BoldAdvances(thousandths)
+    }
+    InputOp.RegularAdvances -> {
+      var thousandths = Buf<U32>()
+      for (i in 0u64 until (end -% cursor) / 4u64) {
+        thousandths.push(takeU32(bytes, cursor, end) ?: return null)
+      }
+      InputEvent.RegularAdvances(thousandths)
+    }
+    else -> null
+  }
+
+// Accessibility actions and replies to platform requests
+private fun takeServiceEvent(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  operation: InputOp
+): InputEvent? =
+  when (operation) {
+    InputOp.A11yAction -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      val actionRaw = takeU32(bytes, cursor, end) ?: return null
+      val action = A11yAction.fromDiscriminant(actionRaw) ?: return null
+      val value = takeBytes(bytes, cursor, end) ?: return null
+      InputEvent.A11yAction(nodeId, action, value)
+    }
+    InputOp.FileDialogResult -> {
+      val requestId = takeU32(bytes, cursor, end) ?: return null
+      val accepted = takeU32(bytes, cursor, end) ?: return null
+      val path = takeBytes(bytes, cursor, end) ?: return null
+      InputEvent.FileDialogResult(requestId, accepted, path)
+    }
+    InputOp.ImageDecoded -> {
+      val requestId = takeU32(bytes, cursor, end) ?: return null
+      val bitmapId = takeU32(bytes, cursor, end) ?: return null
+      val width = takeU32(bytes, cursor, end) ?: return null
+      val height = takeU32(bytes, cursor, end) ?: return null
+      val succeeded = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.ImageDecoded(requestId, bitmapId, width, height, succeeded)
+    }
+    else -> null
+  }
+
+fun decodeInputEvent(bytes: &Bytes, offset: U64): DecodedInputEvent? {
+  val header = readRecordHeader(bytes, offset) ?: return null
+  var cursor = header.payloadOffset
+  val end = header.nextOffset
+  val operation = InputOp.fromDiscriminant(header.operation) ?: return null
+  val decoded: InputEvent? = when (operation) {
+    InputOp.PointerLeave -> InputEvent.PointerLeave
+    InputOp.PointerCancel -> InputEvent.PointerCancel
+    InputOp.CloseRequested -> InputEvent.CloseRequested
+    InputOp.PointerMove, InputOp.PointerDown, InputOp.PointerUp, InputOp.Scroll ->
+      takePointerEvent(bytes, cursor, end, operation)
+    InputOp.KeyDown, InputOp.KeyUp, InputOp.TextInput, InputOp.ImePreedit,
+    InputOp.ClipboardData, InputOp.NativeTextFieldEvent ->
+      takeTextEvent(bytes, cursor, end, operation)
+    InputOp.Resize, InputOp.Focus, InputOp.Appearance, InputOp.Tick, InputOp.FontMetrics,
+    InputOp.BoldAdvances, InputOp.RegularAdvances ->
+      takeWindowEvent(bytes, cursor, end, operation)
+    InputOp.A11yAction, InputOp.FileDialogResult, InputOp.ImageDecoded ->
+      takeServiceEvent(bytes, cursor, end, operation)
+  }
+  val event = decoded ?: return null
+  if (cursor != end) { return null }
+  DecodedInputEvent(event, header.flags, end)
+}
+
+// Pointer button codes matching cuju-platform PointerButton
+@derive(Eq, Show)
+enum PointerButton: U32 {
+  None = 0,
+  Primary = 1,
+  Secondary = 2,
+  Middle = 3
+}
+
+@derive(Eq, Show)
+enum NativeTextEventKind: U32 {
+  Replace = 1,
+  Selection = 2,
+  Focus = 3,
+  Blur = 4
+}

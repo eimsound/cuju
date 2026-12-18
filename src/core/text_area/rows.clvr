@@ -1,0 +1,161 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+
+// Visual rows: wrapping, pointer hit-testing and vertical caret movement.
+
+internal data TaVisualRow(
+  val logicalLine: U64,
+  val byteStart: U64,
+  val byteEnd: U64,
+  val lineStartOffset: U64
+)
+
+/// Document offset under a point given in content coordinates (scroll already applied).
+internal fun taHitTestPointerOffset(
+  document: &TextDocument,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  allRows: &Buf<TaVisualRow>,
+  scrollY: F32,
+  localX: F32,
+  localY: F32
+): U64 {
+  val lineCount = extent.lineCount
+  if (extent.fullWrap && allRows.len > 0u64) {
+    val rowIndex = taClampF32ToU64(localY / metrics.lineHeight, allRows.len -% 1u64)
+    return taHitTestRowX(document, allRows[rowIndex], localX, metrics.fontSize, metrics.face)
+  }
+  if (metrics.wrap && !extent.fullWrap && lineCount > 0u64) {
+    val firstLine = taClampF32ToU64(scrollY / metrics.lineHeight, lineCount -% 1u64)
+    val lastCandidate = firstLine +% metrics.approximateVisibleRows
+    val lastLine = if (lastCandidate < lineCount) { lastCandidate } else { lineCount -% 1u64 }
+    val visibleFirstRowY = firstLine.toF32() * metrics.lineHeight
+    val windowRows = taBuildWrappedRows(
+      document,
+      firstLine,
+      lastLine,
+      metrics.innerWidth,
+      metrics.fontSize,
+      metrics.face
+    )
+    if (windowRows.len > 0u64) {
+      val rowIndex =
+        taClampF32ToU64((localY - visibleFirstRowY) / metrics.lineHeight, windowRows.len -% 1u64)
+      return taHitTestRowX(document, windowRows[rowIndex], localX, metrics.fontSize, metrics.face)
+    }
+  }
+  val lineIndex =
+    if (lineCount > 0u64) { taClampF32ToU64(
+      localY / metrics.lineHeight,
+      lineCount -% 1u64
+    ) } else { 0u64 }
+  val lineBytes = textDocGetLineBytes(document, lineIndex)
+  val column = textDocHitTestLineX(
+    lineBytes,
+    0u64,
+    lineBytes.len,
+    localX,
+    metrics.fontSize,
+    metrics.face.share()
+  )
+  textDocLineStart(document, lineIndex) +% column
+}
+
+private fun taHitTestRowX(
+  document: &TextDocument,
+  row: TaVisualRow,
+  localX: F32,
+  fontSize: F32,
+  face: &TextFace
+): U64 {
+  val lineBytes = textDocGetLineBytes(document, row.logicalLine)
+  val column =
+    textDocHitTestLineX(lineBytes, row.byteStart, row.byteEnd, localX, fontSize, face.share())
+  row.lineStartOffset +% column
+}
+
+internal fun taBuildWrappedRows(
+  document: &TextDocument,
+  firstLine: U64,
+  lastLine: U64,
+  wrapWidth: F32,
+  fontSize: F32,
+  face: &TextFace
+): Buf<TaVisualRow> {
+  var rows = Buf<TaVisualRow>()
+  val lineCount = textDocLineCount(document)
+  if (lineCount == 0u64) { return rows }
+  val startLine = if (firstLine < lineCount) { firstLine } else { lineCount -% 1u64 }
+  val endLine = if (lastLine < lineCount) { lastLine } else { lineCount -% 1u64 }
+  var line = startLine
+  var currentStartOffset = textDocLineStart(document, line)
+  while (line <= endLine) decreases ((endLine -% line) +% 1u64) {
+    val lineBytes = textDocGetLineBytes(document, line)
+    val spans = textDocWrapLine(lineBytes, wrapWidth, fontSize, face.share())
+    for (spanIndex in 0u64 until spans.len) {
+      val span = spans[spanIndex]
+      rows.push(TaVisualRow(line, span.offset, span.offset +% span.length, currentStartOffset))
+    }
+    currentStartOffset = currentStartOffset +% lineBytes.len +% 1u64
+    line = line +% 1u64
+  }
+  rows
+}
+
+internal fun taFindVisualRowForOffset(rows: &Buf<TaVisualRow>, offset: U64): U64 {
+  if (rows.len == 0u64) { return 0u64 }
+  var best = 0u64
+  for (i in 0u64 until rows.len) {
+    val row = rows[i]
+    val rowStartAbsolute = row.lineStartOffset +% row.byteStart
+    val rowEndAbsolute = row.lineStartOffset +% row.byteEnd
+    if (offset >= rowStartAbsolute && offset <= rowEndAbsolute) {
+      return i
+    }
+    if (offset > rowEndAbsolute) {
+      best = i
+    }
+  }
+  best
+}
+
+internal fun taClampF32ToU64(value: F32, maxValue: U64): U64 {
+  if (!f32IsFinite(value) || !(value > 0.0f32)) { return 0u64 }
+  val floored = f32Floor(value)
+  val raw = floored.truncU64()
+  if (raw <= maxValue) { raw } else { maxValue }
+}
+
+internal fun taVerticalMove(
+  document: &TextDocument,
+  currentOffset: U64,
+  deltaLines: I32,
+  preferredX: &mut F32,
+  fontSize: F32,
+  face: &TextFace
+): U64 {
+  val position = textDocPosOf(document, currentOffset)
+  val currentLineBytes = textDocGetLineBytes(document, position.line)
+  if (!(preferredX >= 0.0f32)) {
+    preferredX =
+      textDocMeasureSliceWidth(currentLineBytes, 0u64, position.column, fontSize, face.share())
+  }
+  val lineCount = textDocLineCount(document)
+  if (lineCount == 0u64) { return 0u64 }
+  val nextLine =
+    if (deltaLines < 0i32) {
+      val step = uabs(deltaLines).toU64()
+      if (position.line >= step) { position.line -% step } else { 0u64 }
+    } else {
+      val step = deltaLines.truncU32().toU64()
+      val candidate = position.line +% step
+      if (candidate < lineCount) { candidate } else { lineCount -% 1u64 }
+    }
+  val targetBytes = textDocGetLineBytes(document, nextLine)
+  val targetColumn =
+    textDocHitTestLineX(targetBytes, 0u64, targetBytes.len, preferredX, fontSize, face.share())
+  textDocLineStart(document, nextLine) +% targetColumn
+}

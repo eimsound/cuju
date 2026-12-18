@@ -1,0 +1,84 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.path.*
+
+// High-level SVG stroke painting across GPU scene (triangulated mesh) and PaintSink (native SVG).
+
+impl Ui {
+  /// Paints a stroked SVG path across both GPU scene (flattened and triangulated stroke fill) and
+  /// PaintSink (native SVG stroke) modes without requiring callers to branch on render mode.
+  /// When `viewbox` is omitted, the path is interpreted in local `(0, 0, bounds.width, bounds.height)`
+  /// coordinates at scale `1.0`. In GPU mode, an explicit `viewbox` uses top-left anchored uniform
+  /// `min(scaleX, scaleY)` scaling into `bounds`, matching `cuju-fluent`'s `vector_arc` behavior.
+  fun paintSvgStroke(
+    &mut this,
+    pathId: U32,
+    svgPath: &String,
+    bounds: Rect,
+    strokeWidth: F32,
+    colorRgba8: U32,
+    viewbox: Rect? = null,
+    lineCap: LineCap? = null,
+    lineJoin: LineJoin? = null,
+    miterLimit: F32 = 4.0f32
+  ) {
+    if (svgPath.len == 0u64 || rgbaA(colorRgba8) == 0u8) { return }
+    val resolvedViewbox = viewbox ?: Rect(0.0f32, 0.0f32, bounds.width, bounds.height)
+    val resolvedLineCap = lineCap ?: LineCap.Round
+    val resolvedLineJoin = lineJoin ?: LineJoin.Round
+    if (isGpuMode()) {
+      val scale = if (
+        f32IsFinite(resolvedViewbox.width) && resolvedViewbox.width > 0.0f32 &&
+          f32IsFinite(bounds.width) && bounds.width > 0.0f32
+      ) {
+        if (
+          f32IsFinite(resolvedViewbox.height) && resolvedViewbox.height > 0.0f32 &&
+            f32IsFinite(bounds.height) && bounds.height > 0.0f32
+        ) {
+          f32Min(bounds.width / resolvedViewbox.width, bounds.height / resolvedViewbox.height)
+        } else {
+          bounds.width / resolvedViewbox.width
+        }
+      } else {
+        1.0f32
+      }
+      val offsetX = bounds.x - resolvedViewbox.x * scale
+      val offsetY = bounds.y - resolvedViewbox.y * scale
+      val parsed = svgPathParse(svgPath)
+      val contours = pathFlattenCommands(parsed, offsetX, offsetY, scale, PATH_FLATTEN_TOLERANCE)
+      val triangulated =
+        pathStrokeToFill(contours, strokeWidth, resolvedLineCap, resolvedLineJoin, miterLimit)
+      if (triangulated.vertices.len > 0u64) {
+        val drawBounds =
+          if (triangulated.bounds.width > 0.0f32 && triangulated.bounds.height > 0.0f32) {
+            triangulated.bounds
+          } else {
+            bounds
+          }
+        paintVectorPath(
+          pathId,
+          resolvedViewbox,
+          Bytes(),
+          drawBounds,
+          true,
+          strokeWidth,
+          colorRgba8,
+          triangulated.vertices
+        )
+      }
+    } else {
+      paintVectorPath(
+        pathId,
+        resolvedViewbox,
+        svgPath.utf8,
+        bounds,
+        true,
+        strokeWidth,
+        colorRgba8,
+        Buf<PathVertexCmd>()
+      )
+    }
+  }
+}

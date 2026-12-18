@@ -1,0 +1,69 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Containers that run the other way than their parent. They are laid out from the edge that is the
+// far one in the parent, so where that edge is depends on the width of their content.
+
+// Whether a container of direction `rtl` in the current one gets its place when it closes.
+internal fun uiSettlesAtClose(ui: &Ui, explicitWidth: F32, rtl: Bool): Bool =
+  explicitWidth == 0.0f32 && uiRunsAgainstParent(ui, rtl)
+
+// Bounds the node at index `index` of the arena had in the previous frame, when it was the same one.
+// Siblings may share an id, so it alone does not tell which of them a node is.
+internal fun uiPrevNodeAt(ui: &Ui, index: U64, nodeId: U64): Rect? {
+  if (index >= ui.previousArena.nodes.len || ui.previousArena.nodes[index].nodeId != nodeId) {
+    return null
+  }
+  Some(rectFromBits(ui.previousArena.nodes[index].boundsBits))
+}
+
+// Asks for a frame when the next one will lay the container out closer to its place, which is where
+// its content reads the pointer and anchors popups. A pixel is what rounding may make of the width.
+internal fun uiFollowSettled(ui: &mut Ui, arenaIndex: U32) {
+  val node = ui.arena.nodes[arenaIndex.toU64()]
+  val previous = uiPrevNodeAt(ui, arenaIndex.toU64(), node.nodeId)
+  val difference = if (previous != null) {
+    (previous.width - bitsToF32(node.boundsBits.wBits)).abs() * ui.scene.scale
+  } else {
+    f32PosInf()
+  }
+  if (difference > 1.5f32) { ui.requestAnimationFrame() }
+}
+
+// Panels give their children a width of their own when they close.
+private fun parentResizes(ui: &Ui): Bool {
+  val parent = ui.containerStack[ui.containerStack.len - 1u64].kind
+  parent == ContainerKind.Absolute || parent == ContainerKind.RelativePanel
+}
+
+// Opens what `uiSettleContainer` closes. In paint-sink mode that is a paint transform, whose offset
+// in the stream is returned.
+internal fun uiOpenSettle(ui: &mut Ui): U64? {
+  var target = uiTakeTarget(ui)
+  val offset = targetOpenSettle(target)
+  uiRestoreTarget(ui, target)
+  offset
+}
+
+// Moves a closed container that was laid out at `bounds` to where its parent placed it.
+internal fun uiSettleContainer(ui: &mut Ui, frame: &ContainerFrame, bounds: Rect, placed: Rect) {
+  val dx = placed.x - bounds.x
+  val dy = placed.y - bounds.y
+  var target = uiTakeTarget(ui)
+  targetCloseSettle(target, frame.settleOffset, frame.spanStart, dx, dy)
+  uiRestoreTarget(ui, target)
+  if (dx.abs() <= 1.0e-4f32 && dy.abs() <= 1.0e-4f32) { return }
+  uiRelocateTranslate(
+    ui,
+    frame.arenaIndex,
+    frame.spanStart,
+    dx,
+    dy,
+    RelocateMode.SettledInvalidate
+  )
+  if (!parentResizes(ui)) { uiFollowSettled(ui, frame.arenaIndex) }
+}

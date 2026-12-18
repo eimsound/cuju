@@ -1,0 +1,111 @@
+package cuju.platform
+
+// Cross-platform shortcut modifier normalization and key-chord matching.
+// Mirrors `src/app/platform/shortcuts.clvr` and `native/cuju-platform/src/effect/shortcut.rs`.
+
+const SHORTCUT_PRIMARY: U32 = 1u32
+const SHORTCUT_SHIFT: U32 = 2u32
+const SHORTCUT_ALT: U32 = 4u32
+const SHORTCUT_CTRL: U32 = 8u32
+const SHORTCUT_META: U32 = 16u32
+
+const MOD_SHIFT: U32 = 1u32
+const MOD_CONTROL: U32 = 2u32
+const MOD_ALT: U32 = 4u32
+const MOD_META: U32 = 8u32
+const MOD_CAPS_LOCK: U32 = 16u32
+const MOD_NUM_LOCK: U32 = 32u32
+
+const SHORTCUT_MOD_EVENT_MASK: U32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_META
+
+const PLATFORM_LINUX: U32 = 0u32
+const PLATFORM_MACOS: U32 = 1u32
+const PLATFORM_WINDOWS: U32 = 2u32
+const PLATFORM_WEB: U32 = 3u32
+
+@noabort
+fun normalizePrimaryShortcutImpl(abstractModifiers: U32, platformKind: U32): U32 {
+  var bits = 0u32
+  if ((abstractModifiers & SHORTCUT_PRIMARY) != 0u32) {
+    if (platformKind == PLATFORM_MACOS) {
+      bits = bits | MOD_META
+    } else {
+      bits = bits | MOD_CONTROL
+    }
+  }
+  if ((abstractModifiers & SHORTCUT_SHIFT) != 0u32) {
+    bits = bits | MOD_SHIFT
+  }
+  if ((abstractModifiers & SHORTCUT_ALT) != 0u32) {
+    bits = bits | MOD_ALT
+  }
+  if ((abstractModifiers & SHORTCUT_CTRL) != 0u32) {
+    bits = bits | MOD_CONTROL
+  }
+  if ((abstractModifiers & SHORTCUT_META) != 0u32) {
+    bits = bits | MOD_META
+  }
+  bits
+}
+
+@noabort
+fun shortcutMatchesImpl(
+  chordKeyCode: U32,
+  abstractModifiers: U32,
+  eventKeyCode: U32,
+  eventModifiers: U32,
+  platformKind: U32
+): U32 {
+  val matched =
+    chordKeyCode != 0u32 &&
+    eventKeyCode == chordKeyCode &&
+    (eventModifiers & SHORTCUT_MOD_EVENT_MASK) ==
+    normalizePrimaryShortcutImpl(abstractModifiers, platformKind)
+  if (matched) { 1u32 } else { 0u32 }
+}
+
+test "normalizePrimaryShortcut maps Primary across platforms" {
+  check(normalizePrimaryShortcutImpl(SHORTCUT_PRIMARY, PLATFORM_MACOS) == MOD_META)
+  check(normalizePrimaryShortcutImpl(SHORTCUT_PRIMARY, PLATFORM_LINUX) == MOD_CONTROL)
+  check(normalizePrimaryShortcutImpl(SHORTCUT_PRIMARY, PLATFORM_WINDOWS) == MOD_CONTROL)
+  check(normalizePrimaryShortcutImpl(SHORTCUT_PRIMARY, PLATFORM_WEB) == MOD_CONTROL)
+  check(
+    normalizePrimaryShortcutImpl(SHORTCUT_PRIMARY | SHORTCUT_SHIFT, PLATFORM_MACOS) ==
+      (MOD_META | MOD_SHIFT)
+  )
+  check(
+    normalizePrimaryShortcutImpl(SHORTCUT_ALT | SHORTCUT_CTRL | SHORTCUT_META, PLATFORM_LINUX) ==
+      (MOD_ALT | MOD_CONTROL | MOD_META)
+  )
+}
+
+test "shortcutMatches ignores lock modifiers and rejects key zero" {
+  check(
+    shortcutMatchesImpl(
+      80u32,
+      SHORTCUT_PRIMARY | SHORTCUT_SHIFT,
+      80u32,
+      MOD_CONTROL | MOD_SHIFT | MOD_CAPS_LOCK,
+      PLATFORM_LINUX
+    ) == 1u32
+  )
+  check(
+    shortcutMatchesImpl(
+      80u32,
+      SHORTCUT_PRIMARY | SHORTCUT_SHIFT,
+      80u32,
+      MOD_CONTROL | MOD_SHIFT,
+      PLATFORM_MACOS
+    ) == 0u32
+  )
+  check(
+    shortcutMatchesImpl(
+      80u32,
+      SHORTCUT_PRIMARY | SHORTCUT_SHIFT,
+      80u32,
+      MOD_META | MOD_SHIFT | MOD_NUM_LOCK,
+      PLATFORM_MACOS
+    ) == 1u32
+  )
+  check(shortcutMatchesImpl(0u32, 0u32, 0u32, 0u32, PLATFORM_LINUX) == 0u32)
+}

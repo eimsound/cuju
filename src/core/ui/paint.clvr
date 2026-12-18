@@ -1,0 +1,209 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.render.path.*
+import self.core.render.scene.*
+
+// Shape, image, path and native text-field paint primitives routed through `PresentationTarget`.
+
+// Native text field flags live in `self.core.protocol` (SSOT); re-exported here
+// so existing callers importing `self.core.ui.*` remain source-compatible.
+public import self.core.protocol.{
+  TEXT_FIELD_FLAG_DISABLED,
+  TEXT_FIELD_FLAG_FOCUSED,
+  TEXT_FIELD_FLAG_MULTILINE,
+  TEXT_FIELD_FLAG_PASSWORD,
+  TEXT_FIELD_FLAG_READ_ONLY
+}
+
+impl Ui {
+  /// Captures the starting primitive counts of the active scene for a subsequent `endSceneSpan`.
+  fun beginSceneSpan(&this): PrimitiveSpan = sceneBeginSpan(this.scene)
+
+  /// Finalizes a `PrimitiveSpan` covering primitives emitted since `start`.
+  fun endSceneSpan(&this, start: PrimitiveSpan): PrimitiveSpan = sceneEndSpan(this.scene, start)
+
+  fun paintQuadEdges(
+    &mut this,
+    bounds: Rect,
+    backgroundRgba8: U32,
+    borderRgba8: U32,
+    borderWidths: Edges,
+    radii: CornerRadii
+  ): U32 {
+    val backgroundColor = rgba8ToF32x4(backgroundRgba8)
+    val borderColor = rgba8ToF32x4(borderRgba8)
+    val sanitizedBorderWidths = Edges(
+      sanitizeNonNegF32(borderWidths.left),
+      sanitizeNonNegF32(borderWidths.top),
+      sanitizeNonNegF32(borderWidths.right),
+      sanitizeNonNegF32(borderWidths.bottom)
+    )
+    val sanitizedRadii = CornerRadii(
+      sanitizeNonNegF32(radii.topLeft),
+      sanitizeNonNegF32(radii.topRight),
+      sanitizeNonNegF32(radii.bottomRight),
+      sanitizeNonNegF32(radii.bottomLeft)
+    )
+    var target = uiTakeTarget(this)
+    val index = targetPushQuad(
+      target,
+      bounds,
+      backgroundColor,
+      borderColor,
+      sanitizedBorderWidths,
+      sanitizedRadii
+    )
+    uiRestoreTarget(this, target)
+    index
+  }
+
+  fun paintQuad(
+    &mut this,
+    bounds: Rect,
+    backgroundRgba8: U32,
+    borderRgba8: U32,
+    borderWidth: F32,
+    radius: F32
+  ): U32 = paintQuadEdges(
+    bounds,
+    backgroundRgba8,
+    borderRgba8,
+    edgesUniform(borderWidth),
+    cornerRadiiUniform(radius)
+  )
+
+  fun paintShadow(
+    &mut this,
+    bounds: Rect,
+    radius: F32,
+    sigma: F32,
+    colorRgba8: U32,
+    offsetX: F32 = 0.0f32,
+    offsetY: F32 = 0.0f32,
+    spread: F32 = 0.0f32
+  ) {
+    if (!(sigma > 0.0f32)) { return }
+    var target = uiTakeTarget(this)
+    targetPushShadow(target, bounds, radius, sigma, colorRgba8, offsetX, offsetY, spread)
+    uiRestoreTarget(this, target)
+  }
+
+  fun paintUnderline(
+    &mut this,
+    bounds: Rect,
+    colorRgba8: U32,
+    thickness: F32,
+    wavy: U32 = 0u32
+  ) {
+    var target = uiTakeTarget(this)
+    targetPushUnderline(target, bounds, colorRgba8, thickness, wavy)
+    uiRestoreTarget(this, target)
+  }
+
+  fun paintFocusRing(
+    &mut this,
+    bounds: Rect,
+    radius: F32,
+    colorRgba8: U32 = 0x0067_c0ffu32,
+    strokeWidth: F32 = 2.0f32
+  ) {
+    val clampedStrokeWidth = f32Max(0.0f32, strokeWidth)
+    val outer = Rect(
+      bounds.x - clampedStrokeWidth,
+      bounds.y - clampedStrokeWidth,
+      bounds.width + clampedStrokeWidth * 2.0f32,
+      bounds.height + clampedStrokeWidth * 2.0f32
+    )
+    val snapped = uiSnapRect(this, outer)
+    val _ = paintQuad(snapped, 0u32, colorRgba8, clampedStrokeWidth, radius + clampedStrokeWidth)
+  }
+
+  // `source` is in pixels of the bitmap.
+  fun paintImage(
+    &mut this,
+    bitmapId: U32,
+    source: Rect,
+    destination: Rect,
+    radius: F32,
+    tintRgba8: U32,
+    nearest: Bool
+  ) {
+    var target = uiTakeTarget(this)
+    targetPushImage(target, bitmapId, source, destination, radius, tintRgba8, nearest)
+    uiRestoreTarget(this, target)
+  }
+
+  fun paintVectorPath(
+    &mut this,
+    pathId: U32,
+    viewbox: Rect,
+    svgData: &Bytes,
+    bounds: Rect,
+    isStroke: Bool,
+    strokeWidth: F32,
+    colorRgba8: U32,
+    vertices: &Buf<PathVertexCmd>,
+    evenOdd: Bool = false
+  ) {
+    var target = uiTakeTarget(this)
+    targetPushVectorPath(
+      target,
+      pathId,
+      viewbox,
+      svgData,
+      bounds,
+      isStroke,
+      strokeWidth,
+      colorRgba8,
+      vertices,
+      evenOdd
+    )
+    uiRestoreTarget(this, target)
+  }
+
+  /// Pushes a transform-aware rounded-rectangle clip onto the active presentation backend.
+  /// Must be paired with `popClip`.
+  fun pushClip(&mut this, bounds: Rect, radius: F32 = 0.0f32): ClipGuard {
+    var target = uiTakeTarget(this)
+    val guard = targetPushClip(target, bounds, radius)
+    uiRestoreTarget(this, target)
+    guard
+  }
+
+  /// Pops a clip previously pushed by `pushClip`.
+  fun popClip(&mut this, guard: ClipGuard) {
+    var target = uiTakeTarget(this)
+    targetPopClip(target, guard)
+    uiRestoreTarget(this, target)
+  }
+
+  fun placeNativeTextField(
+    &mut this,
+    fieldId: U64,
+    bounds: Rect,
+    fieldFlags: U32,
+    selectionStart: U32,
+    selectionEnd: U32,
+    fontSize: F32,
+    textColorRgba8: U32,
+    text: &Bytes
+  ) {
+    val scaled = scaledFontSize(fontSize)
+    var target = uiTakeTarget(this)
+    targetPlaceNativeTextField(
+      target,
+      fieldId,
+      bounds,
+      fieldFlags,
+      selectionStart,
+      selectionEnd,
+      scaled,
+      textColorRgba8,
+      text
+    )
+    uiRestoreTarget(this, target)
+  }
+}

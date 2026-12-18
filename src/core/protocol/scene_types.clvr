@@ -1,0 +1,231 @@
+package cuju
+
+// Fixed-size GPU scene records shared with the native renderer, and their byte sizes.
+
+const CUJU_SCENE_MAGIC: U32 = 0x554a_5543u32
+
+const CUJU_SCENE_VERSION: U32 = 1u32
+
+const SCENE_HEADER_BYTES: U64 = 64u64
+
+const CLIP_CMD_BYTES: U64 = 48u64
+
+const QUAD_CMD_BYTES: U64 = 96u64
+
+const SHADOW_CMD_BYTES: U64 = 112u64
+
+const UNDERLINE_CMD_BYTES: U64 = 64u64
+
+const MONO_SPRITE_CMD_BYTES: U64 = 64u64
+
+const POLY_SPRITE_CMD_BYTES: U64 = 96u64
+
+const LAYER_CMD_BYTES: U64 = 80u64
+
+const PATH_FILL_CMD_BYTES: U64 = 56u64
+
+@derive(Eq)
+data SceneHeader(
+  val magic: U32,
+  val version: U32,
+  val clipCount: U32,
+  val quadCount: U32,
+  val shadowCount: U32,
+  val underlineCount: U32,
+  val monoSpriteCount: U32,
+  val polySpriteCount: U32,
+  val layerCount: U32,
+  val pathFillCount: U32,
+  val pathVertexCount: U32,
+  val damageRectCount: U32,
+  val reserved0: U32,
+  val reserved1: U32,
+  val reserved2: U32,
+  val reserved3: U32
+)
+
+@derive(Eq)
+data ClipCmd(
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val radiusTopLeft: U32,
+  val radiusTopRight: U32,
+  val radiusBottomRight: U32,
+  val radiusBottomLeft: U32,
+  val transformScale: U32,
+  val transformTranslateX: U32,
+  val transformTranslateY: U32,
+  val clipFlags: U32
+)
+
+@derive(Eq)
+data QuadCmd(
+  val order: U32,
+  val clip: U32,
+  val layer: U32,
+  val reserved1: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val backgroundRed: U32,
+  val backgroundGreen: U32,
+  val backgroundBlue: U32,
+  val backgroundAlpha: U32,
+  val borderColorRed: U32,
+  val borderColorGreen: U32,
+  val borderColorBlue: U32,
+  val borderColorAlpha: U32,
+  val radiusTopLeft: U32,
+  val radiusTopRight: U32,
+  val radiusBottomRight: U32,
+  val radiusBottomLeft: U32,
+  val borderWidthLeft: U32,
+  val borderWidthTop: U32,
+  val borderWidthRight: U32,
+  val borderWidthBottom: U32
+)
+
+@derive(Eq)
+data ShadowCmd(
+  val order: U32,
+  val clip: U32,
+  val layer: U32,
+  val inset: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val radiusTopLeft: U32,
+  val radiusTopRight: U32,
+  val radiusBottomRight: U32,
+  val radiusBottomLeft: U32,
+  val shadowX: U32,
+  val shadowY: U32,
+  val shadowWidth: U32,
+  val shadowHeight: U32,
+  val shadowRadiusTopLeft: U32,
+  val shadowRadiusTopRight: U32,
+  val shadowRadiusBottomRight: U32,
+  val shadowRadiusBottomLeft: U32,
+  val colorRed: U32,
+  val colorGreen: U32,
+  val colorBlue: U32,
+  val colorAlpha: U32,
+  val sigma: U32,
+  val reserved0: U32,
+  val reserved1: U32,
+  val reserved2: U32
+)
+
+@derive(Eq)
+data UnderlineCmd(
+  val order: U32,
+  val clip: U32,
+  val wavy: U32,
+  val layer: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val colorRed: U32,
+  val colorGreen: U32,
+  val colorBlue: U32,
+  val colorAlpha: U32,
+  val thickness: U32,
+  val amplitude: U32,
+  val wavelength: U32,
+  val reserved0: U32
+)
+
+@derive(Eq)
+data MonoSpriteCmd(
+  val order: U32,
+  val clip: U32,
+  val textureId: U32,
+  val layer: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val colorRed: U32,
+  val colorGreen: U32,
+  val colorBlue: U32,
+  val colorAlpha: U32,
+  val sourceX: U32,
+  val sourceY: U32,
+  val sourceWidth: U32,
+  val sourceHeight: U32
+)
+
+@derive(Eq)
+data PolySpriteCmd(
+  val order: U32,
+  val clip: U32,
+  val textureId: U32,
+  val layer: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val sourceX: U32,
+  val sourceY: U32,
+  val sourceWidth: U32,
+  val sourceHeight: U32,
+  val radiusTopLeft: U32,
+  val radiusTopRight: U32,
+  val radiusBottomRight: U32,
+  val radiusBottomLeft: U32,
+  val tintRed: U32,
+  val tintGreen: U32,
+  val tintBlue: U32,
+  val tintAlpha: U32,
+  val nearest: U32,
+  val reserved0: U32,
+  val reserved1: U32,
+  val reserved2: U32
+)
+
+@derive(Eq)
+data LayerCmd(
+  val order: U32,
+  val clip: U32,
+  val layer: U32,
+  val source: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val radiusTopLeft: U32,
+  val radiusTopRight: U32,
+  val radiusBottomRight: U32,
+  val radiusBottomLeft: U32,
+  val contentBoundsX: U32,
+  val contentBoundsY: U32,
+  val contentBoundsWidth: U32,
+  val contentBoundsHeight: U32,
+  val opacity: U32,
+  val backdropSigma: U32,
+  val flags: U32,
+  val reserved0: U32
+)
+
+@derive(Eq)
+data PathFillCmd(
+  val order: U32,
+  val clip: U32,
+  val vertexCount: U32,
+  val layer: U32,
+  val boundsX: U32,
+  val boundsY: U32,
+  val boundsWidth: U32,
+  val boundsHeight: U32,
+  val colorRed: U32,
+  val colorGreen: U32,
+  val colorBlue: U32,
+  val colorAlpha: U32,
+  val fillRule: U32,
+  val vertexStart: U32
+)

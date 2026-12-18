@@ -1,0 +1,173 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Wheel scrolling, click / multi-click placement and drag selection.
+
+/// Scrolls by the wheel, which passes on to what is around the area at the area's edge.
+internal fun taHandleWheel(
+  ui: &mut Ui,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent
+) {
+  if (
+    metrics.disabled || !ui.input.hasScroll || ui.st.scrollConsumed ||
+      !rectContains(metrics.hitBounds, ui.input.scrollX, ui.input.scrollY)
+  ) {
+    return
+  }
+  val delta = ui.wheelDelta()
+  val maxX =
+    if (taNeedsHBar(metrics, extent)) { f32Max(
+      0.0f32,
+      extent.contentWidth - metrics.bounds.width
+    ) } else { 0.0f32 }
+  val maxY = if (taNeedsVBar(metrics, extent)) { taMaxScrollY(metrics, extent) } else { 0.0f32 }
+  val scrollX = clampF32(viewState.scrollX + delta.x, 0.0f32, f32Max(viewState.scrollX, maxX))
+  val scrollY = clampF32(viewState.scrollY + delta.y, 0.0f32, f32Max(viewState.scrollY, maxY))
+  if (scrollX != viewState.scrollX || scrollY != viewState.scrollY) {
+    viewState = viewState.copy(scrollX = scrollX, scrollY = scrollY)
+    ui.markScrollConsumed()
+  }
+}
+
+/// Shows the text cursor over the text region, but not over the scrollbars.
+internal fun taUpdateHoverCursor(ui: &mut Ui, metrics: &TaMetrics, textClip: Rect) {
+  if (
+    !metrics.disabled && !ui.st.pointerConsumed &&
+      rectContains(textClip, ui.st.pointerX, ui.st.pointerY)
+  ) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+  }
+}
+
+private fun taPointerDocOffset(
+  ui: &Ui,
+  document: &TextDocument,
+  viewState: &TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  rows: &Buf<TaVisualRow>
+): U64 {
+  val localX =
+    (ui.input.pointerX - (metrics.hitBounds.x + taRtlBarInset(
+      ui,
+      metrics,
+      extent
+    ) + metrics.paddingX)) +
+    viewState.scrollX
+  val localY = (ui.input.pointerY - (metrics.hitBounds.y + metrics.paddingY)) + viewState.scrollY
+  taHitTestPointerOffset(document, metrics, extent, rows, viewState.scrollY, localX, localY)
+}
+
+private fun taLineRangeAt(document: &TextDocument, offset: U64): ByteSpan {
+  val hitPosition = textDocPosOf(document, offset)
+  ByteSpan(textDocLineStart(document, hitPosition.line), textDocLineLen(document, hitPosition.line))
+}
+
+private fun taWordRangeAt(document: &TextDocument, offset: U64): ByteSpan {
+  val hitPosition = textDocPosOf(document, offset)
+  val lineBytes = textDocGetLineBytes(document, hitPosition.line)
+  val wordRange = textDocWordRangeAt(lineBytes, hitPosition.column)
+  ByteSpan(textDocLineStart(document, hitPosition.line) +% wordRange.offset, wordRange.length)
+}
+
+/// Selects `span` as a unit; a following drag extends in steps of `granularity`.
+private fun taSelectUnit(
+  viewState: &mut TaViewState,
+  span: ByteSpan,
+  granularity: DragGranularity
+) {
+  val low = span.offset
+  val high = span.offset +% span.length
+  viewState = viewState.copy(
+    anchor = low,
+    cursor = high,
+    dragGranularity = granularity,
+    dragAnchorLow = low,
+    dragAnchorHigh = high
+  )
+}
+
+private fun taBeginPointerSelection(
+  ui: &Ui,
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  hitOffset: U64
+) {
+  val clicks = ui.input.pointerClickCount
+  if (clicks >= 3u32) {
+    taSelectUnit(viewState, taLineRangeAt(document, hitOffset), DragGranularity.Line)
+  } else if (clicks == 2u32) {
+    taSelectUnit(viewState, taWordRangeAt(document, hitOffset), DragGranularity.Word)
+  } else if ((ui.input.pointerModifiers & MOD_SHIFT) != 0u32) {
+    viewState = viewState.copy(cursor = hitOffset, dragGranularity = DragGranularity.Char)
+  } else {
+    taSelectUnit(viewState, ByteSpan(hitOffset, 0u64), DragGranularity.Char)
+  }
+  viewState = viewState.copy(dragging = !ui.input.pointerUp)
+}
+
+/// Extends the selection over `unit`, keeping the unit the drag started on selected.
+private fun taExtendToUnit(viewState: &mut TaViewState, unit: ByteSpan) {
+  if (unit.offset < viewState.dragAnchorLow) {
+    viewState = viewState.copy(anchor = viewState.dragAnchorHigh, cursor = unit.offset)
+  } else {
+    viewState =
+      viewState.copy(anchor = viewState.dragAnchorLow, cursor = unit.offset +% unit.length)
+  }
+}
+
+private fun taDragSelectionTo(
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  hitOffset: U64
+) {
+  when (viewState.dragGranularity) {
+    DragGranularity.Line -> taExtendToUnit(viewState, taLineRangeAt(document, hitOffset))
+    DragGranularity.Word -> taExtendToUnit(viewState, taWordRangeAt(document, hitOffset))
+    DragGranularity.Char -> {
+      viewState = viewState.copy(cursor = hitOffset)
+    }
+  }
+}
+
+internal fun taHandlePointerSelection(
+  ui: &mut Ui,
+  nodeId: U64,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  rows: &Buf<TaVisualRow>
+) {
+  if (metrics.disabled) { return }
+  if (
+    ui.input.pointerDown && !ui.st.pointerConsumed &&
+      ui.input.pointerButton == PointerButton.Primary &&
+      rectContains(metrics.hitBounds, ui.input.pointerX, ui.input.pointerY)
+  ) {
+    ui.setFocus(nodeId)
+    ui.markPointerConsumed()
+    textDocEndCoalescing(document)
+    val hitOffset = taPointerDocOffset(ui, document, viewState, metrics, extent, rows)
+    taBeginPointerSelection(ui, document, viewState, hitOffset)
+    viewState = viewState.copy(preferredX = -1.0f32)
+    ui.markChanged()
+  } else if (viewState.dragging && (ui.input.pointerMoved || ui.input.pointerUp) && !ui.input.pointerCancel) {
+    val hitOffset = taPointerDocOffset(ui, document, viewState, metrics, extent, rows)
+    taDragSelectionTo(document, viewState, hitOffset)
+    if (ui.input.pointerUp) {
+      viewState = viewState.copy(dragging = false)
+    }
+    viewState = viewState.copy(preferredX = -1.0f32)
+    ui.markChanged()
+  } else if (viewState.dragging && ui.input.pointerCancel) {
+    viewState = viewState.copy(dragging = false)
+  }
+}

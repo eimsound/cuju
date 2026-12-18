@@ -1,0 +1,206 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Pointer and keyboard selection inside one laid-out rich text.
+
+@derive(Eq)
+internal data RtSelection(
+  val active: Bool,
+  val anchor: U64,
+  val focus: U64,
+  val dragging: Bool,
+  val granularity: DragGranularity
+)
+
+internal fun rtSelectionNone(): RtSelection =
+  RtSelection(false, 0u64, 0u64, false, DragGranularity.Char)
+
+// Allocated rect; hit-testing lays lines out in `width`, the width that was asked for.
+internal data RtTextBox(
+  val bounds: Rect,
+  val width: F32,
+  val fontSize: F32,
+  val isRtl: Bool,
+  val fontScale: F32
+)
+
+internal fun rtSelectionSpan(selection: RtSelection, visible: Bool): ByteSpan =
+  if (!visible || !selection.active) {
+    ByteSpan(0u64, 0u64)
+  } else if (selection.anchor <= selection.focus) {
+    ByteSpan(selection.anchor, selection.focus -% selection.anchor)
+  } else {
+    ByteSpan(selection.focus, selection.anchor -% selection.focus)
+  }
+
+internal fun rtSelectedText(selection: RtSelection, plain: &Bytes): String {
+  val span = rtSelectionSpan(selection, true)
+  val low = utf8ClampBoundary(plain, span.offset)
+  val high = utf8ClampBoundary(plain, span.offset +% span.length)
+  if (high <= low) { return "" }
+  String.fromUtf8(sliceBytes(plain, ByteSpan(low, high -% low))) ?: ""
+}
+
+internal fun rtHandleSelection(
+  ui: &mut Ui,
+  selection: &mut RtSelection,
+  nodeId: U64,
+  spans: &Buf<RichTextSpan>,
+  layout: &RichTextLayout,
+  box: RtTextBox
+) {
+  if (rtSelectionIsLeft(ui, nodeId, box.bounds)) { selection = rtSelectionNone() }
+  rtSelectWithPointer(ui, selection, nodeId, spans, layout, box)
+  rtSelectWithKeys(ui, selection, nodeId, layout.plainText.utf8)
+}
+
+private fun rtOffsetAtPointer(
+  ui: &Ui,
+  spans: &Buf<RichTextSpan>,
+  layout: &RichTextLayout,
+  box: RtTextBox
+): U64 =
+  rtHitTestLayoutOffset(
+    layout,
+    spans,
+    box.fontSize,
+    box.width,
+    box.isRtl,
+    ui.st.pointerX - box.bounds.x,
+    ui.st.pointerY - box.bounds.y,
+    box.fontScale
+  )
+
+// Whether a control drawn over the text, such as a button in an inline object's place, is under the
+// pointer.
+private fun rtIsPointerOverControl(ui: &Ui, pointerX: F32, pointerY: F32): Bool {
+  val hit =
+    ui.previousArena.nodes.get(arenaHitTestInteractive(
+      ui.previousArena,
+      pointerX,
+      pointerY
+    ).toU64())
+  if (hit == null) { return false }
+  hit.kind == NodeKind.Button || hit.kind == NodeKind.Input || hit.kind == NodeKind.Popup ||
+    hit.kind == NodeKind.Custom
+}
+
+// Whether the selection goes: the focus moved away, or something else was pressed.
+private fun rtSelectionIsLeft(ui: &Ui, nodeId: U64, bounds: Rect): Bool =
+  (ui.st.previousFocusedId == nodeId && !ui.isFocused(nodeId)) ||
+  (ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary &&
+      !rectContains(bounds, ui.st.pointerX, ui.st.pointerY))
+
+// The end of the selection at `offset` in whole units of the drag granularity, keeping the unit that
+// was clicked first selected in either direction.
+private fun rtDragTo(selection: RtSelection, plain: &Bytes, offset: U64): RtSelection =
+  when (selection.granularity) {
+    DragGranularity.Line -> selection
+    DragGranularity.Word -> {
+      val backward = selection.focus < selection.anchor
+      val first = textDocWordRangeAt(
+        plain,
+        if (backward) { utf8PrevChar(plain, selection.anchor) } else { selection.anchor }
+      )
+      val word = textDocWordRangeAt(plain, offset)
+      if (word.offset < first.offset) {
+        selection.copy(anchor = first.offset +% first.length, focus = word.offset)
+      } else {
+        selection.copy(anchor = first.offset, focus = word.offset +% word.length)
+      }
+    }
+    DragGranularity.Char -> selection.copy(active = offset != selection.anchor, focus = offset)
+  }
+
+// Pointer selection of the text itself; links and controls keep click priority.
+private fun rtSelectWithPointer(
+  ui: &mut Ui,
+  selection: &mut RtSelection,
+  nodeId: U64,
+  spans: &Buf<RichTextSpan>,
+  layout: &RichTextLayout,
+  box: RtTextBox
+) {
+  val pointerX = ui.st.pointerX
+  val pointerY = ui.st.pointerY
+  val plain = layout.plainText.utf8
+  val overText =
+    !ui.st.pointerConsumed && rectContains(box.bounds, pointerX, pointerY) &&
+    !rtIsPointerOverControl(ui, pointerX, pointerY) &&
+    !rtIsPointerOverLink(box.bounds, layout, box.isRtl, pointerX, pointerY)
+  if (overText) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+  }
+  if (overText && ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary) {
+    ui.setFocus(nodeId)
+    ui.markPointerConsumed()
+    val granularity = selClickGranularity(ui.input.pointerClickCount, false)
+    val range = selClickRange(plain, rtOffsetAtPointer(ui, spans, layout, box), granularity)
+    selection = RtSelection(
+      range.length > 0u64,
+      range.offset,
+      range.offset +% range.length,
+      !ui.input.pointerUp,
+      granularity
+    )
+    ui.markChanged()
+  } else if (selection.dragging && ui.input.pointerCancel) {
+    selection = selection.copy(dragging = false)
+  } else if (selection.dragging && (ui.input.pointerMoved || ui.input.pointerUp)) {
+    selection = rtDragTo(selection, plain, rtOffsetAtPointer(ui, spans, layout, box))
+    selection = selection.copy(dragging = !ui.input.pointerUp)
+    ui.markChanged()
+  }
+}
+
+// Ctrl+A selects everything, Ctrl+C copies the selection.
+private fun rtSelectWithKeys(ui: &mut Ui, selection: &mut RtSelection, nodeId: U64, plain: &Bytes) {
+  val control = (ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  if (!control || !ui.isFocused(nodeId) || !ui.input.keyDown || ui.st.keyConsumed) { return }
+  if (ui.input.keyDownCode == KEY_A) {
+    selection = selection.copy(
+      active = plain.len > 0u64,
+      anchor = 0u64,
+      focus = plain.len,
+      granularity = DragGranularity.Line
+    )
+    ui.markKeyConsumed()
+    ui.markChanged()
+  } else if (ui.input.keyDownCode == KEY_C) {
+    val copied = rtSelectedText(selection, plain)
+    if (copied.len > 0u64) {
+      ui.emitPlatformCmd(PlatformCmd.SetClipboard(copied.utf8))
+      ui.setClipboard(copied)
+    }
+    ui.markKeyConsumed()
+  }
+}
+
+// The selection a rich text without a document of its own keeps between frames.
+internal fun rtSavedSelection(ui: &mut Ui, slot: U64): RtSelection {
+  val saved = ui.rememberBytesById(slot, Bytes())
+  val none = rtSelectionNone()
+  val flags = readU8(saved, 0u64) ?: return none
+  val anchor = readU64Le(saved, 1u64) ?: return none
+  val focus = readU64Le(saved, 9u64) ?: return none
+  val granularity = DragGranularity.fromDiscriminant(flags >> 2u8) ?: return none
+  RtSelection((flags & 1u8) != 0u8, anchor, focus, (flags & 2u8) != 0u8, granularity)
+}
+
+internal fun rtSaveSelection(ui: &mut Ui, slot: U64, selection: RtSelection) {
+  var payload = Bytes.withCapacity(17u64)
+  writeU8(
+    payload,
+    (if (selection.active) { 1u8 } else { 0u8 }) | (if (selection.dragging) { 2u8 } else { 0u8 }) |
+      (selection.granularity.discriminant << 2u8)
+  )
+  writeU64Le(payload, selection.anchor)
+  writeU64Le(payload, selection.focus)
+  ui.saveBytesById(slot, payload)
+}

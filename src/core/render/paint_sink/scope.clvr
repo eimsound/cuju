@@ -1,0 +1,171 @@
+package cuju
+
+// Balanced node/clip/layer/transform scope accounting.
+
+@derive(Eq, Show)
+enum PaintScopeKind: U8 {
+  Node = 1,
+  Clip = 2,
+  Layer = 3,
+  Transform = 4
+}
+
+const SCOPE_DEPTH_MAX: U32 = 0xffff_fffeu32
+
+@derive(Eq)
+data ScopeBalance(
+  val nodeDepth: U32,
+  val clipDepth: U32,
+  val layerDepth: U32,
+  val transformDepth: U32
+)
+
+@noabort
+fun scopeBalanceZero(): ScopeBalance = ScopeBalance(0u32, 0u32, 0u32, 0u32)
+
+@noabort
+fun scopeBalanceTotal(balance: ScopeBalance): U64 =
+  balance.nodeDepth.toU64() +% balance.clipDepth.toU64() +% balance.layerDepth.toU64() +%
+  balance.transformDepth.toU64()
+
+@noabort
+fun scopeBalanceIsZero(balance: ScopeBalance): Bool =
+  balance.nodeDepth == 0u32 && balance.clipDepth == 0u32 && balance.layerDepth == 0u32 &&
+  balance.transformDepth == 0u32
+
+@noabort
+fun scopeBalanceCanPop(balance: ScopeBalance, tag: PaintScopeKind): Bool = when (tag) {
+  PaintScopeKind.Node -> balance.nodeDepth > 0u32
+  PaintScopeKind.Clip -> balance.clipDepth > 0u32
+  PaintScopeKind.Layer -> balance.layerDepth > 0u32
+  PaintScopeKind.Transform -> balance.transformDepth > 0u32
+}
+
+@noabort
+fun scopeBalancePush(balance: ScopeBalance, tag: PaintScopeKind): ScopeBalance = when (tag) {
+  PaintScopeKind.Node ->
+    if (balance.nodeDepth < SCOPE_DEPTH_MAX) {
+      balance.copy(nodeDepth = balance.nodeDepth +% 1u32)
+    } else {
+      balance
+    }
+  PaintScopeKind.Clip ->
+    if (balance.clipDepth < SCOPE_DEPTH_MAX) {
+      balance.copy(clipDepth = balance.clipDepth +% 1u32)
+    } else {
+      balance
+    }
+  PaintScopeKind.Layer ->
+    if (balance.layerDepth < SCOPE_DEPTH_MAX) {
+      balance.copy(layerDepth = balance.layerDepth +% 1u32)
+    } else {
+      balance
+    }
+  PaintScopeKind.Transform ->
+    if (balance.transformDepth < SCOPE_DEPTH_MAX) {
+      balance.copy(transformDepth = balance.transformDepth +% 1u32)
+    } else {
+      balance
+    }
+}
+
+@noabort
+fun scopeBalancePop(balance: ScopeBalance, tag: PaintScopeKind): ScopeBalance = when (tag) {
+  PaintScopeKind.Node ->
+    if (balance.nodeDepth > 0u32) {
+      balance.copy(nodeDepth = balance.nodeDepth -% 1u32)
+    } else {
+      balance
+    }
+  PaintScopeKind.Clip ->
+    if (balance.clipDepth > 0u32) {
+      balance.copy(clipDepth = balance.clipDepth -% 1u32)
+    } else {
+      balance
+    }
+  PaintScopeKind.Layer ->
+    if (balance.layerDepth > 0u32) {
+      balance.copy(layerDepth = balance.layerDepth -% 1u32)
+    } else {
+      balance
+    }
+  PaintScopeKind.Transform ->
+    if (balance.transformDepth > 0u32) {
+      balance.copy(transformDepth = balance.transformDepth -% 1u32)
+    } else {
+      balance
+    }
+}
+
+@noabort
+fun scopeStackPushPure(stack: &mut Buf<PaintScopeKind>, tag: PaintScopeKind) {
+  stack.push(tag)
+}
+
+fun scopeStackPopPure(stack: &mut Buf<PaintScopeKind>, expected: PaintScopeKind): Bool {
+  if (stack.len == 0u64) { return false }
+  val topIndex = stack.len -% 1u64
+  if (stack.get(topIndex) != Some(expected)) { return false }
+  stack.truncate(topIndex)
+  true
+}
+
+law scopeBalance_push_pop_roundtrip(
+  nodeDepth: U32,
+  clipDepth: U32,
+  layerDepth: U32,
+  transformDepth: U32,
+  tag: PaintScopeKind
+):
+  (
+    nodeDepth >= SCOPE_DEPTH_MAX || clipDepth >= SCOPE_DEPTH_MAX ||
+      layerDepth >= SCOPE_DEPTH_MAX || transformDepth >= SCOPE_DEPTH_MAX
+  ) ||
+  scopeBalancePop(
+    scopeBalancePush(ScopeBalance(nodeDepth, clipDepth, layerDepth, transformDepth), tag),
+    tag
+  ) ==
+  ScopeBalance(nodeDepth, clipDepth, layerDepth, transformDepth)
+  proof by cases tag; simp
+
+law scopeBalance_zero_no_underflow(tag: PaintScopeKind):
+  scopeBalancePop(scopeBalanceZero(), tag) == scopeBalanceZero() &&
+  !scopeBalanceCanPop(scopeBalanceZero(), tag)
+  proof by cases tag; simp
+
+law scopeBalance_push_increases_total(
+  nodeDepth: U32,
+  clipDepth: U32,
+  layerDepth: U32,
+  transformDepth: U32,
+  tag: PaintScopeKind
+):
+  (
+    nodeDepth >= SCOPE_DEPTH_MAX || clipDepth >= SCOPE_DEPTH_MAX ||
+      layerDepth >= SCOPE_DEPTH_MAX || transformDepth >= SCOPE_DEPTH_MAX
+  ) ||
+  (
+    scopeBalanceTotal(
+      scopeBalancePush(ScopeBalance(nodeDepth, clipDepth, layerDepth, transformDepth), tag)
+    ) ==
+      scopeBalanceTotal(ScopeBalance(nodeDepth, clipDepth, layerDepth, transformDepth)) +% 1u64 &&
+      scopeBalanceCanPop(
+        scopeBalancePush(ScopeBalance(nodeDepth, clipDepth, layerDepth, transformDepth), tag),
+        tag
+      )
+  )
+  proof by cases tag; simp
+
+law scopeStack_lifo_nested_balanced(outer: PaintScopeKind, inner: PaintScopeKind):
+  outer == inner ||
+  {
+    var stack = Buf<PaintScopeKind>()
+    scopeStackPushPure(stack, outer)
+    scopeStackPushPure(stack, inner)
+    val badPop = scopeStackPopPure(stack, outer)
+    val popInner = scopeStackPopPure(stack, inner)
+    val popOuter = scopeStackPopPure(stack, outer)
+    val extraPop = scopeStackPopPure(stack, outer)
+    !badPop && popInner && popOuter && !extraPop && stack.len == 0u64
+  }
+  proof by cases outer; cases inner; simp

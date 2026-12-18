@@ -1,0 +1,206 @@
+package cuju
+
+import self.core.*
+
+// Overlay smoke: controls under a popup take no part in what the pointer does over it.
+
+@derive(Eq)
+private enum HlCover {
+  // One that stays open, so the page works beside it.
+  Popup,
+  // `Ui.popup`.
+  Plain,
+  // An overlay that is no popup node, such as a toast.
+  Loose,
+  // A dialog, whose own buttons are covered, with a list over them.
+  Dialog
+}
+
+private data HlCoverSeen(
+  val early: U32 = 0u32,
+  val late: U32 = 0u32,
+  val row: U32 = 0u32,
+  val under: U32 = 0u32,
+  // Where the page sees the pointer.
+  val pageX: F32 = 0.0f32,
+  val coverX: F32 = 0.0f32,
+  // Whether the page's button under the popup reports hovered.
+  val underHovered: Bool = false
+)
+
+private data HlCoverRun(val runtime: UiRuntime, val cover: HlCover, val seen: HlCoverSeen)
+
+// 1 when it was clicked.
+private fun hlClicks(ui: &mut Ui, id: String, y: F32): U32 {
+  val bounds = Rect(100.0f32, y, 200.0f32, 30.0f32)
+  if (ui.headlessClickable(id, bounds).clicked) { 1u32 } else { 0u32 }
+}
+
+private fun hlList(ui: &mut Ui, lightDismiss: Bool, row: &mut U32, x: &mut F32) {
+  val _ = ui.headlessOverlayScope(
+    "list",
+    true,
+    Rect(100.0f32, 90.0f32, 10.0f32, 10.0f32),
+    200.0f32,
+    100.0f32,
+    lightDismiss = lightDismiss
+  ) {
+    x = this.st.pointerX
+    row = row + hlClicks(this, "row", 110.0f32)
+  }
+}
+
+private fun hlCover(ui: &mut Ui, cover: HlCover, seen: &mut HlCoverSeen) {
+  var row = seen.row
+  var under = seen.under
+  var x = seen.coverX
+  when (cover) {
+    HlCover.Popup -> hlList(ui, false, row, x)
+    HlCover.Plain -> {
+      val anchor = Rect(100.0f32, 90.0f32, 10.0f32, 8.0f32)
+      val _ = ui.popup("plain", true, anchor, 200.0f32, 100.0f32) {
+        x = this.st.pointerX
+        row = row + hlClicks(this, "row", 110.0f32)
+      }
+    }
+    HlCover.Loose -> {
+      ui.beginOverlay()
+      x = ui.st.pointerX
+      row = row + hlClicks(ui, "row", 110.0f32)
+      ui.endOverlay()
+    }
+    HlCover.Dialog -> {
+      ui.beginOverlay()
+      val _ = ui.pushArenaNode(
+        90u64,
+        NodeKind.Popup,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_MODAL,
+        90u64,
+        0u64,
+        Rect(50.0f32, 50.0f32, 300.0f32, 300.0f32),
+        NODE_NONE
+      )
+      under = under + hlClicks(ui, "under", 110.0f32)
+      hlList(ui, true, row, x)
+      under = under + hlClicks(ui, "under too", 111.0f32)
+      ui.endOverlay()
+    }
+  }
+  seen = seen.copy(row = row, under = under, coverX = x)
+}
+
+private fun hlCoverFrame(run: &mut HlCoverRun, input: &Bytes) {
+  var runtime = run.runtime.share()
+  val cover = run.cover
+  var seen = run.seen
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    val pageX = this.st.pointerX
+    val firstButton = headlessClickable("early", Rect(100.0f32, 110.0f32, 200.0f32, 30.0f32))
+    val early = (if (firstButton.clicked) { 1u32 } else { 0u32 }) + hlClicks(
+      this,
+      "early beside",
+      400.0f32
+    )
+    hlCover(this, cover, seen)
+    var late = hlClicks(this, "late beside", 440.0f32)
+    // What is built after a plain popup lies over it.
+    if (cover != HlCover.Plain) { late = late + hlClicks(this, "late", 110.0f32) }
+    seen = seen.copy(
+      early = seen.early + early,
+      late = seen.late + late,
+      pageX = pageX,
+      underHovered = firstButton.hovered
+    )
+  }
+  run = HlCoverRun(runtime, cover, seen)
+}
+
+private fun hlPointer(run: &mut HlCoverRun, event: InputEvent) {
+  var input = Bytes()
+  encodeInputEvent(input, event)
+  hlCoverFrame(run, input)
+}
+
+private fun hlMoveTo(run: &mut HlCoverRun, x: F32, y: F32) {
+  hlPointer(run, InputEvent.PointerMove(x, y, 0u32))
+}
+
+private fun hlPress(run: &mut HlCoverRun, x: F32, y: F32) {
+  hlPointer(run, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+}
+
+private fun hlRelease(run: &mut HlCoverRun, x: F32, y: F32) {
+  hlPointer(run, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+}
+
+private fun hlCoverRunNew(cover: HlCover): HlCoverRun {
+  var run = HlCoverRun(
+    uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light),
+    cover,
+    HlCoverSeen()
+  )
+  for (_ in 0u32 until 3u32) {
+    hlCoverFrame(run, Bytes())
+  }
+  run
+}
+
+private fun hlSmokeCover(cover: HlCover): U32 {
+  var run = hlCoverRunNew(cover)
+  // Straight away, as by touch, and after a move.
+  for (round in 1u32 until 3u32) {
+    if (round == 2u32) { hlMoveTo(run, 150.0f32, 120.0f32) }
+    hlPress(run, 150.0f32, 120.0f32)
+    hlRelease(run, 150.0f32, 120.0f32)
+    if (run.seen.row != round) { return 1u32 }
+    if (run.seen.early != 0u32 || run.seen.late != 0u32 || run.seen.under != 0u32) { return 2u32 }
+  }
+  if (run.seen.pageX >= 0.0f32 || run.seen.coverX != 150.0f32) { return 3u32 }
+  if (cover == HlCover.Dialog) { return 0u32 }
+
+  // A drag from the popup stays there, and so does one from the page.
+  hlPress(run, 150.0f32, 120.0f32)
+  hlMoveTo(run, 150.0f32, 410.0f32)
+  if (run.seen.pageX >= 0.0f32 || run.seen.coverX != 150.0f32) { return 4u32 }
+  hlRelease(run, 150.0f32, 410.0f32)
+  if (run.seen.early != 0u32) { return 5u32 }
+  if (cover == HlCover.Plain) { return 0u32 }
+  hlPress(run, 150.0f32, 410.0f32)
+  hlMoveTo(run, 160.0f32, 120.0f32)
+  if (run.seen.pageX != 160.0f32 || run.seen.underHovered) { return 6u32 }
+  hlRelease(run, 160.0f32, 120.0f32)
+  hlMoveTo(run, 170.0f32, 120.0f32)
+  if (run.seen.pageX >= 0.0f32 || run.seen.row != 2u32) { return 7u32 }
+
+  // The page beside it works.
+  hlPress(run, 150.0f32, 410.0f32)
+  hlRelease(run, 150.0f32, 410.0f32)
+  hlPress(run, 150.0f32, 450.0f32)
+  hlRelease(run, 150.0f32, 450.0f32)
+  if (run.seen.early != 1u32 || run.seen.late != 1u32) { return 8u32 }
+  0u32
+}
+
+internal fun hlSmokeCovered(): U32 {
+  val popup = hlSmokeCover(HlCover.Popup)
+  if (popup != 0u32) { return 360u32 + popup }
+  val plain = hlSmokeCover(HlCover.Plain)
+  if (plain != 0u32) { return 370u32 + plain }
+  val loose = hlSmokeCover(HlCover.Loose)
+  if (loose != 0u32) { return 380u32 + loose }
+  val dialog = hlSmokeCover(HlCover.Dialog)
+  if (dialog != 0u32) { return 390u32 + dialog }
+  1u32
+}

@@ -1,0 +1,164 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Popups opened inside popups. `ui.st.openPopupId` knows only the one that opened last, of those still open;
+// each remembers the popup it was built in.
+
+private const POPUP_PLACE_SALT: U64 = 0x504f_5055u64
+private const POPUP_HOLDS_SALT: U64 = 0x504f_484fu64
+
+// Deeper nesting than this is not followed.
+private const POPUP_DEPTH_MAX: U32 = 16u32
+
+private fun putPopupScope(state: &mut UiState, popupId: U64) {
+  state = state.copy(popupScope = popupId)
+}
+
+// The popup that opened last, unless what built it has stopped doing so.
+internal fun openPopupOf(runtime: &UiRuntime): U64 =
+  if (runtime.openPopupId != 0u64 && arenaFindByNodeId(
+    runtime.prevArena,
+    runtime.openPopupId
+  ) == NODE_NONE) {
+    0u64
+  } else {
+    runtime.openPopupId
+  }
+
+private fun popupAround(slots: &SlotTable, popupId: U64): U64 {
+  val record =
+    slotTableGet(slots, widgetIdMixU64(popupId, POPUP_PLACE_SALT)) ?: return 0u64
+  readU64Le(record.payload, 0u64) ?: 0u64
+}
+
+// Anchor rectangle recorded when `popupId` was last built, or `null` if none was recorded.
+internal fun popupAnchorOf(slots: &SlotTable, popupId: U64): Rect? {
+  val record =
+    slotTableGet(slots, widgetIdMixU64(popupId, POPUP_PLACE_SALT)) ?: return null
+  if (record.payload.len < 24u64) { return null }
+  Some(
+    Rect(
+      readF32Bits(record.payload, 8u64) ?: 0.0f32,
+      readF32Bits(record.payload, 12u64) ?: 0.0f32,
+      readF32Bits(record.payload, 16u64) ?: 0.0f32,
+      readF32Bits(record.payload, 20u64) ?: 0.0f32
+    )
+  )
+}
+
+private fun isPopupWithinIn(slots: &SlotTable, popupId: U64, outerPopupId: U64): Bool {
+  var currentId = popupId
+  for (_ in 0u32 until POPUP_DEPTH_MAX) {
+    if (currentId == 0u64) { return false }
+    if (currentId == outerPopupId) { return true }
+    currentId = popupAround(slots, currentId)
+  }
+  false
+}
+
+// Whether the node at `nodeIndex` in `arena` is in the popup `popupId` or in one opened inside it.
+internal fun isArenaNodeInPopup(
+  arena: &UiArena,
+  slots: &SlotTable,
+  nodeIndex: U32,
+  popupId: U64
+): Bool {
+  var index = nodeIndex
+  var steps = arena.nodes.len
+  while (index.toU64() < arena.nodes.len && steps > 0u64) decreases (steps) {
+    val node = arena.nodes[index.toU64()]
+    if (node.kind == NodeKind.Popup && isPopupWithinIn(slots, node.nodeId, popupId)) {
+      return true
+    }
+    index = node.parent
+    steps = steps - 1u64
+  }
+  false
+}
+
+impl Ui {
+  /// Records that `popupId` is open; `isNew` when it has just opened this frame.
+  fun noteOpenPopup(&mut this, popupId: U64, isNew: Bool) {
+    if (isNew || this.st.openPopupId == 0u64) { uiPutOpenPopup(this.st, popupId) }
+  }
+
+  /// Marks `popupId` as the popup currently being built (optionally recording its `anchor` rect
+  /// for consistent frame-start outside-press detection) and returns the enclosing popup scope id
+  /// to pass to `leavePopupScope`.
+  fun enterPopupScope(&mut this, popupId: U64, anchor: Rect? = null): U64 {
+    val outer = this.st.popupScope
+    var record = Bytes()
+    writeU64Le(record, outer)
+    if (anchor != null) {
+      writeF32Bits(record, anchor.x)
+      writeF32Bits(record, anchor.y)
+      writeF32Bits(record, anchor.width)
+      writeF32Bits(record, anchor.height)
+    }
+    saveBytesById(widgetIdMixU64(popupId, POPUP_PLACE_SALT), record)
+    uiCountLivePart(this.st)
+    holdPopup()
+    putPopupScope(this.st, popupId)
+    outer
+  }
+
+  /// Restores the enclosing popup scope previously returned by `enterPopupScope`.
+  fun leavePopupScope(&mut this, outerPopupId: U64) {
+    putPopupScope(this.st, outerPopupId)
+  }
+
+  /// Whether something inside `popupId` was open in the last frame. Ask once a frame, before building it.
+  fun takePopupHold(&mut this, popupId: U64): Bool {
+    val slot = widgetIdMixU64(popupId, POPUP_HOLDS_SALT)
+    val held = rememberBoolById(slot, false)
+    if (held) { saveBoolById(slot, false) }
+    held
+  }
+
+  /// Tells the popup being built, if any, that something is open inside it, such as a tip. That gets the
+  /// next Escape first.
+  fun holdPopup(&mut this) {
+    val popupId = this.st.popupScope
+    if (popupId != 0u64) { saveBoolById(widgetIdMixU64(popupId, POPUP_HOLDS_SALT), true) }
+  }
+
+  /// Whether `popupId` is the popup `outerPopupId` or was opened inside it.
+  fun isPopupWithin(&this, popupId: U64, outerPopupId: U64): Bool =
+    isPopupWithinIn(this.slotTable, popupId, outerPopupId)
+
+  /// Whether the pointer event is at something in the popup `popupId` or in one opened inside it.
+  fun isPointerInPopup(&this, popupId: U64): Bool =
+    isArenaNodeInPopup(
+      this.previousArena,
+      this.slotTable,
+      arenaHitTest(this.previousArena, this.input.pointerX, this.input.pointerY),
+      popupId
+    )
+
+  /// Whether focus is currently inside the popup `popupId` or in one opened inside it.
+  fun isFocusInPopup(&this, popupId: U64): Bool =
+    isArenaNodeInPopup(
+      this.previousArena,
+      this.slotTable,
+      arenaFindByNodeId(this.previousArena, this.st.focusedId),
+      popupId
+    )
+
+  /// Clears visibility and invalidates memos for nodes pushed from `firstNodeIndex` onward when
+  /// a popup is dismissed after its body was already built.
+  fun hideDismissedPopup(&mut this, firstNodeIndex: U64) {
+    for (i in firstNodeIndex until this.arena.nodes.len) {
+      val node = this.arena.nodes[i]
+      this.arena.nodes[i] = node.copy(flags = node.flags & ~NODE_FLAG_VISIBLE)
+    }
+    for (i in 0u64 until this.memoSnapshots.len) {
+      val snapshot = this.memoSnapshots[i].share()
+      if (snapshot.arenaStart.toU64() >= firstNodeIndex) {
+        this.memoSnapshots[i] = snapshot.share().copy(alwaysRebuild = true)
+      }
+    }
+  }
+}

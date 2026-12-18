@@ -1,0 +1,111 @@
+package cuju
+
+import self.core.*
+
+// Table view: column specs, sort cycling, column resizing and visible rows.
+
+@derive(Eq, Show)
+enum TableSortDir {
+  None,
+  Asc,
+  Desc
+}
+
+@derive(Eq)
+data TableColumnSpec(
+  val id: U64,
+  val widthPixels: U32,
+  val minWidthPixels: U32,
+  val maxWidthPixels: U32,
+  val sortable: Bool
+)
+
+@derive(Eq)
+data TableSortState(val sortColumnIndex: U32, val sortDirection: TableSortDir)
+
+@noabort
+fun tableSortNone(): TableSortState = TableSortState(INDEX_NONE, TableSortDir.None)
+
+@noabort
+fun tableSortNext(direction: TableSortDir): TableSortDir =
+  when (direction) {
+    TableSortDir.None -> TableSortDir.Asc
+    TableSortDir.Asc -> TableSortDir.Desc
+    TableSortDir.Desc -> TableSortDir.None
+  }
+
+@noabort
+fun tableSortToggleColumn(
+  state: TableSortState,
+  columnIndex: U32,
+  sortable: Bool
+): TableSortState {
+  if (!sortable) { return state }
+  if (state.sortColumnIndex == columnIndex) {
+    val nextDirection = tableSortNext(state.sortDirection)
+    if (nextDirection == TableSortDir.None) {
+      TableSortState(INDEX_NONE, TableSortDir.None)
+    } else {
+      TableSortState(columnIndex, nextDirection)
+    }
+  } else {
+    TableSortState(columnIndex, TableSortDir.Asc)
+  }
+}
+
+@noabort
+fun tableClampColWidth(widthPixels: U32, minWidthPixels: U32, maxWidthPixels: U32): U32 =
+  if (maxWidthPixels < minWidthPixels) {
+    minWidthPixels
+  } else {
+    clampU32(widthPixels, minWidthPixels, maxWidthPixels)
+  }
+
+@noabort
+fun tableResizeColumn(column: TableColumnSpec, deltaPixels: I32): TableColumnSpec {
+  val rawI64 = column.widthPixels.toI64() +% deltaPixels.toI64()
+  val clampedNonNegative = if (rawI64 <= 0i64) {
+    0u32
+  } else if (rawI64 > 0xffff_ffffi64) {
+    0xffff_ffffu32
+  } else {
+    rawI64.truncU32()
+  }
+  val width = tableClampColWidth(clampedNonNegative, column.minWidthPixels, column.maxWidthPixels)
+  column.copy(widthPixels = width)
+}
+
+@noabort
+fun tableVisibleRows(
+  rowCount: U32,
+  rowHeightPixels: U32,
+  scrollY: U32,
+  viewportHeight: U32,
+  overscan: U32
+): VisibleRange =
+  virtualListVisibleRange(rowCount, rowHeightPixels, scrollY, viewportHeight, overscan)
+
+law tableSortNext_bounds_and_cycle(direction: TableSortDir):
+  tableSortNext(tableSortNext(tableSortNext(direction))) == direction
+  proof by
+    cases direction
+    simp
+
+law tableClampColWidth_bounds(width: U32, minWidth: U32, maxWidth: U32):
+  maxWidth < minWidth ||
+  (tableClampColWidth(width, minWidth, maxWidth) >= minWidth &&
+      tableClampColWidth(width, minWidth, maxWidth) <= maxWidth)
+  proof by bv
+
+law tableVisibleRows_bounds(
+  rowCount: U32,
+  rowHeightPixels: U32,
+  scrollY: U32,
+  viewportHeight: U32,
+  overscan: U32
+):
+  {
+    val range = tableVisibleRows(rowCount, rowHeightPixels, scrollY, viewportHeight, overscan)
+    range.startIndex <= range.endIndex && range.endIndex <= rowCount
+  }
+  proof by simp

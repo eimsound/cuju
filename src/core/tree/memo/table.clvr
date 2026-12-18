@@ -1,0 +1,117 @@
+package cuju
+
+import self.core.render.scene.*
+import self.core.tree.arena.*
+
+// Sorted memo table keyed by widget id.
+
+data MemoEntry(
+  val nodeId: U64,
+  val propsHash: U64,
+  val appearanceHash: U64,
+  val envEpoch: U64,
+  val boundsBits: RectBits,
+  val span: PrimitiveSpan,
+  val alive: Bool
+)
+
+// No frame has this environment epoch.
+private const MEMO_EPOCH_STALE: U64 = 0xffff_ffff_ffff_ffffu64
+
+// The entry as one that no frame reuses.
+internal fun memoEntryStale(entry: MemoEntry): MemoEntry = entry.copy(envEpoch = MEMO_EPOCH_STALE)
+
+data MemoTable(val entries: Buf<MemoEntry>, val indexTable: Buf<U64> = Buf<U64>())
+
+fun memoTableNew(): MemoTable = MemoTable(Buf<MemoEntry>(), Buf<U64>())
+
+fun memoTableLen(table: &MemoTable): U64 = table.entries.len
+
+fun memoTableClear(table: &mut MemoTable) {
+  table = MemoTable(Buf<MemoEntry>(), Buf<U64>())
+}
+
+fun memoTableEnsureIndex(table: &mut MemoTable) {
+  if (idIndexLen(table.indexTable) == 0u64 && table.entries.len > 0u64) {
+    for (i in 0u64 until table.entries.len) {
+      val id = table.entries[i].nodeId
+      if (idIndexGet(table.indexTable, id) == NODE_NONE) {
+        idIndexSet(table.indexTable, id, i.truncU32())
+      }
+    }
+  }
+}
+
+private fun memoTableFindPos(table: &MemoTable, nodeId: U64): U64 {
+  val indexLength = idIndexLen(table.indexTable)
+  if (indexLength > 0u64) {
+    val found = idIndexGet(table.indexTable, nodeId)
+    if (found != NODE_NONE) {
+      val position = found.toU64()
+      if (position < table.entries.len && table.entries[position].nodeId == nodeId) {
+        return position
+      }
+    }
+    if (indexLength == table.entries.len) {
+      return table.entries.len
+    }
+  }
+  for (i in 0u64 until table.entries.len) {
+    if (table.entries[i].nodeId == nodeId) {
+      return i
+    }
+  }
+  table.entries.len
+}
+
+fun memoTableGet(table: &MemoTable, nodeId: U64): MemoEntry? {
+  val position = memoTableFindPos(table, nodeId)
+  if (position < table.entries.len) {
+    return Some(table.entries[position])
+  }
+  null
+}
+
+fun memoTablePut(table: &mut MemoTable, entry: MemoEntry) {
+  memoTableEnsureIndex(table)
+  val position = memoTableFindPos(table, entry.nodeId)
+  if (position < table.entries.len) {
+    table.entries[position] = entry
+    return
+  }
+  val index = table.entries.len.truncU32()
+  table.entries.push(entry)
+  idIndexSet(table.indexTable, entry.nodeId, index)
+}
+
+fun memoTableMarkAllDead(table: &mut MemoTable) {
+  for (i in 0u64 until table.entries.len) {
+    table.entries[i] = table.entries[i].copy(alive = false)
+  }
+}
+
+fun memoTableSweepDead(table: &mut MemoTable): U32 {
+  var anyDead = false
+  for (i in 0u64 until table.entries.len) {
+    if (!table.entries[i].alive) {
+      anyDead = true
+      break
+    }
+  }
+  if (!anyDead) { return 0u32 }
+  var kept = Buf<MemoEntry>()
+  var keptIndex = Buf<U64>()
+  var removed = 0u32
+  for (i in 0u64 until table.entries.len) {
+    if (table.entries[i].alive) {
+      val entry = table.entries[i]
+      val index = kept.len.truncU32()
+      kept.push(entry)
+      idIndexSet(keptIndex, entry.nodeId, index)
+    } else {
+      removed = removed +% 1u32
+    }
+  }
+  table = MemoTable(kept, keptIndex)
+  removed
+}

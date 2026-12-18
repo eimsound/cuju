@@ -1,0 +1,141 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.scrollbar.*
+
+// Keyboard scrolling. A scroll view looks at a key after its content, so whatever is focused inside
+// takes its own keys first and an inner scroll view comes before the one around it.
+
+const SCROLL_KEY_LINE: F32 = 48.0f32
+
+// Slot naming the scroll view that was pressed last.
+private const SCROLL_PRESSED_SLOT: U64 = 0x5356_5052_4553_5345u64
+
+private data PressedScroller(val nodeId: U64, val frameId: U64)
+
+private fun readPressedScroller(ui: &Ui): PressedScroller? {
+  val record = slotTableGet(ui.slotTable, SCROLL_PRESSED_SLOT)
+  if (record == null || record.kindTag != SlotKind.Bytes) { return null }
+  val nodeId = readU64Le(record.payload, 0u64) ?: return null
+  val frameId = readU64Le(record.payload, 8u64) ?: return null
+  Some(PressedScroller(nodeId, frameId))
+}
+
+// Remembers the innermost scroll view under a press, or forgets it after a press outside them all.
+// Runs before the content, so inner views overwrite the ones around them.
+internal fun notePressedScroller(ui: &mut Ui, nodeId: U64, hitRectangle: Rect) {
+  ui.touchSlot(SCROLL_PRESSED_SLOT)
+  if (!ui.input.pointerDown) { return }
+  val frameId = ui.st.environment.frameId
+  if (rectContains(hitRectangle, ui.st.pointerX, ui.st.pointerY)) {
+    var payload = Bytes.withCapacity(16u64)
+    writeU64Le(payload, nodeId)
+    writeU64Le(payload, frameId)
+    ui.putSlot(SCROLL_PRESSED_SLOT, SlotKind.Bytes, payload)
+    return
+  }
+  val pressed = readPressedScroller(ui)
+  if (pressed != null && pressed.frameId != frameId) {
+    val _ = slotTableRemove(ui.slotTable, SCROLL_PRESSED_SLOT)
+  }
+}
+
+// Where the pressed key scrolls to from `origin`; `origin` itself for any other key.
+private fun scrollKeyTarget(ui: &Ui, state: &ScrollState, origin: Point): Point {
+  val limit = scrollLimit(state)
+  val key = ui.input.keyDownCode
+  val modifiers = ui.input.keyDownModifiers & (MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_META)
+  if (modifiers != 0u32 && !(key == KEY_SPACE && modifiers == MOD_SHIFT)) { return origin }
+  val startArrow = if (ui.st.isRtl) { KEY_ARROW_RIGHT } else { KEY_ARROW_LEFT }
+  val endArrow = if (ui.st.isRtl) { KEY_ARROW_LEFT } else { KEY_ARROW_RIGHT }
+  val back = key == KEY_PAGE_UP || (key == KEY_SPACE && modifiers == MOD_SHIFT)
+  val forward = key == KEY_PAGE_DOWN || key == KEY_SPACE
+  val vertical = limit.y > 0.0f32
+  val extent = if (vertical) { state.viewport.height } else { state.viewport.width }
+  val page = extent * SCROLLBAR_PAGE_FRACTION
+  val target = if (key == KEY_ARROW_UP) {
+    Point(origin.x, origin.y - SCROLL_KEY_LINE)
+  } else if (key == KEY_ARROW_DOWN) {
+    Point(origin.x, origin.y + SCROLL_KEY_LINE)
+  } else if (key == startArrow) {
+    Point(origin.x - SCROLL_KEY_LINE, origin.y)
+  } else if (key == endArrow) {
+    Point(origin.x + SCROLL_KEY_LINE, origin.y)
+  } else if (back || key == KEY_HOME) {
+    val delta = if (back) { -page } else { -(limit.x + limit.y) }
+    if (vertical) { Point(origin.x, origin.y + delta) } else { Point(origin.x + delta, origin.y) }
+  } else if (forward || key == KEY_END) {
+    val delta = if (forward) { page } else { limit.x + limit.y }
+    if (vertical) { Point(origin.x, origin.y + delta) } else { Point(origin.x + delta, origin.y) }
+  } else {
+    origin
+  }
+  clampToScrollLimit(state, target)
+}
+
+// Whether the node at `index` is `nodeId` or inside it, and on the same layer.
+private fun isWithinScroller(arena: &UiArena, index: U32, nodeId: U64): Bool {
+  var node = arena.nodes[index.toU64()]
+  var steps = node.depth
+  while (node.nodeId != nodeId && node.parent != NODE_NONE && steps > 0u32) decreases (steps) {
+    val parent = arena.nodes[node.parent.toU64()]
+    if (leavesParentLayer(node, parent)) { return false }
+    node = parent
+    steps = steps -% 1u32
+  }
+  node.nodeId == nodeId
+}
+
+private fun isInsideContainer(ui: &Ui, kind: ContainerKind): Bool {
+  for (i in 0u64 until ui.containerStack.len) {
+    if (ui.containerStack[i].kind == kind) { return true }
+  }
+  false
+}
+
+// An open popup owns the keyboard unless the scroll view is part of it.
+private fun isBehindPopup(ui: &Ui): Bool =
+  ui.st.overlayDepth == 0u32 && !isInsideContainer(ui, ContainerKind.Popup) &&
+  ui.st.openPopupId != 0u64
+
+// Whether the view scrolls when nothing inside it has focus: it or a part of it was pressed last, or
+// no scroll view was and it is the outermost one.
+private fun isKeyScrollerByPress(ui: &Ui, nodeId: U64): Bool {
+  val pressed = readPressedScroller(ui)
+  if (pressed != null) {
+    val index = arenaFindByNodeId(ui.arena, pressed.nodeId)
+    if (index != NODE_NONE) { return isWithinScroller(ui.arena, index, nodeId) }
+    if (arenaFindByNodeId(ui.previousArena, pressed.nodeId) != NODE_NONE) { return false }
+  }
+  !isInsideContainer(ui, ContainerKind.Scroll)
+}
+
+private fun isKeyScroller(ui: &Ui, nodeId: U64): Bool {
+  if (isBehindPopup(ui)) { return false }
+  val focused = ui.st.focusedId
+  if (focused == 0u64) { return isKeyScrollerByPress(ui, nodeId) }
+  val index = arenaFindByNodeId(ui.arena, focused)
+  if (index == NODE_NONE) {
+    // It may still come this frame and want the key.
+    return arenaFindByNodeId(ui.previousArena, focused) == NODE_NONE &&
+      isKeyScrollerByPress(ui, nodeId)
+  }
+  if (focusKeepsKeys(ui.a11y, focused)) { return false }
+  isWithinScroller(ui.arena, index, nodeId) ||
+    (!isInsideContainer(ui, ContainerKind.Scroll) && !hasScrollViewAround(ui, ui.arena, index))
+}
+
+// Scrolls by the pressed key if nothing took it. At its limit the view leaves the key to an outer
+// scroller. Runs after the view was closed.
+internal fun takeScrollKey(ui: &mut Ui, nodeId: U64, state: &ScrollState) {
+  if (!ui.input.keyDown || ui.st.keyConsumed || !ui.st.windowFocused) { return }
+  val origin = scrollDestination(ui, nodeId)
+  val target = scrollKeyTarget(ui, state, origin)
+  if (samePoint(target, origin) || !isKeyScroller(ui, nodeId)) { return }
+  ui.markKeyConsumed()
+  ui.scrollTo(nodeId, Some(target.x), Some(target.y), smooth = true)
+}

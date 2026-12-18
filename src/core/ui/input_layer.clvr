@@ -1,0 +1,114 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+
+// Which popup or modal dialog an input event belongs to, and keeping the wheel from all the rest.
+
+@noabort
+private fun isOverlayNode(node: &UiNode): Bool = (node.flags & NODE_FLAG_OVERLAY) != 0u32
+
+private fun isVisibleModal(node: &UiNode): Bool {
+  val both = NODE_FLAG_VISIBLE | NODE_FLAG_MODAL
+  (node.flags & both) == both
+}
+
+// Tooltips and drag images are popup nodes as well, but take no input.
+@noabort
+internal fun isInputPopup(kind: NodeKind, flags: U32): Bool =
+  (flags & NODE_FLAG_MODAL) != 0u32 ||
+  (kind == NodeKind.Popup &&
+      (flags & (NODE_FLAG_INTERACTIVE | NODE_FLAG_LIGHT_DISMISS)) != 0u32)
+
+// Index of the modal in front of all others, or `NODE_NONE`.
+internal fun topModal(arena: &UiArena): U32 {
+  var found = NODE_NONE
+  for (i in 0u64 until arena.nodes.len) {
+    val node = arena.nodes[i]
+    if (isVisibleModal(node)) {
+      if (found == NODE_NONE || isOverlayNode(node) || !isOverlayNode(arena.nodes[found.toU64()])) {
+        found = i.truncU32()
+      }
+    }
+  }
+  found
+}
+
+// Whether the node at `index` is in the modal at `modal` or opened over it.
+internal fun isInFrontOfModal(arena: &UiArena, modal: U32, index: U32): Bool =
+  index >= modal && index.toU64() < arena.nodes.len &&
+  (isOverlayNode(arena.nodes[index.toU64()]) || !isOverlayNode(arena.nodes[modal.toU64()]))
+
+// `isInFrontOfModal` of a node that may be known to assistive technology only.
+internal fun isIdInFrontOfModal(
+  arena: &UiArena,
+  a11y: &A11yTree,
+  modal: U32,
+  nodeId: U64
+): Bool {
+  var id = nodeId
+  for (_ in 0u64 until a11y.nodes.len +% 1u64) {
+    val index = arenaFindByNodeId(arena, id)
+    if (index != NODE_NONE) { return isInFrontOfModal(arena, modal, index) }
+    val node = a11y.nodes.get(a11yFindNode(a11y, id).toU64()) ?: return false
+    id = node.parentId
+  }
+  false
+}
+
+impl Ui {
+  /// Whether a modal, in the last frame or so far in this one, is in front of the control `nodeId`.
+  fun isBehindModal(&this, nodeId: U64): Bool {
+    val last = topModal(this.previousArena)
+    if (last != NODE_NONE && !isIdInFrontOfModal(
+      this.previousArena,
+      this.previousA11y,
+      last,
+      nodeId
+    )) {
+      return true
+    }
+    val now = topModal(this.arena)
+    val index = arenaFindByNodeId(this.arena, nodeId)
+    now != NODE_NONE && index != NODE_NONE && !isInFrontOfModal(this.arena, now, index)
+  }
+}
+
+// Node of the popup or modal that takes an event at (`x`, `y`), 0 when the page does. A modal takes
+// every event and a popup those over it. A light-dismiss popup takes those outside it as well, except
+// over a popup it was opened from, such as the menu of a submenu.
+internal fun inputLayerAt(arena: &UiArena, x: F32, y: F32): U64 {
+  var missed = 0u64
+  for (pass in 0u32 until 2u32) {
+    for (k in 0u64 until arena.nodes.len) {
+      val node = arena.nodes[arena.nodes.len - 1u64 - k]
+      val visible = (node.flags & NODE_FLAG_VISIBLE) != 0u32
+      val modal = isVisibleModal(node)
+      if (visible && isOverlayNode(node) == (pass == 0u32) && (modal || isInputPopup(
+        node.kind,
+        node.flags
+      ))) {
+        val lightDismiss = (node.flags & NODE_FLAG_LIGHT_DISMISS) != 0u32
+        if (missed != 0u64 && !lightDismiss) { return missed }
+        if (modal || rectContains(rectFromBits(node.boundsBits), x, y)) { return node.nodeId }
+        if (lightDismiss && missed == 0u64) { missed = node.nodeId }
+      }
+    }
+  }
+  missed
+}
+
+private fun putWheelLayer(state: &mut UiState, layer: U64, depth: U32, consumed: Bool) {
+  state = state.copy(scrollConsumed = consumed, wheelLayer = layer, wheelLayerDepth = depth)
+}
+
+// While an event has a layer, `scrollConsumed` is set everywhere but inside that layer.
+internal fun openWheelLayer(ui: &mut Ui) {
+  val depth = ui.st.overlayDepth
+  putWheelLayer(ui.st, ui.st.wheelLayer, depth, false)
+}
+
+internal fun closeWheelLayer(ui: &mut Ui) {
+  putWheelLayer(ui.st, 0u64, 0u32, true)
+}

@@ -1,0 +1,114 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Steps shared by the basic leaf controls: press handling, the optional side label and retaining the
+// painted result.
+
+internal data CtrlPress(
+  val hovered: Bool,
+  val focusVisible: Bool,
+  val clicked: Bool,
+  val visualState: U32
+)
+
+// Registers the control for focus and resolves pointer, Space (and Enter) and accessibility clicks.
+internal fun ctrlPress(ui: &mut Ui, nodeId: U64, enterActivates: Bool, disabled: Bool): CtrlPress {
+  ui.registerFocusable(nodeId, disabled)
+  val hovered = ui.isHovered(nodeId)
+  val focused = ui.isFocused(nodeId) && !disabled
+  val focusVisible = ui.isFocusVisible(nodeId) && !disabled
+  val keyActivate =
+    focused && ui.activationKeyPressed() &&
+    (enterActivates || ui.input.keyDownCode == KEY_SPACE)
+  val a11yClick = !disabled && ui.hasA11yAction(nodeId, A11yAction.Click)
+  val step = clickableStep(
+    wasPressed = ui.st.activeId == nodeId,
+    hovered = hovered,
+    pointerDown = ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary,
+    pointerUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary,
+    keyActivate = keyActivate || a11yClick,
+    disabled = disabled
+  )
+  if (keyActivate) { ui.markKeyConsumed() }
+  CtrlPress(hovered, focusVisible, step.clicked, step.visualState)
+}
+
+private const CTRL_LABEL_GAP: F32 = 8.0f32
+
+// Reserves room for a glyph (check box, switch track) and the label beside it.
+internal fun ctrlAllocLabeled(
+  ui: &mut Ui,
+  label: &String,
+  fontSize: F32,
+  glyphWidth: F32,
+  minHeight: F32
+): Rect {
+  val labelSize =
+    if (label.len > 0u64) { ui.measureText(label, fontSize) } else { sizeZero() }
+  val width =
+    if (label.len > 0u64) { glyphWidth + CTRL_LABEL_GAP + labelSize.width } else { glyphWidth }
+  ui.allocRect(width, f32Max(minHeight, labelSize.height))
+}
+
+// The glyph sits at the start edge, vertically centered.
+internal fun ctrlGlyphRect(
+  ui: &Ui,
+  bounds: Rect,
+  label: &String,
+  glyphWidth: F32,
+  glyphHeight: F32
+): Rect {
+  val x =
+    if (ui.st.isRtl && label.len > 0u64) { bounds.x + bounds.width - glyphWidth } else { bounds.x }
+  Rect(x, bounds.y + (bounds.height - glyphHeight) * 0.5f32, glyphWidth, glyphHeight)
+}
+
+internal fun ctrlPaintLabel(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  label: &String,
+  bounds: Rect,
+  glyph: Rect,
+  disabled: Bool
+) {
+  if (label.len == 0u64) { return }
+  val fontSize = palette.fontSizeBody
+  val x = if (ui.st.isRtl) { bounds.x } else { glyph.x + glyph.width + CTRL_LABEL_GAP }
+  val y = bounds.y + (bounds.height - fontSize) * 0.5f32
+  ui.paintText(
+    x,
+    y,
+    label,
+    fontSize,
+    if (disabled) { palette.textDisabled } else { palette.textPrimary },
+    false
+  )
+}
+
+// Identity and retained-mode keys of one painted control.
+internal data CtrlLeaf(
+  val nodeId: U64,
+  val kind: NodeKind,
+  val bounds: Rect,
+  val propertiesHash: U64,
+  val appearanceHash: U64
+)
+
+// Records the painted span for the next frame and adds the focusable arena node.
+internal fun ctrlCommitLeaf(ui: &mut Ui, leaf: CtrlLeaf, span: PrimitiveSpan, disabled: Bool) {
+  ui.recordMemoEntry(leaf.nodeId, leaf.propertiesHash, leaf.appearanceHash, leaf.bounds, span)
+  var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE
+  if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+  val arenaIndex = ui.pushArenaNode(
+    leaf.nodeId,
+    leaf.kind,
+    nodeFlags,
+    leaf.propertiesHash,
+    leaf.appearanceHash,
+    leaf.bounds,
+    NODE_NONE
+  )
+  ui.recordChildMeta(arenaIndex, span)
+}

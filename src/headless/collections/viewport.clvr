@@ -1,0 +1,180 @@
+package cuju
+
+import self.core.*
+
+// Viewport plumbing shared by the virtualized collection widgets: geometry, wheel and scrollbar
+// input, and the pointer gate that keeps overlays and the scrollbar from clicking through to items.
+
+// `hitBounds` is where the widget was laid out last frame, which is what its scrollbar is tested against.
+data CollectionViewport(
+  val nodeId: U64,
+  val bounds: Rect,
+  val hitBounds: Rect,
+  val width: F32,
+  val height: F32
+)
+
+internal data CollectionPointer(
+  val hovering: Bool,
+  val pressedInside: Bool,
+  val modifiers: U32,
+  val clickCount: U32
+)
+
+fun collectionViewport(
+  ui: &mut Ui,
+  id: &String,
+  viewportWidth: F32,
+  viewportHeight: F32
+): CollectionViewport {
+  val nodeId = ui.childId(id)
+  val width =
+    f32Max(1.0f32, if (viewportWidth > 0.0f32) { viewportWidth } else { ui.availableWidth() })
+  val origin = ui.peekNextOriginForWidth(width)
+  val height =
+    f32Max(1.0f32, if (viewportHeight > 0.0f32) { viewportHeight } else { ui.availableHeight() })
+  val bounds = Rect(origin.x, origin.y, width, height)
+
+  val previousIndex = arenaFindByNodeId(ui.previousArena, nodeId)
+  val hitBounds =
+    if (previousIndex != NODE_NONE && previousIndex.toU64() < ui.previousArena.nodes.len) {
+      rectFromBits(ui.previousArena.nodes[previousIndex.toU64()].boundsBits)
+    } else {
+      bounds
+    }
+  CollectionViewport(nodeId, bounds, hitBounds, width, height)
+}
+
+// True when this frame's wheel event belongs to the widget and not to a scroll area nested inside it.
+fun collectionTakesWheel(
+  ui: &Ui,
+  viewport: CollectionViewport,
+  disabled: Bool
+): Bool =
+  !disabled && ui.input.hasScroll && !ui.st.scrollConsumed &&
+  rectContains(
+    ui.previousVisibleRect(viewport.nodeId) ?: viewport.bounds,
+    ui.input.scrollX,
+    ui.input.scrollY
+  ) &&
+  !colHasDescendantScrollAt(ui.previousArena, viewport.nodeId, ui.input.scrollX, ui.input.scrollY)
+
+// Wheel scrolling for widgets that keep a plain pixel offset. At its limit the widget leaves the
+// event to an outer scroller.
+fun collectionWheelOffset(
+  ui: &mut Ui,
+  viewport: CollectionViewport,
+  scrollY: F32,
+  maxScroll: F32,
+  disabled: Bool
+): F32 {
+  val offset = clampF32(scrollY, 0.0f32, maxScroll)
+  if (!collectionTakesWheel(ui, viewport, disabled)) { return offset }
+  val next = clampF32(offset + ui.wheelDelta().y, 0.0f32, maxScroll)
+  if (next != offset) { ui.markScrollConsumed() }
+  next
+}
+
+// Phase 1 of the scrollbar. Runs BEFORE the items so the bar consumes clicks and drags first.
+internal fun collectionScrollbarStep(
+  ui: &mut Ui,
+  id: &String,
+  viewport: CollectionViewport,
+  scrollY: F32,
+  contentHeight: F32,
+  style: ScrollbarStyle,
+  disabled: Bool
+): InteractiveScrollBarStep {
+  var step = InteractiveScrollBarStep(
+    barNodeId = widgetIdMixTag(viewport.nodeId, "__vbar"),
+    containerRectangle = viewport.hitBounds,
+    nextOffset = scrollY,
+    viewportExtent = viewport.height,
+    contentExtent = contentHeight,
+    axis = ScrollBarAxis.Vertical,
+    style = style,
+    disabled = disabled,
+    cornerInset = 0.0f32,
+    active = false,
+    visibility = 0.0f32,
+    extras = 0.0f32,
+    width = 0.0f32,
+    widthAnimating = false,
+    hoverArrow = 0i32,
+    pressedArrow = 0i32,
+    thumbHovered = false,
+    isDragging = false
+  )
+  ui.withId(id) {
+    step = interactiveScrollBarStep(
+      "__vbar",
+      viewport.hitBounds,
+      scrollY,
+      viewport.height,
+      contentHeight,
+      ScrollBarAxis.Vertical,
+      style,
+      !disabled
+    )
+  }
+  step
+}
+
+// Repeats the step for content that only outgrew the viewport while its items were being built.
+// The caller is already inside the widget's id scope, and this frame's bounds are known by now.
+internal fun collectionLateScrollbarStep(
+  ui: &mut Ui,
+  viewport: CollectionViewport,
+  scrollY: F32,
+  contentHeight: F32,
+  style: ScrollbarStyle,
+  disabled: Bool
+): InteractiveScrollBarStep =
+  ui.interactiveScrollBarStep(
+    "__vbar",
+    viewport.bounds,
+    scrollY,
+    viewport.height,
+    contentHeight,
+    ScrollBarAxis.Vertical,
+    style,
+    !disabled
+  )
+
+internal fun collectionPointer(
+  ui: &Ui,
+  viewport: CollectionViewport,
+  scrollbar: &InteractiveScrollBarStep,
+  disabled: Bool
+): CollectionPointer {
+  val overlayBlocked = ui.st.openPopupId != 0u64 && ui.st.overlayDepth == 0u32
+  val overScrollbar = ui.st.hoveredId == scrollbar.barNodeId || scrollbar.isDragging
+  val pressed =
+    !disabled && !overlayBlocked && !scrollbar.isDragging && !ui.st.pointerConsumed &&
+    ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary
+  CollectionPointer(
+    hovering =
+      !disabled && !overlayBlocked && !overScrollbar && !ui.input.pointerLeave &&
+      !ui.input.pointerCancel && rectContains(viewport.bounds, ui.st.pointerX, ui.st.pointerY),
+    pressedInside =
+      pressed && rectContains(viewport.bounds, ui.input.pointerX, ui.input.pointerY),
+    modifiers = ui.input.pointerModifiers,
+    clickCount = ui.input.pointerClickCount
+  )
+}
+
+// Smallest scroll change that brings `[top, bottom]` into view.
+internal fun collectionScrollIntoView(
+  top: F32,
+  bottom: F32,
+  scrollY: F32,
+  viewportHeight: F32,
+  maxScroll: F32
+): F32 =
+  if (top < scrollY) {
+    clampF32(top, 0.0f32, maxScroll)
+  } else if (bottom > scrollY + viewportHeight) {
+    clampF32(bottom - viewportHeight, 0.0f32, maxScroll)
+  } else {
+    scrollY
+  }

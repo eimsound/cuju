@@ -1,0 +1,242 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Rich text smoke: selecting in `richText`, and a selection area whose participants scroll.
+
+private data RichSelectRun(val runtime: UiRuntime, val bounds: Rect, val commands: Bytes)
+
+private fun richSmokeSpans(): Buf<RichTextSpan> {
+  var spans = Buf<RichTextSpan>()
+  spans.push(richSpan("Press "))
+  spans.push(richInlineObjectSpan(16.0f32, 16.0f32, alternativeText = "Save"))
+  spans.push(richSpan(" now"))
+  spans
+}
+
+private fun richSelectFrame(run: &mut RichSelectRun, input: &Bytes, selectable: Bool) {
+  val spans = richSmokeSpans()
+  var runtime = run.runtime.share()
+  var bounds = run.bounds
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    commands,
+    a11y
+  ) {
+    bounds = richText("rt", spans, 400.0f32, selectable = selectable).bounds
+  }
+  run = RichSelectRun(runtime, bounds, commands)
+}
+
+// The text a press at the start, a drag to the end and Ctrl+C put on the clipboard.
+private fun richCopiedByDrag(selectable: Bool): String {
+  var run = RichSelectRun(
+    uiRuntimeNew(600u32, 200u32, 1.0f32, ThemeMode.Light),
+    rectZero(),
+    Bytes()
+  )
+  richSelectFrame(run, Bytes(), selectable)
+  val y = run.bounds.y + run.bounds.height * 0.5f32
+  var down = Bytes()
+  encodeInputEvent(
+    down,
+    InputEvent.PointerDown(run.bounds.x, y, PointerButton.Primary, 1u32, 0u32)
+  )
+  richSelectFrame(run, down, selectable)
+  val endX = run.bounds.x + run.bounds.width + 4.0f32
+  var drag = Bytes()
+  encodeInputEvent(drag, InputEvent.PointerMove(endX, y, 0u32))
+  richSelectFrame(run, drag, selectable)
+  var up = Bytes()
+  encodeInputEvent(up, InputEvent.PointerUp(endX, y, PointerButton.Primary, 0u32))
+  richSelectFrame(run, up, selectable)
+  var copy = Bytes()
+  encodeInputEvent(copy, InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+  richSelectFrame(run, copy, selectable)
+  richCopiedText(run.commands)
+}
+
+internal fun richCopiedText(commands: &Bytes): String {
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len -% offset) {
+    val next = decodePlatformCmd(commands, offset) ?: return ""
+    val copied = richClipboardOf(next.command)
+    if (copied != null) { return String.fromUtf8(copied) ?: "" }
+    if (next.nextOffset <= offset) { return "" }
+    offset = next.nextOffset
+  }
+  ""
+}
+
+private fun richClipboardOf(command: &PlatformCmd): Bytes? =
+  when (command) {
+    is PlatformCmd.SetClipboard -> Some(command.utf8.share())
+    else -> null
+  }
+
+private fun scrolledParticipants(first: U32): Buf<SelectionParticipantRecord> {
+  var participants = Buf<SelectionParticipantRecord>()
+  for (i in first until first +% 4u32) {
+    participants.push(
+      SelectionParticipantRecord(
+        id = "row.${i}",
+        text = "Row ${i}",
+        copyText = "",
+        bounds = rectZero(),
+        fontSize = 14.0f32,
+        lineHeight = 20.0f32,
+        maxWidth = 100.0f32,
+        excluded = false
+      )
+    )
+  }
+  participants
+}
+
+// A selection of rows 2 and 3 stays on them while they are built, and ends with them.
+private fun richSmokeScrolledSelection(): U32 {
+  val rows = scrolledParticipants(0u32)
+  val picked = selectionAreaStateNew().copy(
+    hasSelection = true,
+    anchorParticipant = 2u32,
+    focusParticipant = 3u32,
+    focusOffset = 5u64
+  )
+  var moved = picked.copy(participants = scrolledParticipants(1u32))
+  if (!selFollowParticipants(moved, rows)) { return 2u32 }
+  if (selectionAreaSelectedText(moved) != "Row 2\nRow 3") { return 3u32 }
+  var gone = picked.copy(participants = scrolledParticipants(3u32))
+  if (!selFollowParticipants(gone, rows) || gone.hasSelection) { return 4u32 }
+  1u32
+}
+
+// A control pushed over an inline object takes the press.
+private fun richSmokeControlOverText(): U32 {
+  val spans = richSmokeSpans()
+  var runtime = uiRuntimeNew(600u32, 200u32, 1.0f32, ThemeMode.Light)
+  var bounds = rectZero()
+  var control = 0u64
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var press = Bytes()
+  for (_ in 0u32 until 2u32) {
+    val _ = uiStepFast(
+      runtime,
+      press,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintSinkBytes,
+      commands,
+      a11y
+    ) {
+      val placed = richText("rt", spans, 400.0f32, selectable = true).inlineObjectRectangles.share()
+      bounds = placed.get(0u64) ?: rectZero()
+      control = childId("over")
+      registerFocusable(control, false)
+      val over =
+        this.input.pointerDown && !this.st.pointerConsumed &&
+        rectContains(bounds, this.st.pointerX, this.st.pointerY)
+      if (over) { setFocus(control) }
+      val _ = pushArenaNode(
+        control,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+        control,
+        0u64,
+        bounds,
+        NODE_NONE
+      )
+    }
+    press = Bytes()
+    encodeInputEvent(
+      press,
+      InputEvent.PointerDown(
+        bounds.x + 8.0f32,
+        bounds.y + 8.0f32,
+        PointerButton.Primary,
+        1u32,
+        0u32
+      )
+    )
+  }
+  if (runtime.focusedId == control) { 1u32 } else { 7u32 }
+}
+
+// Shift+Down and Shift+Up keep the clusters of the paragraph they enter whole; a thumb with a skin
+// tone is one of eight bytes.
+private fun richSmokeAreaArrows(): U32 {
+  var runtime = uiRuntimeNew(600u32, 200u32, 1.0f32, ThemeMode.Light)
+  var state = selectionAreaStateNew()
+  var middleBounds = rectZero()
+  for (frame in 0u32 until 4u32) {
+    var input = Bytes()
+    if (frame == 1u32) {
+      val x = middleBounds.x + middleBounds.width - 1.0f32
+      encodeInputEvent(
+        input,
+        InputEvent.PointerDown(x, middleBounds.y + 2.0f32, PointerButton.Primary, 1u32, 0u32)
+      )
+      encodeInputEvent(
+        input,
+        InputEvent.PointerUp(x, middleBounds.y + 2.0f32, PointerButton.Primary, 0u32)
+      )
+    } else if (frame >= 2u32) {
+      val key = if (frame == 2u32) { KEY_ARROW_DOWN } else { KEY_ARROW_UP }
+      encodeInputEvent(input, InputEvent.KeyDown(key, MOD_SHIFT, 0u32))
+    }
+    var sceneBytes = Bytes()
+    var paintSinkBytes = Bytes()
+    var commands = Bytes()
+    var a11y = Bytes()
+    val _ = uiStepFast(
+      runtime,
+      input,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintSinkBytes,
+      commands,
+      a11y
+    ) {
+      val _ = selectionArea("area", state) { selectionState ->
+          {
+            val _ = selectableParagraph(selectionState, "a", "👍🏽", 400.0f32)
+          }
+        middleBounds = selectableParagraph(selectionState, "b", "abcd", 400.0f32)
+        {
+          val _ = selectableParagraph(selectionState, "c", "👍🏽", 400.0f32)
+        }
+      }
+    }
+    if (frame == 2u32) {
+      if (state.anchorParticipant != 1u32 || state.anchorOffset != 4u64) { return 9u32 }
+      if (state.focusParticipant != 2u32 || state.focusOffset != 0u64) { return 10u32 }
+      state = state.copy(focusParticipant = 1u32, focusOffset = 4u64)
+    }
+  }
+  if (state.focusParticipant == 0u32 && state.focusOffset == 0u64) { 1u32 } else { 11u32 }
+}
+
+fun richTextSmoke(): U32 {
+  if (richCopiedByDrag(true) != "Press Save now") { return 5u32 }
+  if (richCopiedByDrag(false).len != 0u64) { return 6u32 }
+  val arrows = richSmokeAreaArrows()
+  if (arrows != 1u32) { return arrows }
+  val blocks = richSmokeBlocks()
+  if (blocks != 1u32) { return blocks }
+  val control = richSmokeControlOverText()
+  if (control != 1u32) { return control }
+  richSmokeScrolledSelection()
+}

@@ -1,0 +1,625 @@
+package cuju.platform
+
+// Pure 2D glyph atlas shelf-packing allocator, UV calculation, font size quantization,
+// RGBA8 premultiplication, codepoint decoding, baseline calculation, and damage overhang expansion.
+
+/// Zero-alpha padding border kept around every packed glyph bitmap so bilinear filtering
+/// never bleeds from neighboring glyphs.
+const GLYPH_GUTTER: U32 = 1u32
+
+const MIN_FONT_SIZE_PX: F32 = 4.0f32
+const MAX_FONT_SIZE_PX: F32 = 256.0f32
+const FALLBACK_FONT_SIZE_PX: F32 = 14.0f32
+const REPLACEMENT_CODEPOINT: U32 = 0xFFFDu32
+const MAX_UNICODE_CODEPOINT: U32 = 0x10_FFFFu32
+
+const I32_MIN_I64: I64 = -2147483648i64
+const I32_MAX_I64: I64 = 2147483647i64
+const I32_MAX_PLUS1_I64: I64 = 2147483648i64
+const U32_MAX_I64: I64 = 4294967295i64
+
+@noabort
+internal fun maxU32(first: U32, second: U32): U32 = if (first > second) { first } else { second }
+
+@noabort
+internal fun minU32(first: U32, second: U32): U32 = if (first < second) { first } else { second }
+
+@noabort
+internal fun minI64(first: I64, second: I64): I64 = if (first < second) { first } else { second }
+
+@noabort
+internal fun maxI64(first: I64, second: I64): I64 = if (first > second) { first } else { second }
+
+@noabort
+internal fun satAddU32(first: U32, second: U32): U32 {
+  val sum = first.toU64() +% second.toU64()
+  if (sum > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { sum.truncU32() }
+}
+
+@noabort
+internal fun f32IsFinite(value: F32): Bool = (value.toBits() & 0x7f80_0000u32) != 0x7f80_0000u32
+
+@noabort
+internal fun clampF32(value: F32, lower: F32, upper: F32): F32 {
+  val clampedLow = if (value < lower) { lower } else { value }
+  if (clampedLow > upper) { upper } else { clampedLow }
+}
+
+/// Exact IEEE-754 binary32 round-half-away-from-zero (matches Rust `f32::round` bit-for-bit).
+@noabort
+internal fun f32RoundBits(bits: U32): U32 {
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent >= 150u32) { return bits }
+  val signBits = bits & 0x8000_0000u32
+  if (exponent < 126u32) { return signBits }
+  if (exponent == 126u32) { return signBits | 0x3F80_0000u32 }
+  val fractionBits = 150u32 -% exponent
+  val halfShift = fractionBits -% 1u32
+  if (fractionBits < 32u32 && halfShift < 32u32) {
+    val half = 1u32 << halfShift
+    val mask = (1u32 << fractionBits) -% 1u32
+    (bits +% half) & (~mask)
+  } else {
+    bits
+  }
+}
+
+@noabort
+internal fun f32Round(value: F32): F32 = F32.fromBits(f32RoundBits(value.toBits()))
+
+/// Converts a finite non-negative `F32` bit pattern (`< 2^31`) to `U32` by truncation toward zero.
+@noabort
+internal fun f32NonNegToU32(bits: U32): U32 {
+  if ((bits & 0x8000_0000u32) != 0u32) { return 0u32 }
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent < 127u32 || exponent >= 158u32) { return 0u32 }
+  val mantissa = 0x0080_0000u32 | (bits & 0x007F_FFFFu32)
+  if (exponent <= 150u32) {
+    val shift = 150u32 -% exponent
+    if (shift < 32u32) { mantissa >> shift } else { 0u32 }
+  } else {
+    val shift = exponent -% 150u32
+    if (shift < 32u32) { mantissa << shift } else { 0u32 }
+  }
+}
+
+/// Exact `x.floor().clamp(i32::MIN as f32, i32::MAX as f32) as i64` in pure bit arithmetic.
+@noabort
+internal fun f32FloorClampedToI64(bits: U32): I64 {
+  val sign = (bits >> 31u32) & 1u32
+  val exponent = (bits >> 23u32) & 0xFFu32
+  val fraction = bits & 0x007F_FFFFu32
+  if (exponent == 0xFFu32) {
+    if (fraction != 0u32) { return 0i64 }
+    return if (sign != 0u32) { I32_MIN_I64 } else { I32_MAX_PLUS1_I64 }
+  }
+  if (exponent >= 158u32) {
+    return if (sign != 0u32) { I32_MIN_I64 } else { I32_MAX_PLUS1_I64 }
+  }
+  if (exponent == 0u32 && fraction == 0u32) { return 0i64 }
+  if (exponent < 127u32) {
+    return if (sign != 0u32) { -1i64 } else { 0i64 }
+  }
+  val mantissa = (0x0080_0000u32 | fraction).toU64()
+  var integerPart = 0u64
+  var hasFraction = false
+  if (exponent <= 150u32) {
+    val shift = (150u32 -% exponent).toU64()
+    if (shift < 64u64) {
+      integerPart = mantissa >> shift
+      if (shift > 0u64) {
+        val mask = (1u64 << shift) -% 1u64
+        hasFraction = (mantissa & mask) != 0u64
+      }
+    }
+  } else {
+    val shift = (exponent -% 150u32).toU64()
+    if (shift < 64u64) {
+      integerPart = mantissa << shift
+    }
+  }
+  if (sign == 0u32) {
+    integerPart.truncI64()
+  } else {
+    val magnitude = if (hasFraction) { integerPart +% 1u64 } else { integerPart }
+    0i64 -% magnitude.truncI64()
+  }
+}
+
+/// Exact `x.ceil().clamp(i32::MIN as f32, i32::MAX as f32) as i64` in pure bit arithmetic.
+@noabort
+internal fun f32CeilClampedToI64(bits: U32): I64 {
+  val sign = (bits >> 31u32) & 1u32
+  val exponent = (bits >> 23u32) & 0xFFu32
+  val fraction = bits & 0x007F_FFFFu32
+  if (exponent == 0xFFu32) {
+    if (fraction != 0u32) { return 0i64 }
+    return if (sign != 0u32) { I32_MIN_I64 } else { I32_MAX_PLUS1_I64 }
+  }
+  if (exponent >= 158u32) {
+    return if (sign != 0u32) { I32_MIN_I64 } else { I32_MAX_PLUS1_I64 }
+  }
+  if (exponent == 0u32 && fraction == 0u32) { return 0i64 }
+  if (exponent < 127u32) {
+    return if (sign != 0u32) { 0i64 } else { 1i64 }
+  }
+  val mantissa = (0x0080_0000u32 | fraction).toU64()
+  var integerPart = 0u64
+  var hasFraction = false
+  if (exponent <= 150u32) {
+    val shift = (150u32 -% exponent).toU64()
+    if (shift < 64u64) {
+      integerPart = mantissa >> shift
+      if (shift > 0u64) {
+        val mask = (1u64 << shift) -% 1u64
+        hasFraction = (mantissa & mask) != 0u64
+      }
+    }
+  } else {
+    val shift = (exponent -% 150u32).toU64()
+    if (shift < 64u64) {
+      integerPart = mantissa << shift
+    }
+  }
+  if (sign == 0u32) {
+    val magnitude = if (hasFraction) { integerPart +% 1u64 } else { integerPart }
+    magnitude.truncI64()
+  } else {
+    0i64 -% integerPart.truncI64()
+  }
+}
+
+@noabort
+fun atlasPageInitImpl(width: U32, height: U32): AtlasShelfState =
+  AtlasShelfState(width, height, GLYPH_GUTTER, GLYPH_GUTTER, 0u32)
+
+@noabort
+fun atlasPageResetImpl(state: AtlasShelfState): AtlasShelfState =
+  AtlasShelfState(state.width, state.height, GLYPH_GUTTER, GLYPH_GUTTER, 0u32)
+
+/// Overflow-safe 2D shelf packing with 1px gutter on all sides and automatic row wrap.
+@noabort
+fun atlasPageTryAllocImpl(state: AtlasShelfState, width: U32, height: U32): AtlasAllocResult {
+  val gutterU64 = GLYPH_GUTTER.toU64()
+  val neededWidth = width.toU64() +% gutterU64
+  val neededHeight = height.toU64() +% gutterU64
+  // Reject U32 overflow on `width + GLYPH_GUTTER` or `height + GLYPH_GUTTER` (matches checked_add).
+  if (neededWidth > 0xFFFF_FFFFu64 || neededHeight > 0xFFFF_FFFFu64) {
+    return AtlasAllocResult(0u32, 0u32, 0u32, state.cursorX, state.cursorY, state.rowHeight)
+  }
+
+  val pageWidth = state.width.toU64()
+  val pageHeight = state.height.toU64()
+  val currentX = state.cursorX.toU64()
+  val currentY = state.cursorY.toU64()
+
+  // Try current shelf.
+  val endX = currentX +% neededWidth
+  val endY = currentY +% neededHeight
+  if (endX <= pageWidth && endY <= pageHeight) {
+    val nextRowHeight = maxU32(state.rowHeight, height)
+    return AtlasAllocResult(
+      1u32,
+      state.cursorX,
+      state.cursorY,
+      endX.truncU32(),
+      state.cursorY,
+      nextRowHeight
+    )
+  }
+
+  // Start a new shelf below the current one (leaving 1px vertical gutter).
+  val nextY = currentY +% state.rowHeight.toU64() +% gutterU64
+  val wrapEndX = gutterU64 +% neededWidth
+  val wrapEndY = nextY +% neededHeight
+  if (nextY <= 0xFFFF_FFFFu64 && wrapEndX <= pageWidth && wrapEndY <= pageHeight) {
+    return AtlasAllocResult(
+      1u32,
+      GLYPH_GUTTER,
+      nextY.truncU32(),
+      wrapEndX.truncU32(),
+      nextY.truncU32(),
+      height
+    )
+  }
+
+  AtlasAllocResult(0u32, 0u32, 0u32, state.cursorX, state.cursorY, state.rowHeight)
+}
+
+/// Computes the dimensions of a new atlas page for a glyph `(width, height)`, or `ok = 0` if it cannot fit.
+@noabort
+fun atlasPlanPageSizeImpl(
+  defaultPageSize: U32,
+  maxTextureSize: U32,
+  width: U32,
+  height: U32
+): AtlasPageDims {
+  val padding = GLYPH_GUTTER *% 2u32
+  val minPageWidth = satAddU32(width, padding)
+  val minPageHeight = satAddU32(height, padding)
+  if (maxTextureSize < minPageWidth || maxTextureSize < minPageHeight) {
+    return AtlasPageDims(0u32, 0u32, 0u32)
+  }
+  val baseSize = minU32(defaultPageSize, maxTextureSize)
+  val pageWidth = minU32(maxU32(baseSize, minPageWidth), maxTextureSize)
+  val pageHeight = minU32(maxU32(baseSize, minPageHeight), maxTextureSize)
+  AtlasPageDims(1u32, pageWidth, pageHeight)
+}
+
+/// Computes normalized UV bounds `[u0, v0, u1, v1]` as IEEE-754 `F32` bit patterns.
+@noabort
+fun atlasGlyphUvImpl(
+  x: U32,
+  y: U32,
+  width: U32,
+  height: U32,
+  pageWidth: U32,
+  pageHeight: U32
+): AtlasUvBits {
+  if (pageWidth == 0u32 || pageHeight == 0u32) {
+    return AtlasUvBits(0u32, 0u32, 0u32, 0u32)
+  }
+  val inverseWidth = 1.0f32 / pageWidth.toF32()
+  val inverseHeight = 1.0f32 / pageHeight.toF32()
+  val u0 = x.toF32() * inverseWidth
+  val v0 = y.toF32() * inverseHeight
+  val u1 = (x.toU64() +% width.toU64()).toF32() * inverseWidth
+  val v1 = (y.toU64() +% height.toU64()).toF32() * inverseHeight
+  AtlasUvBits(u0.toBits(), v0.toBits(), u1.toBits(), v1.toBits())
+}
+
+/// Quantizes a requested physical font size to half-pixel increments within `[4.0, 256.0]`.
+@noabort
+fun quantizeSizePxImpl(sizePixelBits: U32): QuantizedFontSize {
+  val sizePixels = F32.fromBits(sizePixelBits)
+  val clamped = if (f32IsFinite(sizePixels)) {
+    clampF32(sizePixels, MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX)
+  } else {
+    FALLBACK_FONT_SIZE_PX
+  }
+  val rounded = clampF32(
+    f32Round(clamped * 2.0f32),
+    MIN_FONT_SIZE_PX * 2.0f32,
+    MAX_FONT_SIZE_PX * 2.0f32
+  )
+  val quantizedHalfPixels = f32NonNegToU32(rounded.toBits())
+  val quantizedPixels = quantizedHalfPixels.toF32() * 0.5f32
+  QuantizedFontSize(quantizedHalfPixels, quantizedPixels.toBits())
+}
+
+/// Converts straight-alpha RGBA8 pixels in `source` into premultiplied RGBA8 in `destination`.
+/// Returns the number of RGBA bytes processed (rounded down to a multiple of 4).
+@noabort
+fun premultiplyRgba8Impl(source: &Slice<U8>, destination: &mut Slice<U8>): U32 {
+  val limit = if (source.len < destination.len) { source.len } else { destination.len }
+  val pixelCount = limit >> 2u64
+  for (pixelIndex in 0u64 until pixelCount) {
+    val byteOffset = pixelIndex << 2u64
+    val redIndex = byteOffset
+    val greenIndex = byteOffset +% 1u64
+    val blueIndex = byteOffset +% 2u64
+    val alphaIndex = byteOffset +% 3u64
+    if (alphaIndex < source.len && alphaIndex < destination.len) {
+      val alpha = source[alphaIndex].toU32()
+      destination[redIndex] = (((source[redIndex].toU32() *% alpha) +% 127u32) / 255u32).truncU8()
+      destination[greenIndex] =
+        (((source[greenIndex].toU32() *% alpha) +% 127u32) / 255u32).truncU8()
+      destination[blueIndex] = (((source[blueIndex].toU32() *% alpha) +% 127u32) / 255u32).truncU8()
+      destination[alphaIndex] = source[alphaIndex]
+    }
+  }
+  (pixelCount << 2u64).truncU32()
+}
+
+/// Decodes a codepoint encoded in an `F32` bit pattern, returning U+FFFD on invalid values.
+@noabort
+fun decodeCodepointImpl(rawBits: U32): U32 {
+  val raw = F32.fromBits(rawBits)
+  if (!f32IsFinite(raw) || raw < 0.0f32 || raw > 1114111.0f32) {
+    return REPLACEMENT_CODEPOINT
+  }
+  val codepoint = f32NonNegToU32(f32RoundBits(rawBits))
+  if (codepoint > MAX_UNICODE_CODEPOINT || (codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32)) {
+    REPLACEMENT_CODEPOINT
+  } else {
+    codepoint
+  }
+}
+
+/// Computes the pixel-snapped baseline Y coordinate centering cap height in the run's em box.
+@noabort
+fun computeBaselineYImpl(
+  originYBits: U32,
+  emHeightBits: U32,
+  sizePixelBits: U32,
+  capHeightBits: U32,
+  ascentBits: U32,
+  scaleBits: U32,
+  translateYBits: U32
+): U32 {
+  val originY = F32.fromBits(originYBits)
+  val emHeight = F32.fromBits(emHeightBits)
+  val sizePixels = F32.fromBits(sizePixelBits)
+  val capHeight = F32.fromBits(capHeightBits)
+  val ascent = F32.fromBits(ascentBits)
+  val scale = F32.fromBits(scaleBits)
+  val translateY = F32.fromBits(translateYBits)
+
+  val runPhysicalY = originY * scale + translateY
+  val runPhysicalHeight = if (emHeight > 0.0f32) { emHeight * scale } else { sizePixels }
+  val resolvedCapHeight =
+    if (f32IsFinite(capHeight) && capHeight > 0.0f32) { capHeight } else { ascent * 0.72f32 }
+  val centered = f32Round(runPhysicalY + (runPhysicalHeight + resolvedCapHeight) * 0.5f32)
+  val minBaseline = f32Round(runPhysicalY + resolvedCapHeight)
+  val result = if (centered != centered) {
+    minBaseline
+  } else if (minBaseline != minBaseline) {
+    centered
+  } else if (centered > minBaseline) {
+    centered
+  } else {
+    minBaseline
+  }
+  result.toBits()
+}
+
+/// Expands any non-empty damage rectangle overlapping virtual or resolved bounds to union with resolved bounds.
+/// Matches `expand_overlapping_damage` in `src/glyph_atlas/resolve.rs` bit-for-bit.
+@noabort
+fun expandOverlappingDamageImpl(
+  damageRectangles: &mut Slice<DamageRectBits>,
+  virtualLeftBits: U32,
+  virtualTopBits: U32,
+  virtualRightBits: U32,
+  virtualBottomBits: U32,
+  resolvedLeftBits: U32,
+  resolvedTopBits: U32,
+  resolvedRightBits: U32,
+  resolvedBottomBits: U32
+): U32 {
+  val virtualLeft = f32FloorClampedToI64(virtualLeftBits)
+  val virtualTop = f32FloorClampedToI64(virtualTopBits)
+  val virtualRight = f32CeilClampedToI64(virtualRightBits)
+  val virtualBottom = f32CeilClampedToI64(virtualBottomBits)
+
+  val resolvedLeft = f32FloorClampedToI64(resolvedLeftBits)
+  val resolvedTop = f32FloorClampedToI64(resolvedTopBits)
+  val resolvedRight = f32CeilClampedToI64(resolvedRightBits)
+  val resolvedBottom = f32CeilClampedToI64(resolvedBottomBits)
+
+  if (resolvedRight <= resolvedLeft || resolvedBottom <= resolvedTop) { return 0u32 }
+
+  var expandedCount = 0u32
+  for (i in 0u64 until damageRectangles.len) {
+    val damage = damageRectangles[i]
+    val damageLeft = damage.xBits.truncI32().toI64()
+    val damageTop = damage.yBits.truncI32().toI64()
+    val damageRight = damageLeft +% damage.width.toI64()
+    val damageBottom = damageTop +% damage.height.toI64()
+    if (damageRight > damageLeft && damageBottom > damageTop) {
+      val overlapsVirtual =
+        damageLeft < virtualRight &&
+        damageRight > virtualLeft &&
+        damageTop < virtualBottom &&
+        damageBottom > virtualTop
+      val overlapsResolved =
+        damageLeft < resolvedRight &&
+        damageRight > resolvedLeft &&
+        damageTop < resolvedBottom &&
+        damageBottom > resolvedTop
+      if (overlapsVirtual || overlapsResolved) {
+        val unionLeft = maxI64(I32_MIN_I64, minI64(I32_MAX_I64, minI64(damageLeft, resolvedLeft)))
+        val unionTop = maxI64(I32_MIN_I64, minI64(I32_MAX_I64, minI64(damageTop, resolvedTop)))
+        val unionRight = maxI64(damageRight, resolvedRight)
+        val unionBottom = maxI64(damageBottom, resolvedBottom)
+        val rawWidth = unionRight -% unionLeft
+        val rawHeight = unionBottom -% unionTop
+        val unionWidth = if (rawWidth <= 0i64) {
+          0u32
+        } else if (rawWidth > U32_MAX_I64) {
+          0xFFFF_FFFFu32
+        } else {
+          rawWidth.truncU32()
+        }
+        val unionHeight = if (rawHeight <= 0i64) {
+          0u32
+        } else if (rawHeight > U32_MAX_I64) {
+          0xFFFF_FFFFu32
+        } else {
+          rawHeight.truncU32()
+        }
+        damageRectangles[i] = DamageRectBits(
+          unionLeft.truncI32().truncU32(),
+          unionTop.truncI32().truncU32(),
+          unionWidth,
+          unionHeight
+        )
+        expandedCount = expandedCount +% 1u32
+      }
+    }
+  }
+  expandedCount
+}
+
+test "atlasPage shelf packing wraps rows, detects full, and resets" {
+  var state = atlasPageInitImpl(24u32, 24u32)
+  check(state == AtlasShelfState(24u32, 24u32, 1u32, 1u32, 0u32))
+
+  // First glyph (10x8) at (1, 1); cursor advances to 1 + 11 = 12, rowHeight = 8.
+  val firstAllocation = atlasPageTryAllocImpl(state, 10u32, 8u32)
+  check(firstAllocation == AtlasAllocResult(1u32, 1u32, 1u32, 12u32, 1u32, 8u32))
+  state = AtlasShelfState(
+    state.width,
+    state.height,
+    firstAllocation.nextCursorX,
+    firstAllocation.nextCursorY,
+    firstAllocation.nextRowHeight
+  )
+
+  // Second glyph (10x10) fits on same shelf at (12, 1); cursor advances to 23, rowHeight = 10.
+  val secondAllocation = atlasPageTryAllocImpl(state, 10u32, 10u32)
+  check(secondAllocation == AtlasAllocResult(1u32, 12u32, 1u32, 23u32, 1u32, 10u32))
+  state = AtlasShelfState(
+    state.width,
+    state.height,
+    secondAllocation.nextCursorX,
+    secondAllocation.nextCursorY,
+    secondAllocation.nextRowHeight
+  )
+
+  // Third glyph (10x10) wraps to next shelf: nextY = 1 + 10 + 1 = 12, fits (12 + 11 = 23 <= 24).
+  val thirdAllocation = atlasPageTryAllocImpl(state, 10u32, 10u32)
+  check(thirdAllocation == AtlasAllocResult(1u32, 1u32, 12u32, 12u32, 12u32, 10u32))
+  state = AtlasShelfState(
+    state.width,
+    state.height,
+    thirdAllocation.nextCursorX,
+    thirdAllocation.nextCursorY,
+    thirdAllocation.nextRowHeight
+  )
+
+  // Fourth glyph (10x10) fits at (12, 12).
+  val fourthAllocation = atlasPageTryAllocImpl(state, 10u32, 10u32)
+  check(fourthAllocation == AtlasAllocResult(1u32, 12u32, 12u32, 23u32, 12u32, 10u32))
+  state = AtlasShelfState(
+    state.width,
+    state.height,
+    fourthAllocation.nextCursorX,
+    fourthAllocation.nextCursorY,
+    fourthAllocation.nextRowHeight
+  )
+
+  // Fifth glyph (4x4) does not fit -> page full (`ok == 0`).
+  val fifthAllocation = atlasPageTryAllocImpl(state, 4u32, 4u32)
+  check(fifthAllocation.ok == 0u32)
+  check(fifthAllocation.nextCursorX == state.cursorX)
+  check(fifthAllocation.nextCursorY == state.cursorY)
+
+  // Overflow check: u32::MAX width must fail gracefully without trapping.
+  val overflowAllocation = atlasPageTryAllocImpl(state, 0xFFFF_FFFFu32, 4u32)
+  check(overflowAllocation.ok == 0u32)
+
+  // Reset restores initial cursor and allows reallocating from (1, 1).
+  val resetState = atlasPageResetImpl(state)
+  check(resetState == AtlasShelfState(24u32, 24u32, 1u32, 1u32, 0u32))
+  val afterResetAllocation = atlasPageTryAllocImpl(resetState, 10u32, 8u32)
+  check(
+    afterResetAllocation.ok == 1u32 && afterResetAllocation.x == 1u32 &&
+      afterResetAllocation.y == 1u32
+  )
+}
+
+test "atlasPlanPageSize and atlasGlyphUv" {
+  val defaultPlan = atlasPlanPageSizeImpl(1024u32, 2048u32, 16u32, 20u32)
+  check(defaultPlan == AtlasPageDims(1u32, 1024u32, 1024u32))
+
+  // Glyph larger than defaultPageSize but <= maxTextureSize grows only needed axis.
+  val widePlan = atlasPlanPageSizeImpl(64u32, 256u32, 100u32, 20u32)
+  check(widePlan == AtlasPageDims(1u32, 102u32, 64u32))
+
+  // Glyph exceeding maxTextureSize returns ok = 0.
+  val oversizedPlan = atlasPlanPageSizeImpl(64u32, 64u32, 63u32, 10u32)
+  check(oversizedPlan.ok == 0u32)
+
+  // UV calculation for (8, 16, 8, 16) in a 64x64 page -> [0.125, 0.25, 0.25, 0.5].
+  val uvBounds = atlasGlyphUvImpl(8u32, 16u32, 8u32, 16u32, 64u32, 64u32)
+  check(uvBounds.u0Bits == (0.125f32).toBits())
+  check(uvBounds.v0Bits == (0.25f32).toBits())
+  check(uvBounds.u1Bits == (0.25f32).toBits())
+  check(uvBounds.v1Bits == (0.5f32).toBits())
+}
+
+test "quantizeSizePx clamps, rounds half-pixels, and handles non-finite" {
+  val roundedDown = quantizeSizePxImpl((14.24f32).toBits())
+  check(roundedDown.quantizedHalfPixels == 28u32 && roundedDown.sizePixelBits == (14.0f32).toBits())
+  val roundedUp = quantizeSizePxImpl((14.26f32).toBits())
+  check(roundedUp.quantizedHalfPixels == 29u32 && roundedUp.sizePixelBits == (14.5f32).toBits())
+  val roundedHalf = quantizeSizePxImpl((14.25f32).toBits())
+  check(roundedHalf.quantizedHalfPixels == 29u32 && roundedHalf.sizePixelBits == (14.5f32).toBits())
+  val clampedMinimum = quantizeSizePxImpl((1.0f32).toBits())
+  check(
+    clampedMinimum.quantizedHalfPixels == 8u32 &&
+      clampedMinimum.sizePixelBits == (4.0f32).toBits()
+  )
+  val clampedMaximum = quantizeSizePxImpl((999.0f32).toBits())
+  check(
+    clampedMaximum.quantizedHalfPixels == 512u32 &&
+      clampedMaximum.sizePixelBits == (256.0f32).toBits()
+  )
+  val nonFinite = quantizeSizePxImpl(0x7fc0_0000u32)
+  check(nonFinite.quantizedHalfPixels == 28u32 && nonFinite.sizePixelBits == (14.0f32).toBits())
+}
+
+test "premultiplyRgba8 scales RGB channels with rounded division by 255" {
+  val source = x"ff804080ff804000ff8040ff"
+  var destination = Bytes.zeros(12u64)
+  val written = premultiplyRgba8Impl(source.sub(0u64, 12u64), destination.sub(0u64, 12u64))
+  check(written == 12u32)
+  // Alpha = 0x80 (128): (255*128+127)/255 = 128, (128*128+127)/255 = 64, (64*128+127)/255 = 32
+  check(
+    destination[0u64] == 128u8 &&
+      destination[1u64] == 64u8 &&
+      destination[2u64] == 32u8 &&
+      destination[3u64] == 128u8
+  )
+  // Alpha = 0: all RGB = 0
+  check(
+    destination[4u64] == 0u8 &&
+      destination[5u64] == 0u8 &&
+      destination[6u64] == 0u8 &&
+      destination[7u64] == 0u8
+  )
+  // Alpha = 255: unchanged
+  check(
+    destination[8u64] == 255u8 &&
+      destination[9u64] == 128u8 &&
+      destination[10u64] == 64u8 &&
+      destination[11u64] == 255u8
+  )
+}
+
+test "decodeCodepoint validates Unicode scalar values" {
+  check(decodeCodepointImpl((65.0f32).toBits()) == 65u32)
+  check(decodeCodepointImpl((128640.0f32).toBits()) == 128640u32)
+  check(decodeCodepointImpl((55296.0f32).toBits()) == REPLACEMENT_CODEPOINT)
+  check(decodeCodepointImpl((-1.0f32).toBits()) == REPLACEMENT_CODEPOINT)
+  check(decodeCodepointImpl((1114112.0f32).toBits()) == REPLACEMENT_CODEPOINT)
+  check(decodeCodepointImpl(0x7fc0_0000u32) == REPLACEMENT_CODEPOINT)
+}
+
+test "f32 floor and ceil bit helpers match IEEE-754 across edge cases" {
+  check(f32FloorClampedToI64((0.0f32).toBits()) == 0i64)
+  check(f32FloorClampedToI64((-0.0f32).toBits()) == 0i64)
+  check(f32FloorClampedToI64((0.25f32).toBits()) == 0i64)
+  check(f32FloorClampedToI64((-0.25f32).toBits()) == -1i64)
+  check(f32FloorClampedToI64((-2.0f32).toBits()) == -2i64)
+  check(f32FloorClampedToI64((-2.1f32).toBits()) == -3i64)
+  check(f32CeilClampedToI64((0.25f32).toBits()) == 1i64)
+  check(f32CeilClampedToI64((-0.25f32).toBits()) == 0i64)
+  check(f32CeilClampedToI64((2.0f32).toBits()) == 2i64)
+  check(f32CeilClampedToI64((2.1f32).toBits()) == 3i64)
+  check(f32FloorClampedToI64(0x7fc0_0000u32) == 0i64)
+  check(f32CeilClampedToI64(0x7fc0_0000u32) == 0i64)
+  check(f32FloorClampedToI64(0xff80_0000u32) == I32_MIN_I64)
+  check(f32CeilClampedToI64(0x7f80_0000u32) == I32_MAX_PLUS1_I64)
+}
+
+test "expandOverlappingDamage unions overlapping rects and ignores disjoint ones" {
+  var damageRectangles = Buf<DamageRectBits>()
+  damageRectangles.push(DamageRectBits(20u32, 20u32, 40u32, 20u32))
+  damageRectangles.push(DamageRectBits(300u32, 200u32, 30u32, 20u32))
+  val expandedCount = expandOverlappingDamageImpl(
+    damageRectangles.sub(0u64, damageRectangles.len),
+    (20.0f32).toBits(),
+    (20.0f32).toBits(),
+    (60.0f32).toBits(),
+    (40.0f32).toBits(),
+    (20.0f32).toBits(),
+    (20.0f32).toBits(),
+    (60.0f32).toBits(),
+    (46.0f32).toBits()
+  )
+  check(expandedCount == 1u32)
+  check(damageRectangles[0u64] == DamageRectBits(20u32, 20u32, 40u32, 26u32))
+  check(damageRectangles[1u64] == DamageRectBits(300u32, 200u32, 30u32, 20u32))
+}

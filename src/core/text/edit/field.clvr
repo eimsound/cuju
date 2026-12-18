@@ -1,0 +1,614 @@
+package cuju
+
+import self.core.foundation.bitsToF32
+import self.core.protocol.*
+import self.core.text.unicode.*
+
+// Single-line text-field model: cursor, selection, pointer hit-testing, editing and formatting.
+
+data TextEditState(val text: Bytes, val cursor: U64, val anchor: U64)
+
+fun textEditEmpty(): TextEditState = TextEditState(Bytes(), 0u64, 0u64)
+
+fun textEditNew(initial: Bytes): TextEditState {
+  if (!isValidUtf8(initial)) {
+    return TextEditState(Bytes(), 0u64, 0u64)
+  }
+  val length = initial.len
+  TextEditState(initial, length, length)
+}
+
+fun textEditHasSelection(state: &TextEditState): Bool = state.cursor != state.anchor
+
+fun textEditSelectionStart(state: &TextEditState): U64 =
+  if (state.cursor < state.anchor) { state.cursor } else { state.anchor }
+
+fun textEditSelectionEnd(state: &TextEditState): U64 =
+  if (state.cursor > state.anchor) { state.cursor } else { state.anchor }
+
+fun textEditSelectedBytes(state: &TextEditState): Bytes {
+  val low = textEditSelectionStart(state)
+  val high = textEditSelectionEnd(state)
+  if (high <= low || high > state.text.len) { return Bytes() }
+  state.text.sub(low, high - low).toBuf()
+}
+
+fun textEditReplaceRange(
+  state: &mut TextEditState,
+  start: U64,
+  end: U64,
+  replacement: &Bytes
+): Bool {
+  if (!isValidUtf8(replacement)) { return false }
+  val clampedStart = utf8ClampBoundary(state.text, start)
+  val clampedEnd = utf8ClampBoundary(state.text, end)
+  val low = if (clampedStart <= clampedEnd) { clampedStart } else { clampedEnd }
+  val high = if (clampedStart >= clampedEnd) { clampedStart } else { clampedEnd }
+  val tailLength = state.text.len - high
+  var output = Bytes.withCapacity(low + replacement.len + tailLength)
+  if (low > 0u64) {
+    output.append(state.text.sub(0u64, low))
+  }
+  if (replacement.len > 0u64) {
+    output.append(replacement.sub(0u64, replacement.len))
+  }
+  if (tailLength > 0u64) {
+    output.append(state.text.sub(high, tailLength))
+  }
+  val nextPosition = low + replacement.len
+  state = state.copy(text = output, cursor = nextPosition, anchor = nextPosition)
+  true
+}
+
+fun textEditInsert(state: &mut TextEditState, utf8: &Bytes): Bool {
+  val low = textEditSelectionStart(state)
+  val high = textEditSelectionEnd(state)
+  textEditReplaceRange(state, low, high, utf8)
+}
+
+fun textEditBackspace(state: &mut TextEditState) {
+  val empty = Bytes()
+  if (textEditHasSelection(state)) {
+    val low = textEditSelectionStart(state)
+    val high = textEditSelectionEnd(state)
+    textEditReplaceRange(state, low, high, empty)
+    return
+  }
+  val current = utf8ClampBoundary(state.text, state.cursor)
+  if (current == 0u64) { return }
+  val previous = graphemePrevBoundary(state.text, current)
+  textEditReplaceRange(state, previous, current, empty)
+}
+
+fun textEditDeleteForward(state: &mut TextEditState) {
+  val empty = Bytes()
+  if (textEditHasSelection(state)) {
+    val low = textEditSelectionStart(state)
+    val high = textEditSelectionEnd(state)
+    textEditReplaceRange(state, low, high, empty)
+    return
+  }
+  val current = utf8ClampBoundary(state.text, state.cursor)
+  if (current >= state.text.len) { return }
+  val next = graphemeNextBoundary(state.text, current)
+  textEditReplaceRange(state, current, next, empty)
+}
+
+fun textEditMoveLeft(state: &mut TextEditState, extendSelection: Bool) {
+  val current = utf8ClampBoundary(state.text, state.cursor)
+  val anchor = utf8ClampBoundary(state.text, state.anchor)
+  if (!extendSelection && current != anchor) {
+    val low = if (current < anchor) { current } else { anchor }
+    state = state.copy(cursor = low, anchor = low)
+    return
+  }
+  val previous = graphemePrevBoundary(state.text, current)
+  val nextAnchor = if (extendSelection) { anchor } else { previous }
+  state = state.copy(cursor = previous, anchor = nextAnchor)
+}
+
+fun textEditMoveRight(state: &mut TextEditState, extendSelection: Bool) {
+  val current = utf8ClampBoundary(state.text, state.cursor)
+  val anchor = utf8ClampBoundary(state.text, state.anchor)
+  if (!extendSelection && current != anchor) {
+    val high = if (current > anchor) { current } else { anchor }
+    state = state.copy(cursor = high, anchor = high)
+    return
+  }
+  val next = graphemeNextBoundary(state.text, current)
+  val nextAnchor = if (extendSelection) { anchor } else { next }
+  state = state.copy(cursor = next, anchor = nextAnchor)
+}
+
+fun textEditSelectAll(state: &mut TextEditState) {
+  val length = state.text.len
+  state = state.copy(cursor = length, anchor = 0u64)
+}
+
+/// Pointer-drag state for single-line text inputs (`TextEditState`).
+@derive(Eq)
+data TextEditDragState(
+  val dragging: Bool,
+  val granularity: DragGranularity,
+  val dragAnchorLow: U64,
+  val dragAnchorHigh: U64
+)
+
+fun textEditDragIdle(): TextEditDragState =
+  TextEditDragState(false, DragGranularity.Char, 0u64, 0u64)
+
+fun textEditEncodeDrag(drag: &TextEditDragState): Bytes {
+  var output = Bytes.withCapacity(17u64)
+  val flags =
+    (if (drag.dragging) { 1u8 } else { 0u8 }) |
+    ((drag.granularity.discriminant & 3u8) << 1u8)
+  writeU8(output, flags)
+  writeU64Le(output, drag.dragAnchorLow)
+  writeU64Le(output, drag.dragAnchorHigh)
+  output
+}
+
+fun textEditDecodeDrag(bytes: &Bytes, text: &Bytes): TextEditDragState {
+  if (bytes.len < 17u64) { return textEditDragIdle() }
+  val flags = readU8(bytes, 0u64) ?: return textEditDragIdle()
+  val rawLow = readU64Le(bytes, 1u64) ?: return textEditDragIdle()
+  val rawHigh = readU64Le(bytes, 9u64) ?: return textEditDragIdle()
+  val clampedLow = utf8ClampBoundary(text, rawLow)
+  val clampedHigh = utf8ClampBoundary(text, rawHigh)
+  val low = if (clampedLow <= clampedHigh) { clampedLow } else { clampedHigh }
+  val high = if (clampedLow <= clampedHigh) { clampedHigh } else { clampedLow }
+  val granularity = DragGranularity.fromDiscriminant((flags >> 1u8) & 3u8) ?: DragGranularity.Char
+  TextEditDragState(
+    dragging = (flags & 1u8) != 0u8,
+    granularity = granularity,
+    dragAnchorLow = low,
+    dragAnchorHigh = high
+  )
+}
+
+/// Hit-tests `localX` inside a single-line UTF-8 buffer and returns the UTF-8 byte offset in
+/// `0..bytes.len` where the nearest grapheme cluster starts or ends. When `maskCodepoint != 0`,
+/// every code point uses that glyph's advance.
+fun textEditHitTestX(
+  bytes: &Bytes,
+  localX: F32,
+  fontSize: F32 = 14.0f32,
+  maskCodepoint: U32 = 0u32,
+  face: TextFace? = null
+): U64 {
+  if (bytes.len == 0u64 || !(localX > 0.0f32)) { return 0u64 }
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val effectiveFace = face ?: TextFace()
+  val maskAdvance =
+    if (maskCodepoint != 0u32) {
+      textFaceAdvancePx(maskCodepoint, resolvedFontSize, effectiveFace)
+    } else {
+      0.0f32
+    }
+  var position = 0u64
+  var accumulatedX = 0.0f32
+  while (position < bytes.len) decreases (bytes.len -% position) {
+    val boundary = if (maskCodepoint != 0u32) {
+      unicodeDecodeUtf8At(bytes, position).nextPosition
+    } else {
+      graphemeNextBoundary(bytes, position)
+    }
+    val nextPosition = graphemeStepNextClamp(position, boundary, bytes.len)
+    val advance =
+      if (maskCodepoint != 0u32) {
+        maskAdvance
+      } else {
+        textDocMeasureSliceWidth(
+          bytes,
+          position,
+          nextPosition,
+          resolvedFontSize,
+          effectiveFace.share()
+        )
+      }
+    if (localX < accumulatedX + advance * 0.5f32) { return position }
+    accumulatedX = accumulatedX + advance
+    position = nextPosition
+  }
+  bytes.len
+}
+
+private fun textEditSelectUnit(
+  edit: &mut TextEditState,
+  drag: &mut TextEditDragState,
+  span: ByteSpan,
+  granularity: DragGranularity,
+  dragging: Bool
+) {
+  val low = utf8ClampBoundary(edit.text, span.offset)
+  val high = utf8ClampBoundary(edit.text, span.offset +% span.length)
+  edit = edit.copy(anchor = low, cursor = high)
+  drag = TextEditDragState(
+    dragging = dragging,
+    granularity = granularity,
+    dragAnchorLow = low,
+    dragAnchorHigh = high
+  )
+}
+
+/// Applies primary pointer-down caret placement, Shift+click, double-click, or triple-click.
+/// Shift+click only extends selection when `wasFocused` is true; clicking an unfocused field while
+/// holding Shift places a collapsed caret rather than selecting from a stale saved anchor.
+/// Masked fields select the entire line on double-click so password structure is not leaked.
+/// Returns true when cursor or anchor changed.
+fun textEditPointerDown(
+  edit: &mut TextEditState,
+  drag: &mut TextEditDragState,
+  hitOffset: U64,
+  clickCount: U32,
+  shiftHeld: Bool,
+  pointerUp: Bool,
+  masked: Bool = false,
+  wasFocused: Bool = true
+): Bool {
+  val previousCursor = edit.cursor
+  val previousAnchor = edit.anchor
+  val offset = utf8ClampBoundary(edit.text, hitOffset)
+  val dragging = !pointerUp
+  if (clickCount >= 3u32 || (clickCount == 2u32 && masked)) {
+    textEditSelectUnit(edit, drag, ByteSpan(0u64, edit.text.len), DragGranularity.Line, dragging)
+  } else if (clickCount == 2u32) {
+    textEditSelectUnit(
+      edit,
+      drag,
+      textDocWordRangeAt(edit.text, offset),
+      DragGranularity.Word,
+      dragging
+    )
+  } else if (shiftHeld && wasFocused) {
+    val anchor = utf8ClampBoundary(edit.text, edit.anchor)
+    edit = edit.copy(anchor = anchor, cursor = offset)
+    drag = TextEditDragState(
+      dragging = dragging,
+      granularity = DragGranularity.Char,
+      dragAnchorLow = anchor,
+      dragAnchorHigh = anchor
+    )
+  } else {
+    textEditSelectUnit(edit, drag, ByteSpan(offset, 0u64), DragGranularity.Char, dragging)
+  }
+  edit.cursor != previousCursor || edit.anchor != previousAnchor
+}
+
+/// Extends an active pointer drag to `hitOffset` according to `drag.granularity`.
+/// Returns true when cursor or anchor changed.
+fun textEditPointerDrag(
+  edit: &mut TextEditState,
+  drag: &mut TextEditDragState,
+  hitOffset: U64,
+  pointerUp: Bool
+): Bool {
+  val previousCursor = edit.cursor
+  val previousAnchor = edit.anchor
+  val offset = utf8ClampBoundary(edit.text, hitOffset)
+  when (drag.granularity) {
+    DragGranularity.Line -> {
+      edit = edit.copy(anchor = 0u64, cursor = edit.text.len)
+    }
+    DragGranularity.Word -> {
+      val unit = textDocWordRangeAt(edit.text, offset)
+      if (unit.offset < drag.dragAnchorLow) {
+        edit = edit.copy(anchor = drag.dragAnchorHigh, cursor = unit.offset)
+      } else {
+        edit = edit.copy(anchor = drag.dragAnchorLow, cursor = unit.offset +% unit.length)
+      }
+    }
+    DragGranularity.Char -> {
+      edit = edit.copy(cursor = offset)
+    }
+  }
+  if (pointerUp) {
+    drag = drag.copy(dragging = false)
+  }
+  edit.cursor != previousCursor || edit.anchor != previousAnchor
+}
+
+fun appendU32(output: &mut Buf<U8>, value: U32) {
+  if (value == 0u32) {
+    output.push(48u8)
+    return
+  }
+  var digits: Array<U8, 10> = [0u8; 10]
+  var count = 0u64
+  var remaining = value
+  while (remaining > 0u32) decreases (remaining) {
+    digits[count] = (48u32 + (remaining % 10u32)).truncU8()
+    count = count + 1u64
+    remaining = remaining / 10u32
+  }
+  for (i in 0u64 until count) {
+    output.push(digits[count - 1u64 - i])
+  }
+}
+
+fun appendI32(output: &mut Buf<U8>, value: I32) {
+  if (value < 0i32) {
+    output.push(45u8)
+    appendU32(output, uabs(value))
+  } else {
+    appendU32(output, value.truncU32())
+  }
+}
+
+fun textEditSmoke(): U32 {
+  var state = textEditEmpty()
+  // "A" (1B) + U+00E9 "é" (2B: C3 A9) + U+4E2D "中" (3B: E4 B8 AD) + U+1F600 "😀" (4B: F0 9F 98 80) = 10B
+  val sample = x"41c3a9e4b8adf09f9880"
+  if (!isValidUtf8(sample)) { return 10u32 }
+  if (!textEditInsert(state, sample)) { return 11u32 }
+  if (state.text.len != 10u64 || state.cursor != 10u64 || state.anchor != 10u64) { return 12u32 }
+
+  // Invalid UTF-8 must be rejected without mutating state
+  if (textEditInsert(state, x"80")) { return 13u32 }
+  if (textEditInsert(state, x"c0af")) { return 14u32 }
+  if (textEditInsert(state, x"eda080")) { return 15u32 }
+  if (state.text.len != 10u64) { return 16u32 }
+
+  // Backspace deletes 4-byte emoji -> 6 bytes
+  textEditBackspace(state)
+  if (state.text.len != 6u64 || state.cursor != 6u64 || !isValidUtf8(state.text)) { return 20u32 }
+
+  // Move left across 3-byte CJK -> cursor 3; move left with selection across 2-byte Latin -> cursor 1, anchor 3
+  textEditMoveLeft(state, false)
+  if (state.cursor != 3u64 || state.anchor != 3u64) { return 21u32 }
+  textEditMoveLeft(state, true)
+  if (state.cursor != 1u64 || state.anchor != 3u64) { return 22u32 }
+  val selected = textEditSelectedBytes(state)
+  if (selected != x"c3a9") { return 23u32 }
+
+  // Replace selected "é" with "!"
+  if (!textEditInsert(state, b"!")) { return 24u32 }
+  if (state.text != x"4121e4b8ad" || state.cursor != 2u64) { return 25u32 }
+
+  // Delete forward removes 3-byte "中" -> "A!"
+  textEditDeleteForward(state)
+  if (state.text != b"A!" || state.cursor != 2u64 || !isValidUtf8(state.text)) { return 26u32 }
+
+  // Move right at end stays at end
+  textEditMoveRight(state, false)
+  if (state.cursor != 2u64) { return 27u32 }
+
+  // SelectAll + replace
+  textEditSelectAll(state)
+  if (state.anchor != 0u64 || state.cursor != 2u64) { return 28u32 }
+  if (!textEditInsert(state, b"ok")) { return 29u32 }
+  if (state.text != b"ok") { return 30u32 }
+
+  // Defensive clamping of out-of-bounds / mid-UTF-8 cursor & anchor
+  var invalidCursorState = TextEditState(x"41c3a9", 99u64, 2u64)
+  textEditMoveLeft(invalidCursorState, true)
+  if (invalidCursorState.cursor != 1u64 || invalidCursorState.anchor != 1u64) { return 31u32 }
+  var invalidAnchorState = TextEditState(x"41c3a9", 2u64, 99u64)
+  textEditMoveRight(invalidAnchorState, false)
+  if (invalidAnchorState.cursor != 3u64 || invalidAnchorState.anchor != 3u64) { return 32u32 }
+
+  // Integer formatting
+  var formatted = Bytes()
+  appendU32(formatted, 0u32)
+  formatted.push(44u8)
+  appendU32(formatted, 4294967295u32)
+  formatted.push(44u8)
+  appendI32(formatted, -1i32)
+  formatted.push(44u8)
+  appendI32(formatted, -2147483648i32)
+  formatted.push(44u8)
+  appendI32(formatted, 2147483647i32)
+  if (formatted != b"0,4294967295,-1,-2147483648,2147483647") { return 40u32 }
+
+  // Hit-testing & pointer drag state codec (ASCII, multi-byte UTF-8, masked, NaN / out-of-bounds)
+  val utf8Line = x"41e4b8adf09f9880" // "A" (1B) + "中" (3B) + "😀" (4B) = 8B
+  val widthA = uiCodepointAdvancePx(65u32, 14.0f32)
+  val widthIdeograph = uiCodepointAdvancePx(0x4E2Du32, 14.0f32)
+  if (textEditHitTestX(utf8Line, -5.0f32, 14.0f32) != 0u64) { return 41u32 }
+  if (textEditHitTestX(utf8Line, bitsToF32(0x7fc0_0000u32), 14.0f32) != 0u64) { return 42u32 }
+  if (textEditHitTestX(utf8Line, widthA * 0.25f32, 14.0f32) != 0u64) { return 43u32 }
+  if (textEditHitTestX(utf8Line, widthA * 0.75f32, 14.0f32) != 1u64) { return 44u32 }
+  if (textEditHitTestX(
+    utf8Line,
+    widthA + widthIdeograph * 0.25f32,
+    14.0f32
+  ) != 1u64) { return 45u32 }
+  if (textEditHitTestX(
+    utf8Line,
+    widthA + widthIdeograph * 0.75f32,
+    14.0f32
+  ) != 4u64) { return 46u32 }
+  if (textEditHitTestX(utf8Line, 999.0f32, 14.0f32) != 8u64) { return 47u32 }
+
+  // A joined emoji is one caret stop, and clicks snap to the nearer cluster boundary
+  val family = x"61f09f91a8e2808df09f91a962" // "a", man + ZWJ + woman, "b"
+  val widthLowerA = uiCodepointAdvancePx(97u32, 14.0f32)
+  val widthMan = uiCodepointAdvancePx(0x1F468u32, 14.0f32)
+  var joined = TextEditState(family.share(), 1u64, 1u64)
+  textEditMoveRight(joined, false)
+  if (joined.cursor != 12u64) { return 52u32 }
+  textEditMoveLeft(joined, false)
+  if (joined.cursor != 1u64) { return 53u32 }
+  if (textEditHitTestX(family, widthLowerA + widthMan * 0.9f32, 14.0f32) != 1u64) { return 54u32 }
+  if (textEditHitTestX(family, widthLowerA + widthMan * 1.1f32, 14.0f32) != 12u64) { return 541u32 }
+  if (
+    textDocHitTestLineX(
+      family,
+      0u64,
+      family.len,
+      widthLowerA + widthMan * 0.9f32,
+      14.0f32
+    ) != 1u64
+  ) {
+    return 542u32
+  }
+  if (
+    textDocHitTestLineX(
+      family,
+      0u64,
+      family.len,
+      widthLowerA + widthMan * 1.1f32,
+      14.0f32
+    ) != 12u64
+  ) {
+    return 543u32
+  }
+  // Combining mark and VS16 multi-codepoint clusters snap to their nearer boundary
+  val combiningLine = x"65cc8178" // "e" + U+0301 + "x"
+  val widthLowerE = uiCodepointAdvancePx(0x65u32, 14.0f32)
+  if (textEditHitTestX(combiningLine, widthLowerE * 0.25f32, 14.0f32) != 0u64) { return 544u32 }
+  if (textEditHitTestX(combiningLine, widthLowerE * 0.75f32, 14.0f32) != 3u64) { return 545u32 }
+  if (
+    textDocHitTestLineX(
+      combiningLine,
+      0u64,
+      combiningLine.len,
+      widthLowerE * 0.25f32,
+      14.0f32
+    ) != 0u64
+  ) {
+    return 546u32
+  }
+  if (
+    textDocHitTestLineX(
+      combiningLine,
+      0u64,
+      combiningLine.len,
+      widthLowerE * 0.75f32,
+      14.0f32
+    ) != 3u64
+  ) {
+    return 547u32
+  }
+  val heartLine = x"61e29da4efb88f62" // "a" + U+2764 + U+FE0F (VS16) + "b"
+  val widthHeart = uiCodepointAdvancePx(0x2764u32, 14.0f32)
+  if (textEditHitTestX(heartLine, widthLowerA + widthHeart * 0.25f32, 14.0f32) != 1u64) {
+    return 548u32
+  }
+  if (textEditHitTestX(heartLine, widthLowerA + widthHeart * 0.75f32, 14.0f32) != 7u64) {
+    return 549u32
+  }
+  if (
+    textDocHitTestLineX(
+      heartLine,
+      0u64,
+      heartLine.len,
+      widthLowerA + widthHeart * 0.25f32,
+      14.0f32
+    ) != 1u64
+  ) {
+    return 550u32
+  }
+  if (
+    textDocHitTestLineX(
+      heartLine,
+      0u64,
+      heartLine.len,
+      widthLowerA + widthHeart * 0.75f32,
+      14.0f32
+    ) != 7u64
+  ) {
+    return 551u32
+  }
+  // NFD Japanese ("a" + か + U+3099 + "b") and subdivision flags snap to their nearer cluster boundary
+  val nfdKanaLine = x"61e3818be3829962"
+  val widthKana = uiCodepointAdvancePx(0x304bu32, 14.0f32)
+  if (textEditHitTestX(nfdKanaLine, widthLowerA + widthKana * 0.25f32, 14.0f32) != 1u64) {
+    return 552u32
+  }
+  if (textEditHitTestX(nfdKanaLine, widthLowerA + widthKana * 0.75f32, 14.0f32) != 7u64) {
+    return 553u32
+  }
+  if (
+    textDocHitTestLineX(
+      nfdKanaLine,
+      0u64,
+      nfdKanaLine.len,
+      widthLowerA + widthKana * 0.75f32,
+      14.0f32
+    ) != 7u64
+  ) {
+    return 554u32
+  }
+  val englandFlagLine = x"61f09f8fb4f3a081a7f3a081a2f3a081a5f3a081aef3a081a7f3a081bf62"
+  val widthFlag = uiCodepointAdvancePx(0x1f3f4u32, 14.0f32)
+  if (textEditHitTestX(englandFlagLine, widthLowerA + widthFlag * 0.25f32, 14.0f32) != 1u64) {
+    return 555u32
+  }
+  if (textEditHitTestX(englandFlagLine, widthLowerA + widthFlag * 0.75f32, 14.0f32) != 29u64) {
+    return 556u32
+  }
+  if (
+    textDocHitTestLineX(
+      englandFlagLine,
+      0u64,
+      englandFlagLine.len,
+      widthLowerA + widthFlag * 0.25f32,
+      14.0f32
+    ) != 1u64
+  ) {
+    return 557u32
+  }
+  if (
+    textDocHitTestLineX(
+      englandFlagLine,
+      0u64,
+      englandFlagLine.len,
+      widthLowerA + widthFlag * 0.75f32,
+      14.0f32
+    ) != 29u64
+  ) {
+    return 558u32
+  }
+  val scotlandFlagBytes = x"f09f8fb4f3a081a7f3a081a2f3a081b3f3a081a3f3a081b4f3a081bf"
+  val walesFlagBytes = x"f09f8fb4f3a081a7f3a081a2f3a081b7f3a081acf3a081b3f3a081bf"
+  if (
+    textDocMeasureSliceWidth(scotlandFlagBytes, 0u64, scotlandFlagBytes.len, 14.0f32, TextFace()) !=
+      widthFlag ||
+      textDocMeasureSliceWidth(walesFlagBytes, 0u64, walesFlagBytes.len, 14.0f32, TextFace()) !=
+      widthFlag
+  ) {
+    return 559u32
+  }
+  joined = TextEditState(family, 12u64, 12u64)
+  textEditBackspace(joined)
+  if (joined.text != b"ab") { return 55u32 }
+  // A word takes the marks of its letters, and a keycap its whole sequence
+  val keycap = x"61622331efb88fe283a362" // "ab#", keycap 1, "b"
+  val keyWord = textDocWordRangeAt(keycap, 3u64)
+  if (keyWord.offset != 3u64 || keyWord.length != 8u64) { return 57u32 }
+  val hashKey = x"6123efb88fe283a362" // "a", keycap #, "b"
+  val hashAt = textDocWordRangeAt(hashKey, 5u64)
+  if (hashAt.offset != 1u64 || hashAt.length != 7u64) { return 58u32 }
+  val afterHash = textDocWordRangeAt(hashKey, 8u64)
+  if (afterHash.offset != 8u64 || afterHash.length != 1u64) { return 59u32 }
+  // and stays on one line
+  val thumbs = x"f09f918df09f8fbdf09f918df09f8fbdf09f918df09f8fbd" // thumb + skin tone, three times
+  val rows = textDocWrapLine(thumbs, widthMan * 1.5f32, 14.0f32)
+  if (rows.len != 3u64 || rows[1u64].offset != 8u64) { return 56u32 }
+
+  val widthBullet = uiCodepointAdvancePx(0x2022u32, 14.0f32)
+  if (textEditHitTestX(
+    utf8Line,
+    widthBullet * 1.75f32,
+    14.0f32,
+    0x2022u32
+  ) != 4u64) { return 48u32 }
+
+  val originalDrag = TextEditDragState(true, DragGranularity.Word, 1u64, 4u64)
+  val decodedDrag = textEditDecodeDrag(textEditEncodeDrag(originalDrag), utf8Line)
+  if (decodedDrag != originalDrag) { return 49u32 }
+
+  // Shift+click on unfocused field collapses caret instead of extending from stale anchor
+  var shiftState = textEditNew(b"hello")
+  var shiftDrag = textEditDragIdle()
+  {
+    val _ = textEditPointerDown(shiftState, shiftDrag, 2u64, 1u32, true, true, false, false)
+  }
+  if (shiftState.anchor != 2u64 || shiftState.cursor != 2u64) { return 50u32 }
+  {
+    val _ = textEditPointerDown(shiftState, shiftDrag, 4u64, 1u32, true, true, false, true)
+  }
+  if (shiftState.anchor != 2u64 || shiftState.cursor != 4u64) { return 51u32 }
+  1u32
+}

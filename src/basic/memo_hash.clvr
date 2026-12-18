@@ -1,0 +1,15 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Content / appearance hashes shared by the basic controls' memo and patch keys.
+
+internal fun ctrlHash2(first: U64, second: U64): U64 = widgetIdMixU64(first, second)
+
+internal fun ctrlHashStr(seed: U64, text: &String): U64 = widgetIdMixTag(seed, text)
+
+internal fun ctrlHashU32x3(seed: U64, first: U32, second: U32, third: U32): U64 {
+  val combined = widgetIdMixU64(seed, first.toU64() | (second.toU64() << 32u64))
+  widgetIdMixU64(combined, third.toU64())
+}

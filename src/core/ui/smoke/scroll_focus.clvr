@@ -1,0 +1,203 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Keyboard smoke for scroll views: showing the control that gets the focus, and scroll keys in a memo.
+
+private const SF_OUTER_W: F32 = 200.0f32
+
+private const SF_OUTER_H: F32 = 100.0f32
+
+// A control of 20 high that ends a line of `width`.
+private fun sfControl(ui: &mut Ui, id: String, width: F32, controlWidth: F32 = 60.0f32) {
+  val nodeId = ui.childId(id)
+  val line = ui.allocRect(width, 20.0f32)
+  val x = if (ui.st.isRtl) { line.x } else { line.x + width - controlWidth }
+  ui.registerFocusable(nodeId, false)
+  val _ = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+    nodeId,
+    0u64,
+    Rect(x, line.y, controlWidth, 20.0f32),
+    NODE_NONE
+  )
+}
+
+// A `first` control and, far down in two nested views, a `last` one that is far to the side as well.
+// Returns the id of `last`.
+private fun sfFrame(runtime: &mut UiRuntime, input: &Bytes, focusLast: Bool = false): U64 {
+  var last = 0u64
+  val _ = uiSmokeFrame(runtime, input) {
+    setReducedMotion(true)
+    val _ = scrollView("outer", SF_OUTER_W, SF_OUTER_H) {
+      sfControl(this, "first", 100.0f32)
+      { val _ = allocRect(100.0f32, 300.0f32) }
+      {
+        val _ = scrollView("inner", 160.0f32, 60.0f32, axes = Some(ScrollAxes.Both)) {
+          { val _ = allocRect(100.0f32, 250.0f32) }
+          last = childId("last")
+          sfControl(this, "last", 460.0f32)
+          val _ = allocRect(100.0f32, 250.0f32)
+        }
+      }
+      val _ = allocRect(100.0f32, 300.0f32)
+    }
+    if (focusLast) { requestFocus(last) }
+  }
+  last
+}
+
+private fun sfSettle(runtime: &mut UiRuntime) {
+  for (i in 0u32 until 6u32) {
+    val _ = sfFrame(runtime, Bytes())
+  }
+}
+
+// The outer view: at the right in a window that runs the other way.
+private fun sfOuter(runtime: &UiRuntime): Rect {
+  for (i in 0u64 until runtime.prevArena.nodes.len) {
+    val node = runtime.prevArena.nodes[i]
+    if (node.kind == NodeKind.Scroll) { return rectFromBits(node.boundsBits) }
+  }
+  Rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+private fun sfIsInside(rectangle: Rect, view: Rect): Bool {
+  val shown = rectIntersect(rectangle, view)
+  shown.width > rectangle.width - 0.01f32 && shown.height > rectangle.height - 0.01f32
+}
+
+private fun sfShows(runtime: &UiRuntime, nodeId: U64): Bool {
+  val index = arenaFindByNodeId(runtime.prevArena, nodeId)
+  if (index == NODE_NONE) { return false }
+  val rectangle = rectFromBits(runtime.prevArena.nodes[index.toU64()].boundsBits)
+  var view = sfOuter(runtime)
+  for (i in 0u64 until runtime.prevArena.nodes.len) {
+    val node = runtime.prevArena.nodes[i]
+    if (node.kind == NodeKind.Scroll) {
+      view = rectIntersect(view, rectFromBits(node.boundsBits))
+    }
+  }
+  sfIsInside(rectangle, view)
+}
+
+private fun sfTab(runtime: &mut UiRuntime, modifiers: U32 = 0u32) {
+  var tab = Bytes()
+  encodeInputEvent(tab, InputEvent.KeyDown(KEY_TAB, modifiers, 0u32))
+  val _ = sfFrame(runtime, tab)
+  sfSettle(runtime)
+}
+
+private fun sfCheckFocus(rtl: Bool): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtl)
+  if (rtl) { return sfCheckMoves(runtime) }
+  val moves = sfCheckMoves(runtime)
+  if (moves != 0u32) { return moves }
+
+  // A focus that the pointer moved leaves the views alone.
+  var pointer = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var press = Bytes()
+  encodeInputEvent(
+    press,
+    InputEvent.PointerDown(50.0f32, 10.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  val last = sfFrame(pointer, press, focusLast = true)
+  sfSettle(pointer)
+  if (pointer.focusedId != last || sfShows(pointer, last)) { return 4u32 }
+  0u32
+}
+
+private fun sfCheckMoves(runtime: &mut UiRuntime): U32 {
+  val last = sfFrame(runtime, Bytes())
+  sfSettle(runtime)
+  if (sfShows(runtime, last)) { return 1u32 }
+  sfTab(runtime)
+  sfTab(runtime)
+  if (runtime.focusedId != last || !sfShows(runtime, last)) { return 2u32 }
+  sfTab(runtime, MOD_SHIFT)
+  val first =
+    runtime.prevArena.nodes.get(arenaFindByNodeId(runtime.prevArena, runtime.focusedId).toU64())
+  if (first == null || runtime.focusedId == last) { return 3u32 }
+  val rectangle = rectFromBits(first.boundsBits)
+  if (!sfIsInside(rectangle, sfOuter(runtime))) { return 3u32 }
+  0u32
+}
+
+// A control wider than the view shows where it starts.
+private fun sfCheckWide(rtl: Bool): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtl)
+  var wide = 0u64
+  for (frame in 0u32 until 4u32) {
+    var tab = Bytes()
+    if (frame == 1u32) { encodeInputEvent(tab, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32)) }
+    val _ = uiSmokeFrame(runtime, tab) {
+      setReducedMotion(true)
+      val _ = scrollView("view", 100.0f32, 60.0f32, axes = Some(ScrollAxes.Both)) {
+        wide = childId("wide")
+        sfControl(this, "wide", 400.0f32, 150.0f32)
+      }
+    }
+  }
+  val node =
+    runtime.prevArena.nodes.get(arenaFindByNodeId(runtime.prevArena, wide).toU64()) ?: return 1u32
+  val view = runtime.prevArena.nodes.get(node.parent.toU64()) ?: return 1u32
+  val rectangle = rectFromBits(node.boundsBits)
+  val bounds = rectFromBits(view.boundsBits)
+  val offset =
+    if (rtl) { rectangle.x + rectangle.width - bounds.x - bounds.width } else { rectangle.x - bounds.x }
+  if (offset.abs() > 0.01f32) { 2u32 } else { 0u32 }
+}
+
+private fun sfMemoFrame(runtime: &mut UiRuntime, input: &Bytes): F32 {
+  var view = 0u64
+  val _ = uiSmokeFrame(runtime, input) {
+    setReducedMotion(true)
+    view = childId("memo")
+    memo("memo", true, 1u64) {
+      val _ = scrollView("view", 200.0f32, 100.0f32) {
+        val _ = allocRect(100.0f32, 1000.0f32)
+      }
+    }
+  }
+  for (i in 0u64 until runtime.prevArena.nodes.len) {
+    val node = runtime.prevArena.nodes[i]
+    if (node.kind == NodeKind.Scroll) {
+      val saved = slotTableGet(runtime.slotTable, node.nodeId) ?: return -1.0f32
+      return readF32Bits(saved.payload, 0u64) ?: -1.0f32
+    }
+  }
+  -1.0f32
+}
+
+// A key scrolls a view inside a memo that nothing else would rebuild.
+private fun sfCheckMemoKey(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  for (i in 0u32 until 3u32) {
+    val _ = sfMemoFrame(runtime, Bytes())
+  }
+  var key = Bytes()
+  encodeInputEvent(key, InputEvent.KeyDown(KEY_PAGE_DOWN, 0u32, 0u32))
+  val _ = sfMemoFrame(runtime, key)
+  if (sfMemoFrame(runtime, Bytes()) <= 0.0f32) { return 1u32 }
+  0u32
+}
+
+internal fun uiSmokeScrollFocus(): U32 {
+  for (k in 0u32 until 2u32) {
+    val focus = sfCheckFocus(k == 1u32)
+    if (focus != 0u32) { return 2800u32 + k * 10u32 + focus }
+    val wide = sfCheckWide(k == 1u32)
+    if (wide != 0u32) { return 2805u32 + k * 10u32 + wide }
+  }
+  val memo = sfCheckMemoKey()
+  if (memo != 0u32) { return 2820u32 + memo }
+  1u32
+}

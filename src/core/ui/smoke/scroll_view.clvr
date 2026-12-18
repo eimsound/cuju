@@ -1,0 +1,721 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Scroll view smoke: wheel chaining, keyboard scrolling, scrolling from code and sideways scrolling.
+
+// What sits in front of the scroll views.
+@derive(Eq)
+private enum SvFront {
+  Modal,
+  EmptyPopup,
+  ScrollingPopup,
+  Submenu,
+  Tip,
+  Dialog
+}
+
+// An `outer` view, 200x100 unless `view` says otherwise, holding a field, a 60px high `inner` view
+// and filler, 460px high in all. `wide` is the width of the filler.
+private data SvSetup(
+  val sink: Bool = false,
+  val axes: ScrollAxes? = null,
+  val front: SvFront? = null,
+  val frontFirst: Bool = false,
+  val role: A11yRole? = null,
+  val fieldFocused: Bool = false,
+  val fieldTakesKeys: Bool = false,
+  val view: Size? = null,
+  val wide: F32 = 160.0f32,
+  val fillHeight: F32 = 380.0f32,
+  val reduced: Bool = true
+)
+
+// The app over several frames.
+private data SvRun(
+  val runtime: UiRuntime,
+  val setup: SvSetup,
+  val nowMilliseconds: U64 = 1000u64,
+  val outer: U64 = 0u64,
+  val inner: U64 = 0u64,
+  val front: U64 = 0u64,
+  val fill: Point? = null,
+  val animating: Bool = false,
+  val balanced: Bool = true,
+  val sameAsNaive: Bool = true
+)
+
+// A scroll asked for inside a frame, before the views are built.
+private data SvAsk(
+  val x: F32? = null,
+  val y: F32? = null,
+  val by: F32 = 0.0f32,
+  val smooth: Bool = false
+)
+
+private data SvIds(val outer: U64, val inner: U64, val front: U64, val fill: Point)
+
+private fun svField(ui: &mut Ui, run: &SvSetup) {
+  val nodeId = ui.childId("field")
+  val rectangle = ui.allocRect(160.0f32, 20.0f32)
+  val _ = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Custom,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+    nodeId,
+    0u64,
+    rectangle,
+    NODE_NONE
+  )
+  ui.pushA11yNode(
+    nodeId,
+    run.role ?: A11yRole.Button,
+    A11Y_FLAG_FOCUSABLE,
+    rectangle,
+    "field",
+    ""
+  )
+  if (run.fieldTakesKeys && ui.isFocused(nodeId) && ui.input.keyDown) { ui.markKeyConsumed() }
+  if (run.fieldFocused) { ui.requestFocus(nodeId) }
+}
+
+// A 160x50 view of 150px high content, at the top left.
+private fun svFrontView(ui: &mut Ui): U64 {
+  {
+    val _ = uiBeginContainer(
+      ui,
+      "card",
+      ContainerSpec(
+        kind = ContainerKind.Box,
+        width = 160.0f32,
+        height = 80.0f32,
+        fixedOrigin = Some(pointZero())
+      )
+    )
+  }
+  val nodeId = ui.childId("view")
+  {
+    val _ = ui.scrollView("view", 160.0f32, 50.0f32) {
+      val _ = allocRect(140.0f32, 150.0f32)
+    }
+  }
+  val _ = uiEndContainer(ui, false)
+  nodeId
+}
+
+private fun svPopup(ui: &mut Ui, scrolls: Bool): U64 {
+  var view = 0u64
+  val _ = ui.popup("popup", true, rectZero(), 160.0f32, 80.0f32) {
+    if (scrolls) { view = svFrontView(this) }
+  }
+  view
+}
+
+// An overlay the size of its view, which is in it with `scrolls`.
+private fun svOverlay(ui: &mut Ui, flags: U32, scrolls: Bool): U64 {
+  ui.beginOverlay()
+  val _ = ui.pushArenaNode(
+    99u64,
+    NodeKind.Popup,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | flags,
+    99u64,
+    0u64,
+    Rect(0.0f32, 0.0f32, 160.0f32, 80.0f32),
+    NODE_NONE
+  )
+  val view = if (scrolls) { svFrontView(ui) } else { 0u64 }
+  ui.endOverlay()
+  view
+}
+
+// Builds the front and returns its scroll view, if it has one.
+private fun svFront(ui: &mut Ui, front: SvFront?): U64 {
+  val frontKind = front ?: return 0u64
+  when (frontKind) {
+    SvFront.Modal -> svOverlay(ui, NODE_FLAG_MODAL, false)
+    SvFront.EmptyPopup -> svPopup(ui, false)
+    SvFront.ScrollingPopup -> svPopup(ui, true)
+    SvFront.Submenu -> {
+      val menu = svPopup(ui, true)
+      val _ =
+        ui.popup("sub", true, Rect(250.0f32, 0.0f32, 0.0f32, 0.0f32), 100.0f32, 80.0f32) {}
+      menu
+    }
+    SvFront.Tip -> svOverlay(ui, 0u32, true)
+    SvFront.Dialog -> svOverlay(ui, NODE_FLAG_MODAL, true)
+  }
+}
+
+private fun svBuild(ui: &mut Ui, run: &SvSetup, ask: SvAsk?): SvIds {
+  ui.setReducedMotion(run.reduced)
+  val outer = ui.childId("outer")
+  if (ask != null) {
+    if (ask.by != 0.0f32) {
+      ui.scrollBy(outer, dy = ask.by, smooth = ask.smooth)
+    } else {
+      ui.scrollTo(outer, ask.x, ask.y, ask.smooth)
+    }
+  }
+  val first = if (run.frontFirst) { svFront(ui, run.front) } else { 0u64 }
+  var inner = 0u64
+  var fillAt = pointZero()
+  val view = run.view ?: Size(200.0f32, 100.0f32)
+  val _ = ui.scrollView("outer", view.width, view.height, axes = run.axes) {
+    svField(this, run)
+    inner = childId("inner")
+    {
+      val _ = scrollView("inner", 160.0f32, 60.0f32) {
+        val _ = allocRect(140.0f32, 200.0f32)
+      }
+    }
+    val fill = allocRect(run.wide, run.fillHeight)
+    fillAt = Point(fill.x, fill.y)
+    val _ = paintQuad(fill, 0x3366_ccffu32, 0u32, 0.0f32, 0.0f32)
+  }
+  val front = if (run.frontFirst) { first } else { svFront(ui, run.front) }
+  SvIds(outer, inner, front, fillAt)
+}
+
+// One frame, 20 ms later, built retained and from scratch.
+private fun svFrame(run: &mut SvRun, input: &Bytes, ask: SvAsk? = null) {
+  var runtime = run.runtime.share()
+  var naive = run.runtime.share()
+  val setup = run.setup
+  val mode = (if (setup.sink) { RenderMode.PaintSink } else { RenderMode.GpuScene }).discriminant
+  val nowMilliseconds = run.nowMilliseconds +% 20u64
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.Tick(nowMilliseconds))
+  events.append(input)
+  var scene = Bytes()
+  var naiveScene = Bytes()
+  var paint = Bytes()
+  var platformCommands = Bytes()
+  var a11y = Bytes()
+  var ids = SvIds(0u64, 0u64, 0u64, pointZero())
+  val _ = uiStepNaive(naive, events, mode, naiveScene, paint, platformCommands, a11y) {
+    val _ = svBuild(this, setup, ask)
+  }
+  val frame = uiStepFast(runtime, events, mode, scene, paint, platformCommands, a11y) {
+    ids = svBuild(this, setup, ask)
+  }
+  val balanced = !setup.sink || psIsBalanced(runtime.prevPaintSink)
+  val same = arenasLayoutEq(runtime.prevArena, naive.prevArena) &&
+    scenesPrimitivesEq(runtime.prevScene, naive.prevScene)
+  run = run.copy(
+    runtime = runtime,
+    nowMilliseconds = nowMilliseconds,
+    outer = ids.outer,
+    inner = ids.inner,
+    front = ids.front,
+    fill = Some(ids.fill),
+    animating = frame.header.nextFrameDelayMs == 0u64,
+    balanced = run.balanced && balanced,
+    sameAsNaive = run.sameAsNaive && same
+  )
+}
+
+private fun svIdle(run: &mut SvRun, frames: U32) {
+  for (i in 0u32 until frames) {
+    svFrame(run, Bytes())
+  }
+}
+
+private fun svStart(setup: SvSetup, rtl: Bool = false): SvRun {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtl)
+  var run = SvRun(runtime, setup)
+  svIdle(run, 2u32)
+  run
+}
+
+// The scroll a key or a call asked for shows on the next frame.
+private fun svKey(run: &mut SvRun, key: U32, modifiers: U32 = 0u32) {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.KeyDown(key, modifiers, 0u32))
+  svFrame(run, bytes)
+  svIdle(run, 2u32)
+}
+
+private fun svPress(run: &mut SvRun, x: F32, y: F32) {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, 0u32))
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+  encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+  svFrame(run, bytes)
+  svIdle(run, 1u32)
+}
+
+private fun svWheel(run: &mut SvRun, x: F32, y: F32, dx: F32, dy: F32, modifiers: U32 = 0u32) {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Scroll(x, y, dx, dy, modifiers))
+  svFrame(run, bytes)
+  svIdle(run, 1u32)
+}
+
+private fun svOffset(run: &SvRun, nodeId: U64): Point {
+  val slot = slotTableGet(run.runtime.slotTable, nodeId)
+  if (slot == null) { return pointZero() }
+  Point(readF32Bits(slot.payload, 8u64) ?: 0.0f32, readF32Bits(slot.payload, 0u64) ?: 0.0f32)
+}
+
+// Where the filler was placed in the last frame.
+private fun svFill(run: &SvRun): Point = run.fill ?: pointZero()
+
+private fun svAt(run: &SvRun, outerY: F32, innerY: F32): Bool {
+  val outerOffset = svOffset(run, run.outer)
+  val innerOffset = svOffset(run, run.inner)
+  run.balanced && run.sameAsNaive && (outerOffset.y - outerY).abs() < 0.01f32 &&
+    (innerOffset.y - innerY).abs() < 0.01f32
+}
+
+// The wheel goes to the inner view until its limit, then to the outer one.
+private fun svCheckWheel(sink: Bool): U32 {
+  var run = svStart(SvSetup(sink = sink))
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, 100.0f32)
+  if (!svAt(run, 0.0f32, 100.0f32)) { return 1u32 }
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, 100.0f32)
+  if (!svAt(run, 0.0f32, 140.0f32)) { return 2u32 }
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, 30.0f32)
+  if (!svAt(run, 30.0f32, 140.0f32)) { return 3u32 }
+  svWheel(run, 180.0f32, 40.0f32, 0.0f32, 1000.0f32)
+  if (!svAt(run, 360.0f32, 140.0f32)) { return 4u32 }
+  // The inner view was scrolled out of the outer one, so it no longer sees the wheel.
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, -10.0f32)
+  if (!svAt(run, 350.0f32, 140.0f32)) { return 5u32 }
+  0u32
+}
+
+// The wheel over and beside a popup or dialog: `inside` whether its own view scrolls, `beside`
+// whether the page behind scrolls when the wheel is elsewhere.
+private fun svCheckWheelBehind(
+  front: SvFront,
+  inside: Bool,
+  beside: Bool,
+  first: Bool = false
+): U32 {
+  var run = svStart(SvSetup(front = Some(front), frontFirst = first))
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, 60.0f32)
+  if (!svAt(run, 0.0f32, 0.0f32)) { return 1u32 }
+  if (svOffset(run, run.front).y != (if (inside) { 60.0f32 } else { 0.0f32 })) { return 2u32 }
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, 1000.0f32)
+  svWheel(run, 50.0f32, 40.0f32, 0.0f32, 10.0f32)
+  if (!svAt(run, 0.0f32, 0.0f32)) { return 3u32 }
+  if (svOffset(run, run.front).y != (if (inside) { 100.0f32 } else { 0.0f32 })) { return 4u32 }
+  svWheel(run, 180.0f32, 90.0f32, 0.0f32, 30.0f32)
+  if (!svAt(run, if (beside) { 30.0f32 } else { 0.0f32 }, 0.0f32)) { return 5u32 }
+  // The page scrolls again after it closed.
+  run = run.copy(runtime = run.runtime.share(), setup = run.setup.copy(front = null))
+  svIdle(run, 2u32)
+  svWheel(run, 180.0f32, 90.0f32, 0.0f32, 1000.0f32)
+  if (!svAt(run, 360.0f32, 0.0f32)) { return 6u32 }
+  0u32
+}
+
+private fun svCheckWheelLayers(): U32 {
+  val empty = svCheckWheelBehind(SvFront.EmptyPopup, false, false)
+  if (empty != 0u32) { return empty }
+  val popup = svCheckWheelBehind(SvFront.ScrollingPopup, true, false)
+  if (popup != 0u32) { return 10u32 + popup }
+  val menu = svCheckWheelBehind(SvFront.Submenu, true, false)
+  if (menu != 0u32) { return 20u32 + menu }
+  val tip = svCheckWheelBehind(SvFront.Tip, true, true)
+  if (tip != 0u32) { return 30u32 + tip }
+  val dialog = svCheckWheelBehind(SvFront.Dialog, true, false)
+  if (dialog != 0u32) { return 40u32 + dialog }
+  val dialogFirst = svCheckWheelBehind(SvFront.Dialog, true, false, true)
+  if (dialogFirst != 0u32) { return 50u32 + dialogFirst }
+  val popupFirst = svCheckWheelBehind(SvFront.ScrollingPopup, true, false, true)
+  if (popupFirst != 0u32) { return 60u32 + popupFirst }
+  0u32
+}
+
+// Keys with nothing focused, before and after a press inside the inner view.
+private fun svCheckKeys(): U32 {
+  var run = svStart(SvSetup())
+  svKey(run, KEY_ARROW_DOWN)
+  if (!svAt(run, 48.0f32, 0.0f32)) { return 1u32 }
+  svKey(run, KEY_ARROW_UP)
+  if (!svAt(run, 0.0f32, 0.0f32)) { return 2u32 }
+  svKey(run, KEY_PAGE_DOWN)
+  if (!svAt(run, 87.5f32, 0.0f32)) { return 3u32 }
+  svKey(run, KEY_SPACE)
+  if (!svAt(run, 175.0f32, 0.0f32)) { return 4u32 }
+  svKey(run, KEY_SPACE, MOD_SHIFT)
+  svKey(run, KEY_PAGE_UP)
+  if (!svAt(run, 0.0f32, 0.0f32)) { return 5u32 }
+  svKey(run, KEY_END)
+  if (!svAt(run, 360.0f32, 0.0f32)) { return 6u32 }
+  svKey(run, KEY_HOME)
+  svKey(run, KEY_ARROW_DOWN, MOD_CONTROL)
+  svKey(run, KEY_ARROW_DOWN, MOD_SHIFT)
+  svKey(run, KEY_A)
+  if (!svAt(run, 0.0f32, 0.0f32)) { return 7u32 }
+  svPress(run, 50.0f32, 60.0f32)
+  svKey(run, KEY_END)
+  if (!svAt(run, 0.0f32, 140.0f32)) { return 8u32 }
+  svKey(run, KEY_ARROW_DOWN)
+  if (!svAt(run, 48.0f32, 140.0f32)) { return 9u32 }
+  svPress(run, 350.0f32, 200.0f32)
+  svKey(run, KEY_HOME)
+  if (!svAt(run, 0.0f32, 140.0f32)) { return 10u32 }
+  0u32
+}
+
+// Outer offset after Page Down with `field` focused, once something was pressed inside the inner view.
+private fun svPageDownFocused(setup: SvSetup): F32 {
+  var run = svStart(setup)
+  svPress(run, 50.0f32, 60.0f32)
+  run = run.copy(runtime = run.runtime.share(), setup = setup.copy(fieldFocused = true))
+  svIdle(run, 1u32)
+  svKey(run, KEY_PAGE_DOWN)
+  svOffset(run, run.outer).y
+}
+
+// The focused widget decides who gets the key.
+private fun svCheckFocus(): U32 {
+  if (svPageDownFocused(SvSetup()) != 87.5f32) { return 1u32 }
+  if (svPageDownFocused(SvSetup(fieldTakesKeys = true)) != 0.0f32) { return 2u32 }
+  if (svPageDownFocused(SvSetup(role = Some(A11yRole.TextInput))) != 0.0f32) { return 3u32 }
+  if (svPageDownFocused(SvSetup(role = Some(A11yRole.Slider))) != 0.0f32) { return 4u32 }
+  if (svPageDownFocused(SvSetup(front = Some(SvFront.EmptyPopup))) != 0.0f32) { return 5u32 }
+  if (svPageDownFocused(SvSetup(front = Some(SvFront.Modal))) != 0.0f32) { return 6u32 }
+  0u32
+}
+
+private fun svCheckScrollTo(): U32 {
+  var run = svStart(SvSetup())
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(120.0f32), smooth = true)))
+  if (!svAt(run, 120.0f32, 0.0f32)) { return 1u32 }
+  svFrame(run, Bytes(), Some(SvAsk(by = -50.0f32)))
+  if (!svAt(run, 70.0f32, 0.0f32)) { return 2u32 }
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(bitsToF32(0x7fc0_0000u32)))))
+  if (!svAt(run, 70.0f32, 0.0f32)) { return 3u32 }
+  // The end of content that grew in the same frame.
+  run = run.copy(runtime = run.runtime.share(), setup = run.setup.copy(fillHeight = 480.0f32))
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(1.0e6f32))))
+  svIdle(run, 1u32)
+  if (!svAt(run, 460.0f32, 0.0f32)) { return 4u32 }
+  svWheel(run, 180.0f32, 40.0f32, 0.0f32, -60.0f32)
+  if (!svAt(run, 400.0f32, 0.0f32)) { return 5u32 }
+  0u32
+}
+
+private fun svCheckSmooth(): U32 {
+  var run = svStart(SvSetup(reduced = false))
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(200.0f32), smooth = true)))
+  if (!svAt(run, 0.0f32, 0.0f32)) { return 1u32 }
+  svIdle(run, 2u32)
+  val early = svOffset(run, run.outer).y
+  svIdle(run, 2u32)
+  val later = svOffset(run, run.outer).y
+  if (!(early > 0.0f32 && later > early && later < 200.0f32)) { return 2u32 }
+  svIdle(run, 12u32)
+  if (!svAt(run, 200.0f32, 0.0f32)) { return 3u32 }
+  // Steps add up while the scroll is still running.
+  svFrame(run, Bytes(), Some(SvAsk(by = 30.0f32, smooth = true)))
+  svFrame(run, Bytes(), Some(SvAsk(by = 30.0f32, smooth = true)))
+  svIdle(run, 16u32)
+  if (!svAt(run, 260.0f32, 0.0f32)) { return 4u32 }
+  // The wheel stops it.
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(0.0f32), smooth = true)))
+  svWheel(run, 180.0f32, 40.0f32, 0.0f32, 10.0f32)
+  val stopped = svOffset(run, run.outer).y
+  svIdle(run, 16u32)
+  if (stopped < 100.0f32 || !svAt(run, stopped, 0.0f32)) { return 5u32 }
+  0u32
+}
+
+private fun svHideBars(run: &mut SvRun) {
+  run = run.copy(
+    runtime = run.runtime.share(),
+    setup = run.setup,
+    nowMilliseconds = run.nowMilliseconds +% 3000u64
+  )
+  svIdle(run, 10u32)
+}
+
+// A smooth scroll to where the view already is does not keep the app drawing.
+private fun svCheckSmoothNowhere(): U32 {
+  var run = svStart(SvSetup(reduced = false))
+  svHideBars(run)
+  if (run.animating) { return 1u32 }
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(0.0f32), smooth = true)))
+  svIdle(run, 1u32)
+  if (run.animating) { return 2u32 }
+  svWheel(run, 180.0f32, 40.0f32, 0.0f32, 1000.0f32)
+  svHideBars(run)
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(1.0e6f32), smooth = true)))
+  svIdle(run, 2u32)
+  if (run.animating || !svAt(run, 360.0f32, 0.0f32)) { return 3u32 }
+  // Content that grows in the same frame is still scrolled to smoothly.
+  run = run.copy(runtime = run.runtime.share(), setup = run.setup.copy(fillHeight = 480.0f32))
+  svFrame(run, Bytes(), Some(SvAsk(y = Some(1.0e6f32), smooth = true)))
+  svIdle(run, 3u32)
+  val onTheWay = svOffset(run, run.outer).y
+  svIdle(run, 20u32)
+  if (!(onTheWay > 360.0f32 && onTheWay < 460.0f32) || !svAt(run, 460.0f32, 0.0f32)) {
+    return 4u32
+  }
+  0u32
+}
+
+// A view that grows until everything fits shows it from the start in that same frame. Right to left,
+// the start is the right edge of the 400 wide window.
+private fun svCheckGrow(rtl: Bool): U32 {
+  var run = svStart(SvSetup(axes = Some(ScrollAxes.Both), wide = 500.0f32), rtl)
+  svFrame(run, Bytes(), Some(SvAsk(x = Some(900.0f32), y = Some(900.0f32))))
+  svIdle(run, 2u32)
+  val end = svFill(run)
+  if (end.x != (if (rtl) { 200.0f32 } else { -300.0f32 }) || end.y != -280.0f32) { return 1u32 }
+  run = run.copy(
+    runtime = run.runtime.share(),
+    setup = run.setup.copy(view = Some(Size(500.0f32, 460.0f32)))
+  )
+  svIdle(run, 1u32)
+  val start = svFill(run)
+  if (start.x != (if (rtl) { -100.0f32 } else { 0.0f32 }) || start.y != 80.0f32 || !svAt(
+    run,
+    0.0f32,
+    0.0f32
+  )) { return 2u32 }
+  0u32
+}
+
+// A saved state with a value that is not a number starts over.
+private fun svCheckDamagedSlot(): U32 {
+  for (at in 0u32 until 6u32) {
+    var run = svStart(SvSetup())
+    svWheel(run, 180.0f32, 40.0f32, 0.0f32, 50.0f32)
+    var payload = Bytes()
+    for (i in 0u32 until 6u32) {
+      writeF32Bits(payload, bitsToF32(if (i == at) { 0x7fc0_0000u32 } else { 0x4320_0000u32 }))
+    }
+    var runtime = run.runtime.share()
+    slotTablePut(runtime.slotTable, run.outer, SlotKind.Scroll, runtime.nextFrameId, payload)
+    run = run.copy(runtime = runtime)
+    svIdle(run, 1u32)
+    if (svFill(run).y != 80.0f32 || !svAt(run, 0.0f32, 0.0f32)) { return 1u32 + at }
+  }
+  0u32
+}
+
+private fun svHasNode(run: &SvRun, nodeId: U64): Bool =
+  arenaFindByNodeId(run.runtime.prevArena, nodeId) != NODE_NONE
+
+private fun svX(run: &SvRun, x: F32, fillX: F32): Bool =
+  run.balanced && run.sameAsNaive && (svOffset(run, run.outer).x - x).abs() < 0.01f32 &&
+  (svFill(run).x - fillX).abs() < 0.01f32
+
+// The filler is 500 wide in a 200 wide view, which is on the right in RTL. Offsets count from the
+// start edge.
+private fun svCheckSideways(sink: Bool, rtl: Bool): U32 {
+  var run = svStart(SvSetup(sink = sink, axes = Some(ScrollAxes.Both), wide = 500.0f32), rtl)
+  val end = if (rtl) { -1.0f32 } else { 1.0f32 }
+  val home = if (rtl) { -100.0f32 } else { 0.0f32 }
+  val left = if (rtl) { 200.0f32 } else { 0.0f32 }
+  val endKey = if (rtl) { KEY_ARROW_LEFT } else { KEY_ARROW_RIGHT }
+  if (!svX(run, 0.0f32, home)) { return 1u32 }
+  if (
+    !svHasNode(run, widgetIdMixTag(run.outer, "__hbar")) ||
+      !svHasNode(run, widgetIdMixTag(run.outer, "__vbar"))
+  ) {
+    return 2u32
+  }
+  svWheel(run, left + 190.0f32, 50.0f32, end * 40.0f32, 0.0f32)
+  if (!svX(run, 40.0f32, home - end * 40.0f32)) { return 3u32 }
+  svWheel(run, left + 190.0f32, 50.0f32, 0.0f32, end * 20.0f32, MOD_SHIFT)
+  if (!svX(run, 60.0f32, home - end * 60.0f32)) { return 4u32 }
+  svKey(run, endKey)
+  if (!svX(run, 108.0f32, home - end * 108.0f32)) { return 5u32 }
+  // The horizontal bar's arrow at the far end.
+  val arrowX = if (rtl) { 218.0f32 } else { 182.0f32 }
+  svPress(run, arrowX, 93.0f32)
+  if (!svX(run, 124.0f32, home - end * 124.0f32)) { return 6u32 }
+  svFrame(run, Bytes(), Some(SvAsk(x = Some(900.0f32))))
+  svIdle(run, 2u32)
+  if (!svX(run, 300.0f32, home - end * 300.0f32)) { return 7u32 }
+  svKey(run, KEY_END)
+  if (!svAt(run, 360.0f32, 0.0f32) || !svX(run, 300.0f32, home - end * 300.0f32)) { return 8u32 }
+  0u32
+}
+
+// A sideways-only view does not move down, and pages along its own axis.
+private fun svCheckHorizontal(): U32 {
+  var run =
+    svStart(SvSetup(axes = Some(ScrollAxes.Horizontal), wide = 500.0f32))
+  svWheel(run, 190.0f32, 50.0f32, 0.0f32, 40.0f32)
+  if (!svAt(run, 0.0f32, 0.0f32) || !svX(run, 0.0f32, 0.0f32)) { return 1u32 }
+  svKey(run, KEY_PAGE_DOWN)
+  if (!svX(run, 175.0f32, -175.0f32)) { return 2u32 }
+  svKey(run, KEY_HOME)
+  if (!svX(run, 0.0f32, 0.0f32)) { return 3u32 }
+  // Content wider than a view that only scrolls down shows no bar and does not move.
+  var down = svStart(SvSetup(wide = 500.0f32))
+  svWheel(down, 190.0f32, 50.0f32, 40.0f32, 0.0f32)
+  if (
+    svHasNode(down, widgetIdMixTag(down.outer, "__hbar")) ||
+      !svX(down, 0.0f32, 0.0f32)
+  ) {
+    return 4u32
+  }
+  0u32
+}
+
+// A content-sized clipped container scrolled past the viewport top must not truncate its
+// nested clips or cull visible primitives, and tightening on close must re-cut nested clips.
+private fun svCheckScrolledContentClip(): U32 {
+  var runtime = uiRuntimeNew(320u32, 200u32, 1.0f32, ThemeMode.Light)
+  var firstTickEvent = Bytes()
+  encodeInputEvent(firstTickEvent, InputEvent.Tick(100u64))
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var scrollViewId = 0u64
+  var bottomQuadY = 0.0f32
+
+  // Frame 0: measure tall content inside a content-sized clipped container + nested clipped box.
+  {
+    val _ = uiStepFast(
+      runtime,
+      firstTickEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintSinkBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      scrollViewId = childId("clip.sv")
+      val _ = scrollView("clip.sv", 300.0f32, 180.0f32) {
+        box("clip.outer", Style(width = 280.0f32, clip = true)) {
+          box("clip.inner", Style(width = 260.0f32, height = 500.0f32, clip = true)) {
+            { val _ = allocRect(240.0f32, 420.0f32) }
+            val bottom = allocRect(240.0f32, 40.0f32)
+            bottomQuadY = bottom.y
+            val _ = paintQuad(bottom, 0x2266_ccffu32, 0u32, 0.0f32, 0.0f32)
+          }
+        }
+      }
+    }
+  }
+
+  // Frame 1: scroll down by 300px so clip.outer starts well above the viewport (y = -300,
+  // bottom = +200). Both outer and inner clips must reach the full visible bottom (y = 180),
+  // and the bottom quad at y = 120..160 must NOT be culled.
+  var secondTickEvent = Bytes()
+  encodeInputEvent(secondTickEvent, InputEvent.Tick(120u64))
+  sceneBytes.clear()
+  paintSinkBytes.clear()
+  platformCommands.clear()
+  a11yBytes.clear()
+  {
+    val _ = uiStepFast(
+      runtime,
+      secondTickEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintSinkBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      scrollTo(scrollViewId, y = Some(300.0f32), smooth = false)
+      val _ = scrollView("clip.sv", 300.0f32, 180.0f32) {
+        box("clip.outer", Style(width = 280.0f32, clip = true)) {
+          box("clip.inner", Style(width = 260.0f32, height = 500.0f32, clip = true)) {
+            { val _ = allocRect(240.0f32, 420.0f32) }
+            val bottom = allocRect(240.0f32, 40.0f32)
+            bottomQuadY = bottom.y
+            val _ = paintQuad(bottom, 0x2266_ccffu32, 0u32, 0.0f32, 0.0f32)
+          }
+        }
+      }
+    }
+  }
+  if (bottomQuadY < 100.0f32 || bottomQuadY > 140.0f32) { return 1u32 }
+  var foundBottomQuad = false
+  for (quadIndex in 0u64 until runtime.prevScene.quads.len) {
+    val quad = runtime.prevScene.quads[quadIndex]
+    val quadY = bitsToF32(quad.boundsY)
+    val quadHeight = bitsToF32(quad.boundsHeight)
+    if (quadY >= 115.0f32 && quadY <= 125.0f32 && quadHeight >= 35.0f32 && quadHeight <= 45.0f32) {
+      foundBottomQuad = true
+      val clip = runtime.prevScene.clips[quad.clip.toU64()]
+      val clipHeight = bitsToF32(clip.boundsHeight)
+      // Previously truncated to ~0px when scrolled past availH; must cover full 180px viewport.
+      if (clipHeight < 175.0f32) { return 2u32 }
+    }
+  }
+  if (!foundBottomQuad) { return 3u32 }
+
+  // Frame 2: a content-sized clipped container capped by maxHeight = 60 must re-cut its
+  // taller nested clipped child (height = 160) to <= 60 on close.
+  var thirdTickEvent = Bytes()
+  encodeInputEvent(thirdTickEvent, InputEvent.Tick(140u64))
+  sceneBytes.clear()
+  paintSinkBytes.clear()
+  platformCommands.clear()
+  a11yBytes.clear()
+  val _ = uiStepFast(
+    runtime,
+    thirdTickEvent,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    box("tight.outer", Style(width = 200.0f32, maxHeight = 60.0f32, clip = true)) {
+      box("tight.inner", Style(width = 180.0f32, height = 160.0f32, clip = true)) {
+        val rectangle = allocRect(160.0f32, 150.0f32)
+        val _ = paintQuad(rectangle, 0x33aa_55ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+  }
+  if (runtime.prevScene.clips.len < 3u64) { return 4u32 }
+  val innerClip = runtime.prevScene.clips[runtime.prevScene.clips.len - 1u64]
+  if (bitsToF32(innerClip.boundsHeight) > 61.0f32) { return 5u32 }
+  0u32
+}
+
+internal fun uiSmokeScrollView(): U32 {
+  val wheel = svCheckWheel(false)
+  if (wheel != 0u32) { return 1800u32 + wheel }
+  val wheelSink = svCheckWheel(true)
+  if (wheelSink != 0u32) { return 1810u32 + wheelSink }
+  val keys = svCheckKeys()
+  if (keys != 0u32) { return 1820u32 + keys }
+  val focus = svCheckFocus()
+  if (focus != 0u32) { return 1840u32 + focus }
+  val scrollTo = svCheckScrollTo()
+  if (scrollTo != 0u32) { return 1850u32 + scrollTo }
+  val smooth = svCheckSmooth()
+  if (smooth != 0u32) { return 1860u32 + smooth }
+  val sideways = svCheckSideways(false, false)
+  if (sideways != 0u32) { return 1870u32 + sideways }
+  val sidewaysRtl = svCheckSideways(false, true)
+  if (sidewaysRtl != 0u32) { return 1880u32 + sidewaysRtl }
+  val sidewaysSink = svCheckSideways(true, true)
+  if (sidewaysSink != 0u32) { return 1890u32 + sidewaysSink }
+  val horizontal = svCheckHorizontal()
+  if (horizontal != 0u32) { return 1900u32 + horizontal }
+  val layers = svCheckWheelLayers()
+  if (layers != 0u32) { return 1910u32 + layers }
+  val nowhere = svCheckSmoothNowhere()
+  if (nowhere != 0u32) { return 1980u32 + nowhere }
+  val grow = svCheckGrow(false)
+  if (grow != 0u32) { return 1985u32 + grow }
+  val growRtl = svCheckGrow(true)
+  if (growRtl != 0u32) { return 1988u32 + growRtl }
+  val damaged = svCheckDamagedSlot()
+  if (damaged != 0u32) { return 1990u32 + damaged }
+  val scrolledClip = svCheckScrolledContentClip()
+  if (scrolledClip != 0u32) { return 1995u32 + scrolledClip }
+  1u32
+}

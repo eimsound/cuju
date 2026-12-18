@@ -1,0 +1,513 @@
+package cuju.testing.clever
+
+// Zero-copy PPM (P6) encode/decode and RGBA8 pixel comparison / visual diff generation.
+// All image buffers are passed via `&Slice<U8>` / `&mut Slice<U8>` directly from Rust-owned
+// buffers, keeping Clever heap usage at 0 bytes for arbitrary image dimensions.
+
+const IMG_MAX_PIXELS: U64 = 0x3FFF_FFFF_FFFF_FFFFu64
+
+const IMG_STATUS_OK: U32 = 0u32
+const IMG_STATUS_ZERO_DIMS: U32 = 1u32
+const IMG_STATUS_LEN_OVERFLOW: U32 = 2u32
+const IMG_STATUS_BUF_TOO_SMALL: U32 = 3u32
+
+const PPM_HDR_OK: U32 = 0u32
+const PPM_HDR_BAD_MAGIC: U32 = 1u32
+const PPM_HDR_INVALID: U32 = 2u32
+const PPM_HDR_BAD_MAXVAL: U32 = 3u32
+const PPM_HDR_ZERO_DIMS: U32 = 4u32
+const PPM_HDR_OVERFLOW: U32 = 5u32
+const PPM_HDR_TRUNCATED: U32 = 6u32
+const PPM_HDR_OUT_TOO_SMALL: U32 = 7u32
+
+const CMP_STATUS_OK: U32 = 0u32
+const CMP_STATUS_OVERFLOW: U32 = 1u32
+const CMP_STATUS_EXPECTED_TOO_SMALL: U32 = 2u32
+const CMP_STATUS_ACTUAL_TOO_SMALL: U32 = 3u32
+
+@noabort
+private fun imgSliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+private fun imgSetU8(slice: &mut Slice<U8>, index: U64, value: U8) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+private fun u8AbsDiff(left: U8, right: U8): U8 =
+  if (left >= right) { left -% right } else { right -% left }
+
+@noabort
+private fun u8Max(left: U8, right: U8): U8 = if (left >= right) { left } else { right }
+
+@noabort
+private fun u8SatAdd(left: U8, right: U8): U8 {
+  val sum = left.toU16() +% right.toU16()
+  if (sum > 255u16) { 255u8 } else { sum.truncU8() }
+}
+
+@noabort
+private fun u32DecLen(value: U32): U32 {
+  if (value < 10u32) { return 1u32 }
+  if (value < 100u32) { return 2u32 }
+  if (value < 1000u32) { return 3u32 }
+  if (value < 10000u32) { return 4u32 }
+  if (value < 100000u32) { return 5u32 }
+  if (value < 1000000u32) { return 6u32 }
+  if (value < 10000000u32) { return 7u32 }
+  if (value < 100000000u32) { return 8u32 }
+  if (value < 1000000000u32) { return 9u32 }
+  10u32
+}
+
+@noabort
+private fun writeU32Dec(destination: &mut Slice<U8>, start: U64, value: U32): U64 {
+  val length = u32DecLen(value).toU64()
+  var remaining = value
+  var index = length
+  for (_step in 0u64 until 10u64) {
+    if (index == 0u64) { break }
+    index = index -% 1u64
+    val digit = (remaining % 10u32).truncU8() +% 48u8
+    imgSetU8(destination, start +% index, digit)
+    remaining = remaining / 10u32
+  }
+  start +% length
+}
+
+@noabort
+private fun isPpmWs(byte: U8): Bool =
+  byte == 0x20u8 ||
+  byte == 0x09u8 ||
+  byte == 0x0Au8 ||
+  byte == 0x0Bu8 ||
+  byte == 0x0Cu8 ||
+  byte == 0x0Du8
+
+@noabort
+internal fun imgPlanPpmImpl(width: U32, height: U32, rgbaLength: U64): ImgPpmPlan {
+  if (width == 0u32 || height == 0u32) {
+    return ImgPpmPlan(IMG_STATUS_ZERO_DIMS, 0u32, 0u64, 0u64)
+  }
+  val pixelCount = width.toU64() *% height.toU64()
+  if (pixelCount > IMG_MAX_PIXELS) {
+    return ImgPpmPlan(IMG_STATUS_LEN_OVERFLOW, 0u32, 0u64, 0u64)
+  }
+  val expectedRgba = pixelCount *% 4u64
+  if (rgbaLength < expectedRgba) {
+    return ImgPpmPlan(IMG_STATUS_BUF_TOO_SMALL, 0u32, expectedRgba, 0u64)
+  }
+  val headerLength = 9u32 +% u32DecLen(width) +% u32DecLen(height)
+  val totalLength = headerLength.toU64() +% pixelCount *% 3u64
+  ImgPpmPlan(IMG_STATUS_OK, headerLength, expectedRgba, totalLength)
+}
+
+@noabort
+internal fun imgEncodePpmImpl(
+  width: U32,
+  height: U32,
+  rgba: &Slice<U8>,
+  outputPpm: &mut Slice<U8>
+): U64 {
+  val plan = imgPlanPpmImpl(width, height, rgba.len)
+  if (plan.status != IMG_STATUS_OK || outputPpm.len < plan.totalLength) {
+    return 0u64
+  }
+  // Write "P6\n<width> <height>\n255\n"
+  imgSetU8(outputPpm, 0u64, 0x50u8) // 'P'
+  imgSetU8(outputPpm, 1u64, 0x36u8) // '6'
+  imgSetU8(outputPpm, 2u64, 0x0Au8) // '\n'
+  var position = writeU32Dec(outputPpm, 3u64, width)
+  imgSetU8(outputPpm, position, 0x20u8) // ' '
+  position = position +% 1u64
+  position = writeU32Dec(outputPpm, position, height)
+  imgSetU8(outputPpm, position, 0x0Au8) // '\n'
+  imgSetU8(outputPpm, position +% 1u64, 0x32u8) // '2'
+  imgSetU8(outputPpm, position +% 2u64, 0x35u8) // '5'
+  imgSetU8(outputPpm, position +% 3u64, 0x35u8) // '5'
+  imgSetU8(outputPpm, position +% 4u64, 0x0Au8) // '\n'
+  val dataOffset = position +% 5u64
+
+  val pixelCount = width.toU64() *% height.toU64()
+  for (i in 0u64 until pixelCount) {
+    val sourceOffset = i *% 4u64
+    val destinationOffset = dataOffset +% i *% 3u64
+    imgSetU8(outputPpm, destinationOffset, imgSliceU8(rgba, sourceOffset))
+    imgSetU8(outputPpm, destinationOffset +% 1u64, imgSliceU8(rgba, sourceOffset +% 1u64))
+    imgSetU8(outputPpm, destinationOffset +% 2u64, imgSliceU8(rgba, sourceOffset +% 2u64))
+  }
+  plan.totalLength
+}
+
+@noabort
+private fun skipPpmWsAndComments(ppm: &Slice<U8>, start: U64): U64 {
+  var position = start
+  val length = ppm.len
+  while (position < length) decreases (length -% position) {
+    val byte = imgSliceU8(ppm, position)
+    if (isPpmWs(byte)) {
+      position = position +% 1u64
+    } else if (byte == 0x23u8) { // '#'
+      position = position +% 1u64
+      while (position < length && imgSliceU8(
+        ppm,
+        position
+      ) != 0x0Au8) decreases (length -% position) {
+        position = position +% 1u64
+      }
+      if (position < length) {
+        position = position +% 1u64
+      }
+    } else {
+      break
+    }
+  }
+  position
+}
+
+@noabort
+private fun parsePpmU32Token(ppm: &Slice<U8>, start: U64): (Bool, U32, U64) {
+  var position = skipPpmWsAndComments(ppm, start)
+  val length = ppm.len
+  if (position >= length) {
+    return (false, 0u32, position)
+  }
+  val first = imgSliceU8(ppm, position)
+  if (first < 0x30u8 || first > 0x39u8) {
+    return (false, 0u32, position)
+  }
+  var accumulator: U64 = 0u64
+  while (position < length) decreases (length -% position) {
+    val byte = imgSliceU8(ppm, position)
+    if (byte < 0x30u8 || byte > 0x39u8) {
+      break
+    }
+    accumulator = accumulator *% 10u64 +% (byte -% 0x30u8).toU64()
+    if (accumulator > 0xFFFF_FFFFu64) {
+      return (false, 0u32, position)
+    }
+    position = position +% 1u64
+  }
+  (true, accumulator.truncU32(), position)
+}
+
+@noabort
+internal fun imgParsePpmHeaderImpl(ppm: &Slice<U8>): ImgPpmHeader {
+  val length = ppm.len
+  if (length < 3u64 || imgSliceU8(ppm, 0u64) != 0x50u8 || imgSliceU8(ppm, 1u64) != 0x36u8) {
+    return ImgPpmHeader(PPM_HDR_BAD_MAGIC, 0u32, 0u32, 0u32, 0u64, 0u64)
+  }
+  val separatorByte = imgSliceU8(ppm, 2u64)
+  if (!isPpmWs(separatorByte) && separatorByte != 0x23u8) {
+    return ImgPpmHeader(PPM_HDR_BAD_MAGIC, 0u32, 0u32, 0u32, 0u64, 0u64)
+  }
+
+  val (widthOk, width, widthPosition) = parsePpmU32Token(ppm, 2u64)
+  if (!widthOk) {
+    return ImgPpmHeader(PPM_HDR_INVALID, 0u32, 0u32, 0u32, 0u64, 0u64)
+  }
+  val (heightOk, height, heightPosition) = parsePpmU32Token(ppm, widthPosition)
+  if (!heightOk) {
+    return ImgPpmHeader(PPM_HDR_INVALID, 0u32, 0u32, 0u32, 0u64, 0u64)
+  }
+  val (maximumOk, maximumValue, maximumPosition) = parsePpmU32Token(ppm, heightPosition)
+  if (!maximumOk || maximumPosition >= length || !isPpmWs(imgSliceU8(ppm, maximumPosition))) {
+    return ImgPpmHeader(PPM_HDR_INVALID, 0u32, 0u32, 0u32, 0u64, 0u64)
+  }
+  val dataOffset = maximumPosition +% 1u64
+
+  if (width == 0u32 || height == 0u32) {
+    return ImgPpmHeader(PPM_HDR_ZERO_DIMS, width, height, maximumValue, dataOffset, 0u64)
+  }
+  if (maximumValue != 255u32) {
+    return ImgPpmHeader(PPM_HDR_BAD_MAXVAL, width, height, maximumValue, dataOffset, 0u64)
+  }
+  val pixelCount = width.toU64() *% height.toU64()
+  if (pixelCount > IMG_MAX_PIXELS) {
+    return ImgPpmHeader(PPM_HDR_OVERFLOW, width, height, maximumValue, dataOffset, 0u64)
+  }
+  val rgbLength = pixelCount *% 3u64
+  val rgbaLength = pixelCount *% 4u64
+  if (dataOffset > length || (length -% dataOffset) < rgbLength) {
+    return ImgPpmHeader(PPM_HDR_TRUNCATED, width, height, maximumValue, dataOffset, rgbaLength)
+  }
+  ImgPpmHeader(PPM_HDR_OK, width, height, maximumValue, dataOffset, rgbaLength)
+}
+
+@noabort
+internal fun imgDecodePpmImpl(ppm: &Slice<U8>, outputRgba: &mut Slice<U8>): U32 {
+  val header = imgParsePpmHeaderImpl(ppm)
+  if (header.status != PPM_HDR_OK) {
+    return header.status
+  }
+  if (outputRgba.len < header.rgbaLength) {
+    return PPM_HDR_OUT_TOO_SMALL
+  }
+  val pixelCount = header.width.toU64() *% header.height.toU64()
+  val dataOffset = header.dataOffset
+  for (i in 0u64 until pixelCount) {
+    val sourceOffset = dataOffset +% i *% 3u64
+    val destinationOffset = i *% 4u64
+    imgSetU8(outputRgba, destinationOffset, imgSliceU8(ppm, sourceOffset))
+    imgSetU8(outputRgba, destinationOffset +% 1u64, imgSliceU8(ppm, sourceOffset +% 1u64))
+    imgSetU8(outputRgba, destinationOffset +% 2u64, imgSliceU8(ppm, sourceOffset +% 2u64))
+    imgSetU8(outputRgba, destinationOffset +% 3u64, 255u8)
+  }
+  PPM_HDR_OK
+}
+
+@noabort
+internal fun imgBuildDiffRgbaImpl(
+  expected: &Slice<U8>,
+  actual: &Slice<U8>,
+  outputDifference: &mut Slice<U8>,
+  width: U32,
+  height: U32,
+  tolerance: U32
+): U32 {
+  val pixelCount = width.toU64() *% height.toU64()
+  if (pixelCount > IMG_MAX_PIXELS) {
+    return CMP_STATUS_OVERFLOW
+  }
+  val byteLength = pixelCount *% 4u64
+  if (expected.len < byteLength) {
+    return CMP_STATUS_EXPECTED_TOO_SMALL
+  }
+  if (actual.len < byteLength || outputDifference.len < byteLength) {
+    return CMP_STATUS_ACTUAL_TOO_SMALL
+  }
+  val clampedTolerance = if (tolerance > 255u32) { 255u8 } else { tolerance.truncU8() }
+  for (i in 0u64 until pixelCount) {
+    val byteOffset = i *% 4u64
+    val expectedRed = imgSliceU8(expected, byteOffset)
+    val expectedGreen = imgSliceU8(expected, byteOffset +% 1u64)
+    val expectedBlue = imgSliceU8(expected, byteOffset +% 2u64)
+    val expectedAlpha = imgSliceU8(expected, byteOffset +% 3u64)
+    val actualRed = imgSliceU8(actual, byteOffset)
+    val actualGreen = imgSliceU8(actual, byteOffset +% 1u64)
+    val actualBlue = imgSliceU8(actual, byteOffset +% 2u64)
+    val actualAlpha = imgSliceU8(actual, byteOffset +% 3u64)
+    val channelDifference = u8Max(
+      u8Max(u8AbsDiff(expectedRed, actualRed), u8AbsDiff(expectedGreen, actualGreen)),
+      u8Max(u8AbsDiff(expectedBlue, actualBlue), u8AbsDiff(expectedAlpha, actualAlpha))
+    )
+    if (channelDifference > clampedTolerance) {
+      imgSetU8(outputDifference, byteOffset, u8SatAdd(128u8, channelDifference))
+      imgSetU8(outputDifference, byteOffset +% 1u64, 0u8)
+      imgSetU8(outputDifference, byteOffset +% 2u64, 0u8)
+      imgSetU8(outputDifference, byteOffset +% 3u64, 255u8)
+    } else {
+      val grey =
+        ((expectedRed.toU16() +% expectedGreen.toU16() +% expectedBlue.toU16()) / 3u16).truncU8()
+      val faded = 255u8 -% ((255u8 -% grey) / 4u8)
+      imgSetU8(outputDifference, byteOffset, faded)
+      imgSetU8(outputDifference, byteOffset +% 1u64, faded)
+      imgSetU8(outputDifference, byteOffset +% 2u64, faded)
+      imgSetU8(outputDifference, byteOffset +% 3u64, 255u8)
+    }
+  }
+  CMP_STATUS_OK
+}
+
+@noabort
+internal fun imgCompareRgbaImpl(
+  expected: &Slice<U8>,
+  actual: &Slice<U8>,
+  width: U32,
+  height: U32,
+  tolerance: U32
+): ImgCompareResult {
+  val pixelCount = width.toU64() *% height.toU64()
+  if (pixelCount > IMG_MAX_PIXELS) {
+    return ImgCompareResult(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, CMP_STATUS_OVERFLOW, 0u64)
+  }
+  val byteLength = pixelCount *% 4u64
+  if (expected.len < byteLength) {
+    return ImgCompareResult(
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      CMP_STATUS_EXPECTED_TOO_SMALL,
+      0u64
+    )
+  }
+  if (actual.len < byteLength) {
+    return ImgCompareResult(
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      CMP_STATUS_ACTUAL_TOO_SMALL,
+      0u64
+    )
+  }
+  val clampedTolerance = if (tolerance > 255u32) { 255u8 } else { tolerance.truncU8() }
+  val widthU64 = width.toU64()
+  val heightU64 = height.toU64()
+
+  var maxDifference: U8 = 0u8
+  var mismatched: U64 = 0u64
+  var hasFirst: U32 = 0u32
+  var firstX: U32 = 0u32
+  var firstY: U32 = 0u32
+  var firstExpected: U32 = 0u32
+  var firstActual: U32 = 0u32
+  var firstDifference: U32 = 0u32
+
+  for (y in 0u64 until heightU64) {
+    val rowBase = y *% widthU64
+    for (x in 0u64 until widthU64) {
+      val byteOffset = (rowBase +% x) *% 4u64
+      val expectedRed = imgSliceU8(expected, byteOffset)
+      val expectedGreen = imgSliceU8(expected, byteOffset +% 1u64)
+      val expectedBlue = imgSliceU8(expected, byteOffset +% 2u64)
+      val expectedAlpha = imgSliceU8(expected, byteOffset +% 3u64)
+      val actualRed = imgSliceU8(actual, byteOffset)
+      val actualGreen = imgSliceU8(actual, byteOffset +% 1u64)
+      val actualBlue = imgSliceU8(actual, byteOffset +% 2u64)
+      val actualAlpha = imgSliceU8(actual, byteOffset +% 3u64)
+      val channelDifference = u8Max(
+        u8Max(u8AbsDiff(expectedRed, actualRed), u8AbsDiff(expectedGreen, actualGreen)),
+        u8Max(u8AbsDiff(expectedBlue, actualBlue), u8AbsDiff(expectedAlpha, actualAlpha))
+      )
+      if (channelDifference > maxDifference) {
+        maxDifference = channelDifference
+      }
+      if (channelDifference > clampedTolerance) {
+        if (hasFirst == 0u32) {
+          hasFirst = 1u32
+          firstX = x.truncU32()
+          firstY = y.truncU32()
+          firstExpected =
+            expectedRed.toU32() |
+            (expectedGreen.toU32() << 8u32) |
+            (expectedBlue.toU32() << 16u32) |
+            (expectedAlpha.toU32() << 24u32)
+          firstActual =
+            actualRed.toU32() |
+            (actualGreen.toU32() << 8u32) |
+            (actualBlue.toU32() << 16u32) |
+            (actualAlpha.toU32() << 24u32)
+          firstDifference = channelDifference.toU32()
+        }
+        mismatched = mismatched +% 1u64
+      }
+    }
+  }
+
+  ImgCompareResult(
+    maxDifference.toU32(),
+    hasFirst,
+    firstX,
+    firstY,
+    firstExpected,
+    firstActual,
+    firstDifference,
+    CMP_STATUS_OK,
+    mismatched
+  )
+}
+
+test "imaging PPM P6 encode/decode roundtrip with comments and pixel diff" {
+  var rgba = Bytes.zeros(16u64)
+  // 2x2 image
+  rgba[0u64] = 10u8
+  rgba[1u64] = 20u8
+  rgba[2u64] = 30u8
+  rgba[3u64] = 255u8
+  rgba[4u64] = 40u8
+  rgba[5u64] = 50u8
+  rgba[6u64] = 60u8
+  rgba[7u64] = 255u8
+  rgba[8u64] = 70u8
+  rgba[9u64] = 80u8
+  rgba[10u64] = 90u8
+  rgba[11u64] = 255u8
+  rgba[12u64] = 100u8
+  rgba[13u64] = 110u8
+  rgba[14u64] = 120u8
+  rgba[15u64] = 255u8
+
+  val plan = imgPlanPpmImpl(2u32, 2u32, rgba.len)
+  check(plan.status == 0u32 && plan.headerLength == 11u32 && plan.totalLength == 23u64)
+
+  var ppm = Bytes.zeros(plan.totalLength)
+  val written = imgEncodePpmImpl(2u32, 2u32, rgba.sub(0u64, 16u64), ppm.sub(0u64, plan.totalLength))
+  check(written == 23u64)
+  check(ppm[0u64] == 0x50u8 && ppm[1u64] == 0x36u8 && ppm[11u64] == 10u8 && ppm[13u64] == 30u8)
+
+  val header = imgParsePpmHeaderImpl(ppm.sub(0u64, ppm.len))
+  check(
+    header.status == 0u32 &&
+      header.width == 2u32 &&
+      header.height == 2u32 &&
+      header.rgbaLength == 16u64
+  )
+
+  var decoded = Bytes.zeros(16u64)
+  check(imgDecodePpmImpl(ppm.sub(0u64, ppm.len), decoded.sub(0u64, 16u64)) == 0u32)
+  for (i in 0u64 until 16u64) {
+    check(decoded[i] == rgba[i])
+  }
+
+  // Commented PPM header
+  val commented = b"P6\n# generated\n1 1\n# max\n255\n\x12\x34\x56"
+  val commentedHeader = imgParsePpmHeaderImpl(commented.sub(0u64, commented.len))
+  check(commentedHeader.status == 0u32 && commentedHeader.width == 1u32 && commentedHeader.height == 1u32)
+  var commentedOutput = Bytes.zeros(4u64)
+  check(
+    imgDecodePpmImpl(
+      commented.sub(0u64, commented.len),
+      commentedOutput.sub(0u64, 4u64)
+    ) == 0u32
+  )
+  check(
+    commentedOutput[0u64] == 0x12u8 &&
+      commentedOutput[1u64] == 0x34u8 &&
+      commentedOutput[2u64] == 0x56u8 &&
+      commentedOutput[3u64] == 255u8
+  )
+
+  // Compare & diff
+  var actual = Bytes.zeros(16u64)
+  for (i in 0u64 until 16u64) { actual[i] = rgba[i] }
+  actual[9u64] = 95u8 // pixel (0, 1) G: 80 -> 95 (delta 15)
+  val comparison =
+    imgCompareRgbaImpl(rgba.sub(0u64, 16u64), actual.sub(0u64, 16u64), 2u32, 2u32, 1u32)
+  check(
+    comparison.status == 0u32 &&
+      comparison.maxChannelDifference == 15u32 &&
+      comparison.mismatchedPixels == 1u64
+  )
+  check(comparison.hasFirstMismatch == 1u32 && comparison.firstX == 0u32 && comparison.firstY == 1u32)
+  check(comparison.firstChannelDifference == 15u32)
+
+  var difference = Bytes.zeros(16u64)
+  check(
+    imgBuildDiffRgbaImpl(
+      rgba.sub(0u64, 16u64),
+      actual.sub(0u64, 16u64),
+      difference.sub(0u64, 16u64),
+      2u32,
+      2u32,
+      1u32
+    ) == 0u32
+  )
+  check(
+    difference[8u64] == 143u8 &&
+      difference[9u64] == 0u8 &&
+      difference[10u64] == 0u8 &&
+      difference[11u64] == 255u8
+  )
+  check(difference[3u64] == 255u8)
+}

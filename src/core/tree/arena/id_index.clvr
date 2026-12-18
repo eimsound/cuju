@@ -1,0 +1,178 @@
+package cuju
+
+import self.core.foundation.*
+
+// Open-addressing O(1) hash index mapping U64 node/slot ids to U32 array indices.
+// Representation in a single `Buf<U64>` (`table`):
+//   - empty table: `table.len == 0`
+//   - non-empty table with power-of-2 `capacity` slots: `table.len == capacity * 2 + 1`
+//     - `table[slot * 2]` = key (`U64`)
+//     - `table[slot * 2 + 1]` = value (`U32` zero-extended to `U64`, or `ID_INDEX_EMPTY`)
+//     - `table[capacity * 2]` = entry count (`U64`)
+// Storing key and value adjacent in one buffer halves cache misses, avoids aliasing `&mut`
+// parameters, and requires zero record copies or refcount churn on insert/remove.
+// Removals use backward-shift deletion so the table never accumulates tombstones.
+
+private const ID_INDEX_EMPTY: U64 = 0xffff_ffffu64
+
+@noabort
+private fun idIndexCap(tableLength: U64): U64 =
+  if (tableLength >= 3u64 && (tableLength & 1u64) == 1u64) {
+    (tableLength -% 1u64) >> 1u64
+  } else {
+    0u64
+  }
+
+fun idIndexLen(table: &Buf<U64>): U64 {
+  val capacity = idIndexCap(table.len)
+  if (capacity == 0u64) { 0u64 } else { table[capacity << 1u64] }
+}
+
+fun idIndexClear(table: &mut Buf<U64>) {
+  table.clear()
+}
+
+@noabort
+private fun idIndexBucket(key: U64, mask: U64): U64 =
+  ((key *% FOLDHASH_MIX_64) >> 32u64) & mask
+
+private fun idIndexInsertNoGrow(table: &mut Buf<U64>, key: U64, value: U32) {
+  val capacity = idIndexCap(table.len)
+  if (capacity == 0u64) { return }
+  val mask = capacity -% 1u64
+  val countIndex = capacity << 1u64
+  var slot = idIndexBucket(key, mask)
+  for (_ in 0u64 until capacity) {
+    val keyIndex = slot << 1u64
+    val valueIndex = keyIndex +% 1u64
+    if (valueIndex >= countIndex) { return }
+    val currentValue = table[valueIndex]
+    if (currentValue == ID_INDEX_EMPTY) {
+      table[keyIndex] = key
+      table[valueIndex] = value.toU64()
+      table[countIndex] = table[countIndex] +% 1u64
+      return
+    }
+    if (table[keyIndex] == key) {
+      table[valueIndex] = value.toU64()
+      return
+    }
+    slot = (slot +% 1u64) & mask
+  }
+}
+
+private fun idIndexGrow(table: &mut Buf<U64>) {
+  val oldCapacity = idIndexCap(table.len)
+  val newCapacity = if (oldCapacity == 0u64) {
+    16u64
+  } else if (oldCapacity < 0x0800_0000u64) {
+    oldCapacity *% 2u64
+  } else {
+    oldCapacity
+  }
+  if (newCapacity == oldCapacity) { return }
+  val newLength = (newCapacity << 1u64) +% 1u64
+  var next = Buf<U64>.withCapacity(newLength)
+  for (_ in 0u64 until newCapacity) {
+    next.push(0u64)
+    next.push(ID_INDEX_EMPTY)
+  }
+  next.push(0u64)
+  if (oldCapacity > 0u64) {
+    val oldCountIndex = oldCapacity << 1u64
+    for (i in 0u64 until oldCapacity) {
+      val keyIndex = i << 1u64
+      val valueIndex = keyIndex +% 1u64
+      if (valueIndex < oldCountIndex) {
+        val storedValue = table[valueIndex]
+        if (storedValue != ID_INDEX_EMPTY) {
+          idIndexInsertNoGrow(next, table[keyIndex], storedValue.truncU32())
+        }
+      }
+    }
+  }
+  table = next
+}
+
+fun idIndexGet(table: &Buf<U64>, key: U64): U32 {
+  val capacity = idIndexCap(table.len)
+  if (capacity == 0u64) { return NODE_NONE }
+  val countIndex = capacity << 1u64
+  if (table[countIndex] == 0u64) { return NODE_NONE }
+  val mask = capacity -% 1u64
+  var slot = idIndexBucket(key, mask)
+  for (_ in 0u64 until capacity) {
+    val keyIndex = slot << 1u64
+    val valueIndex = keyIndex +% 1u64
+    if (valueIndex >= countIndex) { return NODE_NONE }
+    val storedValue = table[valueIndex]
+    if (storedValue == ID_INDEX_EMPTY) { return NODE_NONE }
+    if (table[keyIndex] == key) { return storedValue.truncU32() }
+    slot = (slot +% 1u64) & mask
+  }
+  NODE_NONE
+}
+
+fun idIndexSet(table: &mut Buf<U64>, key: U64, value: U32) {
+  if (value == NODE_NONE) { return }
+  val capacity = idIndexCap(table.len)
+  if (capacity == 0u64 || (table[capacity << 1u64] +% 1u64) *% 2u64 > capacity) {
+    idIndexGrow(table)
+  }
+  idIndexInsertNoGrow(table, key, value)
+}
+
+fun idIndexRemove(table: &mut Buf<U64>, key: U64): Bool {
+  val capacity = idIndexCap(table.len)
+  if (capacity == 0u64) { return false }
+  val countIndex = capacity << 1u64
+  if (table[countIndex] == 0u64) { return false }
+  val mask = capacity -% 1u64
+  var slot = idIndexBucket(key, mask)
+  var found = capacity
+  for (_ in 0u64 until capacity) {
+    val keyIndex = slot << 1u64
+    val valueIndex = keyIndex +% 1u64
+    if (valueIndex >= countIndex) { return false }
+    if (table[valueIndex] == ID_INDEX_EMPTY) { return false }
+    if (table[keyIndex] == key) {
+      found = slot
+      break
+    }
+    slot = (slot +% 1u64) & mask
+  }
+  if (found >= capacity) { return false }
+  var hole = found
+  var current = (hole +% 1u64) & mask
+  for (_ in 0u64 until capacity) {
+    val currentKeyIndex = current << 1u64
+    val currentValueIndex = currentKeyIndex +% 1u64
+    val holeKeyIndex = hole << 1u64
+    val holeValueIndex = holeKeyIndex +% 1u64
+    if (currentValueIndex >= countIndex || holeValueIndex >= countIndex) { break }
+    val currentValue = table[currentValueIndex]
+    if (currentValue == ID_INDEX_EMPTY) { break }
+    val currentKey = table[currentKeyIndex]
+    val home = idIndexBucket(currentKey, mask)
+    val distanceCurrent = (current -% home) & mask
+    val distanceHole = (hole -% home) & mask
+    if (distanceHole < distanceCurrent) {
+      table[holeKeyIndex] = currentKey
+      table[holeValueIndex] = currentValue
+      hole = current
+    }
+    current = (current +% 1u64) & mask
+  }
+  val holeKeyIndex = hole << 1u64
+  val holeValueIndex = holeKeyIndex +% 1u64
+  if (holeValueIndex < countIndex) {
+    table[holeKeyIndex] = 0u64
+    table[holeValueIndex] = ID_INDEX_EMPTY
+  }
+  table[countIndex] = table[countIndex] -% 1u64
+  true
+}
+
+law idIndexBucket_in_bounds(key: U64, shift: U64):
+  shift >= 32u64 || idIndexBucket(key, (1u64 << shift) -% 1u64) < (1u64 << shift)
+  proof by bv

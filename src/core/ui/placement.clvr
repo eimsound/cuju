@@ -1,0 +1,389 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.render.scene.*
+
+// Space queries and child placement inside the current container.
+
+// Position of the next child and the container's flow state after placing it.
+private data FlowStep(
+  val x: F32,
+  val y: F32,
+  val cursorX: F32,
+  val cursorY: F32,
+  val contentWidth: F32,
+  val contentHeight: F32,
+  val lineWidth: F32,
+  val lineHeight: F32,
+  val lineCount: U32
+)
+
+private fun startPad(top: &ContainerFrame): F32 =
+  if (top.rtl) { top.padding.right } else { top.padding.left }
+
+// Left edge of a child of width `width` that starts `lead` after the container's start edge, which is
+// the right one in RTL.
+private fun childX(top: &ContainerFrame, lead: F32, width: F32): F32 =
+  if (top.rtl) { top.originX + top.availableWidth - lead - width } else { top.originX + lead }
+
+// The child sits at the start of the content and leaves the flow state as it is.
+private fun flowStepAtOrigin(top: &ContainerFrame, width: F32): FlowStep =
+  FlowStep(
+    x = childX(top, startPad(top), width),
+    y = top.originY + top.padding.top,
+    cursorX = top.cursorX,
+    cursorY = top.cursorY,
+    contentWidth = top.contentWidth,
+    contentHeight = top.contentHeight,
+    lineWidth = top.lineWidth,
+    lineHeight = top.lineHeight,
+    lineCount = top.lineCount
+  )
+
+private fun stepRow(top: &ContainerFrame, width: F32, height: F32): FlowStep {
+  val gapStep = if (top.childCount > 0u32) { top.gap } else { 0.0f32 }
+  val x = if (top.rtl) { top.cursorX - gapStep - width } else { top.cursorX + gapStep }
+  val innerHeight = f32Max(0.0f32, top.availableHeight - edgesVertical(top.padding))
+  val y = if (top.explicitHeight > 0.0f32) {
+    top.originY + top.padding.top + alignOffset(top.align, innerHeight, height)
+  } else {
+    top.originY + top.padding.top
+  }
+  flowStepAtOrigin(top, width).copy(
+    x = x,
+    y = y,
+    cursorX = if (top.rtl) { x } else { x + width },
+    contentWidth = top.contentWidth + gapStep + width,
+    contentHeight = f32Max(top.contentHeight, height)
+  )
+}
+
+private fun stepStack(top: &ContainerFrame, width: F32, height: F32): FlowStep =
+  flowStepAtOrigin(top, width).copy(
+    contentWidth = f32Max(top.contentWidth, width),
+    contentHeight = f32Max(top.contentHeight, height)
+  )
+
+private fun stepWrap(
+  ui: &Ui,
+  top: &ContainerFrame,
+  width: F32,
+  height: F32
+): FlowStep {
+  val snapScale = uiEffectiveSnapScale(ui)
+  val resolvedGap = uiRoundToPixel(ui, top.gap)
+  val resolvedLineGap = uiRoundToPixel(ui, top.lineGap)
+  val maxInnerWidth = f32Max(0.0f32, top.availableWidth - edgesHorizontal(top.padding))
+  val wraps =
+    top.lineCount > 0u32 && top.lineWidth > 0.0f32 &&
+    roundToDevicePixel(top.lineWidth + resolvedGap + width, snapScale) > maxInnerWidth
+  if (wraps) {
+    val newLineY = top.cursorY + top.lineHeight + resolvedLineGap
+    val x = childX(top, startPad(top), width)
+    return FlowStep(
+      x = x,
+      y = newLineY,
+      cursorX = x + width,
+      cursorY = newLineY,
+      contentWidth = f32Max(top.contentWidth, width),
+      contentHeight = (newLineY - (top.originY + top.padding.top)) + height,
+      lineWidth = width,
+      lineHeight = height,
+      lineCount = 1u32
+    )
+  }
+  val gapStep = if (top.lineCount > 0u32) { resolvedGap } else { 0.0f32 }
+  val x = childX(top, startPad(top) + top.lineWidth + gapStep, width)
+  val lineWidth = top.lineWidth + gapStep + width
+  val lineHeight = f32Max(top.lineHeight, height)
+  FlowStep(
+    x = x,
+    y = top.cursorY,
+    cursorX = x + width,
+    cursorY = top.cursorY,
+    contentWidth = f32Max(top.contentWidth, lineWidth),
+    contentHeight = (top.cursorY - (top.originY + top.padding.top)) + lineHeight,
+    lineWidth = lineWidth,
+    lineHeight = lineHeight,
+    lineCount = top.lineCount +% 1u32
+  )
+}
+
+// Right edge of the last column. The caller checks that the grid has columns.
+private fun gridSpanWidth(top: &ContainerFrame): F32 {
+  val last = top.gridColumnWidths.len - 1u64
+  top.gridColumnOffsets[last] + top.gridColumnWidths[last]
+}
+
+// Left edge of a child of width `width` at the start of grid column `column`.
+private fun gridCellX(top: &ContainerFrame, column: U64, width: F32): F32 =
+  childX(top, startPad(top) + top.gridColumnOffsets[column], width)
+
+private fun stepGrid(top: &ContainerFrame, width: F32, height: F32): FlowStep {
+  val columnCount = top.gridColumnWidths.len
+  if (columnCount == 0u64 || top.gridColumnOffsets.len != columnCount) {
+    return stepColumn(top, top.lineGap, width, height)
+  }
+  val column = top.childCount.toU64() % columnCount
+  val x = gridCellX(top, column, width)
+  val maxRowHeight = f32Max(top.lineHeight, height)
+  val isLastColumn = column + 1u64 == columnCount
+  FlowStep(
+    x = x,
+    y = top.cursorY,
+    cursorX = x + width,
+    cursorY = if (isLastColumn) { top.cursorY + maxRowHeight + top.lineGap } else { top.cursorY },
+    contentWidth = f32Max(top.contentWidth, gridSpanWidth(top)),
+    contentHeight = (top.cursorY - (top.originY + top.padding.top)) + maxRowHeight,
+    lineWidth = top.lineWidth,
+    lineHeight = if (isLastColumn) { 0.0f32 } else { maxRowHeight },
+    lineCount = top.lineCount
+  )
+}
+
+private fun stepColumn(top: &ContainerFrame, gap: F32, width: F32, height: F32): FlowStep {
+  val gapStep = if (top.childCount > 0u32) { gap } else { 0.0f32 }
+  val logicalY = top.cursorY + gapStep
+  val start = flowStepAtOrigin(top, width)
+  start.copy(
+    x = start.x - top.scrollOffsetX,
+    y = logicalY - top.scrollOffsetY,
+    cursorY = logicalY + height,
+    contentWidth = f32Max(top.contentWidth, width),
+    contentHeight = top.contentHeight + gapStep + height
+  )
+}
+
+// Next child of a wrap: on the current line unless `hintWidth` (0 when not known) no longer fits there.
+private fun wrapNextOrigin(
+  ui: &Ui,
+  top: &ContainerFrame,
+  hintWidth: F32,
+  boxWidth: F32
+): Point {
+  val snapScale = uiEffectiveSnapScale(ui)
+  val resolvedGap = uiRoundToPixel(ui, top.gap)
+  val resolvedLineGap = uiRoundToPixel(ui, top.lineGap)
+  val maxInnerWidth = f32Max(0.0f32, top.availableWidth - edgesHorizontal(top.padding))
+  val probeWidth = f32Max(0.0f32, hintWidth)
+  val reach = roundToDevicePixel(top.lineWidth + resolvedGap + probeWidth, snapScale)
+  val wraps =
+    top.lineCount > 0u32 && top.lineWidth > 0.0f32 &&
+    (if (probeWidth > 0.0f32) { reach > maxInnerWidth } else { reach >= maxInnerWidth })
+  if (wraps) {
+    return Point(
+      childX(top, startPad(top), boxWidth),
+      top.cursorY + top.lineHeight + resolvedLineGap
+    )
+  }
+  val lead = if (top.lineCount > 0u32) { top.lineWidth + resolvedGap } else { 0.0f32 }
+  Point(childX(top, startPad(top) + lead, boxWidth), top.cursorY)
+}
+
+// Whether something laid out in direction `rtl` is in a container of the other direction.
+internal fun uiRunsAgainstParent(ui: &Ui, rtl: Bool): Bool =
+  ui.containerStack.len > 0u64 && ui.containerStack[ui.containerStack.len - 1u64].rtl != rtl
+
+// A box of `size` at the start of the space the container was given.
+internal fun uiStartAligned(frame: &ContainerFrame, size: Size): Rect =
+  Rect(childX(frame, 0.0f32, size.width), frame.originY, size.width, size.height)
+
+// Top-left corner of the next child, which lays itself out in a box `boxWidth` wide. `hintWidth` is the
+// width it will have, 0 when that is not known yet.
+internal fun uiNextOrigin(ui: &Ui, hintWidth: F32, boxWidth: F32): Point {
+  if (ui.containerStack.len == 0u64) { return pointZero() }
+  val top = ui.containerStack[ui.containerStack.len - 1u64].share()
+  val contentY = top.originY + top.padding.top
+  val gapStep = if (top.childCount > 0u32) { top.gap } else { 0.0f32 }
+  when (top.kind) {
+    ContainerKind.Row ->
+      Point(
+        if (top.rtl) { top.cursorX - gapStep - boxWidth } else { top.cursorX + gapStep },
+        contentY
+      )
+    ContainerKind.Stack, ContainerKind.Absolute, ContainerKind.RelativePanel,
+    ContainerKind.Viewbox -> Point(childX(top, startPad(top), boxWidth), contentY)
+    ContainerKind.Wrap -> wrapNextOrigin(ui, top, hintWidth, boxWidth)
+    ContainerKind.Grid -> {
+      val columnCount = top.gridColumnWidths.len
+      if (columnCount > 0u64 && top.gridColumnOffsets.len == columnCount) {
+        Point(gridCellX(top, top.childCount.toU64() % columnCount, boxWidth), top.cursorY)
+      } else {
+        Point(childX(top, startPad(top), boxWidth), top.cursorY)
+      }
+    }
+    else ->
+      Point(
+        childX(top, startPad(top), boxWidth) - top.scrollOffsetX,
+        top.cursorY + gapStep - top.scrollOffsetY
+      )
+  }
+}
+
+impl Ui {
+  fun currentA11yParent(&this): U64 =
+    if (this.a11yParentStack.len == 0u64) {
+      this.st.rootId
+    } else {
+      this.a11yParentStack[this.a11yParentStack.len - 1u64]
+    }
+
+  fun currentArenaParent(&this): U32 =
+    if (this.containerStack.len == 0u64) {
+      this.st.rootIndex
+    } else {
+      this.containerStack[this.containerStack.len - 1u64].arenaIndex
+    }
+
+  fun currentChildIndex(&this): U32 =
+    if (this.containerStack.len == 0u64) {
+      0u32
+    } else {
+      this.containerStack[this.containerStack.len - 1u64].childCount
+    }
+
+  fun availableWidth(&this): F32 =
+    if (this.containerStack.len == 0u64) {
+      this.scene.viewportW
+    } else {
+      val top = this.containerStack[this.containerStack.len - 1u64].share()
+      if (top.kind == ContainerKind.Grid && top.gridColumnWidths.len > 0u64) {
+        val column = top.childCount.toU64() % top.gridColumnWidths.len
+        top.gridColumnWidths[column]
+      } else {
+        f32Max(0.0f32, top.availableWidth - edgesHorizontal(top.padding))
+      }
+    }
+
+  fun availableHeight(&this): F32 =
+    if (this.containerStack.len == 0u64) {
+      this.scene.viewportH
+    } else {
+      val top = this.containerStack[this.containerStack.len - 1u64].share()
+      f32Max(0.0f32, top.availableHeight - edgesVertical(top.padding))
+    }
+
+  fun remainingWidth(&this): F32 {
+    if (this.containerStack.len == 0u64) {
+      return this.scene.viewportW
+    }
+    val top = this.containerStack[this.containerStack.len - 1u64].share()
+    if (top.kind == ContainerKind.Row) {
+      val gapStep = if (top.childCount > 0u32) { top.gap } else { 0.0f32 }
+      if (top.rtl) {
+        f32Max(0.0f32, top.cursorX - (top.originX + top.padding.left) - gapStep)
+      } else {
+        f32Max(
+          0.0f32,
+          top.availableWidth - top.padding.right - (top.cursorX - top.originX) - gapStep
+        )
+      }
+    } else if (top.kind == ContainerKind.Grid && top.gridColumnWidths.len > 0u64) {
+      val column = top.childCount.toU64() % top.gridColumnWidths.len
+      top.gridColumnWidths[column]
+    } else if (top.kind == ContainerKind.Wrap) {
+      val maxInnerWidth = f32Max(0.0f32, top.availableWidth - edgesHorizontal(top.padding))
+      val gapStep = if (top.lineCount > 0u32) { top.gap } else { 0.0f32 }
+      f32Max(0.0f32, maxInnerWidth - top.lineWidth - gapStep)
+    } else {
+      f32Max(0.0f32, top.availableWidth - edgesHorizontal(top.padding))
+    }
+  }
+
+  fun remainingHeight(&this): F32 {
+    if (this.containerStack.len == 0u64) {
+      return this.scene.viewportH
+    }
+    val top = this.containerStack[this.containerStack.len - 1u64].share()
+    if (
+      top.kind == ContainerKind.Row || top.kind == ContainerKind.Stack ||
+        top.kind == ContainerKind.Absolute || top.kind == ContainerKind.RelativePanel ||
+        top.kind == ContainerKind.Viewbox
+    ) {
+      f32Max(0.0f32, top.availableHeight - edgesVertical(top.padding))
+    } else if (top.kind == ContainerKind.Wrap || top.kind == ContainerKind.Grid) {
+      f32Max(0.0f32, top.availableHeight - top.padding.bottom - (top.cursorY - top.originY))
+    } else {
+      val gapStep = if (top.childCount > 0u32) { top.gap } else { 0.0f32 }
+      f32Max(
+        0.0f32,
+        top.availableHeight - top.padding.bottom - (top.cursorY - top.originY) - gapStep
+      )
+    }
+  }
+
+  /// Top-left corner of the next child when it is as wide as the space available to it.
+  fun peekNextOrigin(&this): Point = uiNextOrigin(this, 0.0f32, availableWidth())
+
+  /// Top-left corner of the next child when it is `width` wide; 0 stands for the width available
+  /// to it.
+  fun peekNextOriginForWidth(&this, width: F32): Point =
+    uiNextOrigin(this, width, if (width > 0.0f32) { width } else { availableWidth() })
+
+  /// Bounds of the container whose frame was just popped, when it measures `size`. One without a
+  /// width of its own keeps its start edge, which is the right one in RTL, and fills the width it
+  /// was given if it runs the other way than its parent.
+  fun closedContainerBounds(&this, frame: &ContainerFrame, size: Size): Rect {
+    val fills = frame.explicitWidth == 0.0f32 && uiRunsAgainstParent(this, frame.rtl)
+    uiStartAligned(
+      frame,
+      if (fills) { Size(f32Max(size.width, frame.availableWidth), size.height) } else { size }
+    )
+  }
+
+  fun allocRect(&mut this, width: F32, height: F32): Rect {
+    val clampedWidth = f32Max(0.0f32, width)
+    val clampedHeight = f32Max(0.0f32, height)
+    if (this.containerStack.len == 0u64) {
+      val raw = Rect(0.0f32, 0.0f32, clampedWidth, clampedHeight)
+      return uiSnapRect(this, raw)
+    }
+    val topIndex = this.containerStack.len - 1u64
+    val top = this.containerStack[topIndex].share()
+    val step = when (top.kind) {
+      ContainerKind.Row -> stepRow(top, clampedWidth, clampedHeight)
+      ContainerKind.Stack, ContainerKind.Absolute, ContainerKind.RelativePanel,
+      ContainerKind.Viewbox -> stepStack(top, clampedWidth, clampedHeight)
+      ContainerKind.Wrap -> stepWrap(this, top, clampedWidth, clampedHeight)
+      ContainerKind.Grid -> stepGrid(top, clampedWidth, clampedHeight)
+      else -> stepColumn(top, top.gap, clampedWidth, clampedHeight)
+    }
+
+    val rawRectangle = Rect(step.x, step.y, clampedWidth, clampedHeight)
+    val placed = uiSnapRect(this, rawRectangle)
+
+    var sizes = top.childSizes.share()
+    sizes.push(Size(placed.width, placed.height))
+    this.containerStack[topIndex] = top.copy(
+      cursorX = step.cursorX,
+      cursorY = step.cursorY,
+      contentWidth = step.contentWidth,
+      contentHeight = step.contentHeight,
+      lineWidth = step.lineWidth,
+      lineHeight = step.lineHeight,
+      lineCount = step.lineCount,
+      childCount = top.childCount +% 1u32,
+      childSizes = sizes,
+      absoluteData = top.absoluteData.share(),
+      relativeData = top.relativeData.share()
+    )
+    placed
+  }
+
+  fun recordChildMeta(&mut this, childArenaIndex: U32, childSpan: PrimitiveSpan) {
+    if (this.containerStack.len == 0u64) { return }
+    val topIndex = this.containerStack.len - 1u64
+    val top = this.containerStack[topIndex].share()
+    var indices = top.childArenaIndices.share()
+    indices.push(childArenaIndex)
+    var spans = top.childSpans.share()
+    spans.push(childSpan)
+    this.containerStack[topIndex] = top.copy(
+      childArenaIndices = indices,
+      childSpans = spans,
+      absoluteData = top.absoluteData.share(),
+      relativeData = top.relativeData.share()
+    )
+  }
+}

@@ -1,0 +1,322 @@
+package cuju
+
+import self.core.*
+
+// RepeatButton: press-and-hold auto-repeat timing, its retained slot codec and Ui hook.
+
+const REPEAT_MIN_INTERVAL_MS: U32 = 16u32
+const REPEAT_MAX_TICKS_PER_STEP: U32 = 32u32
+
+@derive(Eq)
+data RepeatButtonState(
+  val isDown: Bool,
+  val hasFiredInitial: Bool,
+  val accumulatedMilliseconds: U32,
+  val totalTicks: U32
+)
+
+@derive(Eq)
+data RepeatButtonStepResult(val next: RepeatButtonState, val ticksThisStep: U32)
+
+@noabort
+fun repeatButtonStateIdle(): RepeatButtonState = RepeatButtonState(
+  isDown = false,
+  hasFiredInitial = false,
+  accumulatedMilliseconds = 0u32,
+  totalTicks = 0u32
+)
+
+@noabort
+internal fun satAddU32(left: U32, right: U32): U32 =
+  if (0xffff_ffffu32 -% left < right) { 0xffff_ffffu32 } else { left +% right }
+
+@noabort
+private fun repeatClampTicks(rawU64: U64): U32 =
+  if (rawU64 > REPEAT_MAX_TICKS_PER_STEP.toU64()) {
+    REPEAT_MAX_TICKS_PER_STEP
+  } else {
+    rawU64.truncU32()
+  }
+
+@noabort
+private fun repeatRemU32(numeratorU64: U64, interval: U32): U32 {
+  if (interval == 0u32) { return 0u32 }
+  val remainder = (numeratorU64 % interval.toU64()).truncU32()
+  if (remainder < interval) { remainder } else { 0u32 }
+}
+
+@noabort
+fun repeatButtonStep(
+  state: RepeatButtonState,
+  isDown: Bool,
+  elapsedMilliseconds: U32,
+  initialDelayMilliseconds: U32,
+  intervalMilliseconds: U32,
+  disabled: Bool = false
+): RepeatButtonStepResult {
+  if (disabled || !isDown) {
+    return RepeatButtonStepResult(
+      RepeatButtonState(false, false, 0u32, state.totalTicks),
+      0u32
+    )
+  }
+  val effectiveInterval = maxU32(intervalMilliseconds, REPEAT_MIN_INTERVAL_MS)
+  val effectiveDelay =
+    if (initialDelayMilliseconds == 0u32) { effectiveInterval } else { initialDelayMilliseconds }
+  if (!state.isDown) {
+    val rawTotal = satAddU32(state.totalTicks, 1u32)
+    val nextTotal = if (rawTotal >= state.totalTicks) { rawTotal } else { state.totalTicks }
+    return RepeatButtonStepResult(
+      RepeatButtonState(true, false, 0u32, nextTotal),
+      1u32
+    )
+  }
+  val sumU64 = state.accumulatedMilliseconds.toU64() +% elapsedMilliseconds.toU64()
+  val intervalU64 = effectiveInterval.toU64()
+  if (intervalU64 == 0u64) {
+    return RepeatButtonStepResult(
+      RepeatButtonState(true, state.hasFiredInitial, 0u32, state.totalTicks),
+      0u32
+    )
+  }
+  if (!state.hasFiredInitial) {
+    val delayU64 = effectiveDelay.toU64()
+    if (sumU64 < delayU64) {
+      val accumulated = if (sumU64 > 0xffff_ffffu64) { 0xffff_ffffu32 } else { sumU64.truncU32() }
+      return RepeatButtonStepResult(
+        RepeatButtonState(true, false, accumulated, state.totalTicks),
+        0u32
+      )
+    }
+    val remainderU64 = sumU64 -% delayU64
+    val extraU64 = remainderU64 / intervalU64
+    val ticks = repeatClampTicks(1u64 +% extraU64)
+    val remainingAccumulated = repeatRemU32(remainderU64, effectiveInterval)
+    val rawTotal = satAddU32(state.totalTicks, ticks)
+    val nextTotal = if (rawTotal >= state.totalTicks) { rawTotal } else { state.totalTicks }
+    return RepeatButtonStepResult(
+      RepeatButtonState(true, true, remainingAccumulated, nextTotal),
+      ticks
+    )
+  }
+  if (sumU64 < intervalU64) {
+    val accumulated = if (sumU64.truncU32() < effectiveInterval) { sumU64.truncU32() } else { 0u32 }
+    return RepeatButtonStepResult(
+      RepeatButtonState(true, true, accumulated, state.totalTicks),
+      0u32
+    )
+  }
+  val ticks = repeatClampTicks(sumU64 / intervalU64)
+  val remainingAccumulated = repeatRemU32(sumU64, effectiveInterval)
+  val rawTotal = satAddU32(state.totalTicks, ticks)
+  val nextTotal = if (rawTotal >= state.totalTicks) { rawTotal } else { state.totalTicks }
+  RepeatButtonStepResult(
+    RepeatButtonState(true, true, remainingAccumulated, nextTotal),
+    ticks
+  )
+}
+
+// One more tick that neither starts nor restarts a hold.
+private fun repeatButtonFireOnce(result: RepeatButtonStepResult): RepeatButtonStepResult =
+  RepeatButtonStepResult(
+    result.next.copy(totalTicks = satAddU32(result.next.totalTicks, 1u32)),
+    result.ticksThisStep +% 1u32
+  )
+
+law repeatButton_not_down_never_triggers(
+  state: RepeatButtonState,
+  elapsedMilliseconds: U32,
+  initialDelayMilliseconds: U32,
+  intervalMilliseconds: U32,
+  disabled: Bool
+):
+  {
+    val result = repeatButtonStep(
+      state,
+      false,
+      elapsedMilliseconds,
+      initialDelayMilliseconds,
+      intervalMilliseconds,
+      disabled
+    )
+    result.ticksThisStep == 0u32 && !result.next.isDown &&
+      result.next.totalTicks == state.totalTicks
+  }
+  proof by simp
+
+law repeatButton_disabled_never_triggers(
+  state: RepeatButtonState,
+  isDown: Bool,
+  elapsedMilliseconds: U32,
+  initialDelayMilliseconds: U32,
+  intervalMilliseconds: U32
+):
+  {
+    val result = repeatButtonStep(
+      state,
+      isDown,
+      elapsedMilliseconds,
+      initialDelayMilliseconds,
+      intervalMilliseconds,
+      true
+    )
+    result.ticksThisStep == 0u32 && !result.next.isDown &&
+      result.next.totalTicks == state.totalTicks
+  }
+  proof by simp
+
+law satAddU32_ge_left(left: U32, right: U32): satAddU32(left, right) >= left
+  proof by bv
+
+law repeatButton_monotonic_and_bounded_ticks(
+  wasDown: Bool,
+  hasFiredInitial: Bool,
+  accumulatedMilliseconds: U32,
+  totalTicks: U32,
+  isDown: Bool,
+  elapsedMilliseconds: U32,
+  initialDelayMilliseconds: U32,
+  intervalMilliseconds: U32,
+  disabled: Bool
+):
+  {
+    val state = RepeatButtonState(wasDown, hasFiredInitial, accumulatedMilliseconds, totalTicks)
+    val result = repeatButtonStep(
+      state,
+      isDown,
+      elapsedMilliseconds,
+      initialDelayMilliseconds,
+      intervalMilliseconds,
+      disabled
+    )
+    result.next.totalTicks >= totalTicks && result.ticksThisStep <= REPEAT_MAX_TICKS_PER_STEP
+  }
+  proof by simp
+
+law repeatButton_active_accum_bounded(
+  wasDown: Bool,
+  hasFiredInitial: Bool,
+  accumulatedMilliseconds: U32,
+  totalTicks: U32,
+  elapsedMilliseconds: U32,
+  initialDelayMilliseconds: U32,
+  intervalMilliseconds: U32
+):
+  {
+    val state = RepeatButtonState(wasDown, hasFiredInitial, accumulatedMilliseconds, totalTicks)
+    val result = repeatButtonStep(
+      state,
+      true,
+      elapsedMilliseconds,
+      initialDelayMilliseconds,
+      intervalMilliseconds,
+      false
+    )
+    val effectiveInterval = maxU32(intervalMilliseconds, REPEAT_MIN_INTERVAL_MS)
+    !result.next.hasFiredInitial || result.next.accumulatedMilliseconds < effectiveInterval
+  }
+  proof by simp
+
+private fun hlEncodeRepeat(state: &RepeatButtonState): Bytes {
+  var buffer = Bytes()
+  writeU8(buffer, if (state.isDown) { 1u8 } else { 0u8 })
+  writeU8(buffer, if (state.hasFiredInitial) { 1u8 } else { 0u8 })
+  writeU32Le(buffer, state.accumulatedMilliseconds)
+  writeU32Le(buffer, state.totalTicks)
+  buffer
+}
+
+private fun hlDecodeRepeat(bytes: &Bytes): RepeatButtonState {
+  if (bytes.len < 10u64) { return repeatButtonStateIdle() }
+  val isDownByte = readU8(bytes, 0u64) ?: 0u8
+  val hasFiredInitialByte = readU8(bytes, 1u64) ?: 0u8
+  val accumulatedMilliseconds = readU32Le(bytes, 2u64) ?: 0u32
+  val totalTicks = readU32Le(bytes, 6u64) ?: 0u32
+  RepeatButtonState(
+    isDownByte != 0u8,
+    hasFiredInitialByte != 0u8,
+    accumulatedMilliseconds,
+    totalTicks
+  )
+}
+
+data HeadlessRepeatOut(
+  val nodeId: U64,
+  val state: InteractionState,
+  val ticks: U32,
+  val totalTicks: U32,
+  val isDown: Bool
+)
+
+impl Ui {
+  fun headlessRepeatButton(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    elapsedMilliseconds: U32,
+    initialDelayMilliseconds: U32 = 400u32,
+    intervalMilliseconds: U32 = 80u32,
+    disabled: Bool = false,
+    a11yLabel: String = ""
+  ): HeadlessRepeatOut {
+    val nodeId = childId(id)
+    val slotId = hlSlotKey(nodeId, 0x1002u64)
+    registerFocusable(nodeId, disabled)
+    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
+    val hovered = !disabled && (isHovered(nodeId) || pointerInBounds)
+    val focused = !disabled && isFocused(nodeId)
+    val previous = hlDecodeRepeat(rememberBytesById(slotId, Bytes()))
+    val pointerDown =
+      this.input.pointerDown && !this.st.pointerConsumed &&
+      this.input.pointerButton == PointerButton.Primary
+    val pointerUp = this.input.pointerUp && this.input.pointerButton == PointerButton.Primary
+    val keyHold = focused && activationKeyPressed()
+    val nextDown = if (disabled || pointerUp || this.input.pointerCancel) {
+      false
+    } else if (hovered && pointerDown) {
+      markPointerConsumed()
+      true
+    } else if (keyHold) {
+      true
+    } else {
+      previous.isDown && hovered
+    }
+    if (keyHold) { markKeyConsumed() }
+    val held = repeatButtonStep(
+      previous,
+      nextDown,
+      elapsedMilliseconds,
+      initialDelayMilliseconds,
+      intervalMilliseconds,
+      disabled
+    )
+    val a11yClick = !disabled && hlHasA11yAction(this, nodeId, A11yAction.Click)
+    val result = if (a11yClick) { repeatButtonFireOnce(held) } else { held }
+    saveBytesById(slotId, hlEncodeRepeat(result.next))
+    if (result.ticksThisStep > 0u32) { markChanged() }
+
+    val interactionState = resolveInteractionState(hovered, result.next.isDown, focused, disabled)
+    var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE
+    if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+    val _ = pushArenaNode(
+      nodeId,
+      NodeKind.Button,
+      nodeFlags,
+      nodeId,
+      result.next.totalTicks.toU64(),
+      bounds,
+      NODE_NONE
+    )
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    pushA11yNode(nodeId, A11yRole.Button, a11yFlags, bounds, a11yLabel, "")
+
+    HeadlessRepeatOut(
+      nodeId,
+      interactionState,
+      result.ticksThisStep,
+      result.next.totalTicks,
+      result.next.isDown
+    )
+  }
+}

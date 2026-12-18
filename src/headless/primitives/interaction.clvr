@@ -1,0 +1,240 @@
+package cuju
+
+import self.core.*
+
+// Unified InteractionState resolution and the clickable press/release/key state machine.
+// Like every headless primitive, it carries no design-system visuals (ADR-008, ADR-009, ADR-011).
+
+const INTERACTION_REST: U32 = 0u32
+const INTERACTION_HOVER: U32 = 1u32
+const INTERACTION_PRESSED: U32 = 2u32
+const INTERACTION_FOCUSED: U32 = 4u32
+const INTERACTION_DISABLED: U32 = 8u32
+
+enum InteractionState: U8 {
+  Idle = 0,
+  Hovered = 1,
+  Pressed = 2,
+  Focused = 3,
+  Disabled = 4
+}
+
+@noabort
+fun resolveInteractionState(
+  hovered: Bool,
+  pressed: Bool,
+  focused: Bool,
+  disabled: Bool
+): InteractionState =
+  if (disabled) {
+    InteractionState.Disabled
+  } else if (pressed) {
+    InteractionState.Pressed
+  } else if (hovered) {
+    InteractionState.Hovered
+  } else if (focused) {
+    InteractionState.Focused
+  } else {
+    InteractionState.Idle
+  }
+
+@noabort
+fun interactionStateMask(
+  hovered: Bool,
+  pressed: Bool,
+  focused: Bool,
+  disabled: Bool
+): U32 {
+  if (disabled) { return INTERACTION_DISABLED }
+  val hoverFlag = if (hovered) { INTERACTION_HOVER } else { 0u32 }
+  val pressedFlag = if (pressed) { INTERACTION_PRESSED } else { 0u32 }
+  val focusedFlag = if (focused) { INTERACTION_FOCUSED } else { 0u32 }
+  hoverFlag | pressedFlag | focusedFlag
+}
+
+@noabort
+fun interactionStateCode(state: InteractionState): U32 = when (state) {
+  InteractionState.Idle -> 0u32
+  InteractionState.Hovered -> 1u32
+  InteractionState.Pressed -> 2u32
+  InteractionState.Focused -> 3u32
+  InteractionState.Disabled -> 4u32
+}
+
+@derive(Eq)
+data ClickableResult(val pressed: Bool, val clicked: Bool, val visualState: U32)
+
+@noabort
+fun clickableStep(
+  wasPressed: Bool,
+  hovered: Bool,
+  pointerDown: Bool,
+  pointerUp: Bool,
+  keyActivate: Bool,
+  disabled: Bool
+): ClickableResult {
+  if (disabled) {
+    return ClickableResult(false, false, INTERACTION_DISABLED)
+  }
+  val nextPressed = if (pointerUp) {
+    false
+  } else if (pointerDown) {
+    hovered
+  } else {
+    wasPressed
+  }
+  val clicked = (wasPressed && pointerUp && hovered) || keyActivate
+  val visualState = if (nextPressed) {
+    INTERACTION_PRESSED
+  } else if (hovered) {
+    INTERACTION_HOVER
+  } else {
+    INTERACTION_REST
+  }
+  ClickableResult(nextPressed, clicked, visualState)
+}
+
+law resolveInteractionState_disabled_dominates(hovered: Bool, pressed: Bool, focused: Bool):
+  resolveInteractionState(hovered, pressed, focused, true) == InteractionState.Disabled
+  proof by simp
+
+law resolveInteractionState_pressed_over_hover(hovered: Bool, focused: Bool):
+  resolveInteractionState(hovered, true, focused, false) == InteractionState.Pressed
+  proof by simp
+
+law interactionStateMask_disabled_exclusive(hovered: Bool, pressed: Bool, focused: Bool):
+  interactionStateMask(hovered, pressed, focused, true) == INTERACTION_DISABLED
+  proof by simp
+
+law clickable_disabled_never_fires(
+  wasPressed: Bool,
+  hovered: Bool,
+  pointerDown: Bool,
+  pointerUp: Bool,
+  keyActivate: Bool
+):
+  {
+    val result = clickableStep(wasPressed, hovered, pointerDown, pointerUp, keyActivate, true)
+    !result.clicked && !result.pressed && result.visualState == INTERACTION_DISABLED
+  }
+  proof by simp
+
+law clickable_release_inside_fires(
+  hovered: Bool,
+  pointerDown: Bool,
+  keyActivate: Bool
+):
+  {
+    val result = clickableStep(true, hovered, pointerDown, true, keyActivate, false)
+    !hovered || (result.clicked && !result.pressed)
+  }
+  proof by simp
+
+law clickable_release_outside_no_click(pointerDown: Bool):
+  {
+    val result = clickableStep(true, false, pointerDown, true, false, false)
+    !result.clicked && !result.pressed
+  }
+  proof by simp
+
+law clickable_key_activate_fires(
+  wasPressed: Bool,
+  hovered: Bool,
+  pointerDown: Bool,
+  pointerUp: Bool
+):
+  clickableStep(wasPressed, hovered, pointerDown, pointerUp, true, false).clicked
+  proof by simp
+
+law clickable_down_outside_clears_pressed(wasPressed: Bool):
+  !clickableStep(wasPressed, false, true, false, false, false).pressed
+  proof by simp
+
+data HeadlessClickableOut(
+  val nodeId: U64,
+  val state: InteractionState,
+  val stateMask: U32,
+  val clicked: Bool,
+  val pressed: Bool,
+  val hovered: Bool,
+  val focused: Bool
+)
+
+// Whether the pointer is held on another pressed control.
+private fun hlIsHeldElsewhere(ui: &Ui, nodeId: U64): Bool =
+  ui.pointerButtons() != 0u32 && ui.activeId() != 0u64 && ui.activeId() != nodeId
+
+impl Ui {
+  /// `tabStop = false` leaves the control out of the Tab order; it still takes focus when pressed.
+  fun headlessClickable(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    disabled: Bool = false,
+    a11yRole: A11yRole? = null,
+    a11yLabel: String = "",
+    tabStop: Bool = true
+  ): HeadlessClickableOut {
+    val effectiveRole = a11yRole ?: A11yRole.Button
+    val nodeId = childId(id)
+    if (tabStop) { registerFocusable(nodeId, disabled) }
+    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
+    val canceled = this.input.pointerCancel
+    val pointerOver = !disabled && !canceled && (isHovered(nodeId) || pointerInBounds)
+    val focused = !disabled && isFocused(nodeId)
+    val wasPressed =
+      this.st.activeId == nodeId || rememberBoolById(hlSlotKey(nodeId, 0x1001u64), false)
+    val keyActivate = focused && activationKeyPressed()
+    val a11yClick = !disabled && hlHasA11yAction(this, nodeId, A11yAction.Click)
+    val pointerDown =
+      this.input.pointerDown && !this.st.pointerConsumed &&
+      this.input.pointerButton == PointerButton.Primary
+    val pointerUp =
+      canceled ||
+      (this.input.pointerUp && this.input.pointerButton == PointerButton.Primary)
+    val step =
+      clickableStep(
+        wasPressed,
+        pointerOver,
+        pointerDown,
+        pointerUp,
+        keyActivate || a11yClick,
+        disabled
+      )
+    val hovered = pointerOver && (step.pressed || !hlIsHeldElsewhere(this, nodeId))
+    saveBoolById(hlSlotKey(nodeId, 0x1001u64), step.pressed)
+    if (pointerOver && pointerDown) { markPointerConsumed() }
+    if (keyActivate) { markKeyConsumed() }
+    if (step.clicked) { markChanged() }
+
+    val interactionState = resolveInteractionState(hovered, step.pressed, focused, disabled)
+    val interactionMask = interactionStateMask(hovered, step.pressed, focused, disabled)
+
+    var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE
+    if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+    val _ =
+      pushArenaNode(
+        nodeId,
+        NodeKind.Button,
+        nodeFlags,
+        nodeId,
+        interactionMask.toU64(),
+        bounds,
+        NODE_NONE
+      )
+
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    pushA11yNode(nodeId, effectiveRole, a11yFlags, bounds, a11yLabel, "")
+
+    HeadlessClickableOut(
+      nodeId,
+      interactionState,
+      interactionMask,
+      step.clicked,
+      step.pressed,
+      hovered,
+      focused
+    )
+  }
+}

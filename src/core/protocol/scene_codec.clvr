@@ -1,0 +1,349 @@
+package cuju
+
+// Codecs for the scene header, clips, layers and path fills, and the whole scene stream.
+
+fun writeSceneHeader(output: &mut Buf<U8>, header: &SceneHeader) {
+  writeU32Le(output, header.magic)
+  writeU32Le(output, header.version)
+  writeU32Le(output, header.clipCount)
+  writeU32Le(output, header.quadCount)
+  writeU32Le(output, header.shadowCount)
+  writeU32Le(output, header.underlineCount)
+  writeU32Le(output, header.monoSpriteCount)
+  writeU32Le(output, header.polySpriteCount)
+  writeU32Le(output, header.layerCount)
+  writeU32Le(output, header.pathFillCount)
+  writeU32Le(output, header.pathVertexCount)
+  writeU32Le(output, header.damageRectCount)
+  writeU32Le(output, header.reserved0)
+  writeU32Le(output, header.reserved1)
+  writeU32Le(output, header.reserved2)
+  writeU32Le(output, header.reserved3)
+}
+
+fun readSceneHeader(bytes: &Bytes, offset: U64): SceneHeader? {
+  if (offset > bytes.len || SCENE_HEADER_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + SCENE_HEADER_BYTES
+  val magic = takeU32(bytes, cursor, end) ?: return null
+  val version = takeU32(bytes, cursor, end) ?: return null
+  val clipCount = takeU32(bytes, cursor, end) ?: return null
+  val quadCount = takeU32(bytes, cursor, end) ?: return null
+  val shadowCount = takeU32(bytes, cursor, end) ?: return null
+  val underlineCount = takeU32(bytes, cursor, end) ?: return null
+  val monochromeSpriteCount = takeU32(bytes, cursor, end) ?: return null
+  val polychromeSpriteCount = takeU32(bytes, cursor, end) ?: return null
+  val layerCount = takeU32(bytes, cursor, end) ?: return null
+  val pathFillCount = takeU32(bytes, cursor, end) ?: return null
+  val pathVertexCount = takeU32(bytes, cursor, end) ?: return null
+  val damageRectangleCount = takeU32(bytes, cursor, end) ?: return null
+  val reserved0 = takeU32(bytes, cursor, end) ?: return null
+  val reserved1 = takeU32(bytes, cursor, end) ?: return null
+  val reserved2 = takeU32(bytes, cursor, end) ?: return null
+  val reserved3 = takeU32(bytes, cursor, end) ?: return null
+  SceneHeader(
+    magic,
+    version,
+    clipCount,
+    quadCount,
+    shadowCount,
+    underlineCount,
+    monochromeSpriteCount,
+    polychromeSpriteCount,
+    layerCount,
+    pathFillCount,
+    pathVertexCount,
+    damageRectangleCount,
+    reserved0,
+    reserved1,
+    reserved2,
+    reserved3
+  )
+}
+
+fun writeClipCmd(output: &mut Buf<U8>, command: &ClipCmd) {
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.radiusTopLeft)
+  writeU32Le(output, command.radiusTopRight)
+  writeU32Le(output, command.radiusBottomRight)
+  writeU32Le(output, command.radiusBottomLeft)
+  writeU32Le(output, command.transformScale)
+  writeU32Le(output, command.transformTranslateX)
+  writeU32Le(output, command.transformTranslateY)
+  writeU32Le(output, command.clipFlags)
+}
+
+fun readClipCmd(bytes: &Bytes, offset: U64): ClipCmd? {
+  if (offset > bytes.len || CLIP_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + CLIP_CMD_BYTES
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopLeft = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomLeft = takeU32(bytes, cursor, end) ?: return null
+  val transformScale = takeU32(bytes, cursor, end) ?: return null
+  val transformTranslateX = takeU32(bytes, cursor, end) ?: return null
+  val transformTranslateY = takeU32(bytes, cursor, end) ?: return null
+  val clipFlags = takeU32(bytes, cursor, end) ?: return null
+  ClipCmd(
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    radiusTopLeft,
+    radiusTopRight,
+    radiusBottomRight,
+    radiusBottomLeft,
+    transformScale,
+    transformTranslateX,
+    transformTranslateY,
+    clipFlags
+  )
+}
+
+fun writeLayerCmd(output: &mut Buf<U8>, command: &LayerCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.source)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.radiusTopLeft)
+  writeU32Le(output, command.radiusTopRight)
+  writeU32Le(output, command.radiusBottomRight)
+  writeU32Le(output, command.radiusBottomLeft)
+  writeU32Le(output, command.contentBoundsX)
+  writeU32Le(output, command.contentBoundsY)
+  writeU32Le(output, command.contentBoundsWidth)
+  writeU32Le(output, command.contentBoundsHeight)
+  writeU32Le(output, command.opacity)
+  writeU32Le(output, command.backdropSigma)
+  writeU32Le(output, command.flags)
+  writeU32Le(output, command.reserved0)
+}
+
+fun readLayerCmd(bytes: &Bytes, offset: U64): LayerCmd? {
+  if (offset > bytes.len || LAYER_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + LAYER_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val source = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopLeft = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomLeft = takeU32(bytes, cursor, end) ?: return null
+  val contentBoundsX = takeU32(bytes, cursor, end) ?: return null
+  val contentBoundsY = takeU32(bytes, cursor, end) ?: return null
+  val contentBoundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val contentBoundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val opacity = takeU32(bytes, cursor, end) ?: return null
+  val backdropSigma = takeU32(bytes, cursor, end) ?: return null
+  val flags = takeU32(bytes, cursor, end) ?: return null
+  val reserved0 = takeU32(bytes, cursor, end) ?: return null
+  LayerCmd(
+    order,
+    clip,
+    layer,
+    source,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    radiusTopLeft,
+    radiusTopRight,
+    radiusBottomRight,
+    radiusBottomLeft,
+    contentBoundsX,
+    contentBoundsY,
+    contentBoundsWidth,
+    contentBoundsHeight,
+    opacity,
+    backdropSigma,
+    flags,
+    reserved0
+  )
+}
+
+fun writePathFillCmd(output: &mut Buf<U8>, command: &PathFillCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.vertexCount)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.colorRed)
+  writeU32Le(output, command.colorGreen)
+  writeU32Le(output, command.colorBlue)
+  writeU32Le(output, command.colorAlpha)
+  writeU32Le(output, command.fillRule)
+  writeU32Le(output, command.vertexStart)
+}
+
+fun readPathFillCmd(bytes: &Bytes, offset: U64): PathFillCmd? {
+  if (offset > bytes.len || PATH_FILL_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + PATH_FILL_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val vertexCount = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val colorRed = takeU32(bytes, cursor, end) ?: return null
+  val colorGreen = takeU32(bytes, cursor, end) ?: return null
+  val colorBlue = takeU32(bytes, cursor, end) ?: return null
+  val colorAlpha = takeU32(bytes, cursor, end) ?: return null
+  val fillRule = takeU32(bytes, cursor, end) ?: return null
+  val vertexStart = takeU32(bytes, cursor, end) ?: return null
+  PathFillCmd(
+    order,
+    clip,
+    vertexCount,
+    layer,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    colorRed,
+    colorGreen,
+    colorBlue,
+    colorAlpha,
+    fillRule,
+    vertexStart
+  )
+}
+
+fun sceneExpectedByteLen(header: &SceneHeader): U64 =
+  SCENE_HEADER_BYTES +
+  header.clipCount.toU64() * CLIP_CMD_BYTES +
+  header.quadCount.toU64() * QUAD_CMD_BYTES +
+  header.shadowCount.toU64() * SHADOW_CMD_BYTES +
+  header.underlineCount.toU64() * UNDERLINE_CMD_BYTES +
+  header.monoSpriteCount.toU64() * MONO_SPRITE_CMD_BYTES +
+  header.polySpriteCount.toU64() * POLY_SPRITE_CMD_BYTES +
+  header.layerCount.toU64() * LAYER_CMD_BYTES +
+  header.pathFillCount.toU64() * PATH_FILL_CMD_BYTES +
+  header.pathVertexCount.toU64() * PATH_VERTEX_CMD_BYTES +
+  header.damageRectCount.toU64() * DAMAGE_RECT_CMD_BYTES
+
+/// Whether two scene streams draw the same primitives, whatever their damage rectangles say.
+/// Both streams must be well formed (magic, version, exactly `sceneExpectedByteLen` bytes), their
+/// headers must agree on everything but `damageRectCount`, and every byte between the header and
+/// the trailing damage rectangles must match. Damage rectangles only tell a presenter which pixels
+/// it may keep from the previous frame, so a retained frame with partial damage and a full rebuild
+/// without damage rectangles can draw the same scene.
+fun sceneStreamsDrawEqual(first: &Bytes, second: &Bytes): Bool {
+  val firstHeader = readSceneHeader(first, 0u64) ?: return false
+  val secondHeader = readSceneHeader(second, 0u64) ?: return false
+  if (firstHeader.magic != CUJU_SCENE_MAGIC || firstHeader.version != CUJU_SCENE_VERSION) {
+    return false
+  }
+  if (
+    first.len != sceneExpectedByteLen(firstHeader) ||
+      second.len != sceneExpectedByteLen(secondHeader)
+  ) {
+    return false
+  }
+  if (firstHeader.copy(damageRectCount = 0u32) != secondHeader.copy(damageRectCount = 0u32)) {
+    return false
+  }
+  val drawingEnd = first.len - firstHeader.damageRectCount.toU64() * DAMAGE_RECT_CMD_BYTES
+  for (i in SCENE_HEADER_BYTES until drawingEnd) {
+    if (first[i] != second[i]) { return false }
+  }
+  true
+}
+
+fun writeSceneStream(
+  output: &mut Buf<U8>,
+  clips: &Buf<ClipCmd>,
+  quads: &Buf<QuadCmd>,
+  shadows: &Buf<ShadowCmd>,
+  underlines: &Buf<UnderlineCmd>,
+  monochromeSprites: &Buf<MonoSpriteCmd>,
+  polychromeSprites: &Buf<PolySpriteCmd>,
+  layers: &Buf<LayerCmd>,
+  pathFills: &Buf<PathFillCmd>,
+  pathVertices: &Buf<PathVertexCmd>,
+  damageRectangles: &Buf<DamageRectCmd>
+): SceneHeader {
+  val header = SceneHeader(
+    magic = CUJU_SCENE_MAGIC,
+    version = CUJU_SCENE_VERSION,
+    clipCount = clips.len.truncU32(),
+    quadCount = quads.len.truncU32(),
+    shadowCount = shadows.len.truncU32(),
+    underlineCount = underlines.len.truncU32(),
+    monoSpriteCount = monochromeSprites.len.truncU32(),
+    polySpriteCount = polychromeSprites.len.truncU32(),
+    layerCount = layers.len.truncU32(),
+    pathFillCount = pathFills.len.truncU32(),
+    pathVertexCount = pathVertices.len.truncU32(),
+    damageRectCount = damageRectangles.len.truncU32(),
+    reserved0 = 0u32,
+    reserved1 = 0u32,
+    reserved2 = 0u32,
+    reserved3 = 0u32
+  )
+  writeSceneHeader(output, header)
+  for (i in 0u64 until clips.len) {
+    val clip = clips[i]
+    writeClipCmd(output, clip)
+  }
+  for (i in 0u64 until quads.len) {
+    val quad = quads[i]
+    writeQuadCmd(output, quad)
+  }
+  for (i in 0u64 until shadows.len) {
+    val shadow = shadows[i]
+    writeShadowCmd(output, shadow)
+  }
+  for (i in 0u64 until underlines.len) {
+    val underline = underlines[i]
+    writeUnderlineCmd(output, underline)
+  }
+  for (i in 0u64 until monochromeSprites.len) {
+    val sprite = monochromeSprites[i]
+    writeMonoSpriteCmd(output, sprite)
+  }
+  for (i in 0u64 until polychromeSprites.len) {
+    val sprite = polychromeSprites[i]
+    writePolySpriteCmd(output, sprite)
+  }
+  for (i in 0u64 until layers.len) {
+    val layer = layers[i]
+    writeLayerCmd(output, layer)
+  }
+  for (i in 0u64 until pathFills.len) {
+    val pathFill = pathFills[i]
+    writePathFillCmd(output, pathFill)
+  }
+  for (i in 0u64 until pathVertices.len) {
+    val pathVertex = pathVertices[i]
+    writePathVertexCmd(output, pathVertex)
+  }
+  for (i in 0u64 until damageRectangles.len) {
+    val damageRectangle = damageRectangles[i]
+    writeDamageRectCmd(output, damageRectangle)
+  }
+  header
+}

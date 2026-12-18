@@ -1,0 +1,112 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Path enums, tessellation limits and records, and the pure counting helpers behind them.
+
+@derive(Eq, Show)
+enum PathFillRule: U32 {
+  NonZero = 0,
+  EvenOdd = 2
+}
+
+const PATH_FLATTEN_TOLERANCE: F32 = 0.0625f32
+
+const PATH_MAX_CURVE_SEGMENTS: U32 = 1024u32
+
+const PATH_MAX_ARC_SEGMENTS: U32 = 16u32
+
+const PATH_MAX_TOTAL_POINTS: U64 = 65536u64
+
+@derive(Eq, Show)
+enum LineCap {
+  Butt,
+  Round,
+  Square
+}
+
+@derive(Eq, Show)
+enum LineJoin {
+  Miter,
+  Round,
+  Bevel
+}
+
+@derive(Eq, Show)
+enum PathVerb {
+  Move,
+  Line,
+  Quad,
+  Cubic,
+  Close
+}
+
+const PATH_PI_F64: F64 = 3.14159265358979323846f64
+
+@noabort
+fun pathFillRuleFlag(evenOdd: Bool): U32 =
+  if (evenOdd) { PathFillRule.EvenOdd.discriminant } else { PathFillRule.NonZero.discriminant }
+
+@noabort
+fun contourFanTriangleCount(pointCount: U32): U64 =
+  if (pointCount >= 3u32) { pointCount.toU64() -% 2u64 } else { 0u64 }
+
+@noabort
+fun contourFanVertexCount(pointCount: U32): U64 =
+  contourFanTriangleCount(pointCount) *% 3u64
+
+@noabort
+fun arcSegmentCount(rawSegments: U32, maxSegments: U32): U32 {
+  val limit = if (maxSegments == 0u32) { 1u32 } else { maxSegments }
+  if (rawSegments < 1u32) {
+    1u32
+  } else if (rawSegments > limit) {
+    limit
+  } else {
+    rawSegments
+  }
+}
+
+@noabort
+fun strokeHalfWidthMilli(strokeWidthMilli: I32): I32 =
+  if (strokeWidthMilli <= 0i32) { 0i32 } else { strokeWidthMilli >> 1u32 }
+
+fun strokeHalfWidth(strokeWidth: F32): F32 =
+  if (!f32IsFinite(strokeWidth) || strokeWidth <= 0.0f32) { 0.0f32 } else { strokeWidth * 0.5f32 }
+
+data SvgPathCmds(val verbs: Buf<PathVerb>, val coordinates: Buf<F32>, val valid: Bool)
+
+data PathContours(
+  val points: Buf<Point>,
+  val contourStarts: Buf<U64>,
+  val contourCounts: Buf<U64>,
+  val contourClosed: Buf<U8>
+)
+
+data TriangulatedPath(val bounds: Rect, val vertices: Buf<PathVertexCmd>)
+
+law pathFillRuleFlag_encoding(evenOdd: Bool):
+  pathFillRuleFlag(false) == PathFillRule.NonZero.discriminant &&
+  pathFillRuleFlag(true) == PathFillRule.EvenOdd.discriminant &&
+  (pathFillRuleFlag(evenOdd) & 1u32) == 0u32
+  proof by cases evenOdd; simp
+
+law contourFanVertexCount_spec(pointCount: U32):
+  (pointCount >= 3u32 || contourFanVertexCount(pointCount) == 0u64) &&
+  (pointCount < 3u32 || contourFanVertexCount(pointCount) == (pointCount.toU64() -% 2u64) *% 3u64) &&
+  contourFanVertexCount(pointCount) == contourFanTriangleCount(pointCount) *% 3u64
+  proof by bv
+
+law arcSegmentCount_bounds(rawSegments: U32, maxSegments: U32):
+  maxSegments == 0u32 ||
+  (
+    arcSegmentCount(rawSegments, maxSegments) >= 1u32 &&
+      arcSegmentCount(rawSegments, maxSegments) <= maxSegments
+  )
+  proof by bv
+
+law strokeHalfWidthMilli_nonneg(strokeWidthMilli: I32):
+  strokeHalfWidthMilli(strokeWidthMilli) >= 0i32 &&
+  (strokeWidthMilli <= 0i32 || strokeHalfWidthMilli(strokeWidthMilli) <= strokeWidthMilli)
+  proof by simp

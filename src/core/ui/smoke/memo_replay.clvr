@@ -1,0 +1,136 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Replayed output must equal a rebuild when the primitives around it moved, were reordered or were
+// clipped differently in between.
+
+private enum ReplayScene {
+  // An overlay opens between two leaves, so it is drawn last but emitted in the middle.
+  OverlayBetweenLeaves,
+  // A memo opens an overlay of its own.
+  OverlayInMemo,
+  // Leaves in a memo that draws them in reverse; frame 2 replays it, frame 3 rebuilds it.
+  ReorderedInMemo,
+  // A leaf and a memo start outside their clip, which then grows over them.
+  GrowingClip,
+  // A leaf with a clip of its own inside a viewbox.
+  ClippedLeafInViewbox
+}
+
+private const REPLAY_FRAMES: U32 = 5u32
+
+private fun replayOverlayQuad(ui: &mut Ui) {
+  ui.beginOverlay()
+  val _ = ui.paintQuad(
+    Rect(20.0f32, 10.0f32, 200.0f32, 60.0f32),
+    0xffff_ffffu32,
+    0u32,
+    0.0f32,
+    0.0f32
+  )
+  ui.endOverlay()
+}
+
+private fun replayBuild(ui: &mut Ui, scene: ReplayScene, frame: U32) {
+  ui.column(Style(id = "page", gap = 4.0f32, pad = 8.0f32)) {
+    when (scene) {
+      ReplayScene.OverlayBetweenLeaves -> {
+        uiSmokeLeaf(this, "a", 40.0f32, 20.0f32, 0xff00_00ffu32)
+        if (frame == 1u32 || frame == 2u32) { replayOverlayQuad(this) }
+        uiSmokeLeaf(this, "b", 50.0f32, 20.0f32, 0x00ff_00ffu32)
+        uiSmokeLeaf(this, "c", 60.0f32, 20.0f32, 0x0000_ffffu32)
+      }
+      ReplayScene.OverlayInMemo -> {
+        box("clip", Style(width = 100.0f32, height = 40.0f32, clip = true)) {
+          memo("m", true, 1u64) {
+            uiSmokeLeaf(this, "a", 40.0f32, 20.0f32, 0xff00_00ffu32)
+            replayOverlayQuad(this)
+          }
+        }
+        uiSmokeLeaf(this, "b", 50.0f32, 20.0f32, 0x00ff_00ffu32)
+      }
+      ReplayScene.ReorderedInMemo -> {
+        memo("m", true, if (frame < 3u32) { 1u64 } else { 2u64 }) {
+          absolute(Style(id = "abs", width = 200.0f32, height = 100.0f32)) {
+            absoluteItem("top", absoluteAt(0.0f32, 0.0f32, 10i32)) {
+              uiSmokeLeaf(this, "a", 40.0f32, 20.0f32, 0xff00_00ffu32)
+            }
+            absoluteItem("bottom", absoluteAt(0.0f32, 0.0f32, 1i32)) {
+              uiSmokeLeaf(this, "b", 50.0f32, 20.0f32, 0x00ff_00ffu32)
+            }
+          }
+        }
+      }
+      ReplayScene.GrowingClip -> {
+        val height = if (frame < 2u32) { 10.0f32 } else { 80.0f32 }
+        box("clip", Style(width = 100.0f32, height = height, clip = true)) {
+          uiSmokeLeaf(this, "a", 40.0f32, 20.0f32, 0xff00_00ffu32)
+          uiSmokeLeaf(this, "b", 50.0f32, 20.0f32, 0x00ff_00ffu32)
+          // A fixed box keeps the room the memo gets the same, so only the clip changes.
+          box("inner", Style(width = 100.0f32, height = 80.0f32)) {
+            memo("m", true, 1u64) {
+              val rectangle = allocRect(60.0f32, 20.0f32)
+              val _ = paintQuad(rectangle, 0x0000_ffffu32, 0u32, 0.0f32, 0.0f32)
+            }
+          }
+        }
+      }
+      ReplayScene.ClippedLeafInViewbox -> {
+        viewbox("vb", 80.0f32, 80.0f32) {
+          uiSmokeLeaf(this, "a", 40.0f32, 40.0f32, 0xff00_00ffu32, clipWidth = 20.0f32)
+        }
+        uiSmokeLeaf(this, "b", 50.0f32, 20.0f32, 0x00ff_00ffu32)
+      }
+    }
+  }
+}
+
+// 1, or 10 + frame when replaying differs from rebuilding, or 20 when nothing was ever replayed.
+private fun replayRun(scene: ReplayScene): U32 {
+  var fastRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var fastScene = Bytes()
+  var naiveScene = Bytes()
+  var paint = Bytes()
+  var platformCommands = Bytes()
+  var a11y = Bytes()
+  var hits = 0u32
+  val mode = RenderMode.GpuScene.discriminant
+  for (frame in 0u32 until REPLAY_FRAMES) {
+    val frameResult =
+      uiStepFast(fastRuntime, Bytes(), mode, fastScene, paint, platformCommands, a11y) {
+        replayBuild(this, scene, frame)
+      }
+    val _ = uiStepNaive(naiveRuntime, Bytes(), mode, naiveScene, paint, platformCommands, a11y) {
+      replayBuild(this, scene, frame)
+    }
+    if (!scenesPrimitivesEq(
+      fastRuntime.prevScene,
+      naiveRuntime.prevScene
+    )) { return 10u32 +% frame }
+    hits = hits +% frameResult.memoHits
+  }
+  if (hits == 0u32) { 20u32 } else { 1u32 }
+}
+
+internal fun uiSmokeMemoReplay(): U32 {
+  val overlay = replayRun(ReplayScene.OverlayBetweenLeaves)
+  if (overlay != 1u32) { return 700u32 +% overlay }
+  val overlayInMemo = replayRun(ReplayScene.OverlayInMemo)
+  if (overlayInMemo != 1u32) { return 720u32 +% overlayInMemo }
+  val reordered = replayRun(ReplayScene.ReorderedInMemo)
+  if (reordered != 1u32) { return 740u32 +% reordered }
+  val clip = replayRun(ReplayScene.GrowingClip)
+  if (clip != 1u32) { return 760u32 +% clip }
+  val viewbox = replayRun(ReplayScene.ClippedLeafInViewbox)
+  if (viewbox != 1u32) { return 780u32 +% viewbox }
+  1u32
+}

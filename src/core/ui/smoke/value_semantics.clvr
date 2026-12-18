@@ -1,0 +1,302 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Copies of frame state keep their contents while painting writes the originals in place.
+
+// Everything a frame writes in place, copied at one point of the build.
+private data UiCopies(
+  val scene: GpuScene,
+  val arena: UiArena,
+  val a11y: A11yTree,
+  val paintSink: PaintSink,
+  val paintSinkBytes: Buf<U8>,
+  val slotTable: SlotTable,
+  val memoTable: MemoTable,
+  val memoSnapshots: Buf<UiMemoSnap>
+)
+
+// `copies[i]` read as `witness[i]` when it was taken.
+private data CopyLog(val enabled: Bool, val copies: Buf<UiCopies>, val witness: Buf<Bytes>)
+
+// What distinguishes one frame of the page from the next.
+private data PageStep(
+  val timestampMilliseconds: U64,
+  val spacer: F32,
+  val shown: Bool,
+  val edits: U32
+)
+
+private data PageOutput(
+  val scene: Bytes,
+  val paint: Bytes,
+  val platform: Bytes,
+  val a11y: Bytes,
+  val memoHits: U32
+)
+
+private fun copyLogNew(enabled: Bool): CopyLog = CopyLog(enabled, Buf<UiCopies>(), Buf<Bytes>())
+
+private fun writeRectBits(output: &mut Buf<U8>, rectangleBits: RectBits) {
+  writeU32Le(output, rectangleBits.xBits)
+  writeU32Le(output, rectangleBits.yBits)
+  writeU32Le(output, rectangleBits.wBits)
+  writeU32Le(output, rectangleBits.hBits)
+}
+
+private fun writeArena(output: &mut Buf<U8>, arena: &UiArena) {
+  writeU64Le(output, arena.nodes.len)
+  for (i in 0u64 until arena.nodes.len) {
+    val node = arena.nodes[i]
+    writeU64Le(output, node.nodeId)
+    writeU32Le(output, node.parent)
+    writeU32Le(output, node.firstChild)
+    writeU32Le(output, node.lastChild)
+    writeU32Le(output, node.nextSibling)
+    writeU32Le(output, node.flags)
+    writeU64Le(output, node.propsHash)
+    writeU64Le(output, node.appearanceHash)
+    writeRectBits(output, node.boundsBits)
+    writeU32Le(output, node.transformScaleBits)
+    writeU32Le(output, node.transformTranslateXBits)
+    writeU32Le(output, node.transformTranslateYBits)
+  }
+}
+
+private fun writeMemo(output: &mut Buf<U8>, table: &MemoTable, snapshots: &Buf<UiMemoSnap>) {
+  writeU64Le(output, table.entries.len)
+  for (i in 0u64 until table.entries.len) {
+    val entry = table.entries[i]
+    writeU64Le(output, entry.nodeId)
+    writeU64Le(output, entry.propsHash)
+    writeU64Le(output, entry.appearanceHash)
+    writeRectBits(output, entry.boundsBits)
+    writeU32Le(output, entry.span.quadStart)
+    writeU32Le(output, entry.span.quadEnd)
+    writeU8(output, if (entry.alive) { 1u8 } else { 0u8 })
+  }
+  writeU64Le(output, snapshots.len)
+  for (snapshot in snapshots) {
+    writeU64Le(output, snapshot.nodeId)
+    writeU32Le(output, snapshot.originXBits)
+    writeU32Le(output, snapshot.originYBits)
+    writeU32Le(output, snapshot.sceneSpan.quadStart)
+    writeU32Le(output, snapshot.sceneSpan.quadEnd)
+    writeU64Le(output, snapshot.focusIds.len)
+    writeU64Le(output, snapshot.slotIds.len)
+    writeU8(output, if (snapshot.alive) { 1u8 } else { 0u8 })
+  }
+}
+
+// Spells out the contents of every copied buffer.
+private fun copiesWitness(copies: &UiCopies): Bytes {
+  var output = Bytes()
+  { val _ = sceneSerialize(copies.scene, output) }
+  writeU64Le(output, copies.scene.clipStack.len)
+  writeArena(output, copies.arena)
+  val _ = a11yComputeDiff(a11yTreeNew(), copies.a11y, true, output)
+  writeU32Le(output, copies.paintSink.opCount)
+  writeU32Le(output, copies.paintSink.clipDepth)
+  writeU64Le(output, copies.paintSink.scopeStack.len)
+  writeU64Le(output, copies.paintSink.currLiveIds.len)
+  output.append(copies.paintSinkBytes)
+  encodeSlotTable(output, copies.slotTable)
+  writeMemo(output, copies.memoTable, copies.memoSnapshots)
+  output
+}
+
+private fun logCopies(ui: &Ui, log: &mut CopyLog) {
+  if (!log.enabled) { return }
+  val copies = UiCopies(
+    ui.scene.share(),
+    ui.arena.share(),
+    ui.a11y.share(),
+    ui.paintSink.share(),
+    ui.paintSinkBytes.share(),
+    ui.slotTable.share(),
+    ui.memoTable.share(),
+    ui.memoSnapshots.share()
+  )
+  log.witness.push(copiesWitness(copies))
+  log.copies.push(copies)
+}
+
+// One painted 40x20 button with a label, an arena node and an accessibility node.
+private fun pageButton(ui: &mut Ui, id: String, fill: U32) {
+  val nodeId = ui.childId(id)
+  val rectangle = ui.allocRect(40.0f32, 20.0f32)
+  val node = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+    nodeId,
+    fill.toU64(),
+    rectangle,
+    NODE_NONE
+  )
+  val spanStart = sceneBeginSpan(ui.scene)
+  { val _ = ui.beginPaintNode(nodeId, rectangle, id.utf8) }
+  val _ = ui.paintQuad(rectangle, fill, 0u32, 0.0f32, 2.0f32)
+  ui.paintText(rectangle.x, rectangle.y, id, 12.0f32, 0x1111_11ffu32)
+  ui.endPaintNode()
+  ui.pushA11yNode(nodeId, A11yRole.Button, A11Y_FLAG_CLICKABLE, rectangle, id, "")
+  ui.recordChildMeta(node, sceneEndSpan(ui.scene, spanStart))
+}
+
+// A panel that enters and leaves with an animation, a memo that is replayed, and layouts that
+// rewrite what their children already painted. `spacer` shifts what follows it.
+private fun buildPage(ui: &mut Ui, step: PageStep, log: &mut CopyLog) {
+  logCopies(ui, log)
+  ui.column(Style(id = "vs_col", pad = 8.0f32, gap = 4.0f32, width = 300.0f32)) {
+    memo("vs_memo", true, 77u64) {
+      row(Style(id = "vs_row", gap = 4.0f32)) {
+        pageButton(this, "memo_a", 0xaa33_33ffu32)
+        pageButton(this, "memo_b", 0x33aa_33ffu32)
+      }
+    }
+    logCopies(this, log)
+    val panel = useAnimatedPresence("vs_panel", step.shown, 100u32, 100u32)
+    if (panel.visible) {
+      val rectangle = allocRect(100.0f32, 10.0f32 + 20.0f32 * panel.progress)
+      val _ = paintQuad(rectangle, 0x2244_88ffu32, 0u32, 0.0f32, 4.0f32)
+    }
+    val _ = allocRect(10.0f32, step.spacer)
+    logCopies(this, log)
+    absolute(Style(id = "vs_abs", width = 120.0f32, height = 50.0f32)) {
+      absoluteItem(
+        "hi",
+        absoluteAt(5.0f32, 5.0f32, 10i32)
+      ) { pageButton(this, "abs_hi", 0xff00_00ffu32) }
+      absoluteItem(
+        "lo",
+        absoluteAt(15.0f32, 9.0f32, 1i32)
+      ) { pageButton(this, "abs_lo", 0x00ff_00ffu32) }
+      logCopies(this, log)
+    }
+    viewbox(
+      "vs_vb",
+      120.0f32,
+      60.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      pageButton(this, "vb_btn", 0x4488_44ffu32)
+      logCopies(this, log)
+    }
+    pageButton(this, "tail", step.edits)
+  }
+  logCopies(ui, log)
+}
+
+private fun stepPage(
+  runtime: &mut UiRuntime,
+  mode: RenderMode,
+  step: PageStep,
+  log: &mut CopyLog
+): PageOutput {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var input = Bytes()
+  encodeInputEvent(input, InputEvent.Tick(step.timestampMilliseconds))
+  val frame = uiStepFast(
+    runtime,
+    input,
+    mode.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    buildPage(this, step, log)
+  }
+  PageOutput(sceneBytes, paintSinkBytes, platformCommands, a11yBytes, frame.memoHits)
+}
+
+private fun pageOutputEq(first: &PageOutput, second: &PageOutput): Bool =
+  first.scene == second.scene && first.paint == second.paint &&
+  first.platform == second.platform && first.a11y == second.a11y
+
+// Two frames: the panel is mounted and the memo recorded.
+private fun warmPage(mode: RenderMode): UiRuntime {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var disabledLog = copyLogNew(false)
+  { val _ = stepPage(runtime, mode, PageStep(1000u64, 20.0f32, true, 1u32), disabledLog) }
+  val _ = stepPage(runtime, mode, PageStep(1200u64, 20.0f32, true, 1u32), disabledLog)
+  runtime
+}
+
+// Copies taken while the page is built survive everything painted, replayed and rearranged after
+// them, and taking them does not change the frame.
+private fun copiesWithinFrame(mode: RenderMode, code: U32): U32 {
+  var runtime = warmPage(mode)
+  var control = warmPage(mode)
+  var log = copyLogNew(true)
+  var disabledLog = copyLogNew(false)
+  val step = PageStep(1230u64, 33.0f32, false, 2u32)
+  val logged = stepPage(runtime, mode, step, log)
+  val plain = stepPage(control, mode, step, disabledLog)
+  if (!pageOutputEq(logged, plain)) { return code }
+  if (logged.memoHits == 0u32) { return code +% 1u32 }
+  if (log.copies.len != 6u64) { return code +% 2u32 }
+  for (i in 0u64 until log.copies.len) {
+    if (copiesWitness(log.copies[i]) != log.witness[i]) { return code +% 3u32 }
+    // The frame went on writing after every copy but the last
+    if (i > 0u64 && log.witness[i] == log.witness[i - 1u64]) { return code +% 4u32 }
+  }
+  1u32
+}
+
+// A runtime kept from an earlier frame is not affected by frames stepped on its original: it later
+// produces the frames a never-copied runtime produces, mid-exit panel and memo replay included.
+private fun keptRuntime(mode: RenderMode, code: U32): U32 {
+  var runtime = warmPage(mode)
+  var control = warmPage(mode)
+  var disabledLog = copyLogNew(false)
+  var kept = runtime.share()
+  { val _ = stepPage(runtime, mode, PageStep(1230u64, 55.0f32, false, 3u32), disabledLog) }
+  val _ = stepPage(runtime, mode, PageStep(1260u64, 5.0f32, false, 4u32), disabledLog)
+  val leaving = PageStep(1240u64, 33.0f32, false, 2u32)
+  if (
+    !pageOutputEq(
+      stepPage(kept, mode, leaving, disabledLog),
+      stepPage(control, mode, leaving, disabledLog)
+    )
+  ) {
+    return code
+  }
+  val gone = PageStep(1400u64, 33.0f32, false, 2u32)
+  if (
+    !pageOutputEq(
+      stepPage(kept, mode, gone, disabledLog),
+      stepPage(control, mode, gone, disabledLog)
+    )
+  ) {
+    return code +% 1u32
+  }
+  1u32
+}
+
+internal fun uiSmokeValueSemantics(): U32 {
+  // 241..245 and 246..250: copies within a frame; 251, 252 and 253, 254: a kept runtime
+  val gpuCopies = copiesWithinFrame(RenderMode.GpuScene, 241u32)
+  if (gpuCopies != 1u32) { return gpuCopies }
+  val sinkCopies = copiesWithinFrame(RenderMode.PaintSink, 246u32)
+  if (sinkCopies != 1u32) { return sinkCopies }
+  val gpuKept = keptRuntime(RenderMode.GpuScene, 251u32)
+  if (gpuKept != 1u32) { return gpuKept }
+  keptRuntime(RenderMode.PaintSink, 253u32)
+}

@@ -1,0 +1,1096 @@
+package cuju.cli.clever
+
+// Pure command-line argument parser and help/version formatter for `cuju`.
+// Exact parity with `native/cuju-cli/src/cli.rs`.
+
+const DEFAULT_WEB_DEV_PORT: U16 = 8080u16
+
+const TARGET_NATIVE: U8 = 0u8
+const TARGET_WEB: U8 = 1u8
+const TARGET_LINUX: U8 = 2u8
+const TARGET_WINDOWS: U8 = 3u8
+const TARGET_MACOS: U8 = 4u8
+const TARGET_ANDROID: U8 = 5u8
+const TARGET_IOS: U8 = 6u8
+
+// `cuju dev` hot reload mode (`HotReloadMode` in `src/cli.rs`): no flag means automatic.
+const HOT_RELOAD_DISABLED: U8 = 0u8
+const HOT_RELOAD_REQUIRED: U8 = 1u8
+const HOT_RELOAD_AUTO: U8 = 2u8
+
+const CLI_RES_OK: U8 = 0u8
+const CLI_RES_ERR: U8 = 1u8
+
+const CMD_HELP: U8 = 0u8
+const CMD_VERSION: U8 = 1u8
+const CMD_NEW: U8 = 2u8
+const CMD_DEV: U8 = 3u8
+const CMD_TEST: U8 = 4u8
+const CMD_BUILD: U8 = 5u8
+const CMD_DOCTOR: U8 = 6u8
+
+const MAX_CLI_WIRE_BYTES: U64 = 1_048_576u64
+const MAX_CLI_ARGS: U64 = 4_096u64
+const MAX_VERSION_BYTES: U64 = 256u64
+
+internal fun helpTextBytes(version: &Slice<U8>): Bytes {
+  val versionLength = if (version.len <= MAX_VERSION_BYTES) {
+    version.len
+  } else {
+    MAX_VERSION_BYTES
+  }
+  var output = Bytes()
+  pushBytes(output, b"cuju ")
+  pushSliceRange(output, version, 0u64, versionLength)
+  pushBytes(
+    output,
+    b"\nCreates, runs, tests and builds Cuju apps.\n\n"
+  )
+  pushBytes(output, b"USAGE:\n    cuju <COMMAND> [OPTIONS]\n\n")
+  pushBytes(output, b"COMMANDS:\n")
+  pushBytes(output, b"    new <name>            Create an app in a new directory\n")
+  pushBytes(output, b"    dev [project_dir]     Run the app and reload it after every edit\n")
+  pushBytes(
+    output,
+    b"    test [project_dir]    Check the sources and run the app without a window\n"
+  )
+  pushBytes(
+    output,
+    b"    build [project_dir]   Make a folder with the finished desktop or web app\n"
+  )
+  pushBytes(
+    output,
+    b"    doctor [project_dir]  Show which of the needed tools this machine has\n\n"
+  )
+  pushBytes(output, b"OPTIONS:\n")
+  pushBytes(output, b"    -h, --help            Print help\n")
+  pushBytes(output, b"    -V, --version         Print the version\n\n")
+  pushBytes(output, b"Run `cuju <COMMAND> --help` for the options of a command.\n")
+  output
+}
+
+internal fun subcommandHelpBytes(command: &Slice<U8>, version: &Slice<U8>): Bytes {
+  if (sliceEqBytes(command, 0u64, command.len, b"new")) {
+    var output = Bytes()
+    pushBytes(output, b"USAGE:\n    cuju new <name> [OPTIONS]\n\n")
+    pushBytes(output, b"OPTIONS:\n")
+    pushBytes(output, b"    --dir <PATH>          Directory to create [default: ./<name>]\n")
+    pushBytes(
+      output,
+      b"    --cuju-path <PATH>    Cuju checkout the app uses [default: the one of this command]\n"
+    )
+    pushBytes(output, b"    --app-id <ID>         Reverse-DNS app ID, such as org.example.demo\n")
+    return output
+  }
+  if (sliceEqBytes(command, 0u64, command.len, b"dev")) {
+    var output = Bytes()
+    pushBytes(output, b"USAGE:\n    cuju dev [project_dir] [OPTIONS]\n\n")
+    pushBytes(output, b"OPTIONS:\n")
+    pushBytes(
+      output,
+      b"    --target <TARGET>     `native` (default), `linux`, `windows`, `macos`, `android`, `ios`, or `web`\n"
+    )
+    pushBytes(output, b"    --port <PORT>         Port of the web server [default: 8080]\n")
+    pushBytes(
+      output,
+      b"    --hot-reload=<BOOL>   Reload the native app after every edit; `true` fails without\n                          clever-hot-reload [default: on when clever-hot-reload is found]\n"
+    )
+    pushBytes(
+      output,
+      b"    --headless            Run without a window and exit; for web, build and check the page\n"
+    )
+    pushBytes(output, b"    --frames <N>          Frames to run with --headless [default: 1]\n")
+    pushBytes(output, b"    --width <PX>          Width of the window\n")
+    pushBytes(output, b"    --height <PX>         Height of the window\n")
+    pushBytes(output, b"    --perf-hud            Show frame times over the app\n")
+    pushBytes(
+      output,
+      b"    --disable-memo        Run the body of every `memo` block in every frame\n"
+    )
+    pushBytes(
+      output,
+      b"    --disable-patch       Build every frame anew instead of patching the last one\n"
+    )
+    return output
+  }
+  if (sliceEqBytes(command, 0u64, command.len, b"test")) {
+    var output = Bytes()
+    pushBytes(output, b"USAGE:\n    cuju test [project_dir] [OPTIONS]\n\n")
+    pushBytes(output, b"OPTIONS:\n")
+    pushBytes(
+      output,
+      b"    --parity              Also check that redrawing only what changed gives the same pixels\n"
+    )
+    pushBytes(
+      output,
+      b"    --prove               Also prove the laws in the sources with `clever prove`\n"
+    )
+    return output
+  }
+  if (sliceEqBytes(command, 0u64, command.len, b"build")) {
+    var output = Bytes()
+    pushBytes(output, b"USAGE:\n    cuju build [project_dir] [OPTIONS]\n\n")
+    pushBytes(output, b"OPTIONS:\n")
+    pushBytes(
+      output,
+      b"    --target <TARGET>     `native` (default), `linux`, `windows`, `macos`, `android`, `ios`, or `web`\n"
+    )
+    pushBytes(output, b"    --release             Optimize\n")
+    pushBytes(
+      output,
+      b"    --out-dir <DIR>       Folder to write [default: dist/debug, dist/release, dist/web, or dist/<target>]\n"
+    )
+    return output
+  }
+  if (sliceEqBytes(command, 0u64, command.len, b"doctor")) {
+    var output = Bytes()
+    pushBytes(output, b"USAGE:\n    cuju doctor [project_dir]\n\n")
+    pushBytes(
+      output,
+      b"Looks for the Clever toolchain, cross-platform Rust targets and SDKs\n"
+    )
+    pushBytes(
+      output,
+      b"(Linux, Windows, macOS, Android, iOS, Web), C/Wasm compilers, runtime\n"
+    )
+    pushBytes(
+      output,
+      b"libraries, and checks the project's cuju.toml.\n"
+    )
+    return output
+  }
+  helpTextBytes(version)
+}
+
+internal fun versionTextBytes(version: &Slice<U8>): Bytes {
+  val versionLength = if (version.len <= MAX_VERSION_BYTES) {
+    version.len
+  } else {
+    MAX_VERSION_BYTES
+  }
+  var output = Bytes()
+  pushBytes(output, b"cuju ")
+  pushSliceRange(output, version, 0u64, versionLength)
+  output
+}
+
+private fun encodeUsageErr(message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(CLI_RES_ERR)
+  pushLpBytes(output, message)
+  output
+}
+
+private fun encodeHelpCmd(text: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_HELP)
+  pushLpBytes(output, text)
+  output
+}
+
+private fun encodeVersionCmd(text: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_VERSION)
+  pushLpBytes(output, text)
+  output
+}
+
+private data SplitFlag(
+  val flagStart: U64,
+  val flagEnd: U64,
+  val hasInline: Bool,
+  val valueStart: U64,
+  val valueEnd: U64
+)
+
+private fun splitFlagSpan(wire: &Slice<U8>, span: Span): SplitFlag {
+  val spanLength = if (span.end >= span.start) {
+    span.end -% span.start
+  } else {
+    0u64
+  }
+  if (
+    spanLength >= 2u64 &&
+      sliceByteAt(wire, span.start) == 0x2Du8 &&
+      sliceByteAt(wire, span.start +% 1u64) == 0x2Du8
+  ) {
+    val equalsOption = findByteInSlice(wire, span.start +% 2u64, span.end, 0x3Du8)
+    if (equalsOption != null) {
+      return SplitFlag(span.start, equalsOption, true, equalsOption +% 1u64, span.end)
+    }
+    return SplitFlag(span.start, span.end, false, span.end, span.end)
+  }
+  if (
+    spanLength >= 1u64 &&
+      sliceByteAt(wire, span.start) == 0x2Du8 &&
+      !(spanLength >= 2u64 && sliceByteAt(wire, span.start +% 1u64) == 0x2Du8)
+  ) {
+    val equalsOption = findByteInSlice(wire, span.start +% 1u64, span.end, 0x3Du8)
+    if (equalsOption != null && equalsOption > span.start +% 1u64) {
+      return SplitFlag(span.start, equalsOption, true, equalsOption +% 1u64, span.end)
+    }
+  }
+  SplitFlag(span.start, span.end, false, span.end, span.end)
+}
+
+private fun rejectInlineVal(wire: &Slice<U8>, splitFlag: SplitFlag): Bytes? {
+  if (splitFlag.hasInline) {
+    var message = Bytes()
+    pushBytes(message, b"flag `")
+    pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+    pushBytes(message, b"` does not take a value (got `")
+    pushSliceRange(message, wire, splitFlag.valueStart, splitFlag.valueEnd)
+    pushBytes(message, b"`)")
+    return Some(message)
+  }
+  null
+}
+
+private data TakenVal(val span: Span, val nextIndex: U64)
+
+private fun takeOptionValue(
+  wire: &Slice<U8>,
+  splitFlag: SplitFlag,
+  arguments: &Buf<Span>,
+  index: U64
+): Result<TakenVal, Bytes> {
+  if (splitFlag.hasInline) {
+    if (splitFlag.valueStart >= splitFlag.valueEnd) {
+      var message = Bytes()
+      pushBytes(message, b"option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` requires a non-empty value")
+      return Err(message)
+    }
+    return Ok(TakenVal(Span(splitFlag.valueStart, splitFlag.valueEnd), index))
+  }
+  val next = index +% 1u64
+  if (next >= arguments.len) {
+    var message = Bytes()
+    pushBytes(message, b"option `")
+    pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+    pushBytes(message, b"` requires a value")
+    return Err(message)
+  }
+  val valueSpan = arguments[next]
+  if (valueSpan.start >= valueSpan.end) {
+    var message = Bytes()
+    pushBytes(message, b"option `")
+    pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+    pushBytes(message, b"` requires a non-empty value")
+    return Err(message)
+  }
+  Ok(TakenVal(valueSpan, next))
+}
+
+private fun subcommandHelpForLit(command: &Bytes, version: &Slice<U8>): Bytes =
+  subcommandHelpBytes(command.sub(0u64, command.len), version)
+
+private fun parsePositiveU32Opt(
+  wire: &Slice<U8>,
+  flagStart: U64,
+  flagEnd: U64,
+  valueSpan: Span
+): Result<U32, Bytes> {
+  val parsed = parseRustU32(wire, valueSpan.start, valueSpan.end)
+  if (parsed == null) {
+    var message = Bytes()
+    pushBytes(message, b"invalid ")
+    pushSliceRange(message, wire, flagStart, flagEnd)
+    pushBytes(message, b" value `")
+    pushSliceRange(message, wire, valueSpan.start, valueSpan.end)
+    pushBytes(message, b"`: expected positive integer")
+    return Err(message)
+  }
+  if (parsed == 0u32) {
+    var message = Bytes()
+    pushBytes(message, b"invalid ")
+    pushSliceRange(message, wire, flagStart, flagEnd)
+    pushBytes(message, b" value `")
+    pushSliceRange(message, wire, valueSpan.start, valueSpan.end)
+    pushBytes(message, b"`: must be >= 1")
+    return Err(message)
+  }
+  Ok(parsed)
+}
+
+private fun parseTargetOpt(wire: &Slice<U8>, valueSpan: Span): Result<U8, Bytes> {
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"native")) {
+    return Ok(TARGET_NATIVE)
+  }
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"linux")) {
+    return Ok(TARGET_LINUX)
+  }
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"windows")) {
+    return Ok(TARGET_WINDOWS)
+  }
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"macos")) {
+    return Ok(TARGET_MACOS)
+  }
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"android")) {
+    return Ok(TARGET_ANDROID)
+  }
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"ios")) {
+    return Ok(TARGET_IOS)
+  }
+  if (sliceEqBytes(wire, valueSpan.start, valueSpan.end, b"web")) {
+    return Ok(TARGET_WEB)
+  }
+  var message = Bytes()
+  pushBytes(message, b"invalid --target value `")
+  pushSliceRange(message, wire, valueSpan.start, valueSpan.end)
+  pushBytes(
+    message,
+    b"`: expected `native`, `linux`, `windows`, `macos`, `android`, `ios`, or `web`"
+  )
+  Err(message)
+}
+
+private fun parsePortOpt(wire: &Slice<U8>, valueSpan: Span): Result<U16, Bytes> {
+  val parsed = parseRustU16(wire, valueSpan.start, valueSpan.end)
+  if (parsed == null) {
+    var message = Bytes()
+    pushBytes(message, b"invalid --port value `")
+    pushSliceRange(message, wire, valueSpan.start, valueSpan.end)
+    pushBytes(message, b"`: expected integer in 1..=65535")
+    return Err(message)
+  }
+  if (parsed == 0u16) {
+    return Err(cloneBytes(b"invalid --port value `0`: expected integer in 1..=65535"))
+  }
+  Ok(parsed)
+}
+
+private fun parseHotReloadVal(wire: &Slice<U8>, splitFlag: SplitFlag): Result<U8, Bytes> {
+  if (!splitFlag.hasInline) {
+    return Ok(HOT_RELOAD_REQUIRED)
+  }
+  if (sliceEqBytes(wire, splitFlag.valueStart, splitFlag.valueEnd, b"true")) {
+    return Ok(HOT_RELOAD_REQUIRED)
+  }
+  if (sliceEqBytes(wire, splitFlag.valueStart, splitFlag.valueEnd, b"false")) {
+    return Ok(HOT_RELOAD_DISABLED)
+  }
+  var message = Bytes()
+  pushBytes(message, b"invalid --hot-reload value `")
+  pushSliceRange(message, wire, splitFlag.valueStart, splitFlag.valueEnd)
+  pushBytes(message, b"`: expected `true` or `false`")
+  Err(message)
+}
+
+private fun isFlagDash(wire: &Slice<U8>, start: U64, end: U64): Bool =
+  start < end && sliceByteAt(wire, start) == 0x2Du8
+
+private fun parseNewArgs(
+  wire: &Slice<U8>,
+  arguments: &Buf<Span>,
+  version: &Slice<U8>
+): Bytes {
+  var hasName = false
+  var name = Bytes()
+  var hasDirectory = false
+  var directory = Bytes()
+  var hasCujuPath = false
+  var cujuPath = Bytes()
+  var hasAppId = false
+  var appId = Bytes()
+
+  var index = 1u64
+  val argumentCount = arguments.len
+  for (_ in 1u64 until argumentCount) {
+    if (index >= argumentCount) {
+      break
+    }
+    val span = arguments[index]
+    val splitFlag = splitFlagSpan(wire, span)
+    if (
+      sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"-h") ||
+        sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--help")
+    ) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      return encodeHelpCmd(subcommandHelpForLit(b"new", version))
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--dir")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          directory = copySliceRange(wire, takenValue.value.span.start, takenValue.value.span.end)
+          hasDirectory = true
+          index = takenValue.value.nextIndex
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--cuju-path")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          cujuPath = copySliceRange(wire, takenValue.value.span.start, takenValue.value.span.end)
+          hasCujuPath = true
+          index = takenValue.value.nextIndex
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--app-id")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          appId = copySliceRange(wire, takenValue.value.span.start, takenValue.value.span.end)
+          hasAppId = true
+          index = takenValue.value.nextIndex
+        }
+      }
+    } else if (isFlagDash(wire, splitFlag.flagStart, splitFlag.flagEnd)) {
+      var message = Bytes()
+      pushBytes(message, b"unrecognized option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju new`")
+      return encodeUsageErr(message)
+    } else {
+      if (hasName) {
+        var message = Bytes()
+        pushBytes(message, b"unexpected extra positional argument `")
+        pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+        pushBytes(message, b"` for `cuju new`")
+        return encodeUsageErr(message)
+      }
+      name = copySliceRange(wire, splitFlag.flagStart, splitFlag.flagEnd)
+      hasName = true
+    }
+    index = index +% 1u64
+  }
+
+  if (!hasName) {
+    return encodeUsageErr(b"`cuju new` requires `<name>` (e.g. `cuju new my-app`)")
+  }
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_NEW)
+  pushLpBytes(output, name)
+  pushOptLpBytes(output, hasDirectory, directory)
+  pushOptLpBytes(output, hasCujuPath, cujuPath)
+  pushOptLpBytes(output, hasAppId, appId)
+  output
+}
+
+private fun parseDevArgs(
+  wire: &Slice<U8>,
+  arguments: &Buf<Span>,
+  version: &Slice<U8>
+): Bytes {
+  var projectDirectory = cloneBytes(b".")
+  var directorySet = false
+  var target = TARGET_NATIVE
+  var port = DEFAULT_WEB_DEV_PORT
+  var hotReload = HOT_RELOAD_AUTO
+  var headless = false
+  var hasWidth = false
+  var width = 0u32
+  var hasHeight = false
+  var height = 0u32
+  var frames = 1u32
+  var performanceHud = false
+  var disableMemo = false
+  var disablePatch = false
+
+  var index = 1u64
+  val argumentCount = arguments.len
+  for (_ in 1u64 until argumentCount) {
+    if (index >= argumentCount) {
+      break
+    }
+    val span = arguments[index]
+    val splitFlag = splitFlagSpan(wire, span)
+    if (
+      sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"-h") ||
+        sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--help")
+    ) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      return encodeHelpCmd(subcommandHelpForLit(b"dev", version))
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--headless")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      headless = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--perf-hud")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      performanceHud = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--disable-memo")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      disableMemo = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--disable-patch")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      disablePatch = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--hot-reload")) {
+      val hotReloadResult = parseHotReloadVal(wire, splitFlag)
+      when (hotReloadResult) {
+        is Err -> return encodeUsageErr(hotReloadResult.error)
+        is Ok -> hotReload = hotReloadResult.value
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--target")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          val targetResult = parseTargetOpt(wire, takenValue.value.span)
+          when (targetResult) {
+            is Err -> return encodeUsageErr(targetResult.error)
+            is Ok -> target = targetResult.value
+          }
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--port")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          val portResult = parsePortOpt(wire, takenValue.value.span)
+          when (portResult) {
+            is Err -> return encodeUsageErr(portResult.error)
+            is Ok -> port = portResult.value
+          }
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--width")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          val valueResult =
+            parsePositiveU32Opt(wire, splitFlag.flagStart, splitFlag.flagEnd, takenValue.value.span)
+          when (valueResult) {
+            is Err -> return encodeUsageErr(valueResult.error)
+            is Ok -> {
+              width = valueResult.value
+              hasWidth = true
+            }
+          }
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--height")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          val valueResult =
+            parsePositiveU32Opt(wire, splitFlag.flagStart, splitFlag.flagEnd, takenValue.value.span)
+          when (valueResult) {
+            is Err -> return encodeUsageErr(valueResult.error)
+            is Ok -> {
+              height = valueResult.value
+              hasHeight = true
+            }
+          }
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--frames")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          val valueResult =
+            parsePositiveU32Opt(wire, splitFlag.flagStart, splitFlag.flagEnd, takenValue.value.span)
+          when (valueResult) {
+            is Err -> return encodeUsageErr(valueResult.error)
+            is Ok -> frames = valueResult.value
+          }
+        }
+      }
+    } else if (isFlagDash(wire, splitFlag.flagStart, splitFlag.flagEnd)) {
+      var message = Bytes()
+      pushBytes(message, b"unrecognized option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju dev`")
+      return encodeUsageErr(message)
+    } else {
+      if (directorySet) {
+        var message = Bytes()
+        pushBytes(message, b"unexpected extra positional argument `")
+        pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+        pushBytes(message, b"` for `cuju dev`")
+        return encodeUsageErr(message)
+      }
+      projectDirectory = copySliceRange(wire, splitFlag.flagStart, splitFlag.flagEnd)
+      directorySet = true
+    }
+    index = index +% 1u64
+  }
+
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_DEV)
+  pushLpBytes(output, projectDirectory)
+  output.push(target)
+  pushLe16(output, port)
+  output.push(hotReload)
+  output.push(if (headless) { 1u8 } else { 0u8 })
+  output.push(if (hasWidth) { 1u8 } else { 0u8 })
+  pushLe32(output, width)
+  output.push(if (hasHeight) { 1u8 } else { 0u8 })
+  pushLe32(output, height)
+  pushLe32(output, frames)
+  output.push(if (performanceHud) { 1u8 } else { 0u8 })
+  output.push(if (disableMemo) { 1u8 } else { 0u8 })
+  output.push(if (disablePatch) { 1u8 } else { 0u8 })
+  output
+}
+
+private fun parseTestArgs(
+  wire: &Slice<U8>,
+  arguments: &Buf<Span>,
+  version: &Slice<U8>
+): Bytes {
+  var projectDirectory = cloneBytes(b".")
+  var directorySet = false
+  var parity = false
+  var prove = false
+  var headless = true
+
+  for (index in 1u64 until arguments.len) {
+    val span = arguments[index]
+    val splitFlag = splitFlagSpan(wire, span)
+    if (
+      sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"-h") ||
+        sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--help")
+    ) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      return encodeHelpCmd(subcommandHelpForLit(b"test", version))
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--parity")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      parity = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--prove")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      prove = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--headless")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      headless = true
+    } else if (isFlagDash(wire, splitFlag.flagStart, splitFlag.flagEnd)) {
+      var message = Bytes()
+      pushBytes(message, b"unrecognized option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju test`")
+      return encodeUsageErr(message)
+    } else {
+      if (directorySet) {
+        var message = Bytes()
+        pushBytes(message, b"unexpected extra positional argument `")
+        pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+        pushBytes(message, b"` for `cuju test`")
+        return encodeUsageErr(message)
+      }
+      projectDirectory = copySliceRange(wire, splitFlag.flagStart, splitFlag.flagEnd)
+      directorySet = true
+    }
+  }
+
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_TEST)
+  pushLpBytes(output, projectDirectory)
+  output.push(if (parity) { 1u8 } else { 0u8 })
+  output.push(if (prove) { 1u8 } else { 0u8 })
+  output.push(if (headless) { 1u8 } else { 0u8 })
+  output
+}
+
+private fun parseBuildArgs(
+  wire: &Slice<U8>,
+  arguments: &Buf<Span>,
+  version: &Slice<U8>
+): Bytes {
+  var projectDirectory = cloneBytes(b".")
+  var directorySet = false
+  var target = TARGET_NATIVE
+  var release = false
+  var hasOutputDirectory = false
+  var outputDirectory = Bytes()
+
+  var index = 1u64
+  val argumentCount = arguments.len
+  for (_ in 1u64 until argumentCount) {
+    if (index >= argumentCount) {
+      break
+    }
+    val span = arguments[index]
+    val splitFlag = splitFlagSpan(wire, span)
+    if (
+      sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"-h") ||
+        sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--help")
+    ) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      return encodeHelpCmd(subcommandHelpForLit(b"build", version))
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--release")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      release = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--target")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          val targetResult = parseTargetOpt(wire, takenValue.value.span)
+          when (targetResult) {
+            is Err -> return encodeUsageErr(targetResult.error)
+            is Ok -> target = targetResult.value
+          }
+        }
+      }
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--out-dir")) {
+      val takenValue = takeOptionValue(wire, splitFlag, arguments, index)
+      when (takenValue) {
+        is Err -> return encodeUsageErr(takenValue.error)
+        is Ok -> {
+          index = takenValue.value.nextIndex
+          outputDirectory =
+            copySliceRange(wire, takenValue.value.span.start, takenValue.value.span.end)
+          hasOutputDirectory = true
+        }
+      }
+    } else if (isFlagDash(wire, splitFlag.flagStart, splitFlag.flagEnd)) {
+      var message = Bytes()
+      pushBytes(message, b"unrecognized option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju build`")
+      return encodeUsageErr(message)
+    } else {
+      if (directorySet) {
+        var message = Bytes()
+        pushBytes(message, b"unexpected extra positional argument `")
+        pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+        pushBytes(message, b"` for `cuju build`")
+        return encodeUsageErr(message)
+      }
+      projectDirectory = copySliceRange(wire, splitFlag.flagStart, splitFlag.flagEnd)
+      directorySet = true
+    }
+    index = index +% 1u64
+  }
+
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_BUILD)
+  pushLpBytes(output, projectDirectory)
+  output.push(target)
+  output.push(if (release) { 1u8 } else { 0u8 })
+  pushOptLpBytes(output, hasOutputDirectory, outputDirectory)
+  output
+}
+
+private fun parseDoctorArgs(
+  wire: &Slice<U8>,
+  arguments: &Buf<Span>,
+  version: &Slice<U8>
+): Bytes {
+  var projectDirectory = cloneBytes(b".")
+  var directorySet = false
+
+  for (index in 1u64 until arguments.len) {
+    val span = arguments[index]
+    val splitFlag = splitFlagSpan(wire, span)
+    if (
+      sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"-h") ||
+        sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--help")
+    ) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      return encodeHelpCmd(subcommandHelpForLit(b"doctor", version))
+    } else if (isFlagDash(wire, splitFlag.flagStart, splitFlag.flagEnd)) {
+      var message = Bytes()
+      pushBytes(message, b"unrecognized option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju doctor`")
+      return encodeUsageErr(message)
+    } else {
+      if (directorySet) {
+        var message = Bytes()
+        pushBytes(message, b"unexpected extra positional argument `")
+        pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+        pushBytes(message, b"` for `cuju doctor`")
+        return encodeUsageErr(message)
+      }
+      projectDirectory = copySliceRange(wire, splitFlag.flagStart, splitFlag.flagEnd)
+      directorySet = true
+    }
+  }
+
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_DOCTOR)
+  pushLpBytes(output, projectDirectory)
+  output
+}
+
+internal fun parseArgsWire(argumentsWire: &Slice<U8>, version: &Slice<U8>): Bytes {
+  if (argumentsWire.len > MAX_CLI_WIRE_BYTES) {
+    return encodeUsageErr(b"CLI arguments exceed maximum supported size")
+  }
+  if (argumentsWire.len < 4u64) {
+    return encodeUsageErr(b"malformed CLI argument buffer")
+  }
+  val argumentCount = readLe32(argumentsWire, 0u64).toU64()
+  if (argumentCount > MAX_CLI_ARGS) {
+    return encodeUsageErr(b"CLI argument count exceeds maximum supported limit")
+  }
+  var arguments = Buf<Span>()
+  var offset = 4u64
+  for (_ in 0u64 until argumentCount) {
+    if (offset > argumentsWire.len || argumentsWire.len -% offset < 4u64) {
+      return encodeUsageErr(b"truncated CLI argument length")
+    }
+    val argumentLength = readLe32(argumentsWire, offset).toU64()
+    offset = offset +% 4u64
+    if (offset > argumentsWire.len || argumentsWire.len -% offset < argumentLength) {
+      return encodeUsageErr(b"truncated CLI argument payload")
+    }
+    arguments.push(Span(offset, offset +% argumentLength))
+    offset = offset +% argumentLength
+  }
+
+  if (arguments.len == 0u64) {
+    return encodeHelpCmd(helpTextBytes(version))
+  }
+
+  val first = arguments[0u64]
+  val splitFlag = splitFlagSpan(argumentsWire, first)
+  if (
+    sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"-h") ||
+      sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"--help")
+  ) {
+    val rejectedError = rejectInlineVal(argumentsWire, splitFlag)
+    if (rejectedError != null) {
+      return encodeUsageErr(rejectedError)
+    }
+    if (arguments.len >= 2u64) {
+      val subcommandSpan = arguments[1u64]
+      val subcommandBytes =
+        copySliceRange(argumentsWire, subcommandSpan.start, subcommandSpan.end)
+      return encodeHelpCmd(
+        subcommandHelpBytes(subcommandBytes.sub(0u64, subcommandBytes.len), version)
+      )
+    }
+    return encodeHelpCmd(helpTextBytes(version))
+  }
+  if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"help")) {
+    if (arguments.len >= 2u64) {
+      val subcommandSpan = arguments[1u64]
+      val subcommandBytes =
+        copySliceRange(argumentsWire, subcommandSpan.start, subcommandSpan.end)
+      return encodeHelpCmd(
+        subcommandHelpBytes(subcommandBytes.sub(0u64, subcommandBytes.len), version)
+      )
+    }
+    return encodeHelpCmd(helpTextBytes(version))
+  }
+  if (
+    sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"-V") ||
+      sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"--version")
+  ) {
+    val rejectedError = rejectInlineVal(argumentsWire, splitFlag)
+    if (rejectedError != null) {
+      return encodeUsageErr(rejectedError)
+    }
+    return encodeVersionCmd(versionTextBytes(version))
+  }
+  if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"new")) {
+    return parseNewArgs(argumentsWire, arguments, version)
+  }
+  if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"dev")) {
+    return parseDevArgs(argumentsWire, arguments, version)
+  }
+  if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"test")) {
+    return parseTestArgs(argumentsWire, arguments, version)
+  }
+  if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"build")) {
+    return parseBuildArgs(argumentsWire, arguments, version)
+  }
+  if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"doctor")) {
+    return parseDoctorArgs(argumentsWire, arguments, version)
+  }
+
+  var message = Bytes()
+  pushBytes(message, b"unrecognized command `")
+  pushSliceRange(message, argumentsWire, first.start, first.end)
+  pushBytes(
+    message,
+    b"` (expected `new`, `dev`, `test`, `build`, or `doctor`; pass `--help` for usage)"
+  )
+  encodeUsageErr(message)
+}
+
+// --- Unit tests ---
+
+private fun packTestArgs(items: &Buf<Bytes>): Bytes {
+  var output = Bytes()
+  pushLe32(output, items.len.truncU32())
+  for (i in 0u64 until items.len) {
+    if (i < items.len) {
+      pushLpBytes(output, items[i])
+    }
+  }
+  output
+}
+
+test "cli help, version, and subcommand parsing" {
+  val version = b"0.1.0"
+  checkEq(bytesEq(versionTextBytes(version.sub(0u64, version.len)), b"cuju 0.1.0"), true)
+
+  val emptyArguments = packTestArgs(Buf<Bytes>())
+  val emptyResult = parseArgsWire(
+    emptyArguments.sub(0u64, emptyArguments.len),
+    version.sub(0u64, version.len)
+  )
+  checkEq(bytesByteAt(emptyResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(emptyResult, 1u64), CMD_HELP)
+
+  var devArguments = Buf<Bytes>()
+  devArguments.push(cloneBytes(b"dev"))
+  devArguments.push(cloneBytes(b"./proj"))
+  devArguments.push(cloneBytes(b"--target=web"))
+  devArguments.push(cloneBytes(b"--port"))
+  devArguments.push(cloneBytes(b"9090"))
+  devArguments.push(cloneBytes(b"--hot-reload=false"))
+  val devWire = packTestArgs(devArguments)
+  val devResult =
+    parseArgsWire(devWire.sub(0u64, devWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(devResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(devResult, 1u64), CMD_DEV)
+
+  var badHelp = Buf<Bytes>()
+  badHelp.push(cloneBytes(b"--help=foo"))
+  val badWire = packTestArgs(badHelp)
+  val badResult =
+    parseArgsWire(badWire.sub(0u64, badWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(badResult, 0u64), CLI_RES_ERR)
+
+  var badPort = Buf<Bytes>()
+  badPort.push(cloneBytes(b"dev"))
+  badPort.push(cloneBytes(b"--port"))
+  badPort.push(cloneBytes(b"0"))
+  val badPortWire = packTestArgs(badPort)
+  val badPortResult =
+    parseArgsWire(badPortWire.sub(0u64, badPortWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(badPortResult, 0u64), CLI_RES_ERR)
+}
+
+test "cli parses new, test, build, doctor, and help subcommands" {
+  val version = b"0.2.3"
+
+  var newArguments = Buf<Bytes>()
+  newArguments.push(cloneBytes(b"new"))
+  newArguments.push(cloneBytes(b"demo"))
+  newArguments.push(cloneBytes(b"--app-id=org.example.demo"))
+  val newWire = packTestArgs(newArguments)
+  val newResult =
+    parseArgsWire(newWire.sub(0u64, newWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(newResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(newResult, 1u64), CMD_NEW)
+
+  var testArguments = Buf<Bytes>()
+  testArguments.push(cloneBytes(b"test"))
+  testArguments.push(cloneBytes(b"--parity"))
+  testArguments.push(cloneBytes(b"--prove"))
+  val testWire = packTestArgs(testArguments)
+  val testResult =
+    parseArgsWire(testWire.sub(0u64, testWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(testResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(testResult, 1u64), CMD_TEST)
+
+  var buildArguments = Buf<Bytes>()
+  buildArguments.push(cloneBytes(b"build"))
+  buildArguments.push(cloneBytes(b"--target=web"))
+  buildArguments.push(cloneBytes(b"--release"))
+  val buildWire = packTestArgs(buildArguments)
+  val buildResult =
+    parseArgsWire(buildWire.sub(0u64, buildWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(buildResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(buildResult, 1u64), CMD_BUILD)
+
+  var androidBuildArguments = Buf<Bytes>()
+  androidBuildArguments.push(cloneBytes(b"build"))
+  androidBuildArguments.push(cloneBytes(b"--target"))
+  androidBuildArguments.push(cloneBytes(b"android"))
+  val androidBuildWire = packTestArgs(androidBuildArguments)
+  val androidBuildResult =
+    parseArgsWire(androidBuildWire.sub(0u64, androidBuildWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(androidBuildResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(androidBuildResult, 1u64), CMD_BUILD)
+
+  var iosBuildArguments = Buf<Bytes>()
+  iosBuildArguments.push(cloneBytes(b"build"))
+  iosBuildArguments.push(cloneBytes(b"--target=ios"))
+  val iosBuildWire = packTestArgs(iosBuildArguments)
+  val iosBuildResult =
+    parseArgsWire(iosBuildWire.sub(0u64, iosBuildWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(iosBuildResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(iosBuildResult, 1u64), CMD_BUILD)
+
+  var badTargetArguments = Buf<Bytes>()
+  badTargetArguments.push(cloneBytes(b"build"))
+  badTargetArguments.push(cloneBytes(b"--target=fuchsia"))
+  val badTargetWire = packTestArgs(badTargetArguments)
+  val badTargetResult =
+    parseArgsWire(badTargetWire.sub(0u64, badTargetWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(badTargetResult, 0u64), CLI_RES_ERR)
+
+  var doctorArguments = Buf<Bytes>()
+  doctorArguments.push(cloneBytes(b"doctor"))
+  doctorArguments.push(cloneBytes(b"./app"))
+  val doctorWire = packTestArgs(doctorArguments)
+  val doctorResult =
+    parseArgsWire(doctorWire.sub(0u64, doctorWire.len), version.sub(0u64, version.len))
+  checkEq(bytesByteAt(doctorResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(doctorResult, 1u64), CMD_DOCTOR)
+
+  var helpSubcommand = Buf<Bytes>()
+  helpSubcommand.push(cloneBytes(b"help"))
+  helpSubcommand.push(cloneBytes(b"dev"))
+  val helpSubcommandWire = packTestArgs(helpSubcommand)
+  val helpSubcommandResult = parseArgsWire(
+    helpSubcommandWire.sub(0u64, helpSubcommandWire.len),
+    version.sub(0u64, version.len)
+  )
+  checkEq(bytesByteAt(helpSubcommandResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(helpSubcommandResult, 1u64), CMD_HELP)
+}

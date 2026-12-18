@@ -1,0 +1,347 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Scrollbar colours and painting.
+
+// Static vector path IDs for PaintSink arrow triangles (ASCII "SB" + 1..4)
+private const SCROLLBAR_PATH_UP: U32 = 0x5342_0001u32
+
+private const SCROLLBAR_PATH_DOWN: U32 = 0x5342_0002u32
+
+private const SCROLLBAR_PATH_LEFT: U32 = 0x5342_0003u32
+
+private const SCROLLBAR_PATH_RIGHT: U32 = 0x5342_0004u32
+
+internal fun sbDefaultThumbColor(mode: ThemeMode): U32 =
+  when (mode) {
+    ThemeMode.Light -> 0x0000_0072u32
+    ThemeMode.Dark -> 0xffff_ff8bu32
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+  }
+
+private fun sbDefaultThumbDisabledColor(mode: ThemeMode): U32 =
+  when (mode) {
+    ThemeMode.Light -> 0x0000_0051u32
+    ThemeMode.Dark -> 0xffff_ff3fu32
+    ThemeMode.HighContrast -> 0xa6a6_a6ffu32
+  }
+
+private fun sbDefaultTrackColor(mode: ThemeMode): U32 =
+  when (mode) {
+    ThemeMode.Light -> 0xf9f9_f9ffu32
+    ThemeMode.Dark -> 0x2c2c_2cffu32
+    ThemeMode.HighContrast -> 0x0000_00ffu32
+  }
+
+private fun sbDefaultTrackStrokeColor(mode: ThemeMode): U32 =
+  if (mode == ThemeMode.HighContrast) { 0xffff_ffffu32 } else { 0u32 }
+
+private fun sbDefaultArrowHoverColor(mode: ThemeMode): U32 =
+  when (mode) {
+    ThemeMode.Light -> 0x0000_00e4u32
+    ThemeMode.Dark -> 0xffff_ffffu32
+    ThemeMode.HighContrast -> 0x8ee3_f0ffu32
+  }
+
+private fun sbDefaultArrowPressedColor(mode: ThemeMode): U32 =
+  when (mode) {
+    ThemeMode.Light -> 0x0000_0072u32
+    ThemeMode.Dark -> 0xffff_ff8bu32
+    ThemeMode.HighContrast -> 0x8ee3_f0ffu32
+  }
+
+private fun sbFadeColor(color: U32, factor: F32): U32 {
+  val clampedFactor = clampF32(factor, 0.0f32, 1.0f32)
+  if (!(clampedFactor > 0.0f32) || rgbaA(color) == 0u8) { return 0u32 }
+  if (clampedFactor >= 1.0f32) { return color }
+  val alphaFloat = f32Round(clampF32(rgbaA(color).toF32() * clampedFactor, 0.0f32, 255.0f32))
+  rgbaWithAlpha(color, alphaFloat.truncU32().truncU8())
+}
+
+private fun sbPaintArrowTriangle(
+  ui: &mut Ui,
+  direction: U32,
+  glyphX: F32,
+  glyphY: F32,
+  scaleFactor: F32,
+  colorRgba8: U32
+) {
+  if (rgbaA(colorRgba8) == 0u8) { return }
+  val boxSize = SCROLLBAR_ARROW_GLYPH * scaleFactor
+  val inset = (SCROLLBAR_ARROW_GLYPH - boxSize) * 0.5f32
+  val rawBounds = Rect(glyphX + inset, glyphY + inset, boxSize, boxSize)
+  val bounds = if (ui.isGpuMode()) { snapRect(rawBounds, ui.scene.scale) } else { rawBounds }
+  val width = bounds.width
+  val height = bounds.height
+  var vertices = Buf<PathVertexCmd>()
+  var pathId = SCROLLBAR_PATH_UP
+  var svgBytes = b"M4 2 L7.5 6 L0.5 6 Z"
+  if (direction == 0u32) {
+    // Up
+    pathId = SCROLLBAR_PATH_UP
+    svgBytes = b"M4 2 L7.5 6 L0.5 6 Z"
+    vertices.push(PathVertexCmd(f32ToBits(width * 0.5f32), f32ToBits(height * 0.25f32), 0u32, 0u32))
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.9375f32), f32ToBits(height * 0.75f32), 0u32, 0u32)
+    )
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.0625f32), f32ToBits(height * 0.75f32), 0u32, 0u32)
+    )
+  } else if (direction == 1u32) {
+    // Down
+    pathId = SCROLLBAR_PATH_DOWN
+    svgBytes = b"M0.5 2 L7.5 2 L4 6 Z"
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.0625f32), f32ToBits(height * 0.25f32), 0u32, 0u32)
+    )
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.9375f32), f32ToBits(height * 0.25f32), 0u32, 0u32)
+    )
+    vertices.push(PathVertexCmd(f32ToBits(width * 0.5f32), f32ToBits(height * 0.75f32), 0u32, 0u32))
+  } else if (direction == 2u32) {
+    // Left
+    pathId = SCROLLBAR_PATH_LEFT
+    svgBytes = b"M2 4 L6 0.5 L6 7.5 Z"
+    vertices.push(PathVertexCmd(f32ToBits(width * 0.25f32), f32ToBits(height * 0.5f32), 0u32, 0u32))
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.75f32), f32ToBits(height * 0.0625f32), 0u32, 0u32)
+    )
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.75f32), f32ToBits(height * 0.9375f32), 0u32, 0u32)
+    )
+  } else {
+    // Right
+    pathId = SCROLLBAR_PATH_RIGHT
+    svgBytes = b"M2 0.5 L6 4 L2 7.5 Z"
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.25f32), f32ToBits(height * 0.0625f32), 0u32, 0u32)
+    )
+    vertices.push(PathVertexCmd(f32ToBits(width * 0.75f32), f32ToBits(height * 0.5f32), 0u32, 0u32))
+    vertices.push(
+      PathVertexCmd(f32ToBits(width * 0.25f32), f32ToBits(height * 0.9375f32), 0u32, 0u32)
+    )
+  }
+  ui.paintVectorPath(
+    pathId,
+    Rect(0.0f32, 0.0f32, SCROLLBAR_ARROW_GLYPH, SCROLLBAR_ARROW_GLYPH),
+    svgBytes,
+    bounds,
+    false,
+    0.0f32,
+    colorRgba8,
+    vertices
+  )
+}
+
+// Always register interactive arena node (non-focusable, like Fuju) so hovering an
+// auto-hidden bar still wakes and expands it and takes hit-test priority over content.
+private fun sbRegisterNode(ui: &mut Ui, bar: &SbBar, metrics: &SbMetrics, visual: &SbVisual) {
+  val interaction = if (bar.disabled) { NODE_FLAG_DISABLED } else { NODE_FLAG_INTERACTIVE }
+  val propertiesHash = widgetIdMixU64(bar.nodeId, f32ToBits(metrics.clampedOffset).toU64())
+  val appearanceHash = widgetIdMixU64(
+    f32ToBits(visual.visibility).toU64(),
+    (f32ToBits(visual.extras).toU64() << 32u64) | f32ToBits(visual.width).toU64()
+  )
+  val _ = ui.pushArenaNode(
+    bar.nodeId,
+    NodeKind.Custom,
+    NODE_FLAG_VISIBLE | interaction,
+    propertiesHash,
+    appearanceHash,
+    metrics.barRectangle,
+    NODE_NONE
+  )
+}
+
+private fun sbColorOr(override: U32, fallback: U32): U32 =
+  if (override != 0u32) { override } else { fallback }
+
+// Track pill behind the thumb, visible while the bar is expanded or expanding.
+private fun sbPaintTrack(ui: &mut Ui, bar: &SbBar, metrics: &SbMetrics, extrasFade: F32) {
+  val mode = ui.st.themeMode
+  val grayed = bar.disabled && mode == ThemeMode.HighContrast
+  val trackBase = if (grayed) {
+    0xa6a6_a6ffu32
+  } else {
+    sbColorOr(bar.style.trackColor, sbDefaultTrackColor(mode))
+  }
+  val strokeBase = if (grayed) {
+    0xa6a6_a6ffu32
+  } else {
+    sbColorOr(bar.style.trackStrokeColor, sbDefaultTrackStrokeColor(mode))
+  }
+  val trackColor = sbFadeColor(trackBase, extrasFade)
+  val strokeColor = sbFadeColor(strokeBase, extrasFade)
+  val strokeWidth = if (rgbaA(strokeColor) > 0u8) { 1.0f32 } else { 0.0f32 }
+  val rectangle =
+    if (ui.isGpuMode()) { snapRect(
+      metrics.barRectangle,
+      ui.scene.scale
+    ) } else { metrics.barRectangle }
+  val _ = ui.paintQuad(rectangle, trackColor, strokeColor, strokeWidth, SCROLLBAR_TRACK_RADIUS)
+}
+
+private fun sbArrowColor(
+  style: &ScrollbarStyle,
+  mode: ThemeMode,
+  disabled: Bool,
+  pressed: Bool,
+  hovered: Bool
+): U32 =
+  if (disabled) {
+    sbDefaultThumbDisabledColor(mode)
+  } else if (pressed) {
+    sbColorOr(style.arrowPressedColor, sbDefaultArrowPressedColor(mode))
+  } else if (hovered) {
+    sbColorOr(style.arrowHoverColor, sbDefaultArrowHoverColor(mode))
+  } else {
+    sbColorOr(style.arrowColor, sbColorOr(style.color, sbDefaultThumbColor(mode)))
+  }
+
+// Arrow triangles at both ends of the track.
+private fun sbPaintArrows(
+  ui: &mut Ui,
+  bar: &SbBar,
+  metrics: &SbMetrics,
+  visual: &SbVisual,
+  extrasFade: F32
+) {
+  val mode = ui.st.themeMode
+  val decrementPressed = !bar.disabled && visual.pressedArrow < 0i32
+  val incrementPressed = !bar.disabled && visual.pressedArrow > 0i32
+  val decrementColor = sbFadeColor(
+    sbArrowColor(bar.style, mode, bar.disabled, decrementPressed, visual.hoverArrow < 0i32),
+    extrasFade
+  )
+  val incrementColor = sbFadeColor(
+    sbArrowColor(bar.style, mode, bar.disabled, incrementPressed, visual.hoverArrow > 0i32),
+    extrasFade
+  )
+  val decrementScale = if (decrementPressed) { SCROLLBAR_ARROW_PRESSED_SCALE } else { 1.0f32 }
+  val incrementScale = if (incrementPressed) { SCROLLBAR_ARROW_PRESSED_SCALE } else { 1.0f32 }
+
+  val barRectangle = metrics.barRectangle
+  val across = (sbCrossSize(bar, metrics) - SCROLLBAR_ARROW_GLYPH) * 0.5f32
+  if (sbIsVertical(bar)) {
+    val endY =
+      barRectangle.y + barRectangle.height - SCROLLBAR_ARROW_PADDING - SCROLLBAR_ARROW_GLYPH
+    sbPaintArrowTriangle(
+      ui,
+      0u32,
+      barRectangle.x + across,
+      barRectangle.y + SCROLLBAR_ARROW_PADDING,
+      decrementScale,
+      decrementColor
+    )
+    sbPaintArrowTriangle(ui, 1u32, barRectangle.x + across, endY, incrementScale, incrementColor)
+  } else {
+    // Horizontal RTL mirrors start/end arrows and their directions (Fuju MirroredWhenRightToLeft)
+    val rtl = ui.st.isRtl
+    val leftX = barRectangle.x + SCROLLBAR_ARROW_PADDING
+    val rightX =
+      barRectangle.x + barRectangle.width - SCROLLBAR_ARROW_PADDING - SCROLLBAR_ARROW_GLYPH
+    val startX = if (rtl) { rightX } else { leftX }
+    val endX = if (rtl) { leftX } else { rightX }
+    val decrementDirection = if (rtl) { 3u32 } else { 2u32 }
+    val incrementDirection = if (rtl) { 2u32 } else { 3u32 }
+    sbPaintArrowTriangle(
+      ui,
+      decrementDirection,
+      startX,
+      barRectangle.y + across,
+      decrementScale,
+      decrementColor
+    )
+    sbPaintArrowTriangle(
+      ui,
+      incrementDirection,
+      endX,
+      barRectangle.y + across,
+      incrementScale,
+      incrementColor
+    )
+  }
+}
+
+private fun sbCrossSize(bar: &SbBar, metrics: &SbMetrics): F32 =
+  if (sbIsVertical(bar)) { metrics.barRectangle.width } else { metrics.barRectangle.height }
+
+private fun sbThumbColor(bar: &SbBar, mode: ThemeMode, visual: &SbVisual): U32 =
+  if (bar.disabled) {
+    sbDefaultThumbDisabledColor(mode)
+  } else if (visual.isDragging && bar.style.thumbPressedColor != 0u32) {
+    bar.style.thumbPressedColor
+  } else if (visual.thumbHovered && bar.style.thumbHoverColor != 0u32) {
+    bar.style.thumbHoverColor
+  } else {
+    sbColorOr(bar.style.color, sbDefaultThumbColor(mode))
+  }
+
+// Thumb pill: 2px thin (3px from outer edge, 1px radius) -> 6px expanded (3px radius)
+private fun sbPaintThumb(
+  ui: &mut Ui,
+  bar: &SbBar,
+  metrics: &SbMetrics,
+  visual: &SbVisual,
+  fade: F32
+) {
+  val style = bar.style
+  val crossSize = sbCrossSize(bar, metrics)
+  val expandedThickness = clampF32(
+    if (style.width > 0.0f32) { style.width } else { SCROLLBAR_THUMB_EXPANDED },
+    SCROLLBAR_THUMB_THIN,
+    f32Max(SCROLLBAR_THUMB_THIN, crossSize)
+  )
+  val expandedRadius =
+    if (style.radius >= 0.0f32) { style.radius } else { expandedThickness * 0.5f32 }
+  val thickness = f32Lerp(SCROLLBAR_THUMB_THIN, expandedThickness, visual.width)
+  val radius = f32Lerp(1.0f32, expandedRadius, visual.width)
+  val outer = f32Max(thickness, crossSize - SCROLLBAR_THUMB_STROKE)
+  val alongInset = f32Min(SCROLLBAR_THUMB_STROKE, metrics.thumbLength * 0.25f32)
+  val alongLength = f32Max(2.0f32, metrics.thumbLength - 2.0f32 * alongInset)
+
+  val rawRectangle = if (sbIsVertical(bar)) {
+    val thumbX = if (ui.st.isRtl) {
+      metrics.barRectangle.x + f32Min(f32Max(0.0f32, crossSize - thickness), SCROLLBAR_THUMB_STROKE)
+    } else {
+      metrics.barRectangle.x + f32Max(0.0f32, outer - thickness)
+    }
+    Rect(thumbX, metrics.thumbHitRectangle.y + alongInset, thickness, alongLength)
+  } else {
+    val thumbY = metrics.barRectangle.y + f32Max(0.0f32, outer - thickness)
+    Rect(metrics.thumbHitRectangle.x + alongInset, thumbY, alongLength, thickness)
+  }
+  val paintRectangle = if (ui.isGpuMode() && !visual.widthAnimating) {
+    snapRect(rawRectangle, ui.scene.scale)
+  } else {
+    rawRectangle
+  }
+  val color = sbFadeColor(sbThumbColor(bar, ui.st.themeMode, visual), fade)
+  if (rgbaA(color) > 0u8) {
+    val _ = ui.paintQuad(paintRectangle, color, 0u32, 0.0f32, f32Max(0.0f32, radius))
+  }
+}
+
+internal fun uiScrollBarPaint(ui: &mut Ui, bar: &SbBar, visual: &SbVisual) {
+  val metrics = sbBarMetrics(bar, ui.st.isRtl)
+  val barLength =
+    if (sbIsVertical(bar)) { metrics.barRectangle.height } else { metrics.barRectangle.width }
+  if (!(barLength > 0.0f32)) { return }
+  sbRegisterNode(ui, bar, metrics, visual)
+
+  val dimmed = bar.disabled && ui.st.themeMode != ThemeMode.HighContrast
+  val fade = if (dimmed) { visual.visibility * 0.5f32 } else { visual.visibility }
+  if (!(fade > 0.001f32)) { return }
+  val extrasFade = visual.extras * fade
+  if (extrasFade > 0.001f32) {
+    sbPaintTrack(ui, bar, metrics, extrasFade)
+    if (metrics.showArrows) {
+      sbPaintArrows(ui, bar, metrics, visual, extrasFade)
+    }
+  }
+  sbPaintThumb(ui, bar, metrics, visual, fade)
+}

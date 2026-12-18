@@ -1,0 +1,364 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// One HierarchyList row: layout, click handling, chevron / selection chrome and accessibility.
+
+internal const HIERARCHY_CHEVRON_DOWN_PATH_ID: U32 = 0x434a_4844u32
+internal const HIERARCHY_CHEVRON_RIGHT_PATH_ID: U32 = 0x434a_4852u32
+internal const HIERARCHY_CHEVRON_LEFT_PATH_ID: U32 = 0x434a_484cu32
+
+internal data HierarchyMetrics(
+  val rowHeight: F32,
+  val rowGap: F32,
+  val strideY: F32,
+  val chevronSize: F32,
+  val basePadding: F32,
+  val indentStep: F32
+)
+
+// Theme-resolved row colors.
+internal data HierarchyColors(
+  val hoverBackground: U32,
+  val selectedBackground: U32,
+  val accent: U32,
+  val chevron: U32,
+  val focusRing: U32
+)
+
+// Active / selected position plus what the user toggled or activated this frame.
+internal data HierarchyCursor(
+  val activeRow: U32,
+  val selectedNodeIndex: U32,
+  val toggledNodeIndex: U32,
+  val activatedNodeIndex: U32,
+  val rowsToggled: Bool
+)
+
+// Everything the rows of one frame have in common.
+internal data HierarchyRows(
+  val nodeId: U64,
+  val viewportWidth: F32,
+  val radius: F32,
+  val metrics: HierarchyMetrics,
+  val colors: HierarchyColors,
+  val pointer: CollectionPointer,
+  val showFocus: Bool,
+  val isRtl: Bool,
+  val disabled: Bool
+)
+
+private data HierarchyRowLayout(
+  val row: Rect,
+  val chevron: Rect,
+  val chevronHit: Rect,
+  val content: Rect
+)
+
+/// Paints a HierarchyList expand/collapse chevron (or subtle leaf dot) in both GpuScene & PaintSink.
+private fun hierarchyPaintChevron(
+  ui: &mut Ui,
+  bounds: Rect,
+  hasChildren: Bool,
+  expanded: Bool,
+  isRtl: Bool,
+  colorRgba8: U32
+) {
+  if (rgbaA(colorRgba8) == 0u8) { return }
+  val snapped = ui.snapRect(bounds)
+  if (!hasChildren) {
+    val dotSize = f32Max(3.0f32, snapped.width * 0.30f32)
+    val dotX = snapped.x + (snapped.width - dotSize) * 0.5f32
+    val dotY = snapped.y + (snapped.height - dotSize) * 0.5f32
+    val dotAlpha = (rgbaA(colorRgba8).toU32() *% 40u32 / 100u32) & 0xffu32
+    val dotColor = (colorRgba8 & 0xffff_ff00u32) | dotAlpha
+    val _ =
+      ui.paintQuad(Rect(dotX, dotY, dotSize, dotSize), dotColor, 0u32, 0.0f32, dotSize * 0.5f32)
+    return
+  }
+  val width = snapped.width
+  val height = snapped.height
+  var vertices = Buf<PathVertexCmd>.withCapacity(3u64)
+  var pathId = HIERARCHY_CHEVRON_RIGHT_PATH_ID
+  var svg = b"M3.5 2 L9 6 L3.5 10 Z"
+  if (expanded) {
+    pathId = HIERARCHY_CHEVRON_DOWN_PATH_ID
+    svg = b"M2 3.5 L10 3.5 L6 9 Z"
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.18f32),
+      f32ToBits(height * 0.30f32),
+      0u32,
+      0u32
+    ))
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.82f32),
+      f32ToBits(height * 0.30f32),
+      0u32,
+      0u32
+    ))
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.50f32),
+      f32ToBits(height * 0.74f32),
+      0u32,
+      0u32
+    ))
+  } else if (isRtl) {
+    pathId = HIERARCHY_CHEVRON_LEFT_PATH_ID
+    svg = b"M8.5 2 L3 6 L8.5 10 Z"
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.70f32),
+      f32ToBits(height * 0.18f32),
+      0u32,
+      0u32
+    ))
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.26f32),
+      f32ToBits(height * 0.50f32),
+      0u32,
+      0u32
+    ))
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.70f32),
+      f32ToBits(height * 0.82f32),
+      0u32,
+      0u32
+    ))
+  } else {
+    pathId = HIERARCHY_CHEVRON_RIGHT_PATH_ID
+    svg = b"M3.5 2 L9 6 L3.5 10 Z"
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.30f32),
+      f32ToBits(height * 0.18f32),
+      0u32,
+      0u32
+    ))
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.74f32),
+      f32ToBits(height * 0.50f32),
+      0u32,
+      0u32
+    ))
+    vertices.push(PathVertexCmd(
+      f32ToBits(width * 0.30f32),
+      f32ToBits(height * 0.82f32),
+      0u32,
+      0u32
+    ))
+  }
+  ui.paintVectorPath(
+    pathId,
+    Rect(0.0f32, 0.0f32, HIERARCHY_DEFAULT_CHEVRON_SIZE, HIERARCHY_DEFAULT_CHEVRON_SIZE),
+    svg,
+    snapped,
+    false,
+    0.0f32,
+    colorRgba8,
+    vertices
+  )
+}
+
+// Fluent selection pill at the start edge.
+private fun hierarchyPaintSelectionPill(
+  ui: &mut Ui,
+  rowBounds: Rect,
+  isRtl: Bool,
+  colorRgba8: U32
+) {
+  val pillWidth = 3.0f32
+  val pillHeight = f32Max(8.0f32, rowBounds.height * 0.5f32)
+  val pillX = if (isRtl) {
+    rowBounds.x + rowBounds.width - pillWidth - 1.0f32
+  } else {
+    rowBounds.x + 1.0f32
+  }
+  val pillY = rowBounds.y + (rowBounds.height - pillHeight) * 0.5f32
+  val _ = ui.paintQuad(Rect(pillX, pillY, pillWidth, pillHeight), colorRgba8, 0u32, 0.0f32, 1.5f32)
+}
+
+private fun hierarchyRowLayout(
+  rows: &HierarchyRows,
+  origin: Point,
+  depth: U32
+): HierarchyRowLayout {
+  val metrics = rows.metrics
+  val rowBounds = Rect(origin.x, origin.y, rows.viewportWidth, metrics.rowHeight)
+  val indentPixels = metrics.basePadding + depth.toF32() * metrics.indentStep
+
+  val hitSize = f32Max(metrics.chevronSize + 8.0f32, 20.0f32)
+  val chevronX = if (rows.isRtl) {
+    rowBounds.x + f32Max(0.0f32, rows.viewportWidth - indentPixels - metrics.chevronSize)
+  } else {
+    rowBounds.x + indentPixels
+  }
+  val chevronY = rowBounds.y + (metrics.rowHeight - metrics.chevronSize) * 0.5f32
+
+  val chevronGap = 8.0f32
+  val contentStart = indentPixels + metrics.chevronSize + chevronGap
+  val contentWidth = f32Max(1.0f32, rows.viewportWidth - contentStart - metrics.basePadding)
+  val contentX =
+    if (rows.isRtl) { rowBounds.x + metrics.basePadding } else { rowBounds.x + contentStart }
+
+  HierarchyRowLayout(
+    row = rowBounds,
+    chevron = Rect(chevronX, chevronY, metrics.chevronSize, metrics.chevronSize),
+    chevronHit = Rect(
+      chevronX - (hitSize - metrics.chevronSize) * 0.5f32,
+      rowBounds.y,
+      hitSize,
+      metrics.rowHeight
+    ),
+    content = Rect(contentX, rowBounds.y, contentWidth, metrics.rowHeight)
+  )
+}
+
+// Pointer press on a row: selects it, then toggles a branch (chevron or double click) or activates a
+// leaf. Returns whether the row is expanded afterwards.
+private fun hierarchyPressRow(
+  ui: &mut Ui,
+  rows: &HierarchyRows,
+  nodes: &mut Buf<TreeNodeSpec>,
+  node: TreeNodeSpec,
+  nodeIndex: U32,
+  chevronHit: Rect,
+  cursor: &mut HierarchyCursor
+): Bool {
+  cursor = cursor.copy(selectedNodeIndex = nodeIndex)
+  ui.requestFocus(rows.nodeId)
+  ui.headlessTypeAheadReset(rows.nodeId)
+  ui.markPointerConsumed()
+  val hitChevron = rectContains(chevronHit, ui.input.pointerX, ui.input.pointerY)
+  if (node.hasChildren && (hitChevron || ui.input.pointerClickCount >= 2u32)) {
+    if (treeToggleExpanded(nodes, nodeIndex)) {
+      cursor = cursor.copy(toggledNodeIndex = nodeIndex, rowsToggled = true)
+      ui.requestNextFrame(0u64)
+      return !node.expanded
+    }
+  } else if (!node.hasChildren) {
+    cursor = cursor.copy(activatedNodeIndex = nodeIndex)
+  }
+  node.expanded
+}
+
+// Accessibility actions on a row. Click does what Enter does, because the chevron has no node of its
+// own, Focus makes the row active. All of them leave the keyboard focus on the list: a screen reader
+// focuses the row itself before it clicks. Returns whether the row is expanded afterwards.
+private fun hierarchyRowA11yAction(
+  ui: &mut Ui,
+  rows: &HierarchyRows,
+  nodes: &mut Buf<TreeNodeSpec>,
+  node: TreeNodeSpec,
+  rowNodeId: U64,
+  visibleRow: U32,
+  nodeIndex: U32,
+  cursor: &mut HierarchyCursor
+): Bool {
+  if (ui.hasA11yAction(rowNodeId, A11yAction.Focus)) {
+    cursor = cursor.copy(activeRow = visibleRow)
+    ui.requestFocus(rows.nodeId)
+    return node.expanded
+  }
+  val click = ui.hasA11yAction(rowNodeId, A11yAction.Click)
+  val toggle = if (node.expanded) { A11yAction.Collapse } else { A11yAction.Expand }
+  if (!click && !ui.hasA11yAction(rowNodeId, toggle)) { return node.expanded }
+  cursor = cursor.copy(activeRow = visibleRow)
+  ui.requestFocus(rows.nodeId)
+  if (click) { cursor = cursor.copy(selectedNodeIndex = nodeIndex) }
+  ui.markChanged()
+  if (treeToggleExpanded(nodes, nodeIndex)) {
+    cursor = cursor.copy(toggledNodeIndex = nodeIndex, rowsToggled = true)
+    ui.requestNextFrame(0u64)
+    return !node.expanded
+  }
+  if (click) { cursor = cursor.copy(activatedNodeIndex = nodeIndex) }
+  node.expanded
+}
+
+private fun hierarchyRowA11yFlags(entry: HierarchyRowEntry, disabled: Bool): U32 =
+  (if (disabled) { A11Y_FLAG_DISABLED } else { A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE }) |
+  (if (entry.selected) { A11Y_FLAG_SELECTED } else { 0u32 }) |
+  (if (entry.hasChildren && entry.expanded) { A11Y_FLAG_EXPANDED } else { 0u32 })
+
+internal fun hierarchyRow(
+  ui: &mut Ui,
+  rows: &HierarchyRows,
+  nodes: &mut Buf<TreeNodeSpec>,
+  labels: &Buf<String>,
+  visibleRow: U32,
+  nodeIndex: U32,
+  cursor: &mut HierarchyCursor,
+  rowBuilder: (&mut Ui).(HierarchyRowEntry, Rect) -> Unit
+) {
+  val node = nodes.get(nodeIndex.toU64()) ?: return
+  ui.key(node.id) {
+    val rowTag = "hl_row_${node.id}"
+    val rowNodeId = childId(rowTag)
+    val depth = treeClampDepth(node.depth)
+    val layout = hierarchyRowLayout(rows, peekNextOriginForWidth(rows.viewportWidth), depth)
+    val hovered =
+      rows.pointer.hovering && rectContains(layout.row, this.st.pointerX, this.st.pointerY)
+    val clicked =
+      rows.pointer.pressedInside &&
+      rectContains(layout.row, this.input.pointerX, this.input.pointerY)
+    var expanded = node.expanded
+    if (clicked) {
+      cursor = cursor.copy(activeRow = visibleRow)
+      expanded = hierarchyPressRow(this, rows, nodes, node, nodeIndex, layout.chevronHit, cursor)
+    } else if (!rows.disabled) {
+      expanded =
+        hierarchyRowA11yAction(this, rows, nodes, node, rowNodeId, visibleRow, nodeIndex, cursor)
+    }
+
+    val entry = HierarchyRowEntry(
+      visibleRowIndex = visibleRow,
+      nodeIndex = nodeIndex,
+      nodeId = node.id,
+      depth = depth,
+      hasChildren = node.hasChildren,
+      expanded = expanded,
+      selected = cursor.selectedNodeIndex == nodeIndex,
+      active = cursor.activeRow == visibleRow
+    )
+    val rowBackground = if (entry.selected) {
+      rows.colors.selectedBackground
+    } else if (hovered) {
+      rows.colors.hoverBackground
+    } else {
+      0u32
+    }
+    box(
+      rowTag,
+      Style(
+        width = rows.viewportWidth,
+        height = rows.metrics.rowHeight,
+        bg = rowBackground,
+        radius = rows.radius,
+        clip = true
+      )
+    ) {
+      if (entry.selected) {
+        hierarchyPaintSelectionPill(this, layout.row, rows.isRtl, rows.colors.accent)
+      }
+      hierarchyPaintChevron(
+        this,
+        layout.chevron,
+        entry.hasChildren,
+        expanded,
+        rows.isRtl,
+        rows.colors.chevron
+      )
+      rowBuilder(this, entry, layout.content)
+      if (rows.showFocus && entry.active) {
+        paintFocusRing(layout.row, rows.radius, rows.colors.focusRing, 2.0f32)
+      }
+    }
+    pushA11yNode(
+      rowNodeId,
+      A11yRole.ListItem,
+      hierarchyRowA11yFlags(entry, rows.disabled),
+      layout.row,
+      collectionItemLabel(labels, nodeIndex, "Row ${node.id}"),
+      ""
+    )
+  }
+}

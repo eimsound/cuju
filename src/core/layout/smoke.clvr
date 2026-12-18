@@ -1,0 +1,536 @@
+package cuju
+
+import self.core.foundation.*
+
+// Smoke test for the pure layout algorithms.
+
+// Rect inset, containment, intersection and union
+private fun layoutSmokeGeometry(): U32 {
+  val rectangle =
+    rectInset(Rect(10.0f32, 20.0f32, 100.0f32, 50.0f32), Edges(4.0f32, 5.0f32, 6.0f32, 5.0f32))
+  if (
+    rectangle.x != 14.0f32 || rectangle.y != 25.0f32 || rectangle.width != 90.0f32 ||
+      rectangle.height != 40.0f32
+  ) {
+    return 10u32
+  }
+  if (!rectContains(rectangle, 14.0f32, 25.0f32) || rectContains(rectangle, 104.0f32, 25.0f32)) {
+    return 11u32
+  }
+  val intersection =
+    rectIntersect(Rect(0.0f32, 0.0f32, 20.0f32, 20.0f32), Rect(10.0f32, 5.0f32, 20.0f32, 10.0f32))
+  if (
+    intersection.x != 10.0f32 || intersection.y != 5.0f32 || intersection.width != 10.0f32 ||
+      intersection.height != 10.0f32
+  ) {
+    return 12u32
+  }
+  val union =
+    rectUnion(Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32), Rect(20.0f32, 5.0f32, 10.0f32, 15.0f32))
+  if (union.x != 0.0f32 || union.y != 0.0f32 || union.width != 30.0f32 || union.height != 20.0f32) {
+    return 13u32
+  }
+  1u32
+}
+
+// hstack and vstack into one reused output buffer
+private fun layoutSmokeStacks(rectangles: &mut Buf<Rect>): U32 {
+  var items = Buf<Size>()
+  items.push(Size(40.0f32, 20.0f32))
+  items.push(Size(60.0f32, 30.0f32))
+  val horizontalSize = hstack(
+    0.0f32,
+    0.0f32,
+    200.0f32,
+    40.0f32,
+    items,
+    10.0f32,
+    Align.Center,
+    Justify.SpaceBetween,
+    rectangles
+  )
+  if (rectangles.len != 2u64 || horizontalSize.width != 200.0f32 || horizontalSize.height != 40.0f32) {
+    return 20u32
+  }
+  if (
+    rectangles[0u64].x != 0.0f32 || rectangles[0u64].y != 10.0f32 ||
+      rectangles[1u64].x != 140.0f32 || rectangles[1u64].y != 5.0f32
+  ) {
+    return 21u32
+  }
+  val verticalSize = vstack(
+    5.0f32,
+    5.0f32,
+    100.0f32,
+    100.0f32,
+    items,
+    10.0f32,
+    Align.Stretch,
+    Justify.End,
+    rectangles
+  )
+  if (rectangles.len != 2u64 || verticalSize.width != 100.0f32 || verticalSize.height != 100.0f32) {
+    return 22u32
+  }
+  if (
+    rectangles[0u64].width != 100.0f32 || rectangles[0u64].y != 45.0f32 ||
+      rectangles[1u64].y != 75.0f32
+  ) {
+    return 23u32
+  }
+  1u32
+}
+
+// distributeFlex freezing at min and max bounds
+private fun layoutSmokeFlex(): U32 {
+  var weights = Buf<F32>()
+  weights.push(1.0f32)
+  weights.push(2.0f32)
+  weights.push(1.0f32)
+  var minimums = Buf<F32>()
+  minimums.push(30.0f32)
+  minimums.push(0.0f32)
+  minimums.push(0.0f32)
+  var maximums = Buf<F32>()
+  maximums.push(100.0f32)
+  maximums.push(40.0f32)
+  maximums.push(100.0f32)
+  var shares = Buf<F32>()
+  distributeFlex(weights, minimums, maximums, 100.0f32, 1.0f32, shares)
+  if (shares.len != 3u64 || shares[0u64] != 30.0f32 || shares[1u64] != 40.0f32 || shares[2u64] != 30.0f32) {
+    return 30u32
+  }
+
+  var cancelWeights = Buf<F32>()
+  cancelWeights.push(1.0f32)
+  cancelWeights.push(1.0f32)
+  var cancelMinimums = Buf<F32>()
+  cancelMinimums.push(60.0f32)
+  cancelMinimums.push(0.0f32)
+  var cancelMaximums = Buf<F32>()
+  cancelMaximums.push(100.0f32)
+  cancelMaximums.push(40.0f32)
+  distributeFlex(cancelWeights, cancelMinimums, cancelMaximums, 100.0f32, 1.0f32, shares)
+  if (shares.len != 2u64 || shares[0u64] != 60.0f32 || shares[1u64] != 40.0f32) { return 31u32 }
+
+  var zeroWeights = Buf<F32>()
+  zeroWeights.push(0.0f32)
+  zeroWeights.push(1.0f32)
+  var zeroMinimums = Buf<F32>()
+  zeroMinimums.push(30.0f32)
+  zeroMinimums.push(0.0f32)
+  var zeroMaximums = Buf<F32>()
+  zeroMaximums.push(100.0f32)
+  zeroMaximums.push(40.0f32)
+  distributeFlex(zeroWeights, zeroMinimums, zeroMaximums, 100.0f32, 1.0f32, shares)
+  if (shares.len != 2u64 || shares[0u64] != 30.0f32 || shares[1u64] != 40.0f32) { return 32u32 }
+  1u32
+}
+
+// wrapLayout into a buffer that still holds other rects
+private fun layoutSmokeWrap(rectangles: &mut Buf<Rect>): U32 {
+  var wrapItems = Buf<Size>()
+  wrapItems.push(Size(50.0f32, 20.0f32))
+  wrapItems.push(Size(40.0f32, 30.0f32))
+  wrapItems.push(Size(50.0f32, 15.0f32))
+  val wrapSize = wrapLayout(
+    0.0f32,
+    0.0f32,
+    100.0f32,
+    wrapItems,
+    5.0f32,
+    10.0f32,
+    Align.Start,
+    Justify.Start,
+    1.0f32,
+    rectangles
+  )
+  if (rectangles.len != 3u64 || wrapSize.width != 95.0f32 || wrapSize.height != 55.0f32) {
+    return 40u32
+  }
+  if (rectangles[2u64].x != 0.0f32 || rectangles[2u64].y != 40.0f32) { return 41u32 }
+  1u32
+}
+
+// Fixed, auto and star tracks, and inverted min/max
+private fun layoutSmokeGridTracks(): U32 {
+  var tracks = Buf<GridTrack>()
+  tracks.push(gridTrackFixed(50.0f32))
+  tracks.push(gridTrackAuto(20.0f32, 200.0f32))
+  tracks.push(gridTrackStar(1.0f32, 0.0f32, f32PosInf()))
+  tracks.push(gridTrackStar(2.0f32, 0.0f32, f32PosInf()))
+  var autoNeeds = Buf<F32>()
+  autoNeeds.push(0.0f32)
+  autoNeeds.push(70.0f32)
+  var trackOutputs = Buf<F32>()
+  val gridTotal = gridTrackSizes(tracks, autoNeeds, 300.0f32, 10.0f32, 1.0f32, trackOutputs)
+  if (trackOutputs.len != 4u64 || (gridTotal - 300.0f32).abs() > 1.0e-4f32) { return 50u32 }
+  if (trackOutputs[0u64] != 50.0f32 || trackOutputs[1u64] != 70.0f32) { return 51u32 }
+  if (trackOutputs[2u64] != 50.0f32 || trackOutputs[3u64] != 100.0f32) { return 52u32 }
+
+  var invertedTracks = Buf<GridTrack>()
+  invertedTracks.push(GridTrack(GridTrackKind.Fixed, 5.0f32, 20.0f32, 10.0f32))
+  invertedTracks.push(GridTrack(GridTrackKind.Auto, 0.0f32, 15.0f32, -5.0f32))
+  var invertedAuto = Buf<F32>()
+  invertedAuto.push(0.0f32)
+  invertedAuto.push(5.0f32)
+  gridTrackSizes(invertedTracks, invertedAuto, 100.0f32, 0.0f32, 1.0f32, trackOutputs)
+  if (trackOutputs.len != 2u64 || trackOutputs[0u64] != 20.0f32 || trackOutputs[1u64] != 15.0f32) {
+    return 53u32
+  }
+  1u32
+}
+
+// Slider ratio and step snapping
+private fun layoutSmokeSlider(): U32 {
+  if ((sliderNormalized(50.0f32, 0.0f32, 100.0f32) - 0.5f32).abs() > 1.0e-5f32) { return 60u32 }
+  if ((sliderValueFromRatio(0.37f32, 0.0f32, 100.0f32, 5.0f32) - 35.0f32).abs() > 1.0e-4f32) {
+    return 61u32
+  }
+  1u32
+}
+
+// Absolute layout: LTR, RTL, negative offsets, stable zIndex sort
+private fun layoutSmokeAbsolute(): U32 {
+  var absoluteSizes = Buf<Size>()
+  absoluteSizes.push(Size(40.0f32, 20.0f32))
+  absoluteSizes.push(Size(30.0f32, 15.0f32))
+  absoluteSizes.push(Size(50.0f32, 25.0f32))
+  var absolutePlacements = Buf<AbsolutePlacement>()
+  absolutePlacements.push(absoluteAt(-8.0f32, -4.0f32, 10i32))
+  absolutePlacements.push(absoluteEdges(end = Some(10.0f32), bottom = Some(5.0f32), zIndex = -2i32))
+  absolutePlacements.push(absoluteAt(20.0f32, 10.0f32, 10i32))
+  var absoluteRectangles = Buf<Rect>()
+  val absoluteSizeLtr = absoluteLayout(
+    10.0f32,
+    20.0f32,
+    200.0f32,
+    100.0f32,
+    absoluteSizes,
+    absolutePlacements,
+    false,
+    absoluteRectangles
+  )
+  if (
+    absoluteSizeLtr.width != 200.0f32 || absoluteSizeLtr.height != 100.0f32 ||
+      absoluteRectangles.len != 3u64
+  ) {
+    return 70u32
+  }
+  if (
+    absoluteRectangles[0u64].x != 2.0f32 || absoluteRectangles[0u64].y != 16.0f32 ||
+      absoluteRectangles[1u64].x != 170.0f32 || absoluteRectangles[1u64].y != 100.0f32
+  ) {
+    return 71u32
+  }
+  val absoluteSizeRtl = absoluteLayout(
+    10.0f32,
+    20.0f32,
+    200.0f32,
+    100.0f32,
+    absoluteSizes,
+    absolutePlacements,
+    true,
+    absoluteRectangles
+  )
+  if (absoluteSizeRtl.width != 200.0f32 || absoluteRectangles.len != 3u64) { return 72u32 }
+  // RTL: item0 start=-8 => innerW - (-8) - 40 = 168 => 10 + 168 = 178; item1 end=10 => 10 + 10 = 20
+  if (absoluteRectangles[0u64].x != 178.0f32 || absoluteRectangles[1u64].x != 20.0f32) {
+    return 73u32
+  }
+  var zOrder = Buf<U64>()
+  val zChanged = absoluteSortOrder(absolutePlacements, 3u64, zOrder)
+  if (
+    !zChanged || zOrder.len != 3u64 || zOrder[0u64] != 1u64 || zOrder[1u64] != 0u64 ||
+      zOrder[2u64] != 2u64
+  ) {
+    return 74u32
+  }
+  1u32
+}
+
+// Opposing-edge stretching in absoluteLayout (LTR & RTL)
+private fun layoutSmokeAbsoluteStretch(): U32 {
+  var stretchSizes = Buf<Size>()
+  stretchSizes.push(Size(40.0f32, 20.0f32))
+  stretchSizes.push(Size(10.0f32, 10.0f32))
+  var stretchPlacements = Buf<AbsolutePlacement>()
+  stretchPlacements.push(absoluteEdges(start = Some(15.0f32), end = Some(25.0f32)))
+  stretchPlacements.push(
+    absoluteEdges(
+      start = Some(10.0f32),
+      end = Some(30.0f32),
+      top = Some(12.0f32),
+      bottom = Some(18.0f32)
+    )
+  )
+  var stretchRectangles = Buf<Rect>()
+  absoluteLayout(
+    0.0f32,
+    0.0f32,
+    200.0f32,
+    100.0f32,
+    stretchSizes,
+    stretchPlacements,
+    false,
+    stretchRectangles
+  )
+  if (
+    stretchRectangles.len != 2u64 || stretchRectangles[0u64].x != 15.0f32 ||
+      stretchRectangles[0u64].y != 0.0f32 || stretchRectangles[0u64].width != 160.0f32 ||
+      stretchRectangles[0u64].height != 20.0f32 || stretchRectangles[1u64].x != 10.0f32 ||
+      stretchRectangles[1u64].y != 12.0f32 || stretchRectangles[1u64].width != 160.0f32 ||
+      stretchRectangles[1u64].height != 70.0f32
+  ) {
+    return 75u32
+  }
+  absoluteLayout(
+    0.0f32,
+    0.0f32,
+    200.0f32,
+    100.0f32,
+    stretchSizes,
+    stretchPlacements,
+    true,
+    stretchRectangles
+  )
+  if (
+    stretchRectangles.len != 2u64 || stretchRectangles[0u64].x != 25.0f32 ||
+      stretchRectangles[0u64].y != 0.0f32 || stretchRectangles[0u64].width != 160.0f32 ||
+      stretchRectangles[0u64].height != 20.0f32 || stretchRectangles[1u64].x != 30.0f32 ||
+      stretchRectangles[1u64].y != 12.0f32 || stretchRectangles[1u64].width != 160.0f32 ||
+      stretchRectangles[1u64].height != 70.0f32
+  ) {
+    return 76u32
+  }
+  1u32
+}
+
+// RelativePanel solver: topological order, sibling anchors, spacing, opposing-edge stretch, RTL, cycle safety
+private fun layoutSmokeRelativePanel(): U32 {
+  var relativeKeys = Buf<String>()
+  relativeKeys.push("b")
+  relativeKeys.push("a")
+  relativeKeys.push("c")
+  relativeKeys.push("d")
+  var relativePlacements = Buf<RelativePlacement>()
+  // Declare "b" BEFORE "a" to test topological sort!
+  relativePlacements.push(RelativePlacement(endOf = "a", alignTopWith = "a"))
+  relativePlacements.push(RelativePlacement(alignStartWithPanel = true, alignTopWithPanel = true))
+  relativePlacements.push(
+    RelativePlacement(below = "a", alignStartWithPanel = true, alignEndWithPanel = true)
+  )
+  relativePlacements.push(
+    RelativePlacement(alignEndWithPanel = true, alignBottomWithPanel = true, above = "missing")
+  )
+  var relativeSizes = Buf<Size>()
+  relativeSizes.push(Size(50.0f32, 20.0f32))
+  relativeSizes.push(Size(60.0f32, 30.0f32))
+  relativeSizes.push(Size(40.0f32, 25.0f32))
+  relativeSizes.push(Size(30.0f32, 15.0f32))
+  var relativeRectangles = Buf<Rect>()
+  val relativeSize = relativePanelLayout(
+    10.0f32,
+    20.0f32,
+    300.0f32,
+    120.0f32,
+    relativeKeys,
+    relativePlacements,
+    relativeSizes,
+    10.0f32,
+    8.0f32,
+    false,
+    relativeRectangles
+  )
+  if (relativeSize.width != 300.0f32 || relativeSize.height != 120.0f32 || relativeRectangles.len != 4u64) {
+    return 80u32
+  }
+  // a: (10, 20, 60, 30); b (endOf a + 10): (80, 20, 50, 20); c (below a + 8, stretched 300): (10, 58, 300, 25); d: (280, 125, 30, 15)
+  if (
+    relativeRectangles[1u64].x != 10.0f32 || relativeRectangles[1u64].y != 20.0f32 ||
+      relativeRectangles[0u64].x != 80.0f32 || relativeRectangles[0u64].y != 20.0f32 ||
+      relativeRectangles[2u64].x != 10.0f32 || relativeRectangles[2u64].y != 58.0f32 ||
+      relativeRectangles[2u64].width != 300.0f32 || relativeRectangles[3u64].x != 280.0f32 ||
+      relativeRectangles[3u64].y != 125.0f32
+  ) {
+    return 81u32
+  }
+  // RTL mirroring: a at right edge (10 + 300 - 60 = 250), b 10px left of a (10 + 300 - 70 - 50 = 190)
+  relativePanelLayout(
+    10.0f32,
+    20.0f32,
+    300.0f32,
+    120.0f32,
+    relativeKeys,
+    relativePlacements,
+    relativeSizes,
+    10.0f32,
+    8.0f32,
+    true,
+    relativeRectangles
+  )
+  if (
+    relativeRectangles[1u64].x != 250.0f32 || relativeRectangles[0u64].x != 190.0f32 ||
+      relativeRectangles[3u64].x != 10.0f32
+  ) {
+    return 82u32
+  }
+  // Cycle safety: x <-> y mutual cycle & self-cycle must terminate with finite rects
+  var cycleKeys = Buf<String>()
+  cycleKeys.push("x")
+  cycleKeys.push("y")
+  cycleKeys.push("self")
+  var cyclePlacements = Buf<RelativePlacement>()
+  cyclePlacements.push(RelativePlacement(endOf = "y"))
+  cyclePlacements.push(RelativePlacement(endOf = "x"))
+  cyclePlacements.push(RelativePlacement(below = "self"))
+  var cycleSizes = Buf<Size>()
+  cycleSizes.push(Size(40.0f32, 20.0f32))
+  cycleSizes.push(Size(50.0f32, 20.0f32))
+  cycleSizes.push(Size(30.0f32, 20.0f32))
+  val cycleSize = relativePanelLayout(
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    cycleKeys,
+    cyclePlacements,
+    cycleSizes,
+    8.0f32,
+    8.0f32,
+    false,
+    relativeRectangles
+  )
+  if (!f32IsFinite(cycleSize.width) || !f32IsFinite(cycleSize.height) || relativeRectangles.len != 3u64) {
+    return 83u32
+  }
+  1u32
+}
+
+// Viewbox transform math: Uniform, UniformToFill, None x Both/UpOnly/DownOnly + zero/NaN guards
+private fun layoutSmokeViewbox(): U32 {
+  val uniformTransform = computeViewboxTransform(
+    200.0f32,
+    100.0f32,
+    50.0f32,
+    50.0f32,
+    StretchMode.Uniform,
+    StretchDirection.Both,
+    0.5f32,
+    0.5f32
+  )
+  if (
+    (uniformTransform.scale - 2.0f32).abs() > 1.0e-5f32 ||
+      (uniformTransform.offsetX - 50.0f32).abs() > 1.0e-5f32 ||
+      uniformTransform.offsetY.abs() > 1.0e-5f32 || uniformTransform.boxWidth != 200.0f32 ||
+      uniformTransform.boxHeight != 100.0f32
+  ) {
+    return 90u32
+  }
+  val fillTransform = computeViewboxTransform(
+    200.0f32,
+    100.0f32,
+    50.0f32,
+    50.0f32,
+    StretchMode.UniformToFill,
+    StretchDirection.Both,
+    0.5f32,
+    0.5f32
+  )
+  if (
+    (fillTransform.scale - 4.0f32).abs() > 1.0e-5f32 || fillTransform.offsetX.abs() > 1.0e-5f32 ||
+      (fillTransform.offsetY + 50.0f32).abs() > 1.0e-5f32
+  ) {
+    return 91u32
+  }
+  val downTransform = computeViewboxTransform(
+    200.0f32,
+    100.0f32,
+    50.0f32,
+    50.0f32,
+    StretchMode.Uniform,
+    StretchDirection.DownOnly,
+    0.5f32,
+    0.5f32
+  )
+  if (
+    (downTransform.scale - 1.0f32).abs() > 1.0e-5f32 ||
+      (downTransform.offsetX - 75.0f32).abs() > 1.0e-5f32
+  ) {
+    return 92u32
+  }
+  val upTransform = computeViewboxTransform(
+    40.0f32,
+    40.0f32,
+    80.0f32,
+    80.0f32,
+    StretchMode.Uniform,
+    StretchDirection.UpOnly,
+    0.5f32,
+    0.5f32
+  )
+  if (
+    (upTransform.scale - 1.0f32).abs() > 1.0e-5f32 ||
+      (upTransform.offsetX + 20.0f32).abs() > 1.0e-5f32
+  ) {
+    return 93u32
+  }
+  val noneTransform = computeViewboxTransform(
+    200.0f32,
+    100.0f32,
+    50.0f32,
+    50.0f32,
+    StretchMode.None,
+    StretchDirection.Both,
+    0.0f32,
+    1.0f32
+  )
+  if (
+    (noneTransform.scale - 1.0f32).abs() > 1.0e-5f32 || noneTransform.offsetX != 0.0f32 ||
+      (noneTransform.offsetY - 50.0f32).abs() > 1.0e-5f32
+  ) {
+    return 94u32
+  }
+  val notANumber = bitsToF32(0x7fc0_0000u32)
+  val notANumberTransform = computeViewboxTransform(
+    notANumber,
+    0.0f32,
+    0.0f32,
+    notANumber,
+    StretchMode.Uniform,
+    StretchDirection.Both,
+    notANumber,
+    notANumber
+  )
+  if (
+    !f32IsFinite(notANumberTransform.scale) || !f32IsFinite(notANumberTransform.offsetX) ||
+      !f32IsFinite(notANumberTransform.offsetY) || !f32IsFinite(notANumberTransform.boxWidth) ||
+      !f32IsFinite(notANumberTransform.boxHeight)
+  ) {
+    return 95u32
+  }
+  1u32
+}
+
+fun layoutSmoke(): U32 {
+  val geometry = layoutSmokeGeometry()
+  if (geometry != 1u32) { return geometry }
+  var rectangles = Buf<Rect>()
+  val stacks = layoutSmokeStacks(rectangles)
+  if (stacks != 1u32) { return stacks }
+  val flex = layoutSmokeFlex()
+  if (flex != 1u32) { return flex }
+  val wrap = layoutSmokeWrap(rectangles)
+  if (wrap != 1u32) { return wrap }
+  val gridTracks = layoutSmokeGridTracks()
+  if (gridTracks != 1u32) { return gridTracks }
+  val slider = layoutSmokeSlider()
+  if (slider != 1u32) { return slider }
+  val absolute = layoutSmokeAbsolute()
+  if (absolute != 1u32) { return absolute }
+  val absoluteStretch = layoutSmokeAbsoluteStretch()
+  if (absoluteStretch != 1u32) { return absoluteStretch }
+  val relativePanel = layoutSmokeRelativePanel()
+  if (relativePanel != 1u32) { return relativePanel }
+  layoutSmokeViewbox()
+}

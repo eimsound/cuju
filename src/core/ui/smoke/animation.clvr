@@ -1,0 +1,427 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.ui.*
+
+// Smoke test for easing, timing and the animation hooks.
+
+private fun animMakeTickBytes(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private const ANIM_CLEAR: U32 = 0x0000_0000u32
+
+private const ANIM_WHITE: U32 = 0xffff_ffffu32
+
+// Easing curves endpoints & midpoint sanity
+private fun animSmokeEasing(): I32 {
+  for (curveIndex in 0u32 until 7u32) {
+    val curve = EaseCurve.fromDiscriminant(curveIndex.truncU8()) ?: return 9i32
+    if (evalEase(curve, -0.5f32) != 0.0f32) { return 10i32 }
+    if (evalEase(curve, 0.0f32) != 0.0f32) { return 11i32 }
+    if (evalEase(curve, 1.0f32) != 1.0f32) { return 12i32 }
+    if (evalEase(curve, 1.5f32) != 1.0f32) { return 13i32 }
+  }
+  if ((evalEase(EaseCurve.Linear, 0.5f32) - 0.5f32).abs() > 1.0e-5f32) { return 14i32 }
+  if (!(evalEase(EaseCurve.FastOutSlowIn, 0.5f32) > 0.7f32)) { return 15i32 }
+  if (!(evalEase(EaseCurve.SlowOutFastIn, 0.5f32) < 0.3f32)) { return 16i32 }
+  if (!(evalEase(EaseCurve.Reposition, 0.5f32) > 0.7f32)) { return 17i32 }
+  1i32
+}
+
+// Premultiplied sRGB color lerp (no dark fringe fading from transparent black to opaque white)
+private fun animSmokeColorLerp(): I32 {
+  if (lerpColorPremulRgba8(ANIM_CLEAR, ANIM_WHITE, 0.0f32) != ANIM_CLEAR) { return 20i32 }
+  if (lerpColorPremulRgba8(ANIM_CLEAR, ANIM_WHITE, 1.0f32) != ANIM_WHITE) { return 21i32 }
+  val midpointFade = lerpColorPremulRgba8(ANIM_CLEAR, ANIM_WHITE, 0.5f32)
+  if (
+    rgbaR(midpointFade) != 255u8 || rgbaG(midpointFade) != 255u8 || rgbaB(midpointFade) != 255u8 ||
+      rgbaA(midpointFade) < 127u8 || rgbaA(midpointFade) > 128u8
+  ) {
+    return 22i32
+  }
+  val midpointRedBlue = lerpColorPremulRgba8(0xff00_00ffu32, 0x0000_ffffu32, 0.5f32)
+  if (
+    rgbaR(midpointRedBlue) < 127u8 || rgbaR(midpointRedBlue) > 128u8 ||
+      rgbaG(midpointRedBlue) != 0u8 || rgbaB(midpointRedBlue) < 127u8 ||
+      rgbaB(midpointRedBlue) > 128u8 || rgbaA(midpointRedBlue) != 255u8
+  ) {
+    return 23i32
+  }
+  1i32
+}
+
+// Tween F32: initial mount idle, active transition, mid-flight retarget, settle to zero-idle
+private fun animSmokeTween(): I32 {
+  var tweenRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var tweenValue = 0.0f32
+  val initialFrame = uiSmokeFrame(tweenRuntime, animMakeTickBytes(1000u64)) {
+    tweenValue = useAnimatedF32("x", 0.0f32, 200u32, EaseCurve.Linear)
+  }
+  if (tweenValue != 0.0f32 || initialFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 30i32
+  }
+
+  // Change target to 100 at t=1100
+  val startFrame = uiSmokeFrame(tweenRuntime, animMakeTickBytes(1100u64)) {
+    tweenValue = useAnimatedF32("x", 100.0f32, 200u32, EaseCurve.Linear)
+  }
+  if (tweenValue != 0.0f32 || startFrame.header.nextFrameDelayMs != 0u64) { return 31i32 }
+
+  // Halfway at t=1200 -> 50.0, still requesting frames
+  val midpointFrame = uiSmokeFrame(tweenRuntime, animMakeTickBytes(1200u64)) {
+    tweenValue = useAnimatedF32("x", 100.0f32, 200u32, EaseCurve.Linear)
+  }
+  if ((tweenValue - 50.0f32).abs() > 1.0e-3f32 || midpointFrame.header.nextFrameDelayMs != 0u64) {
+    return 32i32
+  }
+
+  // Retarget mid-flight at t=1200 to 0.0 -> must start smoothly from ~50.0 (no jump to 100.0!)
+  val retargetFrame = uiSmokeFrame(tweenRuntime, animMakeTickBytes(1200u64)) {
+    tweenValue = useAnimatedF32("x", 0.0f32, 200u32, EaseCurve.Linear)
+  }
+  if ((tweenValue - 50.0f32).abs() > 1.0e-3f32 || retargetFrame.header.nextFrameDelayMs != 0u64) {
+    return 33i32
+  }
+
+  // Halfway back at t=1300 -> 25.0
+  val returnHalfwayFrame = uiSmokeFrame(tweenRuntime, animMakeTickBytes(1300u64)) {
+    tweenValue = useAnimatedF32("x", 0.0f32, 200u32, EaseCurve.Linear)
+  }
+  if (
+    (tweenValue - 25.0f32).abs() > 1.0e-3f32 ||
+      returnHalfwayFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 34i32
+  }
+
+  // Settled at t=1400 -> exact 0.0 and zero-idle CUJU_NO_NEXT_FRAME
+  val settledFrame = uiSmokeFrame(tweenRuntime, animMakeTickBytes(1400u64)) {
+    tweenValue = useAnimatedF32("x", 0.0f32, 200u32, EaseCurve.Linear)
+  }
+  if (tweenValue != 0.0f32 || settledFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 35i32
+  }
+  1i32
+}
+
+// Spring F32: initial idle, steps smoothly toward target, settles to exact target & idle
+private fun animSmokeSpring(): I32 {
+  var springRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var springValue = 0.0f32
+  val initialFrame = uiSmokeFrame(springRuntime, animMakeTickBytes(1000u64)) {
+    springValue = useSpringF32("s", 0.0f32, SPRING_DEFAULT_STIFFNESS, SPRING_DEFAULT_DAMPING)
+  }
+  if (springValue != 0.0f32 || initialFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 40i32
+  }
+
+  var springSettled = false
+  var springMoved = false
+  for (step in 1u64 until 80u64) {
+    val timestamp = 1000u64 +% step *% 16u64
+    val result = uiSmokeFrame(springRuntime, animMakeTickBytes(timestamp)) {
+      springValue = useSpringF32("s", 100.0f32, SPRING_DEFAULT_STIFFNESS, SPRING_DEFAULT_DAMPING)
+    }
+    if (springValue > 1.0f32 && springValue < 99.0f32) { springMoved = true }
+    if (springValue == 100.0f32 && result.header.nextFrameDelayMs == CUJU_NO_NEXT_FRAME) {
+      springSettled = true
+      break
+    }
+  }
+  if (!springMoved || !springSettled) { return 41i32 }
+  1i32
+}
+
+// Animated Color: initial idle, premul lerp while active, exact settle & idle
+private fun animSmokeColor(): I32 {
+  var colorRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var colorValue = 0u32
+  val initialFrame = uiSmokeFrame(colorRuntime, animMakeTickBytes(2000u64)) {
+    colorValue = useAnimatedColor("bg", ANIM_CLEAR, 100u32, EaseCurve.Linear)
+  }
+  if (colorValue != ANIM_CLEAR || initialFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 50i32
+  }
+  val startFrame = uiSmokeFrame(colorRuntime, animMakeTickBytes(2000u64)) {
+    colorValue = useAnimatedColor("bg", ANIM_WHITE, 100u32, EaseCurve.Linear)
+  }
+  if (colorValue != ANIM_CLEAR || startFrame.header.nextFrameDelayMs != 0u64) { return 51i32 }
+  val midpointFrame = uiSmokeFrame(colorRuntime, animMakeTickBytes(2050u64)) {
+    colorValue = useAnimatedColor("bg", ANIM_WHITE, 100u32, EaseCurve.Linear)
+  }
+  if (
+    rgbaR(colorValue) != 255u8 || rgbaA(colorValue) < 120u8 ||
+      midpointFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 52i32
+  }
+  val settledFrame = uiSmokeFrame(colorRuntime, animMakeTickBytes(2100u64)) {
+    colorValue = useAnimatedColor("bg", ANIM_WHITE, 100u32, EaseCurve.Linear)
+  }
+  if (colorValue != ANIM_WHITE || settledFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 53i32
+  }
+  1i32
+}
+
+// Loop Progress: inactive idle, active drift-free wrap, deactivate back to idle
+private fun animSmokeLoop(): I32 {
+  var loopRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var loopProgress = 0.0f32
+  val inactiveFrame = uiSmokeFrame(loopRuntime, animMakeTickBytes(3000u64)) {
+    loopProgress = useLoopProgress("spin", 1000u32, false)
+  }
+  if (loopProgress != 0.0f32 || inactiveFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 60i32
+  }
+  val startFrame = uiSmokeFrame(loopRuntime, animMakeTickBytes(3000u64)) {
+    loopProgress = useLoopProgress("spin", 1000u32, true)
+  }
+  if (loopProgress != 0.0f32 || startFrame.header.nextFrameDelayMs != 0u64) { return 61i32 }
+  val quarterFrame = uiSmokeFrame(loopRuntime, animMakeTickBytes(3250u64)) {
+    loopProgress = useLoopProgress("spin", 1000u32, true)
+  }
+  if (
+    (loopProgress - 0.25f32).abs() > 1.0e-3f32 || quarterFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 62i32
+  }
+  val halfFrame = uiSmokeFrame(loopRuntime, animMakeTickBytes(4500u64)) {
+    loopProgress = useLoopProgress("spin", 1000u32, true)
+  }
+  if ((loopProgress - 0.5f32).abs() > 1.0e-3f32 || halfFrame.header.nextFrameDelayMs != 0u64) {
+    return 63i32
+  }
+  val stoppedFrame = uiSmokeFrame(loopRuntime, animMakeTickBytes(4600u64)) {
+    loopProgress = useLoopProgress("spin", 1000u32, false)
+  }
+  if (loopProgress != 0.0f32 || stoppedFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 64i32
+  }
+  1i32
+}
+
+// Enter Progress: delay scheduling, ease progress, settle to 1.0 & idle
+private fun animSmokeEnter(): I32 {
+  var enterRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var enterProgress = 0.0f32
+  val initialFrame = uiSmokeFrame(enterRuntime, animMakeTickBytes(5000u64)) {
+    enterProgress = useEnterProgress("card_in", 200u32, 100u32, EaseCurve.Linear)
+  }
+  if (enterProgress != 0.0f32 || initialFrame.header.nextFrameDelayMs != 100u64) { return 70i32 }
+  val partialDelayFrame = uiSmokeFrame(enterRuntime, animMakeTickBytes(5040u64)) {
+    enterProgress = useEnterProgress("card_in", 200u32, 100u32, EaseCurve.Linear)
+  }
+  if (enterProgress != 0.0f32 || partialDelayFrame.header.nextFrameDelayMs != 60u64) {
+    return 71i32
+  }
+  val midpointFrame = uiSmokeFrame(enterRuntime, animMakeTickBytes(5200u64)) {
+    enterProgress = useEnterProgress("card_in", 200u32, 100u32, EaseCurve.Linear)
+  }
+  if (
+    (enterProgress - 0.5f32).abs() > 1.0e-3f32 || midpointFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 72i32
+  }
+  val settledFrame = uiSmokeFrame(enterRuntime, animMakeTickBytes(5300u64)) {
+    enterProgress = useEnterProgress("card_in", 200u32, 100u32, EaseCurve.Linear)
+  }
+  if (enterProgress != 1.0f32 || settledFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 73i32
+  }
+  1i32
+}
+
+// AnimatedPresence: hidden idle -> enter -> exit -> mid-exit reverse -> full exit idle
+private fun animSmokePresence(): I32 {
+  var presenceRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var presence = AnimatedPresence(false, 0.0f32, false)
+  val hiddenFrame = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6000u64)) {
+    presence = useAnimatedPresence("toast", false, 100u32, 100u32)
+  }
+  if (
+    presence.visible || presence.progress != 0.0f32 || presence.exiting ||
+      hiddenFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 80i32
+  }
+  val enterStartFrame = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6000u64)) {
+    presence = useAnimatedPresence("toast", true, 100u32, 100u32)
+  }
+  if (!presence.visible || presence.exiting || enterStartFrame.header.nextFrameDelayMs != 0u64) {
+    return 81i32
+  }
+  val enterSettledFrame = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6100u64)) {
+    presence = useAnimatedPresence("toast", true, 100u32, 100u32)
+  }
+  if (
+    !presence.visible || presence.progress != 1.0f32 || presence.exiting ||
+      enterSettledFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 82i32
+  }
+  // Start exit at t=6200, check mid-exit at t=6250 (visible=true, exiting=true, 0 < progress < 1)
+  {
+    val _ = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6200u64)) {
+      presence = useAnimatedPresence("toast", false, 100u32, 100u32)
+    }
+  }
+  val midpointExitFrame = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6250u64)) {
+    presence = useAnimatedPresence("toast", false, 100u32, 100u32)
+  }
+  if (
+    !presence.visible || !presence.exiting ||
+      !(presence.progress > 0.01f32 && presence.progress < 0.99f32) ||
+      midpointExitFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 83i32
+  }
+  val midpointExitProgress = presence.progress
+  // Reverse mid-exit at t=6250 -> continues smoothly from midpointExitProgress (not jumping to 0!)
+  val reverseFrame = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6250u64)) {
+    presence = useAnimatedPresence("toast", true, 100u32, 100u32)
+  }
+  if (
+    !presence.visible || presence.exiting ||
+      (presence.progress - midpointExitProgress).abs() > 1.0e-3f32 ||
+      reverseFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 84i32
+  }
+  // Finish re-enter, then exit completely to invisible & zero-idle
+  {
+    val _ = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6400u64)) {
+      presence = useAnimatedPresence("toast", true, 100u32, 100u32)
+    }
+  }
+  {
+    val _ = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6400u64)) {
+      presence = useAnimatedPresence("toast", false, 100u32, 100u32)
+    }
+  }
+  val finalExitFrame = uiSmokeFrame(presenceRuntime, animMakeTickBytes(6550u64)) {
+    presence = useAnimatedPresence("toast", false, 100u32, 100u32)
+  }
+  if (
+    presence.visible || presence.progress != 0.0f32 || presence.exiting ||
+      finalExitFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 85i32
+  }
+  1i32
+}
+
+// AnimatedPresence initial mount with shown=true must start settled at progress=1.0 (idle),
+// and only subsequent true->false / false->true transitions should animate.
+private fun animSmokePresenceShownOnMount(): I32 {
+  var presenceOpenRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var presenceOpen = AnimatedPresence(false, 0.0f32, false)
+  val mountFrame = uiSmokeFrame(presenceOpenRuntime, animMakeTickBytes(6600u64)) {
+    presenceOpen = useAnimatedPresence("expander_open", true, 120u32, 100u32)
+  }
+  if (
+    !presenceOpen.visible || presenceOpen.progress != 1.0f32 || presenceOpen.exiting ||
+      mountFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 86i32
+  }
+  // Subsequent frame still shown=true stays settled & idle
+  val subsequentFrame = uiSmokeFrame(presenceOpenRuntime, animMakeTickBytes(6616u64)) {
+    presenceOpen = useAnimatedPresence("expander_open", true, 120u32, 100u32)
+  }
+  if (
+    !presenceOpen.visible || presenceOpen.progress != 1.0f32 || presenceOpen.exiting ||
+      subsequentFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 87i32
+  }
+  // Transition true -> false must animate exit smoothly
+  val exitStartFrame = uiSmokeFrame(presenceOpenRuntime, animMakeTickBytes(6700u64)) {
+    presenceOpen = useAnimatedPresence("expander_open", false, 120u32, 100u32)
+  }
+  if (
+    !presenceOpen.visible || !presenceOpen.exiting || presenceOpen.progress != 1.0f32 ||
+      exitStartFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 88i32
+  }
+  val midpointExitFrame = uiSmokeFrame(presenceOpenRuntime, animMakeTickBytes(6750u64)) {
+    presenceOpen = useAnimatedPresence("expander_open", false, 120u32, 100u32)
+  }
+  if (
+    !presenceOpen.visible || !presenceOpen.exiting ||
+      !(presenceOpen.progress > 0.01f32 && presenceOpen.progress < 0.99f32) ||
+      midpointExitFrame.header.nextFrameDelayMs != 0u64
+  ) {
+    return 89i32
+  }
+  1i32
+}
+
+// Reduced motion snaps immediately across all hooks and persists in UiRuntime
+private fun animSmokeReducedMotion(): I32 {
+  var reducedMotionRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var reducedMotionTween = 0.0f32
+  var reducedMotionSpring = 0.0f32
+  var reducedMotionColor = 0u32
+  var reducedMotionLoop = 1.0f32
+  var reducedMotionEnter = 0.0f32
+  var reducedMotionPresence = AnimatedPresence(false, 0.0f32, false)
+  {
+    val _ = uiSmokeFrame(reducedMotionRuntime, animMakeTickBytes(7000u64)) {
+      setReducedMotion(true)
+      { val _ = useAnimatedF32("rm_tw", 0.0f32, 300u32, EaseCurve.FastOutSlowIn) }
+      {
+        val _ =
+          useSpringF32("rm_sp", 0.0f32, SPRING_DEFAULT_STIFFNESS, SPRING_DEFAULT_DAMPING)
+      }
+      val _ = useAnimatedColor("rm_col", ANIM_CLEAR, 300u32, EaseCurve.Linear)
+    }
+  }
+  if (!reducedMotionRuntime.reducedMotion) { return 90i32 }
+  val reducedMotionFrame = uiSmokeFrame(reducedMotionRuntime, animMakeTickBytes(7016u64)) {
+    reducedMotionTween = useAnimatedF32("rm_tw", 50.0f32, 300u32, EaseCurve.FastOutSlowIn)
+    reducedMotionSpring =
+      useSpringF32("rm_sp", 75.0f32, SPRING_DEFAULT_STIFFNESS, SPRING_DEFAULT_DAMPING)
+    reducedMotionColor = useAnimatedColor("rm_col", ANIM_WHITE, 300u32, EaseCurve.Linear)
+    reducedMotionLoop = useLoopProgress("rm_lp", 1000u32, true)
+    reducedMotionEnter = useEnterProgress("rm_ent", 300u32, 100u32, EaseCurve.FastOutSlowIn)
+    reducedMotionPresence = useAnimatedPresence("rm_pr", true, 300u32, 300u32)
+  }
+  if (
+    reducedMotionTween != 50.0f32 || reducedMotionSpring != 75.0f32 ||
+      reducedMotionColor != ANIM_WHITE || reducedMotionLoop != 0.0f32 ||
+      reducedMotionEnter != 1.0f32 || !reducedMotionPresence.visible ||
+      reducedMotionPresence.progress != 1.0f32 || reducedMotionPresence.exiting ||
+      reducedMotionFrame.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 91i32
+  }
+  1i32
+}
+
+export fun animationSmoke(): I32 {
+  val easing = animSmokeEasing()
+  if (easing != 1i32) { return easing }
+  val colorInterpolation = animSmokeColorLerp()
+  if (colorInterpolation != 1i32) { return colorInterpolation }
+  val tween = animSmokeTween()
+  if (tween != 1i32) { return tween }
+  val spring = animSmokeSpring()
+  if (spring != 1i32) { return spring }
+  val color = animSmokeColor()
+  if (color != 1i32) { return color }
+  val loop = animSmokeLoop()
+  if (loop != 1i32) { return loop }
+  val enter = animSmokeEnter()
+  if (enter != 1i32) { return enter }
+  val presence = animSmokePresence()
+  if (presence != 1i32) { return presence }
+  val presenceShownOnMount = animSmokePresenceShownOnMount()
+  if (presenceShownOnMount != 1i32) { return presenceShownOnMount }
+  animSmokeReducedMotion()
+}

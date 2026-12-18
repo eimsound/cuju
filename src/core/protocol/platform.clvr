@@ -1,0 +1,267 @@
+package cuju
+
+import self.core.foundation.*
+
+// Clever -> host platform commands (window, IME, cursor, popups).
+
+@derive(Eq, Show)
+enum PlatformOp: U8 {
+  SetCursor = 1,
+  SetTitle = 2,
+  SetClipboard = 3,
+  RequestClipboard = 4,
+  SetImeEnabled = 5,
+  OpenPopup = 6,
+  ClosePopup = 7,
+  WindowAction = 8,
+  OpenFileDialog = 9,
+  RequestImageDecode = 10,
+  SetWindowMaterial = 11,
+  SetFontConfig = 12,
+  ReleaseBitmap = 13
+}
+
+enum PlatformCmd {
+  SetCursor(val shape: CursorShape),
+  SetTitle(val utf8: Bytes),
+  SetClipboard(val utf8: Bytes),
+  RequestClipboard,
+  SetImeEnabled(val enabled: U32, val x: F32, val y: F32, val width: F32, val height: F32),
+  OpenPopup(
+    val popupId: U64,
+    val anchor: Rect,
+    val width: F32,
+    val height: F32,
+    val placement: U32
+  ),
+  ClosePopup(val popupId: U64),
+  WindowAction(val action: U32, val resizeEdge: U8),
+  OpenFileDialog(val requestId: U32, val mode: U32, val title: Bytes),
+  // Ids with the top bit set are `loadImage`'s, which releases the bitmaps nobody waits for.
+  RequestImageDecode(
+    val requestId: U32,
+    val kind: U32,
+    val widthPixels: U32,
+    val heightPixels: U32,
+    val payload: Bytes
+  ),
+  SetWindowMaterial(val material: U32, val blurRadius: F32),
+  SetFontConfig(val family: Bytes, val monospaceFamily: Bytes),
+  ReleaseBitmap(val bitmapId: U32)
+}
+
+data DecodedPlatformCmd(val command: PlatformCmd, val flags: U8, val nextOffset: U64)
+
+fun encodePlatformCmd(output: &mut Buf<U8>, command: &PlatformCmd) {
+  var payload = Bytes()
+  var operation = PlatformOp.SetCursor
+  when (command) {
+    is PlatformCmd.SetCursor -> {
+      operation = PlatformOp.SetCursor
+      writeU32Le(payload, command.shape.discriminant)
+    }
+    is PlatformCmd.SetTitle -> {
+      operation = PlatformOp.SetTitle
+      writeBytesPrefixed(payload, command.utf8)
+    }
+    is PlatformCmd.SetClipboard -> {
+      operation = PlatformOp.SetClipboard
+      writeBytesPrefixed(payload, command.utf8)
+    }
+    PlatformCmd.RequestClipboard -> operation = PlatformOp.RequestClipboard
+    is PlatformCmd.SetImeEnabled -> {
+      operation = PlatformOp.SetImeEnabled
+      writeU32Le(payload, command.enabled)
+      writeF32Bits(payload, command.x)
+      writeF32Bits(payload, command.y)
+      writeF32Bits(payload, command.width)
+      writeF32Bits(payload, command.height)
+    }
+    is PlatformCmd.OpenPopup -> {
+      operation = PlatformOp.OpenPopup
+      writeU64Le(payload, command.popupId)
+      writeRectBits(payload, command.anchor)
+      writeF32Bits(payload, command.width)
+      writeF32Bits(payload, command.height)
+      writeU32Le(payload, command.placement)
+    }
+    is PlatformCmd.ClosePopup -> {
+      operation = PlatformOp.ClosePopup
+      writeU64Le(payload, command.popupId)
+    }
+    is PlatformCmd.WindowAction -> {
+      operation = PlatformOp.WindowAction
+      writeU32Le(payload, command.action)
+      writeU8(payload, command.resizeEdge)
+    }
+    is PlatformCmd.OpenFileDialog -> {
+      operation = PlatformOp.OpenFileDialog
+      writeU32Le(payload, command.requestId)
+      writeU32Le(payload, command.mode)
+      writeBytesPrefixed(payload, command.title)
+    }
+    is PlatformCmd.RequestImageDecode -> {
+      operation = PlatformOp.RequestImageDecode
+      writeU32Le(payload, command.requestId)
+      writeU32Le(payload, command.kind)
+      writeU32Le(payload, command.widthPixels)
+      writeU32Le(payload, command.heightPixels)
+      writeBytesPrefixed(payload, command.payload)
+    }
+    is PlatformCmd.SetWindowMaterial -> {
+      operation = PlatformOp.SetWindowMaterial
+      writeU32Le(payload, command.material)
+      writeF32Bits(payload, command.blurRadius)
+    }
+    is PlatformCmd.SetFontConfig -> {
+      operation = PlatformOp.SetFontConfig
+      writeBytesPrefixed(payload, command.family)
+      writeBytesPrefixed(payload, command.monospaceFamily)
+    }
+    is PlatformCmd.ReleaseBitmap -> {
+      operation = PlatformOp.ReleaseBitmap
+      writeU32Le(payload, command.bitmapId)
+    }
+  }
+  writeRecord(output, operation.discriminant, 0u8, payload)
+}
+
+fun decodePlatformCmd(bytes: &Bytes, offset: U64): DecodedPlatformCmd? {
+  val header = readRecordHeader(bytes, offset) ?: return null
+  var cursor = header.payloadOffset
+  val end = header.nextOffset
+  val operation = PlatformOp.fromDiscriminant(header.operation) ?: return null
+  val command = when (operation) {
+    PlatformOp.SetCursor -> {
+      val shapeRaw = takeU32(bytes, cursor, end) ?: return null
+      val shape = CursorShape.fromDiscriminant(shapeRaw) ?: return null
+      PlatformCmd.SetCursor(shape)
+    }
+    PlatformOp.SetTitle -> {
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      PlatformCmd.SetTitle(utf8)
+    }
+    PlatformOp.SetClipboard -> {
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      PlatformCmd.SetClipboard(utf8)
+    }
+    PlatformOp.RequestClipboard -> PlatformCmd.RequestClipboard
+    PlatformOp.SetImeEnabled -> {
+      val enabled = takeU32(bytes, cursor, end) ?: return null
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val width = takeF32(bytes, cursor, end) ?: return null
+      val height = takeF32(bytes, cursor, end) ?: return null
+      PlatformCmd.SetImeEnabled(enabled, x, y, width, height)
+    }
+    PlatformOp.OpenPopup -> {
+      val popupId = takeU64(bytes, cursor, end) ?: return null
+      val anchor = takeRect(bytes, cursor, end) ?: return null
+      val width = takeF32(bytes, cursor, end) ?: return null
+      val height = takeF32(bytes, cursor, end) ?: return null
+      val placement = takeU32(bytes, cursor, end) ?: return null
+      PlatformCmd.OpenPopup(popupId, anchor, width, height, placement)
+    }
+    PlatformOp.ClosePopup -> {
+      val popupId = takeU64(bytes, cursor, end) ?: return null
+      PlatformCmd.ClosePopup(popupId)
+    }
+    PlatformOp.WindowAction -> {
+      val action = takeU32(bytes, cursor, end) ?: return null
+      val resizeEdge = takeU8(bytes, cursor, end) ?: return null
+      PlatformCmd.WindowAction(action, resizeEdge)
+    }
+    PlatformOp.OpenFileDialog -> {
+      val requestId = takeU32(bytes, cursor, end) ?: return null
+      val mode = takeU32(bytes, cursor, end) ?: return null
+      val title = takeBytes(bytes, cursor, end) ?: return null
+      PlatformCmd.OpenFileDialog(requestId, mode, title)
+    }
+    PlatformOp.RequestImageDecode -> {
+      val requestId = takeU32(bytes, cursor, end) ?: return null
+      val kind = takeU32(bytes, cursor, end) ?: return null
+      val widthPixels = takeU32(bytes, cursor, end) ?: return null
+      val heightPixels = takeU32(bytes, cursor, end) ?: return null
+      val payload = takeBytes(bytes, cursor, end) ?: return null
+      PlatformCmd.RequestImageDecode(requestId, kind, widthPixels, heightPixels, payload)
+    }
+    PlatformOp.SetWindowMaterial -> {
+      val material = takeU32(bytes, cursor, end) ?: return null
+      val blurRadius = takeF32(bytes, cursor, end) ?: return null
+      PlatformCmd.SetWindowMaterial(material, blurRadius)
+    }
+    PlatformOp.SetFontConfig -> {
+      val family = takeBytes(bytes, cursor, end) ?: return null
+      val monospaceFamily = takeBytes(bytes, cursor, end) ?: return null
+      PlatformCmd.SetFontConfig(family, monospaceFamily)
+    }
+    PlatformOp.ReleaseBitmap -> {
+      val bitmapId = takeU32(bytes, cursor, end) ?: return null
+      PlatformCmd.ReleaseBitmap(bitmapId)
+    }
+  }
+  if (cursor != end) { return null }
+  DecodedPlatformCmd(command, header.flags, end)
+}
+
+// Cursor shapes matching cuju-platform CursorShape
+@derive(Eq, Show)
+enum CursorShape: U32 {
+  Default = 0,
+  Pointer = 1,
+  Text = 2,
+  Crosshair = 3,
+  Move = 4,
+  Grab = 5,
+  Grabbing = 6,
+  Wait = 7,
+  Progress = 8,
+  NotAllowed = 9,
+  ResizeN = 10,
+  ResizeS = 11,
+  ResizeE = 12,
+  ResizeW = 13,
+  ResizeNe = 14,
+  ResizeNw = 15,
+  ResizeSe = 16,
+  ResizeSw = 17,
+  ResizeEw = 18,
+  ResizeNs = 19,
+  ResizeNesw = 20,
+  ResizeNwse = 21,
+  Hidden = 22
+}
+
+// Window management actions matching cuju-platform WindowActionKind
+@derive(Eq, Show)
+enum WindowActionKind: U32 {
+  Close = 0,
+  Minimize = 1,
+  Maximize = 2,
+  Restore = 3,
+  BeginDrag = 4,
+  BeginResize = 5,
+  SetFullscreen = 6,
+  UnsetFullscreen = 7
+}
+
+// Popup placement sides & flags matching protocol/schema.toml and cuju-platform PopupSide
+@derive(Eq, Show)
+enum PopupPlacement: U32 {
+  Below = 0,
+  Above = 1,
+  Left = 2,
+  Right = 3
+}
+
+const POPUP_FLAG_LIGHT_DISMISS: U32 = 16u32
+
+const POPUP_FLAG_OPAQUE: U32 = 32u32
+
+// Image decode kinds matching protocol/schema.toml `[enums.image_decode_kind]`
+@derive(Eq, Show)
+enum ImageDecodeKind: U32 {
+  Auto = 0,
+  Svg = 1,
+  Raster = 2
+}

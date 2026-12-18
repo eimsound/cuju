@@ -1,0 +1,464 @@
+package cuju
+
+import self.core.*
+
+// Smoke for effect batches, malformed wire input, debouncing and the host session.
+
+private fun effectSmokeCmdBatch(queue: &mut EffectQueue, commandWire: &mut Buf<U8>): U32 {
+  val delayTaskId = queueDelay(queue, 250u64)
+  val getTaskId = queueHttpGet(queue, "https://example.invalid/api", "Accept: application/json")
+  val postTaskId =
+    queueHttpPost(queue, "https://example.invalid/post", "Content-Type: text/plain", b"hello")
+  val readTaskId = queueReadFile(queue, "/tmp/demo.txt")
+  val writeTaskId = queueWriteFile(queue, "/tmp/out.bin", x"deadbeef")
+  val urlTaskId = queueOpenUrl(queue, "https://cleverlang.org")
+  val storageGetTaskId = queueStorageGet(queue, "theme.mode")
+  val storageSetTaskId = queueStorageSet(queue, "theme.mode", b"dark")
+  val storageRemoveTaskId = queueStorageRemove(queue, "theme.old")
+  val cancelTaskId = queueCancel(queue, delayTaskId)
+  val openWindowTaskId = queueOpenWindow(queue, 2u64, "Settings", 640u32, 480u32, true, 1u64)
+  val closeWindowTaskId = queueCloseWindow(queue, 2u64)
+
+  if (delayTaskId != 1u64 || closeWindowTaskId != 12u64 || effectQueueLen(queue) != 12u32) {
+    return 10u32
+  }
+  val _ = getTaskId +% postTaskId +% readTaskId +% writeTaskId +% urlTaskId +%
+    storageGetTaskId +% storageSetTaskId +% storageRemoveTaskId +% cancelTaskId +% openWindowTaskId
+
+  val originalCommands = queue.pending.share()
+  val drainedCount = drainEffects(queue, commandWire)
+  if (drainedCount != 12u32 || effectQueueLen(queue) != 0u32 || queue.nextTaskId != 13u64) {
+    return 11u32
+  }
+
+  val decodedCommandsOption = decodeEffectBatch(commandWire, 0u64)
+  if (decodedCommandsOption == null) { return 12u32 }
+  val decodedCommands = decodedCommandsOption
+  if (decodedCommands.len != originalCommands.len) { return 13u32 }
+  for (i in 0u64 until originalCommands.len) {
+    val expectedCommand = originalCommands.get(i) ?: return 14u32
+    val actualCommand = decodedCommands.get(i) ?: return 15u32
+    if (!effCmdEq(expectedCommand, actualCommand)) { return 16u32 }
+  }
+  0u32
+}
+
+private fun effectSmokeEventBatch(eventWire: &mut Buf<U8>): U32 {
+  var events = Buf<EffectEvent>()
+  events.push(effectEventTimerFired(1u64))
+  events.push(effectEventHttpResponse(2u64, 200u32, b"{\"ok\":true}"))
+  events.push(effectEventFileData(4u64, x"01020304"))
+  events.push(effectEventStorageValue(7u64, true, "theme.mode", b"dark"))
+  events.push(effectEventTaskOk(5u64))
+  events.push(effectEventTaskError(3u64, 504u32, "timeout"))
+  events.push(effectEventFilesDropped(0u64, "/a/one.png\n/b/two.svg\r\n"))
+  events.push(effectEventUrlNavigated(0u64, "/items/42?tab=info"))
+
+  encodeEffectEventBatch(eventWire, events)
+  val decodedEventsOption = decodeEffectEventBatch(eventWire, 0u64)
+  if (decodedEventsOption == null) { return 20u32 }
+  val decodedEvents = decodedEventsOption
+  if (decodedEvents.len != events.len) { return 21u32 }
+  for (i in 0u64 until events.len) {
+    val expectedEvent = events.get(i) ?: return 22u32
+    val actualEvent = decodedEvents.get(i) ?: return 23u32
+    if (!effEventEq(expectedEvent, actualEvent)) { return 24u32 }
+  }
+  val dropEvent = decodedEvents.get(6u64) ?: return 25u32
+  val dropPaths = effectSplitDroppedPaths(dropEvent)
+  if (dropPaths.len != 2u64) { return 26u32 }
+  val firstDroppedPath = dropPaths.get(0u64) ?: return 27u32
+  val secondDroppedPath = dropPaths.get(1u64) ?: return 55u32
+  if (firstDroppedPath != "/a/one.png" || secondDroppedPath != "/b/two.svg") {
+    return 56u32
+  }
+  val emptyDrop = effectSplitDroppedPaths(effectEventFilesDropped(0u64, ""))
+  val blankDrop = effectSplitDroppedPaths(effectEventFilesDropped(0u64, "\n\r\n\n"))
+  val nonDrop = effectSplitDroppedPaths(effectEventTaskOk(1u64))
+  val paddedDrop =
+    effectSplitDroppedPaths(effectEventFilesDropped(0u64, "\n/x/a.txt\r\n\n/y.bin\n"))
+  if (
+    emptyDrop.len != 0u64 || blankDrop.len != 0u64 || nonDrop.len != 0u64 || paddedDrop.len != 2u64
+  ) {
+    return 28u32
+  }
+  val firstPaddedPath = paddedDrop.get(0u64) ?: return 57u32
+  val secondPaddedPath = paddedDrop.get(1u64) ?: return 58u32
+  if (firstPaddedPath != "/x/a.txt" || secondPaddedPath != "/y.bin") { return 59u32 }
+  0u32
+}
+
+private fun effectSmokeMalformedWire(commandWire: &Bytes, eventWire: &Bytes): U32 {
+  if (decodeEffectBatch(Bytes(), 0u64) != null) { return 30u32 }
+  if (decodeEffectBatch(eventWire, 0u64) != null) { return 31u32 }
+  if (decodeEffectEventBatch(commandWire, 0u64) != null) { return 32u32 }
+  if (commandWire.len > 4u64) {
+    val truncated = sliceBytes(commandWire, ByteSpan(0u64, commandWire.len -% 3u64))
+    if (decodeEffectBatch(truncated, 0u64) != null) { return 33u32 }
+  }
+  var oversizedCountBuffer = Bytes()
+  writeU32Le(oversizedCountBuffer, EFFECT_WIRE_MAGIC)
+  writeU32Le(oversizedCountBuffer, EFFECT_WIRE_VERSION)
+  writeU32Le(oversizedCountBuffer, EffectBatchTag.Cmd.discriminant)
+  writeU32Le(oversizedCountBuffer, 0xffff_ffffu32)
+  if (decodeEffectBatch(oversizedCountBuffer, 0u64) != null) { return 34u32 }
+  var trailing = effCopyBytes(commandWire)
+  writeU8(trailing, 0xffu8)
+  if (decodeEffectBatch(trailing, 0u64) != null) { return 35u32 }
+
+  var badCommandKind = Bytes()
+  writeU32Le(badCommandKind, EFFECT_WIRE_MAGIC)
+  writeU32Le(badCommandKind, EFFECT_WIRE_VERSION)
+  writeU32Le(badCommandKind, EffectBatchTag.Cmd.discriminant)
+  writeU32Le(badCommandKind, 1u32)
+  var badCommandBody = Bytes()
+  writeU64Le(badCommandBody, 1u64)
+  writeRecord(badCommandKind, 99u8, 0u8, badCommandBody)
+  if (decodeEffectBatch(badCommandKind, 0u64) != null) { return 36u32 }
+
+  var badEventKind = Bytes()
+  writeU32Le(badEventKind, EFFECT_WIRE_MAGIC)
+  writeU32Le(badEventKind, EFFECT_WIRE_VERSION)
+  writeU32Le(badEventKind, EffectBatchTag.Event.discriminant)
+  writeU32Le(badEventKind, 1u32)
+  var badEventBody = Bytes()
+  writeU64Le(badEventBody, 1u64)
+  writeRecord(badEventKind, 99u8, 0u8, badEventBody)
+  if (decodeEffectEventBatch(badEventKind, 0u64) != null) { return 37u32 }
+
+  var badUtf8Command = Bytes()
+  writeU32Le(badUtf8Command, EFFECT_WIRE_MAGIC)
+  writeU32Le(badUtf8Command, EFFECT_WIRE_VERSION)
+  writeU32Le(badUtf8Command, EffectBatchTag.Cmd.discriminant)
+  writeU32Le(badUtf8Command, 1u32)
+  var badUtf8CommandBody = Bytes()
+  writeU64Le(badUtf8CommandBody, 1u64)
+  writeBytesPrefixed(badUtf8CommandBody, x"fffe")
+  writeRecord(
+    badUtf8Command,
+    EffectCmdKind.ReadFile.discriminant.truncU8(),
+    0u8,
+    badUtf8CommandBody
+  )
+  if (decodeEffectBatch(badUtf8Command, 0u64) != null) { return 38u32 }
+
+  var badUtf8Event = Bytes()
+  writeU32Le(badUtf8Event, EFFECT_WIRE_MAGIC)
+  writeU32Le(badUtf8Event, EFFECT_WIRE_VERSION)
+  writeU32Le(badUtf8Event, EffectBatchTag.Event.discriminant)
+  writeU32Le(badUtf8Event, 1u32)
+  var badUtf8EventBody = Bytes()
+  writeU64Le(badUtf8EventBody, 1u64)
+  writeBytesPrefixed(badUtf8EventBody, x"fffe")
+  writeRecord(
+    badUtf8Event,
+    EffectEventKind.UrlNavigated.discriminant.truncU8(),
+    0u8,
+    badUtf8EventBody
+  )
+  if (decodeEffectEventBatch(badUtf8Event, 0u64) != null) { return 39u32 }
+  0u32
+}
+
+private fun effectSmokeDebounce(queue: &mut EffectQueue): U32 {
+  var tracker = debounceNew()
+  val firstTaskId = debounceSchedule(tracker, queue, 300u64)
+  val secondTaskId = debounceSchedule(tracker, queue, 300u64)
+  if (
+    firstTaskId != 13u64 || secondTaskId != 15u64 || tracker.activeTaskId != secondTaskId ||
+      tracker.generation != 2u64
+  ) {
+    return 40u32
+  }
+  val debounceCommands = drainEffectList(queue)
+  if (debounceCommands.len != 3u64) { return 41u32 }
+  val firstCommand = debounceCommands.get(0u64) ?: return 42u32
+  val secondCommand = debounceCommands.get(1u64) ?: return 43u32
+  val thirdCommand = debounceCommands.get(2u64) ?: return 44u32
+  if (
+    firstCommand.kind != EffectCmdKind.Delay || secondCommand.kind != EffectCmdKind.CancelTask ||
+      secondCommand.targetTaskId != firstTaskId ||
+      thirdCommand.kind != EffectCmdKind.Delay || thirdCommand.taskId != secondTaskId
+  ) {
+    return 45u32
+  }
+  if (debounceOnTimerFired(tracker, firstTaskId)) { return 46u32 }
+  if (!debounceOnTimerFired(tracker, secondTaskId)) { return 47u32 }
+  if (tracker.activeTaskId != TASK_ID_INVALID) { return 48u32 }
+
+  val thirdTaskId = debounceSchedule(tracker, queue, 500u64)
+  if (!debounceCancel(tracker, queue) || tracker.activeTaskId != TASK_ID_INVALID) { return 49u32 }
+  if (debounceCancel(tracker, queue)) { return 50u32 }
+  if (debounceOnTimerFired(tracker, thirdTaskId)) { return 51u32 }
+  val cancelCommands = drainEffectList(queue)
+  if (cancelCommands.len != 2u64) { return 52u32 }
+  val firstCancelCommand = cancelCommands.get(0u64) ?: return 53u32
+  val secondCancelCommand = cancelCommands.get(1u64) ?: return 60u32
+  if (
+    firstCancelCommand.kind != EffectCmdKind.Delay || firstCancelCommand.taskId != thirdTaskId ||
+      secondCancelCommand.kind != EffectCmdKind.CancelTask ||
+      secondCancelCommand.targetTaskId != thirdTaskId
+  ) {
+    return 54u32
+  }
+  0u32
+}
+
+private fun effectSmokeEventWire(events: &Buf<EffectEvent>): Bytes {
+  var wire = Bytes()
+  encodeEffectEventBatch(wire, events)
+  wire
+}
+
+/// The kinds and ids of `events`, for comparing a whole delivery at once.
+private fun effectSmokeTrace(events: &Buf<EffectEvent>): String {
+  var trace = ""
+  for (i in 0u64 until events.len) {
+    val event = events.get(i)
+    if (event != null) { trace = "${trace}${event.kind.discriminant}:${event.taskId} " }
+  }
+  trace
+}
+
+private fun effectSmokeSessionDelivery(): U32 {
+  var session = effectSessionNew()
+  var wire = b"left over"
+  effectSessionFlush(session, wire)
+  if (wire.len != 0u64) { return 70u32 }
+
+  var queue = session.queue.share()
+  val timer = queueDelay(queue, 10u64)
+  val doomed = queueDelay(queue, 20u64)
+  session = EffectSession(queue, session.inFlight.share(), session.ready.share())
+  effectSessionFlush(session, wire)
+  val sent = decodeEffectBatch(wire, 0u64) ?: return 71u32
+  if (sent.len != 2u64 || effectQueueLen(session.queue) != 0u32) { return 72u32 }
+  effectSessionFlush(session, wire)
+  if (wire.len != 0u64) { return 73u32 } // a command is sent once
+
+  queue = session.queue.share()
+  val _ = queueCancel(queue, doomed)
+  session = EffectSession(queue, session.inFlight.share(), session.ready.share())
+  effectSessionFlush(session, wire)
+
+  var events = Buf<EffectEvent>()
+  events.push(effectEventTimerFired(doomed))
+  events.push(effectEventTimerFired(timer))
+  events.push(effectEventTimerFired(timer))
+  events.push(effectEventUrlNavigated(TASK_ID_INVALID, "/home"))
+  val first = effectSessionTakeEvents(session, effectSmokeEventWire(events)) ?: return 74u32
+  if (effectSmokeTrace(first) != "1:1 8:0 ") { return 75u32 }
+  val none = effectSessionTakeEvents(session, Bytes()) ?: return 76u32
+  if (none.len != 0u64) { return 77u32 }
+  if (effectSessionTakeEvents(session, b"not a batch, but long enough") != null) { return 78u32 }
+  0u32
+}
+
+private fun effectSmokeSessionReload(): U32 {
+  var saved = Bytes()
+  effectSessionSave(effectSessionNew(), b"app", saved)
+  if (saved != b"app") { return 80u32 }
+  val plain = effectSessionLoad(b"app") ?: return 81u32
+  if (plain.appState != b"app" || plain.session.queue.nextTaskId != TASK_ID_FIRST) {
+    return 82u32
+  }
+
+  var session = effectSessionNew()
+  var queue = session.queue.share()
+  val timer = queueDelay(queue, 10u64)
+  val write = queueStorageSet(queue, "k", b"v")
+  val get = queueHttpGet(queue, "https://example.invalid/")
+  val post = queueHttpPost(queue, "https://example.invalid/", "", b"x")
+  val finished = queueDelay(queue, 1u64)
+  session = EffectSession(queue, session.inFlight.share(), session.ready.share())
+  var wire = Bytes()
+  effectSessionFlush(session, wire)
+  var events = Buf<EffectEvent>()
+  events.push(effectEventTimerFired(finished))
+  val _ = effectSessionTakeEvents(session, effectSmokeEventWire(events)) ?: return 83u32
+  effectSessionSave(session, b"app", saved)
+
+  for (cut in 16u64 until saved.len) {
+    if (effectSessionLoad(sliceBytes(saved, ByteSpan(0u64, cut))) != null) { return 84u32 }
+  }
+  val loaded = effectSessionLoad(saved) ?: return 85u32
+  if (loaded.appState != b"app") { return 86u32 }
+  var next = loaded.session.share()
+  if (next.queue.nextTaskId != session.queue.nextTaskId) { return 87u32 }
+  val again = next.queue.pending.share()
+  val firstAgain = again.get(0u64) ?: return 88u32
+  val secondAgain = again.get(1u64) ?: return 89u32
+  if (again.len != 2u64 || firstAgain.taskId != timer || secondAgain.taskId != get) { return 90u32 }
+
+  effectSessionFlush(next, wire)
+  val lost = effectSessionTakeEvents(next, Bytes()) ?: return 91u32
+  if (effectSmokeTrace(lost) != "6:${write} 6:${post} ") { return 92u32 }
+  val firstLost = lost.get(0u64) ?: return 93u32
+  if (firstLost.errorCode != EFFECT_ERROR_INTERRUPTED) { return 94u32 }
+  var fired = Buf<EffectEvent>()
+  fired.push(effectEventTimerFired(timer))
+  fired.push(effectEventTimerFired(timer))
+  val late = effectSessionTakeEvents(next, effectSmokeEventWire(fired)) ?: return 95u32
+  if (effectSmokeTrace(late) != "1:${timer} ") { return 96u32 }
+  0u32
+}
+
+private fun effectSmokeSnapshotIds(): U32 {
+  var saved = Bytes()
+  var session = effectSessionNew()
+  var queue = session.queue.share()
+  val first = queueDelay(queue, 10u64)
+  val second = queueDelay(queue, 20u64)
+  effectSessionSave(
+    EffectSession(queue.share(), session.inFlight.share(), session.ready.share()),
+    b"app",
+    saved
+  )
+  if (effectSessionLoad(saved) == null) { return 100u32 }
+  var bad = saved.share()
+  bad.storeLe64(8u64, second)
+  if (effectSessionLoad(bad) != null) { return 102u32 }
+
+  var inFlight = Buf<EffectCmd>()
+  inFlight.push(effCmdEmpty(EffectCmdKind.Delay, TASK_ID_INVALID))
+  effectSessionSave(EffectSession(queue.share(), inFlight, session.ready.share()), b"app", saved)
+  if (effectSessionLoad(saved) != null) { return 103u32 }
+
+  val idle =
+    EffectSession(EffectQueue(second, Buf<EffectCmd>()), Buf<EffectCmd>(), Buf<EffectEvent>())
+  effectSessionSave(idle, b"app", saved)
+  if (effectSessionLoad(saved) == null) { return 106u32 }
+  saved.storeLe64(8u64, TASK_ID_INVALID)
+  if (effectSessionLoad(saved) != null) { return 101u32 }
+
+  var ready = Buf<EffectEvent>()
+  ready.push(effectEventTaskError(second + 1u64, 1u32, ""))
+  effectSessionSave(EffectSession(queue.share(), session.inFlight.share(), ready), b"app", saved)
+  if (effectSessionLoad(saved) != null) { return 104u32 }
+  ready = Buf<EffectEvent>()
+  ready.push(effectEventTaskError(first, 1u32, ""))
+  ready.push(effectEventUrlNavigated(TASK_ID_INVALID, "/"))
+  effectSessionSave(EffectSession(queue.share(), session.inFlight.share(), ready), b"app", saved)
+  if (effectSessionLoad(saved) == null) { return 105u32 }
+  0u32
+}
+
+private data EffectSmokeModel(val victim: U64, val calls: String)
+
+private fun effectSmokeCancelDuringDelivery(): U32 {
+  var session = effectSessionNew()
+  var queue = session.queue.share()
+  val first = queueDelay(queue, 10u64)
+  val victim = queueDelay(queue, 10u64)
+  session = EffectSession(queue, session.inFlight.share(), session.ready.share())
+  var wire = Bytes()
+  effectSessionFlush(session, wire)
+
+  var events = Buf<EffectEvent>()
+  events.push(effectEventTimerFired(first))
+  events.push(effectEventTimerFired(victim))
+  events.push(effectEventUrlNavigated(TASK_ID_INVALID, "/home"))
+  var model = EffectSmokeModel(victim, "")
+  val delivered = effectSessionDeliver(
+    session,
+    effectSmokeEventWire(events),
+    model
+  ) { smokeModel, event, effectQueue ->
+      { val _ = queueCancel(effectQueue, smokeModel.victim) }
+    { val _ = queueCancel(effectQueue, TASK_ID_INVALID) }
+    smokeModel = smokeModel.copy(calls = "${smokeModel.calls}${event.taskId} ")
+  }
+  if (!delivered || model.calls != "${first} 0 ") { return 110u32 }
+  if (effectQueueLen(session.queue) != 4u32) { return 111u32 }
+  if (
+    effectSessionDeliver(
+      session,
+      b"not a batch, but long enough",
+      model
+    ) { smokeModel, event, effectQueue ->
+    }
+  ) {
+    return 112u32
+  }
+  0u32
+}
+
+/// The next-frame delay that a frame running `view` asks for.
+private fun effectSmokeViewDelay(
+  queue: &mut EffectQueue,
+  view: (&mut Ui).(&mut EffectQueue) -> Unit
+): U64 {
+  var runtime = uiRuntimeNew(64u32, 64u32, 1.0f32, ThemeMode.Light)
+  var scene = Bytes()
+  var paint = Bytes()
+  var platform = Bytes()
+  var a11y = Bytes()
+  val frame = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    scene,
+    paint,
+    platform,
+    a11y
+  ) {
+    effectRunView(this, queue, view)
+  }
+  frame.header.nextFrameDelayMs
+}
+
+private fun effectSmokeFrameRequests(): U32 {
+  var session = effectSessionNew()
+  var queue = session.queue.share()
+  if (effectSmokeViewDelay(queue) { effectQueue -> } != CUJU_NO_NEXT_FRAME) { return 120u32 }
+  if (effectSmokeViewDelay(queue) { effectQueue ->
+      val _ = queueDelay(effectQueue, 1000u64)
+  } != 0u64) {
+    return 121u32
+  }
+  session = EffectSession(queue, session.inFlight.share(), session.ready.share())
+  var wire = Bytes()
+  effectSessionFlush(session, wire)
+
+  // A repeating timer, which `onEffect` starts again.
+  var events = Buf<EffectEvent>()
+  events.push(effectEventTimerFired(TASK_ID_FIRST))
+  var ticks = 0u32
+  val delivered = effectSessionDeliver(
+    session,
+    effectSmokeEventWire(events),
+    ticks
+  ) { tickCount, event, effectQueue ->
+      tickCount = tickCount + 1u32
+    val _ = queueDelay(effectQueue, 1000u64)
+  }
+  queue = session.queue.share()
+  if (!delivered || ticks != 1u32 || effectQueueLen(queue) != 1u32) { return 122u32 }
+  if (effectSmokeViewDelay(queue) { effectQueue -> } != CUJU_NO_NEXT_FRAME) { return 123u32 }
+  0u32
+}
+
+export fun effectSmoke(): U32 {
+  var queue = effectQueueNew()
+  var commandWire = Bytes()
+  val commandBatchStatus = effectSmokeCmdBatch(queue, commandWire)
+  if (commandBatchStatus != 0u32) { return commandBatchStatus }
+  var eventWire = Bytes()
+  val eventBatchStatus = effectSmokeEventBatch(eventWire)
+  if (eventBatchStatus != 0u32) { return eventBatchStatus }
+  val malformedWireStatus = effectSmokeMalformedWire(commandWire, eventWire)
+  if (malformedWireStatus != 0u32) { return malformedWireStatus }
+  val debounceStatus = effectSmokeDebounce(queue)
+  if (debounceStatus != 0u32) { return debounceStatus }
+  val sessionDeliveryStatus = effectSmokeSessionDelivery()
+  if (sessionDeliveryStatus != 0u32) { return sessionDeliveryStatus }
+  val sessionReloadStatus = effectSmokeSessionReload()
+  if (sessionReloadStatus != 0u32) { return sessionReloadStatus }
+  val snapshotIdsStatus = effectSmokeSnapshotIds()
+  if (snapshotIdsStatus != 0u32) { return snapshotIdsStatus }
+  val cancelDeliveryStatus = effectSmokeCancelDuringDelivery()
+  if (cancelDeliveryStatus != 0u32) { return cancelDeliveryStatus }
+  val frameRequestsStatus = effectSmokeFrameRequests()
+  if (frameRequestsStatus != 0u32) { return frameRequestsStatus }
+  1u32
+}

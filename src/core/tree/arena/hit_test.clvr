@@ -1,0 +1,193 @@
+package cuju
+
+import self.core.foundation.*
+
+// Pointer hit-testing over the arena.
+
+private fun isHitCandidate(node: UiNode, requireInteractive: Bool): Bool =
+  !requireInteractive ||
+  ((node.flags & NODE_FLAG_INTERACTIVE) != 0u32 && (node.flags & NODE_FLAG_DISABLED) == 0u32)
+
+private fun arenaHasOverlay(arena: &UiArena): Bool {
+  for (i in 0u64 until arena.nodes.len) {
+    if ((arena.nodes[i].flags & NODE_FLAG_OVERLAY) != 0u32) { return true }
+  }
+  false
+}
+
+// Whether the containers around an overlay node, up to the popup it is in, leave (`x`, `y`) visible.
+private fun overlayShowsAt(arena: &UiArena, index: U64, x: F32, y: F32): Bool {
+  var node = arena.nodes[index]
+  var steps = node.depth
+  while (node.parent != NODE_NONE && node.kind != NodeKind.Popup && steps > 0u32) decreases (steps) {
+    val parent = arena.nodes[node.parent.toU64()]
+    if ((parent.flags & NODE_FLAG_OVERLAY) == 0u32) { return true }
+    if (
+      (parent.flags & NODE_FLAG_CLIP) != 0u32 &&
+        !rectContains(rectFromBits(parent.boundsBits), x, y)
+    ) {
+      return false
+    }
+    node = parent
+    steps = steps -% 1u32
+  }
+  true
+}
+
+// Overlay nodes always sit strictly above normal page content and escape
+// the clipping of the containers they were opened in (Cards / ScrollViews). An overlay opened inside
+// another lies above all of it. Walk in tree pre-order so z-reordered children inside an overlay win
+// hit-testing in paint order.
+private fun hitTestOverlays(arena: &UiArena, x: F32, y: F32, requireInteractive: Bool): U32 {
+  if (!arenaHasOverlay(arena)) { return NODE_NONE }
+  var order = Buf<U32>()
+  arenaCollectPreorder(arena, arena.root, order)
+  var hit = NODE_NONE
+  var hitLayer = 0u32
+  for (k in 0u64 until order.len) {
+    val index = order[k].toU64()
+    if (index < arena.nodes.len) {
+      val node = arena.nodes[index]
+      val layer = node.flags >> NODE_OVERLAY_LAYER_SHIFT
+      if (
+        layer >= hitLayer && (node.flags & NODE_FLAG_OVERLAY) != 0u32 &&
+          (node.flags & NODE_FLAG_VISIBLE) != 0u32 &&
+          rectContains(rectFromBits(node.boundsBits), x, y) &&
+          isHitCandidate(node, requireInteractive) && overlayShowsAt(arena, index, x, y)
+      ) {
+        hit = order[k]
+        hitLayer = layer
+      }
+    }
+  }
+  hit
+}
+
+// A node still to visit, with the clip and the pointer in its parent's content space.
+private data HitVisit(
+  val node: U32,
+  val clip: Rect,
+  val hasClip: Bool,
+  val x: F32,
+  val y: F32
+)
+
+private data HitStep(val hit: Bool, val descend: Bool, val child: HitVisit)
+
+// Maps pointer and clip through the node's transform; null when the transform cannot be inverted.
+private fun enterNodeContent(node: UiNode, visit: HitVisit): HitVisit? {
+  if ((node.flags & NODE_FLAG_TRANSFORM) == 0u32) { return Some(visit) }
+  val scale = bitsToF32(node.transformScaleBits)
+  val translateX = bitsToF32(node.transformTranslateXBits)
+  val translateY = bitsToF32(node.transformTranslateYBits)
+  if (
+    !f32IsFinite(scale) || !(scale > 0.0f32) || !f32IsFinite(translateX) || !f32IsFinite(translateY)
+  ) {
+    return null
+  }
+  val clip = if (visit.hasClip) {
+    Rect(
+      (visit.clip.x - translateX) / scale,
+      (visit.clip.y - translateY) / scale,
+      visit.clip.width / scale,
+      visit.clip.height / scale
+    )
+  } else {
+    visit.clip
+  }
+  Some(
+    HitVisit(
+      visit.node,
+      clip,
+      visit.hasClip,
+      (visit.x - translateX) / scale,
+      (visit.y - translateY) / scale
+    )
+  )
+}
+
+// Tests one node; `child` is the visit its children start from when `descend` is set.
+private fun visitNode(node: UiNode, visit: HitVisit, requireInteractive: Bool): HitStep {
+  if ((node.flags & NODE_FLAG_VISIBLE) == 0u32) { return HitStep(false, false, visit) }
+  val bounds = rectFromBits(node.boundsBits)
+  val clipped = if (visit.hasClip) { rectIntersect(visit.clip, bounds) } else { bounds }
+  val clips = (node.flags & NODE_FLAG_CLIP) != 0u32
+  if (clips && !rectContains(clipped, visit.x, visit.y)) { return HitStep(false, false, visit) }
+  val hit = rectContains(clipped, visit.x, visit.y) && isHitCandidate(node, requireInteractive)
+  val inner = HitVisit(
+    visit.node,
+    if (clips) { clipped } else { visit.clip },
+    visit.hasClip || clips,
+    visit.x,
+    visit.y
+  )
+  val child = enterNodeContent(node, inner)
+  if (child == null) { return HitStep(hit, false, inner) }
+  HitStep(hit, true, child)
+}
+
+// Pushes the unvisited children in reverse, so the first child is visited first.
+private fun pushUnvisitedChildren(
+  arena: &UiArena,
+  firstChild: U32,
+  from: HitVisit,
+  visited: &mut Buf<Bool>,
+  children: &mut Buf<U32>,
+  stack: &mut Buf<HitVisit>
+) {
+  children.clear()
+  var child = firstChild
+  for (_ in 0u64 until arena.nodes.len) {
+    if (child == NODE_NONE || child.toU64() >= arena.nodes.len) { break }
+    val position = child.toU64()
+    if (position < visited.len && !visited[position]) {
+      visited[position] = true
+      children.push(child)
+    }
+    val next = arena.nodes[position].nextSibling
+    if (next == child) { break }
+    child = next
+  }
+  var k = children.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    stack.push(from.copy(node = children[k]))
+  }
+}
+
+private fun arenaHitTestImpl(arena: &UiArena, x: F32, y: F32, requireInteractive: Bool): U32 {
+  val total = arena.nodes.len
+  if (total == 0u64 || arena.root == NODE_NONE || arena.root.toU64() >= total) { return NODE_NONE }
+  val overlayHit = hitTestOverlays(arena, x, y, requireInteractive)
+  if (overlayHit != NODE_NONE) { return overlayHit }
+
+  var visited = Buf<Bool>.withCapacity(total)
+  for (_ in 0u64 until total) {
+    visited.push(false)
+  }
+  visited[arena.root.toU64()] = true
+  var stack = Buf<HitVisit>()
+  stack.push(HitVisit(arena.root, rectZero(), false, x, y))
+  var children = Buf<U32>()
+  var hit = NODE_NONE
+  var remaining = total
+  while (stack.len > 0u64 && remaining > 0u64) decreases (remaining) {
+    val current = stack[stack.len - 1u64]
+    stack.truncate(stack.len - 1u64)
+    if (current.node.toU64() < total) {
+      val node = arena.nodes[current.node.toU64()]
+      val step = visitNode(node, current, requireInteractive)
+      if (step.hit) { hit = current.node }
+      if (step.descend) {
+        pushUnvisitedChildren(arena, node.firstChild, step.child, visited, children, stack)
+      }
+    }
+    remaining = remaining - 1u64
+  }
+  hit
+}
+
+fun arenaHitTest(arena: &UiArena, x: F32, y: F32): U32 = arenaHitTestImpl(arena, x, y, false)
+
+fun arenaHitTestInteractive(arena: &UiArena, x: F32, y: F32): U32 =
+  arenaHitTestImpl(arena, x, y, true)

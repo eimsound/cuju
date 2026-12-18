@@ -1,0 +1,177 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Persistent scrollbar state, its slot codec and animation tracks.
+
+internal const SCROLLBAR_STATE_SALT: U64 = 0x5342_5354_0000_0001u64
+
+private const SCROLLBAR_SLOT_BYTES: U64 = 100u64
+
+internal data SbTrack(
+  val current: F32,
+  val startValue: F32,
+  val target: F32,
+  val startMilliseconds: U64,
+  val active: Bool
+)
+
+internal data SbState(
+  val visibility: SbTrack,
+  val extras: SbTrack,
+  val width: SbTrack,
+  val lastActivityMilliseconds: U64,
+  val dragStartPointer: F32,
+  val dragStartOffset: F32,
+  val lastScrollOffset: F32,
+  val repeatAnchorMilliseconds: U64,
+  val contractAnchorMilliseconds: U64,
+  val shown: Bool,
+  val expanded: Bool,
+  val isDragging: Bool,
+  val wasAlwaysShown: Bool,
+  val repeatDirection: I32,
+  val pressedArrow: I32,
+  val repeatPhase: U32
+)
+
+private fun sbPackDir(direction: I32): U32 =
+  if (direction < 0i32) { 1u32 } else if (direction > 0i32) { 2u32 } else { 0u32 }
+
+private fun sbUnpackDir(bits: U32): I32 =
+  if (bits == 1u32) { -1i32 } else if (bits == 2u32) { 1i32 } else { 0i32 }
+
+internal fun sbEncodeState(state: &SbState): Bytes {
+  var buffer = Bytes.withCapacity(SCROLLBAR_SLOT_BYTES)
+  writeF32Bits(buffer, state.visibility.current)
+  writeF32Bits(buffer, state.visibility.startValue)
+  writeF32Bits(buffer, state.visibility.target)
+  writeU64Le(buffer, state.visibility.startMilliseconds)
+  writeF32Bits(buffer, state.extras.current)
+  writeF32Bits(buffer, state.extras.startValue)
+  writeF32Bits(buffer, state.extras.target)
+  writeU64Le(buffer, state.extras.startMilliseconds)
+  writeF32Bits(buffer, state.width.current)
+  writeF32Bits(buffer, state.width.startValue)
+  writeF32Bits(buffer, state.width.target)
+  writeU64Le(buffer, state.width.startMilliseconds)
+  writeU64Le(buffer, state.lastActivityMilliseconds)
+  writeF32Bits(buffer, state.dragStartPointer)
+  writeF32Bits(buffer, state.dragStartOffset)
+  writeF32Bits(buffer, state.lastScrollOffset)
+  writeU64Le(buffer, state.repeatAnchorMilliseconds)
+  writeU64Le(buffer, state.contractAnchorMilliseconds)
+  val flags =
+    (if (state.shown) { 1u32 } else { 0u32 }) | (if (state.expanded) { 2u32 } else { 0u32 }) |
+    (if (state.isDragging) { 4u32 } else { 0u32 }) |
+    (if (state.visibility.active) { 8u32 } else { 0u32 }) |
+    (if (state.extras.active) { 16u32 } else { 0u32 }) |
+    (if (state.width.active) { 32u32 } else { 0u32 }) |
+    (if (state.wasAlwaysShown) { 64u32 } else { 0u32 }) |
+    (sbPackDir(state.repeatDirection) << 8u32) |
+    (sbPackDir(state.pressedArrow) << 10u32) | ((state.repeatPhase & 3u32) << 12u32)
+  writeU32Le(buffer, flags)
+  buffer
+}
+
+internal fun sbDecodeState(bytes: &Bytes): SbState? {
+  if (bytes.len != SCROLLBAR_SLOT_BYTES) { return null }
+  val visibilityCurrent = readF32Bits(bytes, 0u64) ?: return null
+  val visibilityStart = readF32Bits(bytes, 4u64) ?: return null
+  val visibilityTarget = readF32Bits(bytes, 8u64) ?: return null
+  val visibilityMilliseconds = readU64Le(bytes, 12u64) ?: return null
+  val extrasCurrent = readF32Bits(bytes, 20u64) ?: return null
+  val extrasStart = readF32Bits(bytes, 24u64) ?: return null
+  val extrasTarget = readF32Bits(bytes, 28u64) ?: return null
+  val extrasMilliseconds = readU64Le(bytes, 32u64) ?: return null
+  val widthCurrent = readF32Bits(bytes, 40u64) ?: return null
+  val widthStart = readF32Bits(bytes, 44u64) ?: return null
+  val widthTarget = readF32Bits(bytes, 48u64) ?: return null
+  val widthMilliseconds = readU64Le(bytes, 52u64) ?: return null
+  val activityMilliseconds = readU64Le(bytes, 60u64) ?: return null
+  val dragPointer = readF32Bits(bytes, 68u64) ?: return null
+  val dragOffset = readF32Bits(bytes, 72u64) ?: return null
+  val lastOffset = readF32Bits(bytes, 76u64) ?: return null
+  val repeatMilliseconds = readU64Le(bytes, 80u64) ?: return null
+  val contractMilliseconds = readU64Le(bytes, 88u64) ?: return null
+  val flags = readU32Le(bytes, 96u64) ?: return null
+  Some(
+    SbState(
+      visibility = SbTrack(
+        visibilityCurrent,
+        visibilityStart,
+        visibilityTarget,
+        visibilityMilliseconds,
+        (flags & 8u32) != 0u32
+      ),
+      extras = SbTrack(
+        extrasCurrent,
+        extrasStart,
+        extrasTarget,
+        extrasMilliseconds,
+        (flags & 16u32) != 0u32
+      ),
+      width = SbTrack(
+        widthCurrent,
+        widthStart,
+        widthTarget,
+        widthMilliseconds,
+        (flags & 32u32) != 0u32
+      ),
+      lastActivityMilliseconds = activityMilliseconds,
+      dragStartPointer = dragPointer,
+      dragStartOffset = dragOffset,
+      lastScrollOffset = lastOffset,
+      repeatAnchorMilliseconds = repeatMilliseconds,
+      contractAnchorMilliseconds = contractMilliseconds,
+      shown = (flags & 1u32) != 0u32,
+      expanded = (flags & 2u32) != 0u32,
+      isDragging = (flags & 4u32) != 0u32,
+      wasAlwaysShown = (flags & 64u32) != 0u32,
+      repeatDirection = sbUnpackDir((flags >> 8u32) & 3u32),
+      pressedArrow = sbUnpackDir((flags >> 10u32) & 3u32),
+      repeatPhase = (flags >> 12u32) & 3u32
+    )
+  )
+}
+
+internal fun sbAdvanceTrack(
+  track: SbTrack,
+  now: U64,
+  durationMilliseconds: U64,
+  ease: EaseCurve,
+  reducedMotion: Bool
+): SbTrack {
+  if (!track.active) { return track }
+  if (reducedMotion || durationMilliseconds == 0u64) {
+    return SbTrack(track.target, track.target, track.target, now, false)
+  }
+  val anchorMilliseconds =
+    if (track.startMilliseconds == 0u64 && now > 0u64) { now } else { track.startMilliseconds }
+  val elapsed = animElapsedMs(now, anchorMilliseconds)
+  if (elapsed >= durationMilliseconds) {
+    SbTrack(track.target, track.target, track.target, anchorMilliseconds, false)
+  } else {
+    val fraction = elapsed.toF32() / durationMilliseconds.toF32()
+    val value = f32Lerp(track.startValue, track.target, evalEase(ease, fraction))
+    SbTrack(value, track.startValue, track.target, anchorMilliseconds, true)
+  }
+}
+
+internal fun sbRetargetTrack(
+  track: SbTrack,
+  nextTarget: F32,
+  now: U64,
+  durationMilliseconds: U64,
+  reducedMotion: Bool
+): SbTrack {
+  if ((nextTarget - track.target).abs() <= 0.0001f32) {
+    return track
+  }
+  if (reducedMotion || durationMilliseconds == 0u64) {
+    return SbTrack(nextTarget, nextTarget, nextTarget, now, false)
+  }
+  val startValue = track.current
+  SbTrack(startValue, startValue, nextTarget, now, true)
+}

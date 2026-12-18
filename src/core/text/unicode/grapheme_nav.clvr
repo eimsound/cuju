@@ -1,0 +1,110 @@
+package cuju
+
+// Grapheme cluster boundaries around one position, found without segmenting the whole text.
+
+// Start of the character that holds byte `position`, as decoding from the start of the text finds
+// it: a stray continuation byte is a character of its own.
+private fun graphemeCharStart(bytes: &Bytes, position: U64): U64 {
+  if (position >= bytes.len) { return bytes.len }
+  var lead = position
+  while (lead > 0u64 && position -% lead < 3u64 && isUtf8Cont(bytes[lead])) decreases (lead) {
+    lead = lead - 1u64
+  }
+  if (unicodeDecodeUtf8At(bytes, lead).nextPosition > position) { lead } else { position }
+}
+
+// Whether a cluster ends between the characters at `before` and `at`, whatever precedes them.
+private fun graphemeAlwaysBreaks(bytes: &Bytes, before: U64, at: U64): Bool {
+  val codepoint = unicodeDecodeUtf8At(bytes, at).codepoint
+  if (bytes[before] < 0x80u8 && codepoint < 0x80u32) { return bytes[before] != 13u8 || codepoint != 10u32 }
+  val previousClass = unicodeGraphemeBreakClass(unicodeDecodeUtf8At(bytes, before).codepoint)
+  val nextClass = unicodeGraphemeBreakClass(codepoint)
+  val nextExtendedPictographic = unicodeIsExtendedPictographic(codepoint)
+  // The state that joins most of what could have led up to these two.
+  val conjunct =
+    previousClass == GcbClass.Linker || previousClass == GcbClass.Extend ||
+    previousClass == GcbClass.Zwj
+  val joinState = if (nextExtendedPictographic && previousClass == GcbClass.Zwj) {
+    2u8
+  } else if (nextClass == GcbClass.Consonant && conjunct) {
+    4u8
+  } else {
+    0u8
+  }
+  graphemeShouldBreak(previousClass, true, joinState, nextClass, nextExtendedPictographic)
+}
+
+// A cluster boundary at or before the character boundary `position`, not before `low`. Only a run
+// of characters that all depend on the ones before them, such as flags, is walked back further.
+private fun graphemeSyncPoint(bytes: &Bytes, low: U64, position: U64): U64 {
+  var at = position
+  while (at > low) decreases (at) {
+    val before = graphemeCharStart(bytes, at - 1u64)
+    if (graphemeAlwaysBreaks(bytes, before, at)) { return at }
+    at = before
+  }
+  low
+}
+
+// The boundary after the boundary `from`.
+private fun graphemeClusterEnd(bytes: &Bytes, from: U64): U64 {
+  if (from >= bytes.len) { return bytes.len }
+  val first = unicodeDecodeUtf8At(bytes, from)
+  var previousClass = unicodeGraphemeBreakClass(first.codepoint)
+  var oddRegionalIndicator = previousClass == GcbClass.Ri
+  var joinState =
+    graphemeNextJoinState(0u8, previousClass, unicodeIsExtendedPictographic(first.codepoint))
+  var position = graphemeStepNextClamp(from, first.nextPosition, bytes.len)
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val nextClass = unicodeGraphemeBreakClass(decoded.codepoint)
+    val nextExtendedPictographic = unicodeIsExtendedPictographic(decoded.codepoint)
+    if (graphemeShouldBreak(
+      previousClass,
+      oddRegionalIndicator,
+      joinState,
+      nextClass,
+      nextExtendedPictographic
+    )) {
+      return position
+    }
+    oddRegionalIndicator = graphemeNextOddRi(oddRegionalIndicator, nextClass, false)
+    joinState = graphemeNextJoinState(joinState, nextClass, nextExtendedPictographic)
+    previousClass = nextClass
+    position = graphemeStepNextClamp(position, decoded.nextPosition, bytes.len)
+  }
+  bytes.len
+}
+
+// Last boundary at or before the character boundary `position`, counting clusters from `low`.
+private fun graphemeBoundaryUpTo(bytes: &Bytes, low: U64, position: U64): U64 {
+  var at = graphemeSyncPoint(bytes, low, position)
+  while (at < position) decreases (position - at) {
+    val next = graphemeClusterEnd(bytes, at)
+    if (next > position || next <= at) { break }
+    at = next
+  }
+  at
+}
+
+/// First cluster boundary after `position`.
+fun graphemeNextBoundary(bytes: &Bytes, position: U64): U64 {
+  if (position >= bytes.len) { return bytes.len }
+  graphemeClusterEnd(bytes, graphemeBoundaryUpTo(bytes, 0u64, graphemeCharStart(bytes, position)))
+}
+
+/// Last cluster boundary before `position`; 0 at the start.
+fun graphemePrevBoundary(bytes: &Bytes, position: U64): U64 {
+  val start = if (position > bytes.len) { bytes.len } else { position }
+  if (start == 0u64) { return 0u64 }
+  graphemeBoundaryUpTo(bytes, 0u64, graphemeCharStart(bytes, start - 1u64))
+}
+
+/// The last cluster boundary at or before the character boundary `position`, counting clusters from
+/// the boundary `start`.
+fun graphemeFloorBoundary(bytes: &Bytes, start: U64, position: U64): U64 =
+  if (position <= start || position >= bytes.len) { position } else { graphemeBoundaryUpTo(
+    bytes,
+    start,
+    position
+  ) }

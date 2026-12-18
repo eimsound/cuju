@@ -1,0 +1,62 @@
+package cuju.services.clever
+
+// FFI entry points exported to `native/cuju-services` via `cuju-clever-build`.
+// All inputs are zero-copy `&Slice<U8>` or scalar integer types; all variable-length
+// outputs use length-prefixed binary wire `Bytes` (never bare F32/F64).
+
+// --- KV storage key validation & CJKV binary codec ---
+
+export fun cuju_services_kv_validate_key(key: &Slice<U8>): U32 =
+  kvValidateKeyBytes(key)
+
+export fun cuju_services_fnv1a64_init(): U64 =
+  FNV1A_OFFSET_64
+
+export fun cuju_services_fnv1a64_update(state: U64, chunk: &Slice<U8>): U64 =
+  fnv1a64Update(state, chunk)
+
+export fun cuju_services_kv_encode_header(count: U64): Bytes =
+  kvEncodeHeaderBytes(count)
+
+export fun cuju_services_kv_encode_entry_meta(key: &Slice<U8>, valueLength: U64): Bytes =
+  kvEncodeEntryMetaBytes(key, valueLength)
+
+export fun cuju_services_kv_decode(fileBytes: &Slice<U8>): Bytes =
+  kvDecodeFileSpans(fileBytes)
+
+// --- HTTP/1.1 request parsing, formatting, validation & serialization ---
+
+export fun cuju_services_http_parse_url(url: &Slice<U8>): Bytes =
+  httpParseUrlBytes(url)
+
+export fun cuju_services_http_format_host_port(host: &Slice<U8>, port: U16): Bytes =
+  httpFormatHostPortBytes(host, port)
+
+export fun cuju_services_http_format_host_header(host: &Slice<U8>, port: U16): Bytes =
+  httpFormatHostHeaderBytes(host, port)
+
+export fun cuju_services_http_validate_headers(headers: &Slice<U8>): Bytes =
+  httpValidateHeadersBytes(headers)
+
+export fun cuju_services_http_build_request_head(wire: &Slice<U8>, bodyLength: U64): Bytes =
+  httpBuildRequestHeadWire(wire, bodyLength)
+
+// --- HTTP/1.1 response header parsing, chunked check & response decoding ---
+
+export fun cuju_services_http_parse_response_headers(raw: &Slice<U8>, maxBodyBytes: U64): Bytes =
+  httpParseResponseHeadersWire(raw, maxBodyBytes)
+
+export fun cuju_services_http_chunked_is_complete(bodyRaw: &Slice<U8>): Bytes =
+  httpChunkedIsCompleteWire(bodyRaw)
+
+export fun cuju_services_http_decode_response(raw: &Slice<U8>, maxBodyBytes: U64): Bytes =
+  httpDecodeResponseWire(raw, maxBodyBytes)
+
+export fun cuju_services_http_decode_chunked_page(
+  raw: &Slice<U8>,
+  position: U64,
+  totalSoFar: U64,
+  maxBodyBytes: U64,
+  maxSpans: U64
+): Bytes =
+  httpDecodeChunkedPageWire(raw, position, totalSoFar, maxBodyBytes, maxSpans)

@@ -1,0 +1,151 @@
+import cuju.*
+
+// `ui.memo` and the slots its body reads: a write from outside the subtree must rebuild the memo
+// (uiStepFast draws what uiStepNaive draws), while unchanged slots, including scoped design tokens,
+// keep replaying. `native/cuju-testing/src/tests/retained_damage_pixels.rs` presents the traced
+// scenes of `depsScenarios` to check partial-redraw pixels.
+
+private const DEPS_SLOT: U64 = 0x4d45_4d4f_4445_5053u64
+
+// One fast / naive step of a scenario and its frame flags, kept for the damage check and the
+// pixel check.
+private data TracedStep(
+  val sequence: U32,
+  val frame: U32,
+  val fastFlags: U32,
+  val fast: Bytes,
+  val naiveFlags: U32,
+  val naive: Bytes
+)
+
+// Whether the damage metadata of every traced step is consistent. The naive rebuild is a full
+// redraw without damage rectangles. A fast frame with damage rectangles is a partial redraw; one
+// without them is a full redraw or draws exactly what the previous fast frame of its sequence drew.
+private fun traceDamageConsistent(trace: &Buf<TracedStep>): Bool {
+  for (i in 0u64 until trace.len) {
+    val step = trace[i].share()
+    val fastHeader = readSceneHeader(step.fast, 0u64) ?: return false
+    val naiveHeader = readSceneHeader(step.naive, 0u64) ?: return false
+    if ((step.naiveFlags & FRAME_FLAG_FULL_REDRAW) == 0u32 || naiveHeader.damageRectCount != 0u32) {
+      return false
+    }
+    val fastFull = (step.fastFlags & FRAME_FLAG_FULL_REDRAW) != 0u32
+    if (fastHeader.damageRectCount > 0u32) {
+      if (fastFull) { return false }
+    } else if (!fastFull) {
+      if (i == 0u64) { return false }
+      val previous = trace[i - 1u64].share()
+      if (previous.sequence != step.sequence || !sceneStreamsDrawEqual(previous.fast, step.fast)) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+private fun depsWidth(value: I32): F32 =
+  if (value == 0i32) { 20.0f32 } else if (value == 30i32) { 50.0f32 } else { 80.0f32 }
+
+impl Ui {
+  // Frame 1 writes the slot after the memo, frame 3 before it.
+  fun depsPage(&mut this, frame: U32) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      if (frame == 3u32) { saveI32ById(DEPS_SLOT, 60i32) }
+      memo("deps.memo", true, 7u64) {
+        val width = depsWidth(rememberI32ById(DEPS_SLOT, 0i32))
+        val bounds = allocRect(width, 20.0f32)
+        val _ = paintQuad(bounds, 0xff00_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+      if (frame == 1u32) { saveI32ById(DEPS_SLOT, 30i32) }
+    }
+  }
+
+  // A memo inside a scoped design token that it reads.
+  fun depsTokenPage(&mut this) {
+    var payload = Bytes()
+    payload.push(9u8)
+    withDesignTokenBytes("deps.ns", "deps.key", payload) {
+      memo("deps.token.memo", true, 8u64) {
+        val token = getDesignTokenBytes("deps.ns", "deps.key")
+        val width = if (token.len == 1u64) { 40.0f32 } else { 10.0f32 }
+        val bounds = allocRect(width, 20.0f32)
+        val _ = paintQuad(bounds, 0x00ff_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+  }
+}
+
+// Bit `frameIndex` of `hitMask` is the memo hit count expected in frame `frameIndex`. Appends each
+// step to `trace` as sequence `sequence`. Returns 1, or 100 + 10 * frame + reason (1: fast draws
+// something else than naive, 2: unexpected memo hit count).
+private fun depsRun(
+  tokenPage: Bool,
+  frames: U32,
+  hitMask: U32,
+  sequence: U32,
+  trace: &mut Buf<TracedStep>
+): I32 {
+  var fastRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  for (frameIndex in 0u32 until frames) {
+    var fastScene = Bytes()
+    var fastPaint = Bytes()
+    var fastCommands = Bytes()
+    var fastA11y = Bytes()
+    var naiveScene = Bytes()
+    var naivePaint = Bytes()
+    var naiveCommands = Bytes()
+    var naiveA11y = Bytes()
+    val fastResult = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      if (tokenPage) { depsTokenPage() } else { depsPage(frameIndex) }
+    }
+    val naiveResult = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveScene,
+      naivePaint,
+      naiveCommands,
+      naiveA11y
+    ) {
+      if (tokenPage) { depsTokenPage() } else { depsPage(frameIndex) }
+    }
+    trace.push(
+      TracedStep(
+        sequence,
+        frameIndex,
+        fastResult.header.flags,
+        fastScene.share(),
+        naiveResult.header.flags,
+        naiveScene.share()
+      )
+    )
+    val code = 100i32 + frameIndex.truncI32() * 10i32
+    if (!sceneStreamsDrawEqual(fastScene, naiveScene)) { return code + 1i32 }
+    if (fastResult.memoHits != ((hitMask >> frameIndex) & 1u32)) { return code + 2i32 }
+  }
+  1i32
+}
+
+private fun depsScenarios(trace: &mut Buf<TracedStep>): I32 {
+  // Miss, hit, miss (written after the memo), miss (written before it), hit, hit.
+  val slotResult = depsRun(false, 6u32, 0b110010u32, 0u32, trace)
+  if (slotResult != 1i32) { return slotResult }
+  val tokenResult = depsRun(true, 3u32, 0b110u32, 1u32, trace)
+  if (tokenResult != 1i32) { return 1000i32 + tokenResult }
+  if (!traceDamageConsistent(trace)) { return 2000i32 }
+  1i32
+}
+
+export fun memoDepsSmoke(): I32 {
+  var trace = Buf<TracedStep>()
+  depsScenarios(trace)
+}

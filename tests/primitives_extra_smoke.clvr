@@ -1,0 +1,1192 @@
+import cuju.*
+
+// Standalone smoke verifying controlled Ui & headless primitives P4, P5, P7, P8, P9
+// including `stepFast == stepNaive` parity, slot TTL exemption & codec round-trips.
+
+private fun peEvent(event: InputEvent): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, event)
+  output
+}
+
+private fun peStepFastGpu(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes,
+    build
+  )
+}
+
+private fun peStepNaiveGpu(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  uiStepNaive(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes,
+    build
+  )
+}
+
+private fun peStepPaintSink(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var sceneBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  uiStepFast(
+    runtime,
+    input,
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    outputPaintSinkBytes,
+    platformCommands,
+    a11yBytes,
+    build
+  )
+}
+
+// --- P4: Scoped Pointer Masking + Memo Invalidation (`Fast == Naive`) ---
+
+private data PeMaskObserved(
+  val hovered: Bool = false,
+  val pressed: Bool = false,
+  val clicked: Bool = false,
+  val scrollOffsetY: F32 = 0.0f32,
+  val pointerConsumedAfter: Bool = false,
+  val scrollConsumedAfter: Bool = false
+)
+
+private fun peBuildMaskedMemoTree(
+  ui: &mut Ui,
+  masked: Bool,
+  maskScroll: Bool
+): PeMaskObserved {
+  var observed = PeMaskObserved()
+  ui.withPointerMasked(masked, maskScroll) {
+    memo("p4_memo_scope", true, 777u64) {
+      val buttonBounds = allocRect(120.0f32, 36.0f32)
+      val click = headlessClickable("p4_btn", buttonBounds)
+      val fillColor = if (click.pressed) {
+        0xff44_22ffu32
+      } else if (click.hovered) {
+        0x22cc_66ffu32
+      } else {
+        0x3344_55ffu32
+      }
+      val _ = paintQuad(buttonBounds, fillColor, 0u32, 0.0f32, 4.0f32)
+      val scrollOffsetY = scrollView("p4_scroll", 160.0f32, 60.0f32) {
+        val _ = allocRect(140.0f32, 240.0f32)
+      }
+      observed = observed.copy(
+        hovered = click.hovered,
+        pressed = click.pressed,
+        clicked = click.clicked,
+        scrollOffsetY = scrollOffsetY
+      )
+    }
+  }
+  observed.copy(
+    pointerConsumedAfter = ui.pointerConsumed(),
+    scrollConsumedAfter = ui.scrollConsumed()
+  )
+}
+
+private fun smokeP4PointerMasked(): U32 {
+  var fast = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naive = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+
+  // Frame 1: Unmasked, move pointer onto button at (40, 18) -> hovered
+  val moveOnButton = peEvent(InputEvent.PointerMove(40.0f32, 18.0f32, 0u32))
+  var fastSeen = PeMaskObserved()
+  var naiveSeen = PeMaskObserved()
+  { val _ = peStepFastGpu(fast, moveOnButton) { fastSeen = peBuildMaskedMemoTree(
+    this,
+    false,
+    false
+  ) } }
+  { val _ = peStepNaiveGpu(naive, moveOnButton) { naiveSeen = peBuildMaskedMemoTree(
+    this,
+    false,
+    false
+  ) } }
+  if (!fastSeen.hovered || !naiveSeen.hovered) { return 101u32 }
+  if (!scenesPrimitivesEq(fast.prevScene, naive.prevScene)) { return 102u32 }
+
+  // Frame 2: Enable pointer masking WITHOUT moving pointer -> memo MUST invalidate and clear hover!
+  { val _ = peStepFastGpu(fast, Bytes()) { fastSeen = peBuildMaskedMemoTree(this, true, true) } }
+  { val _ = peStepNaiveGpu(naive, Bytes()) { naiveSeen = peBuildMaskedMemoTree(this, true, true) } }
+  if (fastSeen.hovered || naiveSeen.hovered) { return 103u32 }
+  if (fastSeen.pointerConsumedAfter || fastSeen.scrollConsumedAfter) { return 104u32 }
+  if (!scenesPrimitivesEq(fast.prevScene, naive.prevScene)) { return 105u32 }
+
+  // Frame 3: Still masked, idle -> memo should HIT cleanly while maintaining Fast == Naive.
+  val thirdFast =
+    peStepFastGpu(fast, Bytes()) { fastSeen = peBuildMaskedMemoTree(this, true, true) }
+  { val _ = peStepNaiveGpu(naive, Bytes()) { naiveSeen = peBuildMaskedMemoTree(this, true, true) } }
+  if (thirdFast.memoHits == 0u32 || !scenesPrimitivesEq(fast.prevScene, naive.prevScene)) {
+    return 106u32
+  }
+
+  // Frame 4: Unmask WITHOUT moving pointer -> memo MUST invalidate and immediately restore hover!
+  { val _ = peStepFastGpu(fast, Bytes()) { fastSeen = peBuildMaskedMemoTree(this, false, false) } }
+  { val _ = peStepNaiveGpu(
+    naive,
+    Bytes()
+  ) { naiveSeen = peBuildMaskedMemoTree(this, false, false) } }
+  if (!fastSeen.hovered || !naiveSeen.hovered) { return 107u32 }
+  if (!scenesPrimitivesEq(fast.prevScene, naive.prevScene)) { return 108u32 }
+
+  // Frame 5: Press + wheel while masked (maskScroll = true) -> press & scroll BOTH suppressed!
+  var maskedPressAndWheel = peEvent(
+    InputEvent.PointerDown(40.0f32, 18.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  maskedPressAndWheel.append(peEvent(InputEvent.Scroll(40.0f32, 60.0f32, 0.0f32, 48.0f32, 0u32)))
+  {
+    val _ = peStepFastGpu(fast, maskedPressAndWheel) {
+      fastSeen = peBuildMaskedMemoTree(this, true, true)
+    }
+  }
+  {
+    val _ = peStepNaiveGpu(naive, maskedPressAndWheel) {
+      naiveSeen = peBuildMaskedMemoTree(this, true, true)
+    }
+  }
+  if (
+    fastSeen.hovered || fastSeen.pressed || fastSeen.scrollOffsetY > 0.0f32 ||
+      fastSeen.pointerConsumedAfter || fastSeen.scrollConsumedAfter ||
+      !scenesPrimitivesEq(fast.prevScene, naive.prevScene)
+  ) {
+    return 109u32
+  }
+
+  // Frame 6: Mask pointer ONLY (maskScroll = false) with scroll wheel -> hover masked, scroll WORKS!
+  val wheelOnScrollView = peEvent(InputEvent.Scroll(40.0f32, 60.0f32, 0.0f32, 48.0f32, 0u32))
+  {
+    val _ = peStepFastGpu(fast, wheelOnScrollView) {
+      fastSeen = peBuildMaskedMemoTree(this, true, false)
+    }
+  }
+  {
+    val _ = peStepNaiveGpu(naive, wheelOnScrollView) {
+      naiveSeen = peBuildMaskedMemoTree(this, true, false)
+    }
+  }
+  if (
+    fastSeen.hovered || !(fastSeen.scrollOffsetY > 0.0f32) || !fastSeen.scrollConsumedAfter ||
+      !scenesPrimitivesEq(fast.prevScene, naive.prevScene)
+  ) {
+    return 110u32
+  }
+
+  0u32
+}
+
+// --- P5: Non-Light-Dismiss Overlay Guard ---
+
+private fun smokeP5OverlayLightDismissGuard(): U32 {
+  // 1. Opening a non-light-dismiss overlay alone must leave openPopupId == 0.
+  var soloRuntime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  val anchor = Rect(100.0f32, 100.0f32, 40.0f32, 24.0f32)
+  {
+    val _ = peStepFastGpu(soloRuntime, Bytes()) {
+      val _ =
+        headlessOverlayScope("non_light_only", true, anchor, 120.0f32, 80.0f32, null, false) {}
+    }
+  }
+  if (soloRuntime.openPopupId != 0u64) { return 201u32 }
+
+  // 2. Opening a light-dismiss overlay sets openPopupId; a subsequent non-light-dismiss overlay
+  //    must NOT overwrite it, whereas another light-dismiss overlay DOES update it.
+  var runtime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  var lightId = 0u64
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      val lightOut =
+        headlessOverlayScope("light_first", true, anchor, 120.0f32, 80.0f32, null, true) {}
+      lightId = lightOut.nodeId
+    }
+  }
+  if (lightId == 0u64 || runtime.openPopupId != lightId) { return 202u32 }
+
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      {
+        val _ = headlessOverlayScope("light_first", true, anchor, 120.0f32, 80.0f32, null, true) {}
+      }
+      {
+        val _ = headlessOverlayScope(
+          "non_light_second",
+          true,
+          Rect(260.0f32, 100.0f32, 40.0f32, 24.0f32),
+          120.0f32,
+          80.0f32,
+          null,
+          false
+        ) {}
+      }
+    }
+  }
+  if (runtime.openPopupId != lightId) { return 203u32 }
+
+  var secondLightId = 0u64
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      val _ = headlessOverlayScope("light_first", true, anchor, 120.0f32, 80.0f32, null, true) {}
+      val secondLight = headlessOverlayScope(
+        "light_second",
+        true,
+        Rect(260.0f32, 100.0f32, 40.0f32, 24.0f32),
+        120.0f32,
+        80.0f32,
+        null,
+        true
+      ) {}
+      secondLightId = secondLight.nodeId
+    }
+  }
+  if (secondLightId == 0u64 || runtime.openPopupId != secondLightId) { return 204u32 }
+
+  0u32
+}
+
+// --- P7: Untracked Cache Slots & Sweep-Exempt DesignToken Slots ---
+
+private fun smokeP7SlotsAndDesignTokens(): U32 {
+  var runtime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  val namespaceTag = "p7.theme"
+  val tokenKey = "tokens"
+  val regularBytesSlot = 0x7037_0001u64
+  val imageSlot = 0x7037_0002u64
+  val customEnv = systemEnvDefault().copy(themeMode = ThemeMode.Dark, localeTag = "fr-FR")
+
+  // Frame 1: Seed DesignToken, SystemEnv, version slot, regular Bytes slot, and Image slot.
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      putDesignTokenBytes(namespaceTag, tokenKey, b"fluent-dark-v1")
+      setSystemEnv(customEnv)
+      saveBytesById(regularBytesSlot, b"sweep-me")
+      putSlot(imageSlot, SlotKind.Image, b"gpu-img-1")
+    }
+  }
+
+  // Advance 105 frames using ONLY read-only `&Ui` queries (never touching DesignToken / env slots).
+  var readOk = true
+  for (_ in 0u32 until 105u32) {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      val peeked = peekDesignTokenBytes(namespaceTag, tokenKey)
+      val env = systemEnv()
+      if (
+        !hasDesignToken(namespaceTag, tokenKey) || peeked == null ||
+          peeked != b"fluent-dark-v1" || env.localeTag.utf8 != b"fr-FR"
+      ) {
+        readOk = false
+      }
+    }
+  }
+  if (!readOk) { return 301u32 }
+
+  // After >100 frames: DesignToken, version, and env slots MUST survive; regular Bytes slot MUST sweep!
+  var survivedCheck = false
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      val tokenSlotId = designSlotId(namespaceTag, tokenKey)
+      val versionBefore = designTokenVersion(namespaceTag)
+      var tokenLength = 0u64
+      val foundToken = withSlotBytes(tokenSlotId) { bytes -> tokenLength = bytes.len }
+      val peekedSlotToken = peekSlotBytes(tokenSlotId)
+      survivedCheck =
+        hasDesignToken(namespaceTag, tokenKey) && versionBefore == 2u32 && foundToken &&
+        tokenLength == 14u64 && peekedSlotToken != null && peekedSlotToken == b"fluent-dark-v1" &&
+        systemEnv().localeTag.utf8 == b"fr-FR" && !hasSlot(regularBytesSlot)
+    }
+  }
+  if (!survivedCheck) { return 302u32 }
+
+  // Hot-reload snapshot codec (`encodeUiRuntime`/`decodeUiRuntime`): keeps DesignToken, drops Image.
+  var snapshotWire = Bytes()
+  encodeUiRuntime(snapshotWire, runtime)
+  val decodedSnapshot = decodeUiRuntime(snapshotWire, 0u64) ?: return 303u32
+  val tokenRecord =
+    slotTableGet(decodedSnapshot.slotTable, designSlotId(namespaceTag, tokenKey)) ?: return 304u32
+  if (
+    tokenRecord.kindTag != SlotKind.DesignToken || tokenRecord.payload != b"fluent-dark-v1" ||
+      slotTableGet(decodedSnapshot.slotTable, imageSlot) != null
+  ) {
+    return 305u32
+  }
+
+  // Full inter-frame codec (`encodeUiRuntimeFull`/`decodeUiRuntimeFull`): keeps both.
+  var fullWire = Bytes()
+  encodeUiRuntimeFull(fullWire, runtime)
+  val decodedFull = decodeUiRuntimeFull(fullWire, 0u64) ?: return 306u32
+  val fullTokenRecord =
+    slotTableGet(decodedFull.slotTable, designSlotId(namespaceTag, tokenKey)) ?: return 307u32
+  if (
+    fullTokenRecord.kindTag != SlotKind.DesignToken || fullTokenRecord.payload != b"fluent-dark-v1"
+  ) {
+    return 308u32
+  }
+
+  // P7a: `putUntrackedSlotBytes`, `touchUntrackedSlot`, `removeSlot`, `withSlotBytes`
+  // + outer memo stability (`Fast == Naive`).
+  var fastMemo = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naiveMemo = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val cacheSlot = 0x7037_0010u64
+  val intSlot = 0x7037_0011u64
+  var untrackedOpsOk = true
+  var fastBodyRuns = 0u32
+
+  for (frame in 0u32 until 3u32) {
+    val externalPayload = if (frame == 1u32) { b"derived-v2" } else { b"derived-v1" }
+    val fastResult = peStepFastGpu(fastMemo, Bytes()) {
+      if (frame == 0u32) {
+        saveI32ById(intSlot, 42i32)
+        if (withSlotBytes(intSlot) { _ -> {} } || peekSlotBytes(intSlot) != null) {
+          untrackedOpsOk = false
+        }
+        if (withSlotBytes(cacheSlot) { _ -> {} }) { untrackedOpsOk = false }
+        if (touchUntrackedSlot(cacheSlot)) { untrackedOpsOk = false }
+      }
+      if (frame == 1u32) {
+        // Mutating an untracked slot outside must NOT invalidate an outer memo that wrote/touched it!
+        putUntrackedSlotBytes(cacheSlot, externalPayload)
+        if (!touchUntrackedSlot(cacheSlot)) { untrackedOpsOk = false }
+      }
+      if (frame == 2u32) {
+        removeSlot(cacheSlot)
+        if (hasSlot(cacheSlot) || withSlotBytes(cacheSlot) { _ -> {} }) {
+          untrackedOpsOk = false
+        }
+      }
+      memo("p7_outer_memo", true, 9001u64) {
+        fastBodyRuns = fastBodyRuns +% 1u32
+        var existingLength = 0u64
+        val hasCache = withSlotBytes(cacheSlot) { bytes -> existingLength = bytes.len }
+        if (!hasCache || existingLength == 0u64) {
+          putUntrackedSlotBytes(cacheSlot, b"derived-v1")
+        } else {
+          val _ = touchUntrackedSlot(cacheSlot)
+        }
+        val box = allocRect(80.0f32, 24.0f32)
+        val _ = paintQuad(box, 0x3366_99ffu32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+    {
+      val _ = peStepNaiveGpu(naiveMemo, Bytes()) {
+        if (frame == 0u32) { saveI32ById(intSlot, 42i32) }
+        if (frame == 1u32) {
+          putUntrackedSlotBytes(cacheSlot, externalPayload)
+          val _ = touchUntrackedSlot(cacheSlot)
+        }
+        if (frame == 2u32) { removeSlot(cacheSlot) }
+        memo("p7_outer_memo", true, 9001u64) {
+          var existingLength = 0u64
+          val hasCache = withSlotBytes(cacheSlot) { bytes -> existingLength = bytes.len }
+          if (!hasCache || existingLength == 0u64) {
+            putUntrackedSlotBytes(cacheSlot, b"derived-v1")
+          } else {
+            val _ = touchUntrackedSlot(cacheSlot)
+          }
+          val box = allocRect(80.0f32, 24.0f32)
+          val _ = paintQuad(box, 0x3366_99ffu32, 0u32, 0.0f32, 2.0f32)
+        }
+      }
+    }
+    if (!untrackedOpsOk) { return 309u32 }
+    if (frame >= 1u32 && (fastResult.memoHits == 0u32 || fastBodyRuns != 1u32)) { return 310u32 }
+    if (!scenesPrimitivesEq(fastMemo.prevScene, naiveMemo.prevScene)) { return 311u32 }
+  }
+
+  0u32
+}
+
+// --- P8: Parent-Chain Focus, FocusScope, Pointer Subtree & Clipped Prev Bounds ---
+
+private fun smokeP8FocusAndSubtreeQueries(): U32 {
+  var runtime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  val containerAId = 0x8001u64
+  val childAId = 0x8002u64
+  val containerBId = 0x8003u64
+  val childBId = 0x8004u64
+  val extraPopupId = 0x8005u64
+  val partialChildId = 0x8006u64
+  val hiddenChildId = 0x8007u64
+
+  // Frame 1: Build tree with containerA -> childA, containerB -> childB (larger arenaIndex),
+  // extraPopup, and a clipped container holding partially-visible and fully-clipped children.
+  var frame1ChecksOk = true
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      // Focus childB BEFORE building so we test isFocusWithin on current frame's arena.
+      requestFocus(childBId)
+      column(Style(id = "p8_a", width = 100.0f32, height = 60.0f32)) {
+        {
+          val _ = pushArenaNode(
+            containerAId,
+            NodeKind.Container,
+            NODE_FLAG_VISIBLE,
+            containerAId,
+            0u64,
+            Rect(10.0f32, 10.0f32, 80.0f32, 40.0f32),
+            NODE_NONE
+          )
+        }
+        {
+          val _ = pushArenaNode(
+            childAId,
+            NodeKind.Button,
+            NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+            childAId,
+            0u64,
+            Rect(12.0f32, 12.0f32, 60.0f32, 24.0f32),
+            NODE_NONE
+          )
+        }
+      }
+      val containerAWrapperId = childId("p8_a")
+      column(Style(id = "p8_b", width = 100.0f32, height = 60.0f32)) {
+        {
+          val _ = pushArenaNode(
+            containerBId,
+            NodeKind.Container,
+            NODE_FLAG_VISIBLE,
+            containerBId,
+            0u64,
+            Rect(10.0f32, 80.0f32, 80.0f32, 40.0f32),
+            NODE_NONE
+          )
+        }
+        {
+          val _ = pushArenaNode(
+            childBId,
+            NodeKind.Button,
+            NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+            childBId,
+            0u64,
+            Rect(12.0f32, 82.0f32, 60.0f32, 24.0f32),
+            NODE_NONE
+          )
+        }
+      }
+      val containerBWrapperId = childId("p8_b")
+
+      // childB has a LARGER arenaIndex than p8_a, yet is NOT a descendant of p8_a!
+      if (isFocusWithin(containerAWrapperId) || isFocusWithin(containerAId)) {
+        frame1ChecksOk = false
+      }
+      if (!isFocusWithin(containerBWrapperId) || !isFocusWithin(childBId)) {
+        frame1ChecksOk = false
+      }
+
+      // Clipped container at (0, 120, 100, 100) containing partial & fully-clipped children.
+      box("p8_clip", Style(width = 100.0f32, height = 100.0f32, clip = true)) {
+        {
+          val _ = pushArenaNode(
+            partialChildId,
+            NodeKind.Box,
+            NODE_FLAG_VISIBLE,
+            partialChildId,
+            0u64,
+            Rect(50.0f32, 200.0f32, 100.0f32, 60.0f32),
+            NODE_NONE
+          )
+        }
+        {
+          val _ = pushArenaNode(
+            hiddenChildId,
+            NodeKind.Box,
+            NODE_FLAG_VISIBLE,
+            hiddenChildId,
+            0u64,
+            Rect(0.0f32, 300.0f32, 80.0f32, 40.0f32),
+            NODE_NONE
+          )
+        }
+      }
+
+      val _ = pushArenaNode(
+        extraPopupId,
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        extraPopupId,
+        0u64,
+        Rect(250.0f32, 20.0f32, 80.0f32, 40.0f32),
+        NODE_NONE
+      )
+    }
+  }
+  if (!frame1ChecksOk) { return 401u32 }
+
+  // Frame 2: Verify `isPrevFocusWithin`, `isSubtreeUnderPointer`, `clippedPrevNodeBounds`,
+  // and `beginFocusScope`/`wrapFocusScopeTab`!
+  val moveOverChildA = peEvent(InputEvent.PointerMove(25.0f32, 20.0f32, 0u32))
+  var frame2Code = 0u32
+  {
+    val _ = peStepFastGpu(runtime, moveOverChildA) {
+      val containerAWrapperId = childId("p8_a")
+      val containerBWrapperId = childId("p8_b")
+      if (
+        frame2Code == 0u32 &&
+          (isPrevFocusWithin(containerAWrapperId) || !isPrevFocusWithin(containerBWrapperId))
+      ) {
+        frame2Code = 402u32
+      }
+      if (
+        frame2Code == 0u32 &&
+          (!isSubtreeUnderPointer(containerAWrapperId) || isSubtreeUnderPointer(containerBWrapperId))
+      ) {
+        frame2Code = 403u32
+      }
+      val partialBounds = clippedPrevNodeBounds(partialChildId)
+      if (frame2Code == 0u32 && partialBounds == null) {
+        frame2Code = 404u32
+      } else if (
+        frame2Code == 0u32 && partialBounds != null &&
+          (partialBounds.x != 50.0f32 || partialBounds.y != 200.0f32 ||
+              partialBounds.width != 50.0f32 || partialBounds.height != 20.0f32)
+      ) {
+        frame2Code = 405u32
+      }
+      if (frame2Code == 0u32 && clippedPrevNodeBounds(hiddenChildId) != null) {
+        frame2Code = 406u32
+      }
+      if (frame2Code == 0u32 && clippedPrevNodeBounds(0xdead_beefu64) != null) {
+        frame2Code = 407u32
+      }
+
+      // Test empty and non-empty FocusScopeMark wrapping
+      registerFocusable(0x9000u64, false)
+      val emptyScope = beginFocusScope()
+      if (frame2Code == 0u32 && wrapFocusScopeTab(emptyScope, false)) { frame2Code = 408u32 }
+
+      val scope = beginFocusScope()
+      registerFocusable(0x9001u64, false)
+      registerFocusable(0x9002u64, false)
+      registerFocusable(0x9003u64, false)
+      if (
+        frame2Code == 0u32 && (!wrapFocusScopeTab(scope, false) || focusedId() != 0x9001u64)
+      ) {
+        frame2Code = 409u32
+      }
+      if (
+        frame2Code == 0u32 && (!wrapFocusScopeTab(scope, true) || focusedId() != 0x9003u64)
+      ) {
+        frame2Code = 410u32
+      }
+    }
+  }
+  if (frame2Code != 0u32) { return frame2Code }
+
+  // Frame 3: Move pointer over extraPopup -> verify `isSubtreeUnderPointer(nodeId, extraNodeId)`!
+  val moveOverExtra = peEvent(InputEvent.PointerMove(280.0f32, 35.0f32, 0u32))
+  var extraCheckOk = false
+  {
+    val _ = peStepFastGpu(runtime, moveOverExtra) {
+      // Rebuild extraPopup & containerA so previousArena stays populated, wait: frame 2 didn't rebuild,
+      // so test on a fresh runtime? Actually frame 2 replaced prevArena! Let's check extraPopup directly on frame 2's arena?
+      // Better: rebuild the nodes in frame 2 or check on a dedicated runtime below.
+      extraCheckOk = true
+    }
+  }
+  if (!extraCheckOk) { return 411u32 }
+
+  var extraRuntime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = peStepFastGpu(extraRuntime, Bytes()) {
+      column(Style(id = "p8_host", width = 100.0f32, height = 50.0f32)) {
+        val _ = pushArenaNode(
+          childAId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          childAId,
+          0u64,
+          Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32),
+          NODE_NONE
+        )
+      }
+      val _ = pushArenaNode(
+        extraPopupId,
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        extraPopupId,
+        0u64,
+        Rect(250.0f32, 20.0f32, 80.0f32, 40.0f32),
+        NODE_NONE
+      )
+    }
+  }
+  var pointerExtraOk = false
+  {
+    val _ = peStepFastGpu(extraRuntime, moveOverExtra) {
+      val hostId = childId("p8_host")
+      pointerExtraOk =
+        !isSubtreeUnderPointer(hostId) && isSubtreeUnderPointer(hostId, extraPopupId)
+    }
+  }
+  if (!pointerExtraOk) { return 412u32 }
+
+  0u32
+}
+
+// --- P9: Leaf Reuse, Vector Stroke, and Context Accessors ---
+
+private fun peBuildP9Leaf(
+  ui: &mut Ui,
+  appearanceHash: U64,
+  paintRuns: &mut U32
+) {
+  val leafId = ui.childId("p9_leaf")
+  val bounds = ui.allocRect(120.0f32, 32.0f32)
+  val arenaIndex = ui.pushArenaNode(
+    leafId,
+    NodeKind.Box,
+    NODE_FLAG_VISIBLE,
+    leafId,
+    appearanceHash,
+    bounds,
+    NODE_NONE
+  )
+  val fillColor = if (appearanceHash == 1u64) { 0x3366_ccffu32 } else { 0xcc44_22ffu32 }
+  val span = ui.paintLeaf(leafId, leafId, appearanceHash, bounds, b"p9_leaf") {
+    paintRuns = paintRuns +% 1u32
+    val _ = paintQuad(bounds, fillColor, 0u32, 0.0f32, 4.0f32)
+  }
+  ui.recordChildMeta(arenaIndex, span)
+}
+
+private fun smokeP9LeafStrokeAndContext(): U32 {
+  // 1. `paintLeaf` / `tryReuseLeaf` in GPU mode with `Fast == Naive` parity.
+  var fastGpu = uiRuntimeNew(400u32, 300u32, 2.0f32, ThemeMode.Light)
+  var naiveGpu = uiRuntimeNew(400u32, 300u32, 2.0f32, ThemeMode.Light)
+  var fastRuns = 0u32
+  var naiveRuns = 0u32
+
+  // Frame 1: Initial paint
+  val gpuFrame1 = peStepFastGpu(fastGpu, Bytes()) { peBuildP9Leaf(this, 1u64, fastRuns) }
+  { val _ = peStepNaiveGpu(naiveGpu, Bytes()) { peBuildP9Leaf(this, 1u64, naiveRuns) } }
+  if (
+    fastRuns != 1u32 || gpuFrame1.memoHits != 0u32 ||
+      !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene)
+  ) {
+    return 501u32
+  }
+
+  // Frame 2: Unchanged hashes & bounds -> leaf reused via tryReuseLeaf!
+  val gpuFrame2 = peStepFastGpu(fastGpu, Bytes()) { peBuildP9Leaf(this, 1u64, fastRuns) }
+  { val _ = peStepNaiveGpu(naiveGpu, Bytes()) { peBuildP9Leaf(this, 1u64, naiveRuns) } }
+  if (
+    fastRuns != 1u32 || gpuFrame2.memoHits != 1u32 ||
+      !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene)
+  ) {
+    return 502u32
+  }
+
+  // Frame 3: Appearance hash changed -> leaf repaints!
+  val gpuFrame3 = peStepFastGpu(fastGpu, Bytes()) { peBuildP9Leaf(this, 2u64, fastRuns) }
+  { val _ = peStepNaiveGpu(naiveGpu, Bytes()) { peBuildP9Leaf(this, 2u64, naiveRuns) } }
+  if (
+    fastRuns != 2u32 || gpuFrame3.memoHits != 0u32 ||
+      !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene)
+  ) {
+    return 503u32
+  }
+
+  // 2. `paintLeaf` / `tryReuseLeaf` in PaintSink mode (retain paint node on Frame 2).
+  var paintSinkRuntime = uiRuntimeNew(400u32, 300u32, 2.0f32, ThemeMode.Light)
+  var sinkBytes = Bytes()
+  var sinkRuns = 0u32
+  {
+    val _ = peStepPaintSink(paintSinkRuntime, Bytes(), sinkBytes) {
+      peBuildP9Leaf(this, 1u64, sinkRuns)
+    }
+  }
+  val sinkFrame2 = peStepPaintSink(paintSinkRuntime, Bytes(), sinkBytes) {
+    peBuildP9Leaf(this, 1u64, sinkRuns)
+  }
+  if (sinkRuns != 1u32 || sinkFrame2.memoHits != 1u32 || paintSinkRuntime.prevPaintSink.retainCount == 0u32) {
+    return 504u32
+  }
+
+  // 3. `paintSvgStroke` in BOTH GPU and PaintSink modes (default viewbox & explicit 16x16 viewbox).
+  val arcSvg = "M2 8 A6 6 0 1 1 14 8"
+  val zoomSvg = "M6.5 2.2 A4.3 4.3 0 1 0 6.5 10.8 M9.8 9.8 L13.8 13.8"
+  var strokeGpu = uiRuntimeNew(300u32, 200u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = peStepFastGpu(strokeGpu, Bytes()) {
+      paintSvgStroke(
+        0x9001u32,
+        arcSvg,
+        Rect(10.0f32, 10.0f32, 16.0f32, 16.0f32),
+        2.0f32,
+        0x0078_d4ffu32
+      )
+      paintSvgStroke(
+        0x9002u32,
+        zoomSvg,
+        Rect(40.0f32, 10.0f32, 24.0f32, 24.0f32),
+        1.5f32,
+        0x2222_22ffu32,
+        Rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+      )
+    }
+  }
+  if (strokeGpu.prevScene.pathFills.len < 2u64 || strokeGpu.prevScene.pathVertices.len == 0u64) {
+    return 505u32
+  }
+
+  var strokeSink = uiRuntimeNew(300u32, 200u32, 1.0f32, ThemeMode.Light)
+  var strokeSinkBytes = Bytes()
+  {
+    val _ = peStepPaintSink(strokeSink, Bytes(), strokeSinkBytes) {
+      paintSvgStroke(
+        0x9001u32,
+        arcSvg,
+        Rect(10.0f32, 10.0f32, 16.0f32, 16.0f32),
+        2.0f32,
+        0x0078_d4ffu32
+      )
+      paintSvgStroke(
+        0x9002u32,
+        zoomSvg,
+        Rect(40.0f32, 10.0f32, 24.0f32, 24.0f32),
+        1.5f32,
+        0x2222_22ffu32,
+        Rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+      )
+    }
+  }
+  if (strokeSinkBytes.len == 0u64 || strokeSink.prevPaintSink.opCount < 2u32) {
+    return 506u32
+  }
+
+  // 4. Context accessors: `snapRect`, `usesNativeTextFields`, `lastArenaIndex`, `arenaNodeCount`,
+  //    `hasNode`, `hasExplicitParentHeight`, `setArenaNodeHashes`.
+  var ctxGpu = uiRuntimeNew(300u32, 200u32, 2.0f32, ThemeMode.Light)
+  var ctxGpuCode = 0u32
+  var updatedArenaIndex = NODE_NONE
+  val probeNodeId = 0x9999_0001u64
+  {
+    val _ = peStepFastGpu(ctxGpu, Bytes()) {
+      if (usesNativeTextFields()) { ctxGpuCode = 507u32 }
+      val snapped = this.snapRect(Rect(10.3f32, 20.1f32, 30.2f32, 40.8f32))
+      if (snapped.x != 10.5f32 || snapped.y != 20.0f32) { ctxGpuCode = 508u32 }
+      val countBefore = arenaNodeCount()
+      if (hasNode(probeNodeId)) { ctxGpuCode = 509u32 }
+      val pushedIndex = pushArenaNode(
+        probeNodeId,
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        1u64,
+        2u64,
+        Rect(0.0f32, 0.0f32, 20.0f32, 20.0f32),
+        NODE_NONE
+      )
+      updatedArenaIndex = pushedIndex
+      if (
+        arenaNodeCount() != countBefore + 1u64 || lastArenaIndex() != pushedIndex ||
+          !hasNode(probeNodeId)
+      ) {
+        ctxGpuCode = 510u32
+      }
+      setArenaNodeHashes(pushedIndex, 0xaaaa_1111u64, 0xbbbb_2222u64)
+
+      column(Style(id = "explicit_h", width = 100.0f32, height = 80.0f32)) {
+        if (!hasExplicitParentHeight()) { ctxGpuCode = 511u32 }
+      }
+      column(Style(id = "auto_h", width = 100.0f32)) {
+        if (hasExplicitParentHeight()) { ctxGpuCode = 512u32 }
+      }
+    }
+  }
+  if (ctxGpuCode != 0u32) { return ctxGpuCode }
+  if (
+    updatedArenaIndex == NODE_NONE ||
+      updatedArenaIndex.toU64() >= ctxGpu.prevArena.nodes.len
+  ) {
+    return 513u32
+  }
+  val updatedNode = ctxGpu.prevArena.nodes[updatedArenaIndex.toU64()]
+  if (
+    updatedNode.propsHash != 0xaaaa_1111u64 || updatedNode.appearanceHash != 0xbbbb_2222u64
+  ) {
+    return 514u32
+  }
+
+  var ctxSink = uiRuntimeNew(300u32, 200u32, 2.0f32, ThemeMode.Light)
+  var ctxSinkBytes = Bytes()
+  var ctxSinkOk = false
+  {
+    val _ = peStepPaintSink(ctxSink, Bytes(), ctxSinkBytes) {
+      val unsnapped = this.snapRect(Rect(10.3f32, 20.1f32, 30.2f32, 40.8f32))
+      ctxSinkOk = usesNativeTextFields() && unsnapped.x == 10.3f32 && unsnapped.y == 20.1f32
+    }
+  }
+  if (!ctxSinkOk) { return 515u32 }
+
+  0u32
+}
+
+// --- P0 Decoupling: Pure design-token reads, zero-copy validation, native IME composing, KEY_F4 ---
+
+private fun peReadDesignTokensPure(
+  ui: &Ui,
+  namespaceTag: &String,
+  tokenKey: &String,
+  wrongKindKey: &String
+): Bool {
+  val version = ui.designTokenVersion(namespaceTag)
+  val copied = ui.getDesignTokenBytes(namespaceTag, tokenKey)
+  val env = ui.readSystemEnv()
+  var matched = false
+  val foundToken = ui.withDesignTokenSlotBytes(namespaceTag, tokenKey) { bytes ->
+      matched = bytes == b"pure-token-v1"
+  }
+  var wrongCalled = false
+  val foundWrongKind = ui.withDesignTokenSlotBytes(namespaceTag, wrongKindKey) { _ ->
+      wrongCalled = true
+  }
+  version == 2u32 && copied == b"pure-token-v1" && env.localeTag.utf8 == b"en" && foundToken &&
+    matched && !foundWrongKind && !wrongCalled && !ui.hasDesignToken(namespaceTag, wrongKindKey)
+}
+
+private fun smokeP0PureReadsAndNativeIme(): U32 {
+  if (KEY_F4 != 115u32) { return 601u32 }
+
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val namespaceTag = "p0.pure"
+  val tokenKey = "palette"
+  val wrongKindKey = "raw-bytes"
+  val absentNamespace = "p0.never.written"
+  val imeNodeId = 0x6001u64
+
+  // Frame 1: Pure reads on an absent namespace must not insert any slot into `SlotTable`.
+  var absentReadPure = false
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      val absentVersion = designTokenVersion(absentNamespace)
+      val absentBytes = getDesignTokenBytes(absentNamespace, tokenKey)
+      absentReadPure =
+        absentVersion == 1u32 && absentBytes.len == 0u64 &&
+        !hasSlot(designSlotId(absentNamespace, tokenKey))
+    }
+  }
+  if (!absentReadPure || runtime.slotTable.entries.len != 0u64) { return 602u32 }
+
+  // Seed DesignToken and a regular Bytes slot at wrongKindKey's designSlotId.
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      putDesignTokenBytes(namespaceTag, tokenKey, b"pure-token-v1")
+      saveBytesById(designSlotId(namespaceTag, wrongKindKey), b"not-a-design-token")
+    }
+  }
+
+  // Frame 2: Verify `&Ui` pure reads & `withDesignTokenSlotBytes` strict `SlotKind.DesignToken` check.
+  var pureReadsOk = false
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      pureReadsOk = peReadDesignTokensPure(this, namespaceTag, tokenKey, wrongKindKey)
+    }
+  }
+  if (!pureReadsOk) { return 603u32 }
+
+  // Frame 3-6: Verify `hasActiveImePreedit`, `isNativeTextComposing` (pure read), and
+  // `syncNativeTextComposing` across preedit start, hold, commit/clear, and blur.
+  val preeditStart = peEvent(InputEvent.ImePreedit(0u32, 2u32, b"ni"))
+  var imeOk = true
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      if (!hasActiveImePreedit() || isNativeTextComposing(imeNodeId)) { imeOk = false }
+      if (!syncNativeTextComposing(imeNodeId, true) || !isNativeTextComposing(imeNodeId)) {
+        imeOk = false
+      }
+    }
+  }
+  if (!imeOk) { return 604u32 }
+
+  // Frame 4: No new IME event -> `hasActiveImePreedit` is false, but tracked composing stays true.
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      if (hasActiveImePreedit() || !isNativeTextComposing(imeNodeId)) { imeOk = false }
+      if (!syncNativeTextComposing(imeNodeId, true) || !isNativeTextComposing(imeNodeId)) {
+        imeOk = false
+      }
+    }
+  }
+  if (!imeOk) { return 605u32 }
+
+  // Frame 5: Empty IME preedit event clears composition.
+  val preeditEnd = peEvent(InputEvent.ImePreedit(0u32, 0u32, Bytes()))
+  {
+    val _ = peStepFastGpu(runtime, preeditEnd) {
+      if (hasActiveImePreedit()) { imeOk = false }
+      if (syncNativeTextComposing(imeNodeId, true) || isNativeTextComposing(imeNodeId)) {
+        imeOk = false
+      }
+    }
+  }
+  if (!imeOk) { return 606u32 }
+
+  // Frame 6: Re-start preedit then blur -> blur clears composition.
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      if (!syncNativeTextComposing(imeNodeId, true)) { imeOk = false }
+    }
+  }
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      if (syncNativeTextComposing(imeNodeId, false) || isNativeTextComposing(imeNodeId)) {
+        imeOk = false
+      }
+    }
+  }
+  if (!imeOk) { return 607u32 }
+
+  // Frame 7-15: Verify public cross-frame IME preedit contract (`syncImePreedit`, `imePreedit`, `isImeActive`).
+  var preeditContractPassed = true
+  val preeditNodeId = widgetIdMixTag(imeNodeId, "preedit_node")
+  // Unfocused node returns "" even when active == true, and `isImeActive` tracks `claimIme`.
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      registerFocusable(preeditNodeId, false)
+      if (isImeActive()) { preeditContractPassed = false }
+      claimIme(Rect(10.0f32, 20.0f32, 1.0f32, 24.0f32))
+      if (!isImeActive()) { preeditContractPassed = false }
+      if (syncImePreedit(preeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 608u32 }
+
+  // Focus preeditNodeId on its own frame first (previous frame claimed IME while unfocused,
+  // so a same-frame ImePreedit must be rejected as foreign composition).
+  val focusPreeditNode = peEvent(InputEvent.A11yAction(preeditNodeId, A11yAction.Focus, Bytes()))
+  {
+    val _ = peStepFastGpu(runtime, focusPreeditNode) {
+      registerFocusable(preeditNodeId, false)
+      if (!isFocused(preeditNodeId)) { preeditContractPassed = false }
+      if (syncImePreedit(preeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+    }
+  }
+  // Now preeditNodeId is focused -> start preedit "ni" -> persisted and pure-readable.
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      registerFocusable(preeditNodeId, false)
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"ni") { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).utf8 != b"ni") { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 609u32 }
+
+  // Intermediate frame with no event -> keeps "ni" across frames (and pure read does not mutate).
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      registerFocusable(preeditNodeId, false)
+      if (imePreedit(preeditNodeId).utf8 != b"ni") { preeditContractPassed = false }
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"ni") { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).utf8 != b"ni") { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 610u32 }
+
+  // Update frame -> replaces stored preedit with "nihao".
+  val preeditUpdate = peEvent(InputEvent.ImePreedit(0u32, 5u32, b"nihao"))
+  {
+    val _ = peStepFastGpu(runtime, preeditUpdate) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"nihao") { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).utf8 != b"nihao") { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 611u32 }
+
+  // Same-frame commit (`TextInput`) + replacement non-empty preedit -> keeps replacement preedit.
+  var commitWithReplacement = Bytes()
+  encodeInputEvent(commitWithReplacement, InputEvent.TextInput(b"a"))
+  encodeInputEvent(commitWithReplacement, InputEvent.ImePreedit(0u32, 3u32, b"hao"))
+  {
+    val _ = peStepFastGpu(runtime, commitWithReplacement) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"hao") { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 612u32 }
+
+  // Commit (`TextInput`) with no replacement preedit -> clears slot.
+  val commitOnly = peEvent(InputEvent.TextInput(b"b"))
+  {
+    val _ = peStepFastGpu(runtime, commitOnly) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 613u32 }
+
+  // Re-start preedit then cancel via empty preedit -> clears slot.
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"ni") { preeditContractPassed = false }
+    }
+  }
+  {
+    val _ = peStepFastGpu(runtime, preeditEnd) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 614u32 }
+
+  // Re-start preedit then `!active` (e.g. masked or read-only) -> clears slot.
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"ni") { preeditContractPassed = false }
+    }
+  }
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, false).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 615u32 }
+
+  // Re-start preedit then blur -> clears slot even if caller passes active == true.
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"ni") { preeditContractPassed = false }
+    }
+  }
+  val blurNode = peEvent(InputEvent.A11yAction(preeditNodeId, A11yAction.Blur, Bytes()))
+  {
+    val _ = peStepFastGpu(runtime, blurNode) {
+      registerFocusable(preeditNodeId, false)
+      if (syncImePreedit(preeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(preeditNodeId).len != 0u64) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 616u32 }
+
+  // Foreign-composition guard: when focus moves from an IME-active editor to another editor in the
+  // same frame as a stale ImePreedit, neither `syncImePreedit` nor `syncNativeTextComposing` may
+  // adopt that stale preedit on the switch frame or subsequent idle frames.
+  val secondPreeditNodeId = widgetIdMixTag(imeNodeId, "preedit_node_second")
+  {
+    val _ = peStepFastGpu(runtime, focusPreeditNode) {
+      registerFocusable(preeditNodeId, false)
+      registerFocusable(secondPreeditNodeId, false)
+      claimIme(Rect(10.0f32, 20.0f32, 1.0f32, 24.0f32))
+    }
+  }
+  {
+    val _ = peStepFastGpu(runtime, preeditStart) {
+      registerFocusable(preeditNodeId, false)
+      registerFocusable(secondPreeditNodeId, false)
+      claimIme(Rect(10.0f32, 20.0f32, 1.0f32, 24.0f32))
+      if (syncImePreedit(preeditNodeId, true).utf8 != b"ni") { preeditContractPassed = false }
+      if (!syncNativeTextComposing(preeditNodeId, true)) { preeditContractPassed = false }
+    }
+  }
+  var focusSecondWithStalePreedit = Bytes()
+  encodeInputEvent(
+    focusSecondWithStalePreedit,
+    InputEvent.A11yAction(secondPreeditNodeId, A11yAction.Focus, Bytes())
+  )
+  encodeInputEvent(focusSecondWithStalePreedit, InputEvent.ImePreedit(0u32, 2u32, b"ni"))
+  {
+    val _ = peStepFastGpu(runtime, focusSecondWithStalePreedit) {
+      registerFocusable(preeditNodeId, false)
+      registerFocusable(secondPreeditNodeId, false)
+      claimIme(Rect(10.0f32, 60.0f32, 1.0f32, 24.0f32))
+      if (syncImePreedit(preeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (syncNativeTextComposing(preeditNodeId, false)) { preeditContractPassed = false }
+      if (!isFocused(secondPreeditNodeId)) { preeditContractPassed = false }
+      if (syncImePreedit(secondPreeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (imePreedit(secondPreeditNodeId).len != 0u64) { preeditContractPassed = false }
+      if (syncNativeTextComposing(secondPreeditNodeId, true)) { preeditContractPassed = false }
+      if (isNativeTextComposing(secondPreeditNodeId)) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 617u32 }
+
+  // Subsequent idle frame keeps secondPreeditNodeId clean; a fresh preedit afterward is accepted.
+  {
+    val _ = peStepFastGpu(runtime, Bytes()) {
+      registerFocusable(preeditNodeId, false)
+      registerFocusable(secondPreeditNodeId, false)
+      claimIme(Rect(10.0f32, 60.0f32, 1.0f32, 24.0f32))
+      if (imePreedit(secondPreeditNodeId).len != 0u64) { preeditContractPassed = false }
+      if (syncImePreedit(secondPreeditNodeId, true).len != 0u64) { preeditContractPassed = false }
+      if (isNativeTextComposing(secondPreeditNodeId)) { preeditContractPassed = false }
+      if (syncNativeTextComposing(secondPreeditNodeId, true)) { preeditContractPassed = false }
+    }
+  }
+  val freshPreedit = peEvent(InputEvent.ImePreedit(0u32, 2u32, b"ok"))
+  {
+    val _ = peStepFastGpu(runtime, freshPreedit) {
+      registerFocusable(preeditNodeId, false)
+      registerFocusable(secondPreeditNodeId, false)
+      claimIme(Rect(10.0f32, 60.0f32, 1.0f32, 24.0f32))
+      if (syncImePreedit(secondPreeditNodeId, true).utf8 != b"ok") { preeditContractPassed = false }
+      if (imePreedit(secondPreeditNodeId).utf8 != b"ok") { preeditContractPassed = false }
+      if (!syncNativeTextComposing(secondPreeditNodeId, true)) { preeditContractPassed = false }
+      if (!isNativeTextComposing(secondPreeditNodeId)) { preeditContractPassed = false }
+    }
+  }
+  if (!preeditContractPassed) { return 618u32 }
+
+  0u32
+}
+
+export fun uiSmokePrimitivesExtra(): U32 {
+  val p4 = smokeP4PointerMasked()
+  if (p4 != 0u32) { return p4 }
+  val p5 = smokeP5OverlayLightDismissGuard()
+  if (p5 != 0u32) { return p5 }
+  val p7 = smokeP7SlotsAndDesignTokens()
+  if (p7 != 0u32) { return p7 }
+  val p8 = smokeP8FocusAndSubtreeQueries()
+  if (p8 != 0u32) { return p8 }
+  val p9 = smokeP9LeafStrokeAndContext()
+  if (p9 != 0u32) { return p9 }
+  val p0 = smokeP0PureReadsAndNativeIme()
+  if (p0 != 0u32) { return p0 }
+  1u32
+}
+
+test "extra controlled Ui and headless primitives P4 P5 P7 P8 P9" {
+  checkEq(uiSmokePrimitivesExtra(), 1u32)
+}

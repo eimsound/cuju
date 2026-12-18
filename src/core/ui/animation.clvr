@@ -1,0 +1,411 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Slot-backed animation hooks: tweens, springs, colours, loops and enter transitions.
+
+// Per-hook slot salts so different animation hooks never collide in SlotTable
+private const ANIM_SALT_TWEEN_F32: U64 = 0xa100_0001_0000_0001u64
+
+private const ANIM_SALT_SPRING_F32: U64 = 0xa100_0002_0000_0002u64
+
+private const ANIM_SALT_COLOR: U64 = 0xa100_0003_0000_0003u64
+
+private const ANIM_SALT_LOOP: U64 = 0xa100_0004_0000_0004u64
+
+private const ANIM_SALT_ENTER: U64 = 0xa100_0005_0000_0005u64
+
+private fun animEncodeTweenF32(
+  startValue: F32,
+  targetValue: F32,
+  startMilliseconds: U64,
+  currentValue: F32,
+  active: Bool
+): Bytes {
+  var buffer = Bytes.withCapacity(21u64)
+  writeF32Bits(buffer, startValue)
+  writeF32Bits(buffer, targetValue)
+  writeU64Le(buffer, startMilliseconds)
+  writeF32Bits(buffer, currentValue)
+  writeU8(buffer, if (active) { 1u8 } else { 0u8 })
+  buffer
+}
+
+private fun animEncodeSpringF32(
+  value: F32,
+  velocity: F32,
+  target: F32,
+  initialized: Bool
+): Bytes {
+  var buffer = Bytes.withCapacity(13u64)
+  writeF32Bits(buffer, value)
+  writeF32Bits(buffer, velocity)
+  writeF32Bits(buffer, target)
+  writeU8(buffer, if (initialized) { 1u8 } else { 0u8 })
+  buffer
+}
+
+private fun animEncodeColor(
+  fromRgba: U32,
+  toRgba: U32,
+  startMilliseconds: U64,
+  currentRgba: U32,
+  active: Bool
+): Bytes {
+  var buffer = Bytes.withCapacity(21u64)
+  writeU32Le(buffer, fromRgba)
+  writeU32Le(buffer, toRgba)
+  writeU64Le(buffer, startMilliseconds)
+  writeU32Le(buffer, currentRgba)
+  writeU8(buffer, if (active) { 1u8 } else { 0u8 })
+  buffer
+}
+
+private fun animEncodeLoop(originMilliseconds: U64, active: Bool): Bytes {
+  var buffer = Bytes.withCapacity(9u64)
+  writeU64Le(buffer, originMilliseconds)
+  writeU8(buffer, if (active) { 1u8 } else { 0u8 })
+  buffer
+}
+
+private fun animEncodeEnter(mountMilliseconds: U64, settled: Bool): Bytes {
+  var buffer = Bytes.withCapacity(9u64)
+  writeU64Le(buffer, mountMilliseconds)
+  writeU8(buffer, if (settled) { 1u8 } else { 0u8 })
+  buffer
+}
+
+impl Ui {
+  fun useAnimatedF32(
+    &mut this,
+    id: String,
+    target: F32,
+    durationMilliseconds: U32,
+    ease: EaseCurve
+  ): F32 {
+    val slotId = widgetIdMixU64(childId(id), ANIM_SALT_TWEEN_F32)
+    val now = timestampMs()
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption == null) {
+      val initialBytes = animEncodeTweenF32(target, target, now, target, false)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return target
+    }
+    val record = recordOption
+    if (record.kindTag != SlotKind.Anim || record.payload.len != 21u64) {
+      val initialBytes = animEncodeTweenF32(target, target, now, target, false)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return target
+    }
+    val startValue = readF32Bits(record.payload, 0u64) ?: target
+    val storedTarget = readF32Bits(record.payload, 4u64) ?: target
+    val startMilliseconds = readU64Le(record.payload, 8u64) ?: now
+    val lastValue = readF32Bits(record.payload, 16u64) ?: storedTarget
+    val wasActive = (readU8(record.payload, 20u64) ?: 0u8) != 0u8
+
+    var currentValue = storedTarget
+    var stillActive = wasActive
+    if (wasActive) {
+      if (this.st.reducedMotion || durationMilliseconds == 0u32) {
+        currentValue = storedTarget
+        stillActive = false
+      } else {
+        val elapsed = animElapsedMs(now, startMilliseconds)
+        val totalDurationMilliseconds = durationMilliseconds.toU64()
+        if (elapsed >= totalDurationMilliseconds) {
+          currentValue = storedTarget
+          stillActive = false
+        } else {
+          val fraction = elapsed.toF32() / totalDurationMilliseconds.toF32()
+          currentValue = f32Lerp(startValue, storedTarget, evalEase(ease, fraction))
+        }
+      }
+    }
+
+    val targetChanged = (target - storedTarget).abs() > 0.0001f32
+    if (targetChanged) {
+      if (this.st.reducedMotion || durationMilliseconds == 0u32) {
+        val snapBytes = animEncodeTweenF32(target, target, now, target, false)
+        putSlot(slotId, SlotKind.Anim, snapBytes)
+        return target
+      }
+      val anchorValue = if (wasActive) { currentValue } else { lastValue }
+      val nextBytes = animEncodeTweenF32(anchorValue, target, now, anchorValue, true)
+      putSlot(slotId, SlotKind.Anim, nextBytes)
+      requestAnimationFrame()
+      return anchorValue
+    }
+
+    if (stillActive) {
+      val nextBytes =
+        animEncodeTweenF32(startValue, storedTarget, startMilliseconds, currentValue, true)
+      putSlot(slotId, SlotKind.Anim, nextBytes)
+      requestAnimationFrame()
+      return currentValue
+    }
+
+    if (wasActive || (lastValue - target).abs() > 0.0f32) {
+      val settledBytes = animEncodeTweenF32(target, target, now, target, false)
+      putSlot(slotId, SlotKind.Anim, settledBytes)
+    } else {
+      touchSlot(slotId)
+    }
+    target
+  }
+
+  fun useSpringF32(
+    &mut this,
+    id: String,
+    target: F32,
+    stiffness: F32,
+    dampingRatio: F32
+  ): F32 {
+    val slotId = widgetIdMixU64(childId(id), ANIM_SALT_SPRING_F32)
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption == null) {
+      val initialBytes = animEncodeSpringF32(target, 0.0f32, target, true)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return target
+    }
+    val record = recordOption
+    if (record.kindTag != SlotKind.Anim || record.payload.len != 13u64) {
+      val initialBytes = animEncodeSpringF32(target, 0.0f32, target, true)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return target
+    }
+    val currentValue = readF32Bits(record.payload, 0u64) ?: target
+    val currentVelocity = readF32Bits(record.payload, 4u64) ?: 0.0f32
+    val storedTarget = readF32Bits(record.payload, 8u64) ?: target
+    val initialized = (readU8(record.payload, 12u64) ?: 0u8) != 0u8
+    if (!initialized) {
+      val initialBytes = animEncodeSpringF32(target, 0.0f32, target, true)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return target
+    }
+
+    if (this.st.reducedMotion) {
+      if (currentValue != target || currentVelocity != 0.0f32 || storedTarget != target) {
+        val snapBytes = animEncodeSpringF32(target, 0.0f32, target, true)
+        putSlot(slotId, SlotKind.Anim, snapBytes)
+      } else {
+        touchSlot(slotId)
+      }
+      return target
+    }
+
+    if ((currentValue - target).abs() < 0.001f32 && currentVelocity.abs() < 0.01f32) {
+      if (currentValue != target || currentVelocity != 0.0f32 || storedTarget != target) {
+        val snapBytes = animEncodeSpringF32(target, 0.0f32, target, true)
+        putSlot(slotId, SlotKind.Anim, snapBytes)
+      } else {
+        touchSlot(slotId)
+      }
+      return target
+    }
+
+    val deltaSeconds = dtSec()
+    val next = if (deltaSeconds > 0.0f32) {
+      springStep(currentValue, currentVelocity, target, stiffness, dampingRatio, deltaSeconds)
+    } else {
+      SpringState(currentValue, currentVelocity)
+    }
+    if ((next.value - target).abs() < 0.001f32 && next.velocity.abs() < 0.01f32) {
+      val snapBytes = animEncodeSpringF32(target, 0.0f32, target, true)
+      putSlot(slotId, SlotKind.Anim, snapBytes)
+      return target
+    }
+
+    val nextBytes = animEncodeSpringF32(next.value, next.velocity, target, true)
+    putSlot(slotId, SlotKind.Anim, nextBytes)
+    requestAnimationFrame()
+    next.value
+  }
+
+  fun useAnimatedColor(
+    &mut this,
+    id: String,
+    targetRgba: U32,
+    durationMilliseconds: U32,
+    ease: EaseCurve
+  ): U32 {
+    val slotId = widgetIdMixU64(childId(id), ANIM_SALT_COLOR)
+    val now = timestampMs()
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption == null) {
+      val initialBytes = animEncodeColor(targetRgba, targetRgba, now, targetRgba, false)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return targetRgba
+    }
+    val record = recordOption
+    if (record.kindTag != SlotKind.Anim || record.payload.len != 21u64) {
+      val initialBytes = animEncodeColor(targetRgba, targetRgba, now, targetRgba, false)
+      putSlot(slotId, SlotKind.Anim, initialBytes)
+      return targetRgba
+    }
+    val fromRgba = readU32Le(record.payload, 0u64) ?: targetRgba
+    val toRgba = readU32Le(record.payload, 4u64) ?: targetRgba
+    val startMilliseconds = readU64Le(record.payload, 8u64) ?: now
+    val lastRgba = readU32Le(record.payload, 16u64) ?: toRgba
+    val wasActive = (readU8(record.payload, 20u64) ?: 0u8) != 0u8
+
+    var currentRgba = toRgba
+    var stillActive = wasActive
+    if (wasActive) {
+      if (this.st.reducedMotion || durationMilliseconds == 0u32) {
+        currentRgba = toRgba
+        stillActive = false
+      } else {
+        val elapsed = animElapsedMs(now, startMilliseconds)
+        val totalDurationMilliseconds = durationMilliseconds.toU64()
+        if (elapsed >= totalDurationMilliseconds) {
+          currentRgba = toRgba
+          stillActive = false
+        } else {
+          val fraction = elapsed.toF32() / totalDurationMilliseconds.toF32()
+          currentRgba = lerpColorPremulRgba8(fromRgba, toRgba, evalEase(ease, fraction))
+        }
+      }
+    }
+
+    if (targetRgba != toRgba) {
+      if (this.st.reducedMotion || durationMilliseconds == 0u32) {
+        val snapBytes = animEncodeColor(targetRgba, targetRgba, now, targetRgba, false)
+        putSlot(slotId, SlotKind.Anim, snapBytes)
+        return targetRgba
+      }
+      val anchorColor = if (wasActive) { currentRgba } else { lastRgba }
+      val nextBytes = animEncodeColor(anchorColor, targetRgba, now, anchorColor, true)
+      putSlot(slotId, SlotKind.Anim, nextBytes)
+      requestAnimationFrame()
+      return anchorColor
+    }
+
+    if (stillActive) {
+      val nextBytes = animEncodeColor(fromRgba, toRgba, startMilliseconds, currentRgba, true)
+      putSlot(slotId, SlotKind.Anim, nextBytes)
+      requestAnimationFrame()
+      return currentRgba
+    }
+
+    if (wasActive || lastRgba != targetRgba) {
+      val settledBytes = animEncodeColor(targetRgba, targetRgba, now, targetRgba, false)
+      putSlot(slotId, SlotKind.Anim, settledBytes)
+    } else {
+      touchSlot(slotId)
+    }
+    targetRgba
+  }
+
+  fun useLoopProgress(
+    &mut this,
+    id: String,
+    periodMilliseconds: U32,
+    active: Bool
+  ): F32 {
+    val slotId = widgetIdMixU64(childId(id), ANIM_SALT_LOOP)
+    val now = timestampMs()
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    val hasValid =
+      recordOption != null && recordOption.kindTag == SlotKind.Anim &&
+      recordOption.payload.len == 9u64
+    var storedOrigin = now
+    var wasActive = false
+    if (recordOption != null && hasValid) {
+      storedOrigin = readU64Le(recordOption.payload, 0u64) ?: now
+      wasActive = (readU8(recordOption.payload, 8u64) ?: 0u8) != 0u8
+    }
+
+    if (!active || this.st.reducedMotion || periodMilliseconds == 0u32) {
+      if (!hasValid || wasActive) {
+        val idleBytes = animEncodeLoop(now, false)
+        putSlot(slotId, SlotKind.Anim, idleBytes)
+      } else {
+        touchSlot(slotId)
+      }
+      return 0.0f32
+    }
+
+    val originMilliseconds = if (hasValid && wasActive) {
+      touchSlot(slotId)
+      storedOrigin
+    } else {
+      val startBytes = animEncodeLoop(now, true)
+      putSlot(slotId, SlotKind.Anim, startBytes)
+      now
+    }
+    val remainder = animLoopRemainderMs(now, originMilliseconds, periodMilliseconds)
+    requestAnimationFrame()
+    remainder.toF32() / periodMilliseconds.toF32()
+  }
+
+  fun useEnterProgress(
+    &mut this,
+    id: String,
+    durationMilliseconds: U32,
+    delayMilliseconds: U32,
+    ease: EaseCurve
+  ): F32 {
+    val slotId = widgetIdMixU64(childId(id), ANIM_SALT_ENTER)
+    val now = timestampMs()
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    val hasValid =
+      recordOption != null && recordOption.kindTag == SlotKind.Anim &&
+      recordOption.payload.len == 9u64
+
+    if (this.st.reducedMotion) {
+      if (recordOption != null && hasValid && (readU8(recordOption.payload, 8u64) ?: 0u8) != 0u8) {
+        touchSlot(slotId)
+      } else {
+        val doneBytes = animEncodeEnter(now, true)
+        putSlot(slotId, SlotKind.Anim, doneBytes)
+      }
+      return 1.0f32
+    }
+
+    if (!hasValid || recordOption == null) {
+      if (delayMilliseconds == 0u32 && durationMilliseconds == 0u32) {
+        val doneBytes = animEncodeEnter(now, true)
+        putSlot(slotId, SlotKind.Anim, doneBytes)
+        return 1.0f32
+      }
+      val startBytes = animEncodeEnter(now, false)
+      putSlot(slotId, SlotKind.Anim, startBytes)
+      if (delayMilliseconds > 0u32) {
+        requestNextFrame(delayMilliseconds.toU64())
+      } else {
+        requestAnimationFrame()
+      }
+      return 0.0f32
+    }
+
+    val mountMilliseconds = readU64Le(recordOption.payload, 0u64) ?: now
+    val settled = (readU8(recordOption.payload, 8u64) ?: 0u8) != 0u8
+    if (settled) {
+      touchSlot(slotId)
+      return 1.0f32
+    }
+
+    val elapsed = animElapsedMs(now, mountMilliseconds)
+    val delayLimitMilliseconds = delayMilliseconds.toU64()
+    if (elapsed < delayLimitMilliseconds) {
+      touchSlot(slotId)
+      requestNextFrame(animDelayRemainingMs(now, mountMilliseconds, delayLimitMilliseconds))
+      return 0.0f32
+    }
+
+    val animationElapsed = elapsed -% delayLimitMilliseconds
+    val totalDurationMilliseconds = durationMilliseconds.toU64()
+    if (totalDurationMilliseconds == 0u64 || animationElapsed >= totalDurationMilliseconds) {
+      val doneBytes = animEncodeEnter(mountMilliseconds, true)
+      putSlot(slotId, SlotKind.Anim, doneBytes)
+      return 1.0f32
+    }
+
+    touchSlot(slotId)
+    requestAnimationFrame()
+    val fraction = animationElapsed.toF32() / totalDurationMilliseconds.toF32()
+    evalEase(ease, fraction)
+  }
+}

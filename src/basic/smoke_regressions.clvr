@@ -1,0 +1,2018 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Regression sections of `controlsSmoke`: damage rects, virtual scrolling, text focus and clipboard,
+// pointer cancel, layout drift, theming and focus rings.
+
+private fun ctrlDamageCoversLogicalRect(scene: &GpuScene, bounds: Rect): Bool {
+  val scale = scene.scale
+  val x0 = bounds.x * scale
+  val y0 = bounds.y * scale
+  val x1 = (bounds.x + bounds.width) * scale
+  val y1 = (bounds.y + bounds.height) * scale
+  var minX = 1.0e9f32
+  var minY = 1.0e9f32
+  var maxX = -1.0e9f32
+  var maxY = -1.0e9f32
+  for (i in 0u64 until scene.damageRects.len) {
+    val damage = scene.damageRects[i]
+    val damageLeft = bitsToI32(damage.xBits).toF32()
+    val damageTop = bitsToI32(damage.yBits).toF32()
+    val damageRight = damageLeft + damage.width.toF32()
+    val damageBottom = damageTop + damage.height.toF32()
+    if (damageLeft < minX) { minX = damageLeft }
+    if (damageTop < minY) { minY = damageTop }
+    if (damageRight > maxX) { maxX = damageRight }
+    if (damageBottom > maxY) { maxY = damageBottom }
+  }
+  scene.damageRects.len > 0u64 && minX <= x0 + 1.0f32 && minY <= y0 + 1.0f32 &&
+    maxX >= x1 - 1.0f32 && maxY >= y1 - 1.0f32
+}
+
+internal fun ctrlCheckPatchDamageRects(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Regression MF-1 (pure PatchAppearance + ReuseMemo -> non-empty physical damageRects; drop -> clears damageRects) & NIT-2 (consecutive text)
+  var pureRuntime = uiRuntimeNew(1600u32, 1200u32, 2.0f32, ThemeMode.Light)
+  var pureButtonId = 0u64
+  {
+    val _ =
+      uiStepFast(
+        pureRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          text("Sibling A")
+          text("Sibling B")
+          pureButtonId = childId("pure_btn")
+          { val _ = button("pure_btn", "Go", width = 100.0f32) {} }
+          memo("pure_memo", true, 4242u64) {
+            card("pure_card") {
+              text("Memo Child")
+            }
+          }
+        }
+      }
+  }
+  val pureButtonIndex = arenaFindByNodeId(pureRuntime.prevArena, pureButtonId)
+  if (pureButtonIndex == NODE_NONE) { return 90u32 }
+  val pureButtonBounds =
+    rectFromBits(pureRuntime.prevArena.nodes[pureButtonIndex.toU64()].boundsBits)
+  var hoverEvent = Bytes()
+  encodeInputEvent(
+    hoverEvent,
+    InputEvent.PointerMove(
+      pureButtonBounds.x + pureButtonBounds.width * 0.5f32,
+      pureButtonBounds.y + pureButtonBounds.height * 0.5f32,
+      0u32
+    )
+  )
+  val secondFrame =
+    uiStepFast(
+      pureRuntime,
+      hoverEvent,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        text("Sibling A")
+        text("Sibling B")
+        { val _ = button("pure_btn", "Go", width = 100.0f32) {} }
+        memo("pure_memo", true, 4242u64) {
+          card("pure_card") {
+            text("Memo Child")
+          }
+        }
+      }
+    }
+  if (
+    secondFrame.isBoundary || secondFrame.patchHits != 1u32 || secondFrame.fullRebuilds != 0u32 ||
+      secondFrame.droppedNodes != 0u32 || secondFrame.memoHits < 3u32 ||
+      (secondFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32 ||
+      pureRuntime.prevScene.damageRects.len == 0u64
+  ) {
+    return 91u32
+  }
+  val firstDamage = pureRuntime.prevScene.damageRects[0u64]
+  val damageLeft = bitsToI32(firstDamage.xBits).toF32()
+  val damageTop = bitsToI32(firstDamage.yBits).toF32()
+  val damageRight = damageLeft + firstDamage.width.toF32()
+  val damageBottom = damageTop + firstDamage.height.toF32()
+  if (
+    damageLeft > pureButtonBounds.x * 2.0f32 + 1.0f32 ||
+      damageTop > pureButtonBounds.y * 2.0f32 + 1.0f32 ||
+      damageRight < (pureButtonBounds.x + pureButtonBounds.width) * 2.0f32 - 1.0f32 ||
+      damageBottom < (pureButtonBounds.y + pureButtonBounds.height) * 2.0f32 - 1.0f32
+  ) {
+    return 92u32
+  }
+  // Dropping a sibling while patching button emits conservative partial damage covering both regions
+  var leaveEvent = Bytes()
+  encodeInputEvent(leaveEvent, InputEvent.PointerLeave)
+  val thirdFrame =
+    uiStepFast(
+      pureRuntime,
+      leaveEvent,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        text("Sibling A")
+        { val _ = button("pure_btn", "Go", width = 100.0f32) {} }
+      }
+    }
+  if (
+    thirdFrame.droppedNodes == 0u32 || pureRuntime.prevScene.damageRects.len == 0u64 ||
+      (thirdFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32 ||
+      !ctrlDamageCoversLogicalRect(pureRuntime.prevScene, pureButtonBounds)
+  ) {
+    return 93u32
+  }
+  0u32
+}
+
+internal fun ctrlCheckVirtualListScroll(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Regression MF-4: virtualList sub-row scroll (scrollY=10) & overscan scroll (scrollY=40, overscan=1) + scrollConsumed
+  var listRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var itemY0 = -999.0f32
+  var itemY1 = -999.0f32
+  var itemY2 = -999.0f32
+  var itemY3 = -999.0f32
+  var scrollConsumed = false
+  var visibleRange = VisibleRange(0u32, 0u32)
+  {
+    val _ =
+      uiStepFast(
+        listRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          visibleRange = virtualList("vl_reg", 20u32, 20.0f32, 200.0f32, 60.0f32, 1u32) {
+            val rowBounds = allocRect(180.0f32, 20.0f32)
+            if (it == 0u32) { itemY0 = rowBounds.y }
+            if (it == 1u32) { itemY1 = rowBounds.y }
+          }
+        }
+      }
+  }
+  if ((itemY0 - 10.0f32).abs() > 1.0e-2f32 || (itemY1 - 30.0f32).abs() > 1.0e-2f32) {
+    return 100u32
+  }
+  var subRowScrollEvent = Bytes()
+  encodeInputEvent(subRowScrollEvent, InputEvent.Scroll(50.0f32, 30.0f32, 0.0f32, 10.0f32, 0u32))
+  itemY0 = -999.0f32
+  itemY1 = -999.0f32
+  itemY2 = -999.0f32
+  {
+    val _ =
+      uiStepFast(
+        listRuntime,
+        subRowScrollEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          visibleRange = virtualList("vl_reg", 20u32, 20.0f32, 200.0f32, 60.0f32, 1u32) {
+            val rowBounds = allocRect(180.0f32, 20.0f32)
+            if (it == 0u32) { itemY0 = rowBounds.y }
+            if (it == 1u32) { itemY1 = rowBounds.y }
+            if (it == 2u32) { itemY2 = rowBounds.y }
+          }
+          scrollConsumed = this.st.scrollConsumed
+        }
+      }
+  }
+  if (
+    !scrollConsumed || (itemY0 - 0.0f32).abs() > 1.0e-2f32 ||
+      (itemY1 - 20.0f32).abs() > 1.0e-2f32 || (itemY2 - 40.0f32).abs() > 1.0e-2f32
+  ) {
+    return 101u32
+  }
+  var overscanScrollEvent = Bytes()
+  encodeInputEvent(overscanScrollEvent, InputEvent.Scroll(50.0f32, 30.0f32, 0.0f32, 30.0f32, 0u32))
+  itemY1 = -999.0f32
+  itemY2 = -999.0f32
+  itemY3 = -999.0f32
+  scrollConsumed = false
+  {
+    val _ =
+      uiStepFast(
+        listRuntime,
+        overscanScrollEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          visibleRange = virtualList("vl_reg", 20u32, 20.0f32, 200.0f32, 60.0f32, 1u32) {
+            val rowBounds = allocRect(180.0f32, 20.0f32)
+            if (it == 1u32) { itemY1 = rowBounds.y }
+            if (it == 2u32) { itemY2 = rowBounds.y }
+            if (it == 3u32) { itemY3 = rowBounds.y }
+          }
+          scrollConsumed = this.st.scrollConsumed
+        }
+      }
+  }
+  if (
+    !scrollConsumed || visibleRange.startIndex != 1u32 || (itemY1 - (-10.0f32)).abs() > 1.0e-2f32 ||
+      (itemY2 - 10.0f32).abs() > 1.0e-2f32 || (itemY3 - 30.0f32).abs() > 1.0e-2f32
+  ) {
+    return 102u32
+  }
+  0u32
+}
+
+internal fun ctrlCheckTextFieldFocusAndClipboard(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Regression MF-6: Multi-textField backward focus shift (tf_bottom -> tf_top) + NIT-3 (Ctrl+X & Ctrl+V)
+  var imeRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var topText = ""
+  var bottomText = ""
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  if (imeRuntime.prevFocusOrder.len < 2u64) { return 110u32 }
+  val topFieldId = imeRuntime.prevFocusOrder[0u64]
+  val bottomFieldId = imeRuntime.prevFocusOrder[1u64]
+  val topFieldIndex = arenaFindByNodeId(imeRuntime.prevArena, topFieldId)
+  if (topFieldIndex == NODE_NONE) { return 111u32 }
+  val topFieldBounds =
+    rectFromBits(imeRuntime.prevArena.nodes[topFieldIndex.toU64()].boundsBits)
+
+  var focusBottomEvent = Bytes()
+  encodeInputEvent(
+    focusBottomEvent,
+    InputEvent.A11yAction(bottomFieldId, A11yAction.Focus, Bytes())
+  )
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        focusBottomEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  if (!imeRuntime.prevImeActive) { return 112u32 }
+
+  // Shift focus backward from tf_bottom to tf_top: must emit SetImeEnabled(0) to reset the old
+  // composition BEFORE SetImeEnabled(1, 1px caret bounds in tf_top).
+  var focusTopEvent = Bytes()
+  encodeInputEvent(focusTopEvent, InputEvent.A11yAction(topFieldId, A11yAction.Focus, Bytes()))
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        focusTopEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  var imeEnabledCount = 0u32
+  var imeDisabledCount = 0u32
+  var sawDisabledBeforeEnabled = false
+  var imeEnabledX = -999.0f32
+  var imeEnabledY = -999.0f32
+  var imeEnabledWidth = -1.0f32
+  var imeEnabledHeight = -1.0f32
+  var commandOffset = 0u64
+  while (commandOffset < frameCommands.len) decreases (frameCommands.len - commandOffset) {
+    val decoded = decodePlatformCmd(frameCommands, commandOffset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (command.enabled != 0u32) {
+          imeEnabledCount = imeEnabledCount +% 1u32
+          imeEnabledX = command.x
+          imeEnabledY = command.y
+          imeEnabledWidth = command.width
+          imeEnabledHeight = command.height
+        } else {
+          if (imeEnabledCount == 0u32) { sawDisabledBeforeEnabled = true }
+          imeDisabledCount = imeDisabledCount +% 1u32
+        }
+      }
+      else -> {}
+    }
+    commandOffset = decoded.nextOffset
+  }
+  if (
+    imeEnabledCount != 1u32 || imeDisabledCount != 1u32 || !sawDisabledBeforeEnabled ||
+      (imeEnabledWidth - 1.0f32).abs() > 1.0e-2f32 ||
+      (imeEnabledHeight - topFieldBounds.height).abs() > 1.0e-2f32 ||
+      (imeEnabledY - topFieldBounds.y).abs() > 1.0e-2f32 ||
+      imeEnabledX <= topFieldBounds.x + 8.0f32 ||
+      imeEnabledX >= topFieldBounds.x + topFieldBounds.width
+  ) {
+    return 113u32
+  }
+
+  // NIT-3: Ctrl+A + Ctrl+X cuts "hello" to clipboard; Ctrl+V always emits RequestClipboard; same-frame ClipboardData inserts once
+  var selectAllEvent = Bytes()
+  encodeInputEvent(selectAllEvent, InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        selectAllEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  var cutEvent = Bytes()
+  encodeInputEvent(cutEvent, InputEvent.KeyDown(KEY_X, MOD_CONTROL, 0u32))
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        cutEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  if (topText.utf8 != b"" || imeRuntime.clipboardText.utf8 != b"hello") { return 114u32 }
+
+  var pasteSameFrameEvent = Bytes()
+  encodeInputEvent(pasteSameFrameEvent, InputEvent.KeyDown(KEY_V, MOD_CONTROL, 0u32))
+  encodeInputEvent(pasteSameFrameEvent, InputEvent.ClipboardData(b"OS"))
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        pasteSameFrameEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  var sawRequestClipboard = false
+  commandOffset = 0u64
+  while (commandOffset < frameCommands.len) decreases (frameCommands.len - commandOffset) {
+    val decoded = decodePlatformCmd(frameCommands, commandOffset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      PlatformCmd.RequestClipboard -> sawRequestClipboard = true
+      else -> {}
+    }
+    commandOffset = decoded.nextOffset
+  }
+  if (!sawRequestClipboard || topText.utf8 != b"OS") { return 115u32 }
+
+  // Blur tf_top -> emits SetImeEnabled(0)
+  var blurTopEvent = Bytes()
+  encodeInputEvent(blurTopEvent, InputEvent.A11yAction(topFieldId, A11yAction.Blur, Bytes()))
+  {
+    val _ =
+      uiStepFast(
+        imeRuntime,
+        blurTopEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          topText = textField("tf_top", "hello", width = 180.0f32)
+          bottomText = textField("tf_bottom", "world", width = 180.0f32)
+        }
+      }
+  }
+  imeDisabledCount = 0u32
+  commandOffset = 0u64
+  while (commandOffset < frameCommands.len) decreases (frameCommands.len - commandOffset) {
+    val decoded = decodePlatformCmd(frameCommands, commandOffset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (command.enabled == 0u32) { imeDisabledCount = imeDisabledCount +% 1u32 }
+      }
+      else -> {}
+    }
+    commandOffset = decoded.nextOffset
+  }
+  if (imeDisabledCount != 1u32 || imeRuntime.prevImeActive) { return 116u32 }
+  0u32
+}
+
+internal fun ctrlCheckPointerCancel(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // NIT-1: PointerCancel clears pressed visual immediately on same frame
+  var cancelRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var buttonId = 0u64
+  {
+    val _ =
+      uiStepFast(
+        cancelRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          buttonId = childId("pc_btn")
+          { val _ = button("pc_btn", "Hold", width = 100.0f32) {} }
+        }
+      }
+  }
+  val buttonIndex = arenaFindByNodeId(cancelRuntime.prevArena, buttonId)
+  if (buttonIndex == NODE_NONE) { return 120u32 }
+  val buttonBounds = rectFromBits(cancelRuntime.prevArena.nodes[buttonIndex.toU64()].boundsBits)
+  var pointerDownEvent = Bytes()
+  encodeInputEvent(
+    pointerDownEvent,
+    InputEvent.PointerDown(
+      buttonBounds.x + 20.0f32,
+      buttonBounds.y + 10.0f32,
+      PointerButton.Primary,
+      1u32,
+      0u32
+    )
+  )
+  {
+    val _ =
+      uiStepFast(
+        cancelRuntime,
+        pointerDownEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          { val _ = button("pc_btn", "Hold", width = 100.0f32) {} }
+        }
+      }
+  }
+  val pressedAppearanceHash =
+    cancelRuntime.prevArena.nodes[arenaFindByNodeId(
+      cancelRuntime.prevArena,
+      buttonId
+    ).toU64()].appearanceHash
+  var pointerCancelEvent = Bytes()
+  encodeInputEvent(pointerCancelEvent, InputEvent.PointerCancel)
+  {
+    val _ =
+      uiStepFast(
+        cancelRuntime,
+        pointerCancelEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          { val _ = button("pc_btn", "Hold", width = 100.0f32) {} }
+        }
+      }
+  }
+  val canceledAppearanceHash =
+    cancelRuntime.prevArena.nodes[arenaFindByNodeId(
+      cancelRuntime.prevArena,
+      buttonId
+    ).toU64()].appearanceHash
+  if (canceledAppearanceHash == pressedAppearanceHash) { return 121u32 }
+  0u32
+}
+
+internal fun ctrlCheckScrollbarFollowsAlign(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // NIT-6: scrollablePanel scrollbar thumb moves with Pass 2 row Align.Center shift
+  var panelRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var panelId = 0u64
+  {
+    val _ =
+      uiStepFast(
+        panelRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          row(Style(gap = 8.0f32, align = Align.Center)) {
+            { val _ = allocRect(40.0f32, 120.0f32) }
+            panelId = childId("sp_row")
+            {
+              val _ = scrollablePanel("sp_row", 160.0f32, 60.0f32) {
+                repeat(6u32) {
+                  { val _ = it }
+                  { val _ = allocRect(120.0f32, 24.0f32) }
+                }
+              }
+            }
+          }
+        }
+      }
+  }
+  val panelIndex = arenaFindByNodeId(panelRuntime.prevArena, panelId)
+  if (panelIndex == NODE_NONE || panelRuntime.prevScene.quads.len < 3u64) { return 122u32 }
+  val panelBounds = rectFromBits(panelRuntime.prevArena.nodes[panelIndex.toU64()].boundsBits)
+  val thumbQuad = panelRuntime.prevScene.quads[panelRuntime.prevScene.quads.len - 1u64]
+  val thumbY = bitsToF32(thumbQuad.boundsY)
+  if (thumbY < panelBounds.y || thumbY > panelBounds.y + panelBounds.height) { return 123u32 }
+  0u32
+}
+
+internal fun ctrlCheckCenteredLayoutNoDrift(): U32 {
+  var fastScene = Bytes()
+  var naiveScene = Bytes()
+  var fastPaint = Bytes()
+  var naivePaint = Bytes()
+  var fastCommands = Bytes()
+  var naiveCommands = Bytes()
+  var fastA11y = Bytes()
+  var naiveA11y = Bytes()
+  // Regression R2-MF-1a: Direct leaf (text + button) in row(Align.Center) has zero vertical drift across Frames 1-3
+  var rowFastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var rowNaiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var initialTextY = -1.0f32
+  for (stepIndex in 0u32 until 3u32) {
+    {
+      val _ =
+        uiStepFast(
+          rowFastRuntime,
+          Bytes(),
+          RenderMode.GpuScene.discriminant,
+          fastScene,
+          fastPaint,
+          fastCommands,
+          fastA11y
+        ) {
+          row(Style(gap = 8.0f32, align = Align.Center)) {
+            text("Count:")
+            { val _ = button("inc", "+") {} }
+          }
+        }
+    }
+    {
+      val _ =
+        uiStepNaive(
+          rowNaiveRuntime,
+          Bytes(),
+          RenderMode.GpuScene.discriminant,
+          naiveScene,
+          naivePaint,
+          naiveCommands,
+          naiveA11y
+        ) {
+          row(Style(gap = 8.0f32, align = Align.Center)) {
+            text("Count:")
+            { val _ = button("inc", "+") {} }
+          }
+        }
+    }
+    if (
+      !scenesPrimitivesEq(rowFastRuntime.prevScene, rowNaiveRuntime.prevScene) ||
+        !arenasLayoutEq(rowFastRuntime.prevArena, rowNaiveRuntime.prevArena) ||
+        rowFastRuntime.prevScene.monoSprites.len == 0u64
+    ) {
+      return 130u32
+    }
+    val currentY = bitsToF32(rowFastRuntime.prevScene.monoSprites[0u64].boundsY)
+    if (stepIndex == 0u32) {
+      if (currentY < 4.0f32) { return 131u32 }
+      initialTextY = currentY
+    } else if ((currentY - initialTextY).abs() > 1.0e-3f32) {
+      return 132u32
+    }
+  }
+
+  // Regression R2-MF-1b: Nested memo with text+button inside Pass-2-shifted centered column has zero horizontal drift across Frames 1-3
+  var memoFastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var memoNaiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var initialMemoX = -1.0f32
+  for (stepIndex in 0u32 until 3u32) {
+    {
+      val _ =
+        uiStepFast(
+          memoFastRuntime,
+          Bytes(),
+          RenderMode.GpuScene.discriminant,
+          fastScene,
+          fastPaint,
+          fastCommands,
+          fastA11y
+        ) {
+          column(Style(id = "col", gap = 8.0f32, align = Align.Center, width = 400.0f32)) {
+            row(Style(gap = 8.0f32, align = Align.Center)) {
+              memo("m", true, 1u64) {
+                text("Hi")
+                { val _ = button("b", "Go", width = 80.0f32) {} }
+              }
+            }
+          }
+        }
+    }
+    {
+      val _ =
+        uiStepNaive(
+          memoNaiveRuntime,
+          Bytes(),
+          RenderMode.GpuScene.discriminant,
+          naiveScene,
+          naivePaint,
+          naiveCommands,
+          naiveA11y
+        ) {
+          column(Style(id = "col", gap = 8.0f32, align = Align.Center, width = 400.0f32)) {
+            row(Style(gap = 8.0f32, align = Align.Center)) {
+              memo("m", true, 1u64) {
+                text("Hi")
+                { val _ = button("b", "Go", width = 80.0f32) {} }
+              }
+            }
+          }
+        }
+    }
+    if (
+      !scenesPrimitivesEq(memoFastRuntime.prevScene, memoNaiveRuntime.prevScene) ||
+        !arenasLayoutEq(memoFastRuntime.prevArena, memoNaiveRuntime.prevArena) ||
+        memoFastRuntime.prevScene.monoSprites.len == 0u64
+    ) {
+      return 133u32
+    }
+    val currentX = bitsToF32(memoFastRuntime.prevScene.monoSprites[0u64].boundsX)
+    if (stepIndex == 0u32) {
+      if (currentX < 100.0f32) { return 134u32 }
+      initialMemoX = currentX
+    } else if ((currentX - initialMemoX).abs() > 1.0e-3f32) {
+      return 135u32
+    }
+  }
+  0u32
+}
+
+internal fun ctrlCheckBoxChangeDamage(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Regression R2-MF-2a: Self-painting box color change & removal mixed with sibling button
+  // PatchAppearance emits conservative partial damage covering BOTH the button and the swatch.
+  var boxRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var boxButtonId = 0u64
+  var swatchId = 0u64
+  {
+    val _ =
+      uiStepFast(
+        boxRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          boxButtonId = childId("b_box")
+          { val _ = button("b_box", "Go", width = 100.0f32) {} }
+          swatchId = childId("swatch")
+          box(
+            "swatch",
+            Style(
+              bg = 0xff00_00ffu32,
+              radius = 4.0f32,
+              pad = 4.0f32,
+              width = 60.0f32,
+              height = 24.0f32
+            )
+          ) {
+            { val _ = allocRect(40.0f32, 16.0f32) }
+          }
+        }
+      }
+  }
+  val boxButtonIndex = arenaFindByNodeId(boxRuntime.prevArena, boxButtonId)
+  val swatchIndex = arenaFindByNodeId(boxRuntime.prevArena, swatchId)
+  if (boxButtonIndex == NODE_NONE || swatchIndex == NODE_NONE) { return 140u32 }
+  val boxButtonBounds = rectFromBits(boxRuntime.prevArena.nodes[boxButtonIndex.toU64()].boundsBits)
+  val swatchBounds = rectFromBits(boxRuntime.prevArena.nodes[swatchIndex.toU64()].boundsBits)
+  var hoverButtonEvent = Bytes()
+  encodeInputEvent(
+    hoverButtonEvent,
+    InputEvent.PointerMove(
+      boxButtonBounds.x + boxButtonBounds.width * 0.5f32,
+      boxButtonBounds.y + boxButtonBounds.height * 0.5f32,
+      0u32
+    )
+  )
+  val secondFrame =
+    uiStepFast(
+      boxRuntime,
+      hoverButtonEvent,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        { val _ = button("b_box", "Go", width = 100.0f32) {} }
+        box(
+          "swatch",
+          Style(
+            bg = 0x00ff_00ffu32,
+            radius = 4.0f32,
+            pad = 4.0f32,
+            width = 60.0f32,
+            height = 24.0f32
+          )
+        ) {
+          { val _ = allocRect(40.0f32, 16.0f32) }
+        }
+      }
+    }
+  if (
+    secondFrame.patchHits == 0u32 || secondFrame.fullRebuilds == 0u32 ||
+      boxRuntime.prevScene.damageRects.len == 0u64 ||
+      (secondFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32 ||
+      !ctrlDamageCoversLogicalRect(boxRuntime.prevScene, boxButtonBounds) ||
+      !ctrlDamageCoversLogicalRect(boxRuntime.prevScene, swatchBounds)
+  ) {
+    return 141u32
+  }
+  var leaveButtonEvent = Bytes()
+  encodeInputEvent(leaveButtonEvent, InputEvent.PointerLeave)
+  val thirdFrame =
+    uiStepFast(
+      boxRuntime,
+      leaveButtonEvent,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        { val _ = button("b_box", "Go", width = 100.0f32) {} }
+      }
+    }
+  if (
+    thirdFrame.patchHits == 0u32 || thirdFrame.fullRebuilds != 0u32 ||
+      thirdFrame.droppedNodes == 0u32 ||
+      boxRuntime.prevScene.damageRects.len == 0u64 ||
+      (thirdFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32 ||
+      !ctrlDamageCoversLogicalRect(boxRuntime.prevScene, boxButtonBounds) ||
+      !ctrlDamageCoversLogicalRect(boxRuntime.prevScene, swatchBounds)
+  ) {
+    return 142u32
+  }
+  0u32
+}
+
+internal fun ctrlCheckLeafRemovalDamage(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Regression R2-MF-2b: Removing image / svgView / icon / menuItem on a sibling PatchAppearance frame triggers droppedNodes & full redraw
+  for (kindIndex in 0u32 until 4u32) {
+    var leafRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+    var leafButtonId = 0u64
+    {
+      val _ =
+        uiStepFast(
+          leafRuntime,
+          Bytes(),
+          RenderMode.GpuScene.discriminant,
+          frameScene,
+          framePaint,
+          frameCommands,
+          frameA11y
+        ) {
+          column(Style(gap = 8.0f32, pad = 12.0f32)) {
+            leafButtonId = childId("b_leaf")
+            { val _ = button("b_leaf", "Go", width = 100.0f32) {} }
+            if (kindIndex == 0u32) {
+              val thumb = ImageSource(ImageStatus.Ready, 1u32, Size(24.0f32, 24.0f32))
+              image(
+                "r_img",
+                thumb,
+                24.0f32,
+                24.0f32,
+                ImageFit.Fill,
+                radius = 4.0f32,
+                alternativeText = "thumb"
+              )
+            } else if (kindIndex == 1u32) {
+              svgView(
+                "r_svg",
+                2u32,
+                "M0 0 L16 16",
+                16.0f32,
+                16.0f32,
+                isStroke = true,
+                alternativeText = "svg"
+              )
+            } else if (kindIndex == 2u32) {
+              icon("r_ico", BasicIcon.Check)
+            } else {
+              { val _ = menuItem("r_mi", "Act") {} }
+            }
+          }
+        }
+    }
+    val leafButtonIndex = arenaFindByNodeId(leafRuntime.prevArena, leafButtonId)
+    if (leafButtonIndex == NODE_NONE) { return 143u32 }
+    val leafButtonBounds =
+      rectFromBits(leafRuntime.prevArena.nodes[leafButtonIndex.toU64()].boundsBits)
+    var hoverLeafEvent = Bytes()
+    encodeInputEvent(
+      hoverLeafEvent,
+      InputEvent.PointerMove(
+        leafButtonBounds.x + leafButtonBounds.width * 0.5f32,
+        leafButtonBounds.y + leafButtonBounds.height * 0.5f32,
+        0u32
+      )
+    )
+    val secondFrame =
+      uiStepFast(
+        leafRuntime,
+        hoverLeafEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          { val _ = button("b_leaf", "Go", width = 100.0f32) {} }
+        }
+      }
+    if (
+      secondFrame.patchHits == 0u32 || secondFrame.fullRebuilds != 0u32 ||
+        secondFrame.droppedNodes == 0u32 ||
+        leafRuntime.prevScene.damageRects.len == 0u64 ||
+        (secondFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32 ||
+        !ctrlDamageCoversLogicalRect(leafRuntime.prevScene, leafButtonBounds)
+    ) {
+      return 144u32 +% kindIndex
+    }
+  }
+  0u32
+}
+
+internal fun ctrlCheckThemeAndCard(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Verify `Ui.theme()` and `Ui.card()` in `cuju.basic` across light/dark modes
+  var themeRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var sawLightBackground = 0u32
+  var sawDarkBackground = 0u32
+  {
+    val _ =
+      uiStepFast(
+        themeRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        sawLightBackground = theme().windowBackground
+        card("basic_smoke_card") {
+          text("Basic Theme Card")
+        }
+        withTheme(ThemeMode.Dark) {
+          sawDarkBackground = theme().windowBackground
+        }
+      }
+  }
+  if (
+    sawLightBackground != lightTheme().windowBackground ||
+      sawDarkBackground != darkTheme().windowBackground ||
+      themeRuntime.prevScene.quads.len < 2u64
+  ) {
+    return 150u32
+  }
+  0u32
+}
+
+internal fun ctrlCheckFocusRingModality(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // Focus modality in controls: pointer click on button paints NO focus ring quad, while Tab DOES paint focus ring quad
+  var modalityRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var modalityButtonId = 0u64
+  {
+    val _ =
+      uiStepFast(
+        modalityRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          modalityButtonId = childId("fm_btn")
+          { val _ = button("fm_btn", "Click", width = 100.0f32) {} }
+        }
+      }
+  }
+  val baseQuads = modalityRuntime.prevScene.quads.len
+  val buttonIndex = arenaFindByNodeId(modalityRuntime.prevArena, modalityButtonId)
+  if (buttonIndex == NODE_NONE) { return 151u32 }
+  val buttonBounds = rectFromBits(modalityRuntime.prevArena.nodes[buttonIndex.toU64()].boundsBits)
+
+  var clickButtonEvent = Bytes()
+  encodeInputEvent(
+    clickButtonEvent,
+    InputEvent.PointerDown(
+      buttonBounds.x + 20.0f32,
+      buttonBounds.y + 10.0f32,
+      PointerButton.Primary,
+      1u32,
+      0u32
+    )
+  )
+  encodeInputEvent(
+    clickButtonEvent,
+    InputEvent.PointerUp(
+      buttonBounds.x + 20.0f32,
+      buttonBounds.y + 10.0f32,
+      PointerButton.Primary,
+      0u32
+    )
+  )
+  {
+    val _ =
+      uiStepFast(
+        modalityRuntime,
+        clickButtonEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          { val _ = button("fm_btn", "Click", width = 100.0f32) {} }
+        }
+      }
+  }
+  if (
+    modalityRuntime.focusedId != modalityButtonId || modalityRuntime.focusVisible ||
+      modalityRuntime.prevScene.quads.len != baseQuads
+  ) {
+    return 152u32
+  }
+
+  var tabButtonEvent = Bytes()
+  encodeInputEvent(tabButtonEvent, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  {
+    val _ =
+      uiStepFast(
+        modalityRuntime,
+        tabButtonEvent,
+        RenderMode.GpuScene.discriminant,
+        frameScene,
+        framePaint,
+        frameCommands,
+        frameA11y
+      ) {
+        column(Style(pad = 10.0f32)) {
+          { val _ = button("fm_btn", "Click", width = 100.0f32) {} }
+        }
+      }
+  }
+  if (!modalityRuntime.focusVisible || modalityRuntime.prevScene.quads.len != baseQuads +% 1u64) {
+    return 153u32
+  }
+  0u32
+}
+
+private fun ctrlNotoSansRegularAdvances(): Buf<U32> {
+  val raw: Array<U32, 101> = [
+    260u32, 269u32, 408u32, 646u32, 572u32, 831u32, 732u32, 225u32, 300u32, 300u32,
+    551u32, 572u32, 268u32, 322u32, 268u32, 372u32, 572u32, 572u32, 572u32, 572u32,
+    572u32, 572u32, 572u32, 572u32, 572u32, 572u32, 268u32, 268u32, 572u32, 572u32,
+    572u32, 434u32, 899u32, 639u32, 650u32, 632u32, 730u32, 556u32, 519u32, 728u32,
+    741u32, 339u32, 273u32, 619u32, 524u32, 907u32, 760u32, 781u32, 605u32, 781u32,
+    622u32, 549u32, 556u32, 731u32, 600u32, 930u32, 586u32, 566u32, 572u32, 329u32,
+    372u32, 329u32, 572u32, 444u32, 281u32, 561u32, 615u32, 480u32, 615u32, 564u32,
+    344u32, 615u32, 618u32, 258u32, 258u32, 534u32, 258u32, 935u32, 618u32, 605u32,
+    615u32, 615u32, 413u32, 479u32, 361u32, 618u32, 508u32, 786u32, 529u32, 510u32,
+    470u32, 380u32, 551u32, 380u32, 572u32, 500u32, 1000u32, 376u32, 791u32, 600u32,
+    564u32
+  ]
+  var table = Buf<U32>.withCapacity(101u64)
+  for (i in 0u64 until 101u64) {
+    table.push(raw[i])
+  }
+  table
+}
+
+// Verifies RegularAdvances in textField & textArea selection highlight widths, textField clip +
+// horizontal scrollX + scrolled pointer hit-testing, and Ui.headlessTextEditorReset.
+internal fun ctrlCheckRegularAdvancesScrollAndReset(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+
+  val regular = ctrlNotoSansRegularAdvances()
+  var regularEvent = Bytes()
+  encodeInputEvent(regularEvent, InputEvent.RegularAdvances(regular.share()))
+
+  // 1. textField & textArea selection quad width uses Noto Sans Regular (228.970 px, NOT 225.750 px)
+  var selectionRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fieldId = 0u64
+  var areaText = "Action RPG - Dodge-Cancel & Burst"
+  var areaId = 0u64
+  {
+    val _ = uiStepFast(
+      selectionRuntime,
+      regularEvent,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 12.0f32, pad = 12.0f32)) {
+        fieldId = childId("tf_metrics")
+        { val _ = textField("tf_metrics", "Action RPG - Dodge-Cancel & Burst", width = 360.0f32) }
+        areaId = childId("ta_metrics")
+        { val _ = textArea(
+          "ta_metrics",
+          areaText,
+          width = 360.0f32,
+          height = 80.0f32,
+          wrap = false
+        ) }
+      }
+    }
+  }
+
+  // Focus textField and press Ctrl+A to select all
+  var selectFieldInput = Bytes()
+  encodeInputEvent(selectFieldInput, InputEvent.A11yAction(fieldId, A11yAction.Focus, Bytes()))
+  encodeInputEvent(selectFieldInput, InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  {
+    val _ = uiStepFast(
+      selectionRuntime,
+      selectFieldInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 12.0f32, pad = 12.0f32)) {
+        { val _ = textField("tf_metrics", "Action RPG - Dodge-Cancel & Burst", width = 360.0f32) }
+        { val _ = textArea(
+          "ta_metrics",
+          areaText,
+          width = 360.0f32,
+          height = 80.0f32,
+          wrap = false
+        ) }
+      }
+    }
+  }
+  var foundFieldSelection = false
+  for (i in 0u64 until selectionRuntime.prevScene.quads.len) {
+    val quad = selectionRuntime.prevScene.quads[i]
+    val width = bitsToF32(quad.boundsWidth)
+    if ((width - 228.970f32).abs() < 0.05f32 && quad.clip != SCENE_CLIP_ROOT) {
+      foundFieldSelection = true
+    }
+  }
+  if (!foundFieldSelection) { return 160u32 }
+
+  // Focus textArea and press Ctrl+A to select all
+  var selectAreaInput = Bytes()
+  encodeInputEvent(selectAreaInput, InputEvent.A11yAction(areaId, A11yAction.Focus, Bytes()))
+  encodeInputEvent(selectAreaInput, InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  {
+    val _ = uiStepFast(
+      selectionRuntime,
+      selectAreaInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(gap = 12.0f32, pad = 12.0f32)) {
+        { val _ = textField("tf_metrics", "Action RPG - Dodge-Cancel & Burst", width = 360.0f32) }
+        { val _ = textArea(
+          "ta_metrics",
+          areaText,
+          width = 360.0f32,
+          height = 80.0f32,
+          wrap = false
+        ) }
+      }
+    }
+  }
+  var foundAreaSelection = false
+  for (i in 0u64 until selectionRuntime.prevScene.quads.len) {
+    val quad = selectionRuntime.prevScene.quads[i]
+    val width = bitsToF32(quad.boundsWidth)
+    if ((width - 228.970f32).abs() < 0.05f32 && quad.clip != SCENE_CLIP_ROOT) {
+      foundAreaSelection = true
+    }
+  }
+  if (!foundAreaSelection) { return 161u32 }
+
+  // 2. Long text in narrow textField (width = 160): non-root clip, End/Home scrollX, scrolled hit-test
+  var scrollRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var scrollFieldId = 0u64
+  var scrollFieldValue = ""
+  {
+    val _ = uiStepFast(
+      scrollRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        scrollFieldId = childId("tf_scroll")
+        scrollFieldValue = textField(
+          "tf_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  val scrollFieldIndex = arenaFindByNodeId(scrollRuntime.prevArena, scrollFieldId)
+  if (scrollFieldIndex == NODE_NONE) { return 162u32 }
+  val scrollBounds =
+    rectFromBits(scrollRuntime.prevArena.nodes[scrollFieldIndex.toU64()].boundsBits)
+  if (scrollRuntime.prevScene.monoSprites.len == 0u64) { return 163u32 }
+  if (scrollRuntime.prevScene.monoSprites[0u64].clip == SCENE_CLIP_ROOT) { return 164u32 }
+  val initialFirstCodepoint = bitsToF32(scrollRuntime.prevScene.monoSprites[0u64].sourceX)
+  val initialLastCodepoint = bitsToF32(
+    scrollRuntime.prevScene.monoSprites[scrollRuntime.prevScene.monoSprites.len -% 1u64].sourceX
+  )
+  // Initial view shows '0' (48) at the left and culls 'Z' (90) beyond the clip right edge
+  if ((initialFirstCodepoint - 48.0f32).abs() > 0.5f32 || (initialLastCodepoint - 90.0f32).abs() < 0.5f32) {
+    return 165u32
+  }
+
+  // Focus + End -> scrolls horizontally so '0' is clipped off left, 'Z' (90) is visible, and caret stays inside clip
+  var endKeyInput = Bytes()
+  encodeInputEvent(endKeyInput, InputEvent.A11yAction(scrollFieldId, A11yAction.Focus, Bytes()))
+  encodeInputEvent(endKeyInput, InputEvent.KeyDown(KEY_END, 0u32, 0u32))
+  {
+    val _ = uiStepFast(
+      scrollRuntime,
+      endKeyInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        scrollFieldValue = textField(
+          "tf_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  if (scrollRuntime.prevScene.monoSprites.len == 0u64) { return 166u32 }
+  val scrolledFirstCodepoint = bitsToF32(scrollRuntime.prevScene.monoSprites[0u64].sourceX)
+  val scrolledLastCodepoint = bitsToF32(
+    scrollRuntime.prevScene.monoSprites[scrollRuntime.prevScene.monoSprites.len -% 1u64].sourceX
+  )
+  if ((scrolledFirstCodepoint - 48.0f32).abs() < 0.5f32 || (scrolledLastCodepoint - 90.0f32).abs() > 0.5f32) {
+    return 166u32
+  }
+  // Caret quad is the thin 1.5 px quad and must be clipped and within visible bounds
+  var foundClippedCaret = false
+  for (i in 0u64 until scrollRuntime.prevScene.quads.len) {
+    val quad = scrollRuntime.prevScene.quads[i]
+    val width = bitsToF32(quad.boundsWidth)
+    val quadX = bitsToF32(quad.boundsX)
+    if (
+      (width - 1.5f32).abs() < 0.25f32 && quad.clip != SCENE_CLIP_ROOT &&
+        quadX >= scrollBounds.x + 2.0f32 && quadX <= scrollBounds.x + scrollBounds.width - 2.0f32
+    ) {
+      foundClippedCaret = true
+    }
+  }
+  if (!foundClippedCaret) { return 167u32 }
+
+  // Pointer click at left side of viewport while scrolled -> must hit-test into scrolled offset, NOT near 0
+  var clickWhileScrolled = Bytes()
+  encodeInputEvent(
+    clickWhileScrolled,
+    InputEvent.PointerDown(
+      scrollBounds.x + 24.0f32,
+      scrollBounds.y + scrollBounds.height * 0.5f32,
+      PointerButton.Primary,
+      1u32,
+      0u32
+    )
+  )
+  encodeInputEvent(
+    clickWhileScrolled,
+    InputEvent.PointerUp(
+      scrollBounds.x + 24.0f32,
+      scrollBounds.y + scrollBounds.height * 0.5f32,
+      PointerButton.Primary,
+      0u32
+    )
+  )
+  encodeInputEvent(clickWhileScrolled, InputEvent.TextInput(b"!"))
+  {
+    val _ = uiStepFast(
+      scrollRuntime,
+      clickWhileScrolled,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        scrollFieldValue = textField(
+          "tf_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  val insertedBytes = scrollFieldValue.utf8
+  var bangIndex = 0u64
+  var foundBang = false
+  for (i in 0u64 until insertedBytes.len) {
+    if (insertedBytes[i] == 33u8) {
+      bangIndex = i
+      foundBang = true
+      break
+    }
+  }
+  // If scrollX had been ignored, clicking at +24px would insert at byte ~2; scrolled must be > 25!
+  if (!foundBang || bangIndex < 25u64) { return 168u32 }
+
+  // Press Home -> scrollX resets back to 0 so first glyph returns to initialFirstGlyphX
+  var homeKeyInput = Bytes()
+  encodeInputEvent(homeKeyInput, InputEvent.KeyDown(KEY_HOME, 0u32, 0u32))
+  {
+    val _ = uiStepFast(
+      scrollRuntime,
+      homeKeyInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        scrollFieldValue = textField(
+          "tf_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  val homeFirstCodepoint = bitsToF32(scrollRuntime.prevScene.monoSprites[0u64].sourceX)
+  if ((homeFirstCodepoint - 48.0f32).abs() > 0.5f32) { return 169u32 }
+
+  // Focused IME composition at the end of overflowing text shifts scrollX so preedit stays visible
+  // inside the clip rect while keeping the caret >= clip left even for over-wide preedit.
+  var imeScrollRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var imeFieldId = 0u64
+  {
+    val _ = uiStepFast(
+      imeScrollRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        imeFieldId = childId("tf_ime_scroll")
+        {
+          val _ = textField(
+            "tf_ime_scroll",
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            width = 160.0f32
+          )
+        }
+      }
+    }
+  }
+  val imeFieldIndex = arenaFindByNodeId(imeScrollRuntime.prevArena, imeFieldId)
+  if (imeFieldIndex == NODE_NONE) { return 174u32 }
+  val imeBounds = rectFromBits(imeScrollRuntime.prevArena.nodes[imeFieldIndex.toU64()].boundsBits)
+  val imeClipLeft = imeBounds.x + 2.0f32
+  val imeClipRight = imeBounds.x + imeBounds.width - 2.0f32
+
+  var imeFocusEndInput = Bytes()
+  encodeInputEvent(imeFocusEndInput, InputEvent.A11yAction(imeFieldId, A11yAction.Focus, Bytes()))
+  encodeInputEvent(imeFocusEndInput, InputEvent.KeyDown(KEY_END, 0u32, 0u32))
+  {
+    val _ = uiStepFast(
+      imeScrollRuntime,
+      imeFocusEndInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val _ = textField(
+          "tf_ime_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  var caretXBeforePreedit = -1.0f32
+  for (i in 0u64 until imeScrollRuntime.prevScene.quads.len) {
+    val quad = imeScrollRuntime.prevScene.quads[i]
+    if ((bitsToF32(quad.boundsWidth) - 1.5f32).abs() < 0.25f32 && quad.clip != SCENE_CLIP_ROOT) {
+      caretXBeforePreedit = bitsToF32(quad.boundsX)
+    }
+  }
+  if (caretXBeforePreedit < imeClipLeft) { return 175u32 }
+
+  // CJK preedit "中文" (U+4E2D, U+6587) at end of overflowing text
+  var cjkPreeditInput = Bytes()
+  encodeInputEvent(cjkPreeditInput, InputEvent.ImePreedit(0u32, 6u32, x"e4b8ade69687"))
+  {
+    val _ = uiStepFast(
+      imeScrollRuntime,
+      cjkPreeditInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val _ = textField(
+          "tf_ime_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  var caretXWithPreedit = -1.0f32
+  for (i in 0u64 until imeScrollRuntime.prevScene.quads.len) {
+    val quad = imeScrollRuntime.prevScene.quads[i]
+    if ((bitsToF32(quad.boundsWidth) - 1.5f32).abs() < 0.25f32 && quad.clip != SCENE_CLIP_ROOT) {
+      caretXWithPreedit = bitsToF32(quad.boundsX)
+    }
+  }
+  if (
+    caretXWithPreedit < imeClipLeft || caretXWithPreedit >= caretXBeforePreedit - 10.0f32 ||
+      imeScrollRuntime.prevScene.underlines.len == 0u64
+  ) {
+    return 176u32
+  }
+  val preeditUnderline = imeScrollRuntime.prevScene.underlines[0u64]
+  val underlineLeft = bitsToF32(preeditUnderline.boundsX)
+  val underlineRight = underlineLeft + bitsToF32(preeditUnderline.boundsWidth)
+  if (
+    preeditUnderline.clip == SCENE_CLIP_ROOT || underlineLeft < imeClipLeft ||
+      underlineRight > imeClipRight
+  ) {
+    return 177u32
+  }
+  var sawFirstPreeditGlyph = false
+  var sawSecondPreeditGlyph = false
+  for (i in 0u64 until imeScrollRuntime.prevScene.monoSprites.len) {
+    val sprite = imeScrollRuntime.prevScene.monoSprites[i]
+    val codepoint = bitsToF32(sprite.sourceX)
+    val glyphLeft = bitsToF32(sprite.boundsX)
+    val glyphRight = glyphLeft + bitsToF32(sprite.boundsWidth)
+    if (
+      (codepoint - 20013.0f32).abs() < 0.5f32 && sprite.clip != SCENE_CLIP_ROOT &&
+        glyphLeft >= imeClipLeft && glyphRight <= imeClipRight
+    ) {
+      sawFirstPreeditGlyph = true
+    }
+    if (
+      (codepoint - 25991.0f32).abs() < 0.5f32 && sprite.clip != SCENE_CLIP_ROOT &&
+        glyphLeft >= imeClipLeft && glyphRight <= imeClipRight
+    ) {
+      sawSecondPreeditGlyph = true
+    }
+  }
+  if (!sawFirstPreeditGlyph || !sawSecondPreeditGlyph) { return 178u32 }
+
+  // Over-wide IME preedit (> viewportWidth) must never scroll the caret off the left clip edge
+  var widePreeditInput = Bytes()
+  encodeInputEvent(
+    widePreeditInput,
+    InputEvent.ImePreedit(0u32, 30u32, b"012345678901234567890123456789")
+  )
+  {
+    val _ = uiStepFast(
+      imeScrollRuntime,
+      widePreeditInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val _ = textField(
+          "tf_ime_scroll",
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          width = 160.0f32
+        )
+      }
+    }
+  }
+  var caretXWidePreedit = -1.0f32
+  for (i in 0u64 until imeScrollRuntime.prevScene.quads.len) {
+    val quad = imeScrollRuntime.prevScene.quads[i]
+    if ((bitsToF32(quad.boundsWidth) - 1.5f32).abs() < 0.25f32 && quad.clip != SCENE_CLIP_ROOT) {
+      caretXWidePreedit = bitsToF32(quad.boundsX)
+    }
+  }
+  if (caretXWidePreedit < imeClipLeft || caretXWidePreedit > imeClipRight) { return 179u32 }
+
+  // Native placeholder in PaintSink mode must be wrapped in PushClip / PopClip
+  var placeholderRuntime = uiRuntimeNew(400u32, 200u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = uiStepFast(
+      placeholderRuntime,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val _ = textField(
+          "tf_ph",
+          "",
+          placeholder = "A very long placeholder string for clipping",
+          width = 120.0f32
+        )
+      }
+    }
+  }
+  var sawPushClip = false
+  var sawPopClip = false
+  var paintOffset = 0u64
+  while (paintOffset < framePaint.len) decreases (framePaint.len - paintOffset) {
+    val decoded = decodePaintOp(framePaint, paintOffset) ?: return 170u32
+    paintOffset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.PushClip -> sawPushClip = true
+      PaintOp.PopClip -> sawPopClip = true
+      else -> {}
+    }
+  }
+  if (!sawPushClip || !sawPopClip) { return 171u32 }
+
+  // 3. Ui.headlessTextEditorReset clears retained state & undo history
+  var resetRuntime = uiRuntimeNew(400u32, 200u32, 1.0f32, ThemeMode.Light)
+  val editorBounds = Rect(10.0f32, 10.0f32, 200.0f32, 32.0f32)
+  var editorNodeId = 0u64
+  var editorText = ""
+  var editorCanUndo = false
+  var editorCursor = 0u64
+  {
+    val _ = uiStepFast(
+      resetRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      val result = headlessTextEditorWithUndo("hl_reset", editorBounds, "initial")
+      editorNodeId = result.nodeId
+      editorText = result.text.share()
+    }
+  }
+  var editEditorInput = Bytes()
+  encodeInputEvent(editEditorInput, InputEvent.A11yAction(editorNodeId, A11yAction.Focus, Bytes()))
+  encodeInputEvent(editEditorInput, InputEvent.TextInput(b"!"))
+  {
+    val _ = uiStepFast(
+      resetRuntime,
+      editEditorInput,
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      val result = headlessTextEditorWithUndo("hl_reset", editorBounds, "initial")
+      editorText = result.text.share()
+      editorCanUndo = result.canUndo
+    }
+  }
+  if (editorText.utf8 != b"initial!" || !editorCanUndo) { return 172u32 }
+
+  {
+    val _ = uiStepFast(
+      resetRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      headlessTextEditorReset(editorNodeId)
+      val result = headlessTextEditorWithUndo("hl_reset", editorBounds, "fresh")
+      editorText = result.text.share()
+      editorCanUndo = result.canUndo
+      editorCursor = result.cursor
+    }
+  }
+  if (editorText.utf8 != b"fresh" || editorCanUndo || editorCursor != 5u64) { return 173u32 }
+  0u32
+}
+
+private data CtrlImeCommandSummary(
+  val enabledCount: U32,
+  val disabledCount: U32,
+  val disabledBeforeEnabled: Bool,
+  val enabledBounds: Rect
+)
+
+private fun ctrlDecodeImeCommands(commands: &Bytes): CtrlImeCommandSummary {
+  var enabledCount = 0u32
+  var disabledCount = 0u32
+  var disabledBeforeEnabled = false
+  var enabledBounds = rectZero()
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len - offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (command.enabled != 0u32) {
+          enabledCount = enabledCount +% 1u32
+          enabledBounds = Rect(command.x, command.y, command.width, command.height)
+        } else {
+          if (enabledCount == 0u32) { disabledBeforeEnabled = true }
+          disabledCount = disabledCount +% 1u32
+        }
+      }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  CtrlImeCommandSummary(enabledCount, disabledCount, disabledBeforeEnabled, enabledBounds)
+}
+
+internal fun ctrlCheckTextFieldImeAndPasswordSafety(): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  var fastCommands = Bytes()
+  var fastA11y = Bytes()
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  var naiveCommands = Bytes()
+  var naiveA11y = Bytes()
+
+  var normalFieldId = 0u64
+  var passwordFieldId = 0u64
+  var normalText = ""
+  var passwordText = ""
+  var normalPreeditRead = ""
+  var passwordPreeditRead = ""
+
+  // Frame 1: mount normal and password textField
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalFieldId = childId("tf_ime_normal")
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordFieldId = childId("tf_ime_password")
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          { val _ = textField("tf_ime_normal", "ab", width = 180.0f32) }
+          { val _ = textField("tf_ime_password", "ab", password = true, width = 180.0f32) }
+        }
+      }
+    }
+  }
+  if (
+    !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 180u32
+  }
+
+  // Frame 2: focus normal field and send preedit "ni" -> drawn and persisted
+  var preeditEvents = Bytes()
+  encodeInputEvent(preeditEvents, InputEvent.A11yAction(normalFieldId, A11yAction.Focus, Bytes()))
+  encodeInputEvent(preeditEvents, InputEvent.ImePreedit(0u32, 2u32, b"ni"))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      preeditEvents,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+        normalPreeditRead = imePreedit(normalFieldId)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        preeditEvents,
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          { val _ = textField("tf_ime_normal", "ab", width = 180.0f32) }
+          { val _ = textField("tf_ime_password", "ab", password = true, width = 180.0f32) }
+        }
+      }
+    }
+  }
+  if (
+    fastRuntime.prevScene.underlines.len == 0u64 || normalPreeditRead.utf8 != b"ni" ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene)
+  ) {
+    return 181u32
+  }
+  val spriteCountWithPreedit = fastRuntime.prevScene.monoSprites.len
+
+  // Frame 3: idle Tick frame with no ImePreedit event -> preedit stays drawn across frames
+  var tickEvent = Bytes()
+  encodeInputEvent(tickEvent, InputEvent.Tick(2000u64))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      tickEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+        normalPreeditRead = imePreedit(normalFieldId)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        tickEvent,
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          { val _ = textField("tf_ime_normal", "ab", width = 180.0f32) }
+          { val _ = textField("tf_ime_password", "ab", password = true, width = 180.0f32) }
+        }
+      }
+    }
+  }
+  if (
+    fastRuntime.prevScene.underlines.len == 0u64 ||
+      fastRuntime.prevScene.monoSprites.len != spriteCountWithPreedit ||
+      normalPreeditRead.utf8 != b"ni" ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene)
+  ) {
+    return 182u32
+  }
+
+  // Frame 4: commit via TextInput without ImePreedit -> clears preedit and inserts text
+  var commitEvent = Bytes()
+  encodeInputEvent(commitEvent, InputEvent.TextInput(b"!"))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      commitEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+        normalPreeditRead = imePreedit(normalFieldId)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        commitEvent,
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(gap = 8.0f32, pad = 12.0f32)) {
+          { val _ = textField("tf_ime_normal", "ab", width = 180.0f32) }
+          { val _ = textField("tf_ime_password", "ab", password = true, width = 180.0f32) }
+        }
+      }
+    }
+  }
+  if (
+    normalText.utf8 != b"ab!" || fastRuntime.prevScene.underlines.len != 0u64 ||
+      normalPreeditRead.len != 0u64 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene)
+  ) {
+    return 183u32
+  }
+
+  // Frame 5: move focus from normal field to password field -> resets IME (0 then 1 at 1px caret)
+  var focusPasswordEvent = Bytes()
+  encodeInputEvent(
+    focusPasswordEvent,
+    InputEvent.A11yAction(passwordFieldId, A11yAction.Focus, Bytes())
+  )
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      focusPasswordEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+      }
+    }
+  }
+  val passwordIme = ctrlDecodeImeCommands(fastCommands)
+  val passwordNodeIndex = arenaFindByNodeId(fastRuntime.prevArena, passwordFieldId)
+  if (passwordNodeIndex == NODE_NONE) { return 184u32 }
+  val passwordBounds =
+    rectFromBits(fastRuntime.prevArena.nodes[passwordNodeIndex.toU64()].boundsBits)
+  if (
+    passwordIme.disabledCount != 1u32 || passwordIme.enabledCount != 1u32 ||
+      !passwordIme.disabledBeforeEnabled || !fastRuntime.prevImeActive ||
+      (passwordIme.enabledBounds.width - 1.0f32).abs() > 1.0e-2f32 ||
+      (passwordIme.enabledBounds.height - passwordBounds.height).abs() > 1.0e-2f32 ||
+      (passwordIme.enabledBounds.y - passwordBounds.y).abs() > 1.0e-2f32
+  ) {
+    return 185u32
+  }
+  val passwordSpriteCountAtRest = fastRuntime.prevScene.monoSprites.len
+
+  // Frame 6-7: send ImePreedit("secret") then idle Tick while focused on password field ->
+  // IME stays enabled, ZERO cleartext preedit drawn, ZERO underlines, preedit slot stays empty.
+  var passwordPreeditEvent = Bytes()
+  encodeInputEvent(passwordPreeditEvent, InputEvent.ImePreedit(0u32, 6u32, b"secret"))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      passwordPreeditEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+        passwordPreeditRead = imePreedit(passwordFieldId)
+      }
+    }
+  }
+  if (
+    !fastRuntime.prevImeActive || fastRuntime.prevScene.underlines.len != 0u64 ||
+      fastRuntime.prevScene.monoSprites.len != passwordSpriteCountAtRest ||
+      passwordPreeditRead.len != 0u64
+  ) {
+    return 186u32
+  }
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      tickEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        normalText = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+        passwordPreeditRead = imePreedit(passwordFieldId)
+      }
+    }
+  }
+  if (
+    !fastRuntime.prevImeActive || fastRuntime.prevScene.underlines.len != 0u64 ||
+      fastRuntime.prevScene.monoSprites.len != passwordSpriteCountAtRest ||
+      passwordPreeditRead.len != 0u64
+  ) {
+    return 187u32
+  }
+
+  // Frame 8-9: Ctrl+A + Ctrl+C on password field never copies to clipboard; A11y is PasswordInput with ""
+  var selectPasswordEvent = Bytes()
+  encodeInputEvent(selectPasswordEvent, InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      selectPasswordEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        val _ = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+      }
+    }
+  }
+  var copyPasswordEvent = Bytes()
+  encodeInputEvent(copyPasswordEvent, InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      copyPasswordEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(gap = 8.0f32, pad = 12.0f32)) {
+        val _ = textField("tf_ime_normal", "ab", width = 180.0f32)
+        passwordText = textField("tf_ime_password", "ab", password = true, width = 180.0f32)
+      }
+    }
+  }
+  if (passwordText.utf8 != b"ab" || fastRuntime.clipboardText.len != 0u64) { return 188u32 }
+  var passwordA11yValid = false
+  for (index in 0u64 until fastRuntime.prevA11y.nodes.len) {
+    val node = fastRuntime.prevA11y.nodes[index].share()
+    if (node.nodeId == passwordFieldId) {
+      passwordA11yValid = node.role == A11yRole.PasswordInput && node.value.len == 0u64
+    }
+  }
+  if (!passwordA11yValid) { return 189u32 }
+  0u32
+}

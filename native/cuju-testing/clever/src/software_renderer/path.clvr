@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of `path_fragment` from
+// `shaders/wgsl/cuju.wgsl` (derived from Fuju's `shaders/wgsl/Fuju.wgsl`) and a Clever port of
+// Fuju's 4x MSAA CPU path rasterizer (`sampleOffsetX`, `sampleOffsetY`, `snapFixed256X`,
+// `edgeInside`, `addTriangleWinding`, `rasterizePathDrawImpl`, ported from
+// `src/Fuju.Testing/Rendering/SoftwareRenderer.cs` of Fuju, https://github.com/eimsound/Fuju;
+// Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks"). These translated and ported portions are
+// modified by the Cuju contributors and remain under the Apache License, Version 2.0
+// (`LICENSES/Apache-2.0.txt`). Other code in this file is offered under the MIT License. See
+// `NOTICE` and sections 1.1 and 1.5 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// 4x MSAA non-zero & even-odd path coverage rasterization and coverage compositing.
+
+const WIRE_PATH_FILL_STRIDE: U64 = 14u64
+const GPU_PATH_FILL_STRIDE: U64 = 16u64
+const PATH_DRAW_STRIDE: U64 = 8u64
+const PATH_FILL_RULE_EVEN_ODD_FLAG: U32 = 2u32
+
+@noabort
+internal fun sampleOffsetX(sampleIndex: U64): I64 =
+  if (sampleIndex == 0u64) {
+    96i64
+  } else if (sampleIndex == 1u64) {
+    224i64
+  } else if (sampleIndex == 2u64) {
+    32i64
+  } else {
+    160i64
+  }
+
+@noabort
+internal fun sampleOffsetY(sampleIndex: U64): I64 =
+  if (sampleIndex == 0u64) {
+    32i64
+  } else if (sampleIndex == 1u64) {
+    96i64
+  } else if (sampleIndex == 2u64) {
+    160i64
+  } else {
+    224i64
+  }
+
+@noabort
+internal fun snapFixed256X(value: F32): I64 {
+  val clamped = f32Clamp(value, -1.0e7f32, 1.0e7f32)
+  f32ToI64Wide(f32Round(clamped * 256.0f32))
+}
+
+@noabort
+internal fun edgeInside(
+  startX: I64,
+  startY: I64,
+  endX: I64,
+  endY: I64,
+  pointX: I64,
+  pointY: I64
+): Bool {
+  val cross = (endX.toI128() -% startX.toI128()) *% (pointY.toI128() -% startY.toI128()) -%
+    (endY.toI128() -% startY.toI128()) *% (pointX.toI128() -% startX.toI128())
+  if (cross != 0i128) { return cross > 0i128 }
+  val dy = endY.toI128() -% startY.toI128()
+  dy < 0i128 || (dy == 0i128 && endX > startX)
+}
+
+@noabort
+internal fun addTriangleWinding(
+  winding: &mut Slice<U32>,
+  width: U64,
+  height: U64,
+  firstX: I64,
+  firstY: I64,
+  initialSecondX: I64,
+  initialSecondY: I64,
+  initialThirdX: I64,
+  initialThirdY: I64
+) {
+  var secondX = initialSecondX
+  var secondY = initialSecondY
+  var thirdX = initialThirdX
+  var thirdY = initialThirdY
+  val area = (secondX.toI128() -% firstX.toI128()) *% (thirdY.toI128() -% firstY.toI128()) -%
+    (secondY.toI128() -% firstY.toI128()) *% (thirdX.toI128() -% firstX.toI128())
+  if (area == 0i128) { return }
+
+  val sign = if (area < 0i128) {
+    val swappedX = secondX
+    val swappedY = secondY
+    secondX = thirdX
+    secondY = thirdY
+    thirdX = swappedX
+    thirdY = swappedY
+    (-1i32).truncU32()
+  } else {
+    1u32
+  }
+
+  val minX = minI64(firstX, minI64(secondX, thirdX))
+  val minY = minI64(firstY, minI64(secondY, thirdY))
+  val maxX = maxI64(firstX, maxI64(secondX, thirdX))
+  val maxY = maxI64(firstY, maxI64(secondY, thirdY))
+
+  val startXSigned = maxI64(sar8I64(minX), 0i64)
+  val startYSigned = maxI64(sar8I64(minY), 0i64)
+  val lastXSigned = maxI64(minI64(sar8I64(maxX), width.truncI64() -% 1i64), -1i64)
+  val lastYSigned = maxI64(minI64(sar8I64(maxY), height.truncI64() -% 1i64), -1i64)
+  if (lastXSigned < startXSigned || lastYSigned < startYSigned) { return }
+
+  val startX = startXSigned.truncU64()
+  val startY = startYSigned.truncU64()
+  val endX = (lastXSigned +% 1i64).truncU64()
+  val endY = (lastYSigned +% 1i64).truncU64()
+
+  for (y in startY until endY) {
+    val baseY = (y << 8u64).truncI64()
+    val row = y *% width *% 4u64
+    for (x in startX until endX) {
+      val baseX = (x << 8u64).truncI64()
+      val cell = row +% (x << 2u64)
+      for (sampleIndex in 0u64 until 4u64) {
+        val sampleX = baseX +% sampleOffsetX(sampleIndex)
+        val sampleY = baseY +% sampleOffsetY(sampleIndex)
+        if (edgeInside(firstX, firstY, secondX, secondY, sampleX, sampleY) &&
+            edgeInside(secondX, secondY, thirdX, thirdY, sampleX, sampleY) &&
+            edgeInside(thirdX, thirdY, firstX, firstY, sampleX, sampleY)) {
+          val index = cell +% sampleIndex
+          if (index < winding.len) {
+            winding[index] = winding[index] +% sign
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Rasterizes a single `PathCoverageDraw` into `coverage` using caller-owned `winding` scratch.
+@noabort
+fun rasterizePathDrawImpl(
+  coverage: &mut Slice<U8>,
+  coverageWidth: U32,
+  coverageHeight: U32,
+  coverageLayers: U32,
+  winding: &mut Slice<U32>,
+  verticesXy: &Slice<U32>,
+  scissorX: I32,
+  scissorY: I32,
+  scissorWidth: I32,
+  scissorHeight: I32,
+  layer: U32,
+  vertexStart: U32,
+  vertexCount: U32,
+  evenOdd: U32
+) {
+  if (scissorWidth <= 0i32 ||
+      scissorHeight <= 0i32 ||
+      coverageWidth == 0u32 ||
+      coverageHeight == 0u32 ||
+      layer >= coverageLayers) {
+    return
+  }
+  if (scissorX < 0i32 || scissorY < 0i32) { return }
+  val regionWidth = scissorWidth.truncU32().toU64()
+  val regionHeight = scissorHeight.truncU32().toU64()
+  val sampleCount = minU64(regionWidth *% regionHeight *% 4u64, winding.len)
+  for (i in 0u64 until sampleCount) {
+    winding[i] = 0u32
+  }
+
+  val originX = (scissorX.toI64().truncU64() << 8u64).truncI64()
+  val originY = (scissorY.toI64().truncU64() << 8u64).truncI64()
+  val vertexPairs = verticesXy.len >> 1u64
+  val start = vertexStart.toU64()
+  val end = minU64(start +% vertexCount.toU64(), vertexPairs)
+  val triangleCount = if (end > start) { (end -% start) / 3u64 } else { 0u64 }
+
+  for (triangleIndex in 0u64 until triangleCount) {
+    val vertexIndex = start +% triangleIndex *% 3u64
+    val base = vertexIndex << 1u64
+    val point0X = sliceF32(verticesXy, base)
+    val point0Y = sliceF32(verticesXy, base +% 1u64)
+    val point1X = sliceF32(verticesXy, base +% 2u64)
+    val point1Y = sliceF32(verticesXy, base +% 3u64)
+    val point2X = sliceF32(verticesXy, base +% 4u64)
+    val point2Y = sliceF32(verticesXy, base +% 5u64)
+    if (allFinite2(
+      point0X,
+      point0Y
+    ) && allFinite2(point1X, point1Y) && allFinite2(point2X, point2Y)) {
+      val firstX = snapFixed256X(point0X) -% originX
+      val firstY = snapFixed256X(point0Y) -% originY
+      val secondX = snapFixed256X(point1X) -% originX
+      val secondY = snapFixed256X(point1Y) -% originY
+      val thirdX = snapFixed256X(point2X) -% originX
+      val thirdY = snapFixed256X(point2Y) -% originY
+      addTriangleWinding(
+        winding,
+        regionWidth,
+        regionHeight,
+        firstX,
+        firstY,
+        secondX,
+        secondY,
+        thirdX,
+        thirdY
+      )
+    }
+  }
+
+  val widthU64 = coverageWidth.toU64()
+  val layerBase = layer.toU64() *% coverageHeight.toU64()
+  val scissorXUnsigned = scissorX.truncU32().toU64()
+  val scissorYUnsigned = scissorY.truncU32().toU64()
+  for (y in 0u64 until regionHeight) {
+    val destinationRow = (layerBase +% scissorYUnsigned +% y) *% widthU64 +% scissorXUnsigned
+    val windingRow = y *% regionWidth *% 4u64
+    for (x in 0u64 until regionWidth) {
+      val sampleBase = windingRow +% (x << 2u64)
+      var covered = 0u32
+      for (sampleIndex in 0u64 until 4u64) {
+        val windingValue = sliceU32Mut(winding, sampleBase +% sampleIndex)
+        val inside = if (evenOdd != 0u32) {
+          (windingValue & 1u32) != 0u32
+        } else {
+          windingValue != 0u32
+        }
+        if (inside) {
+          covered = covered +% 1u32
+        }
+      }
+      setU8(coverage, destinationRow +% x, roundToU8(covered.toF32() * 0.25f32))
+    }
+  }
+}
+
+@noabort
+internal fun drawSinglePath(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  paths: &Slice<U32>,
+  index: U64,
+  clips: &Slice<U32>,
+  totalClips: U64,
+  coverageBuffer: &Slice<U8>,
+  coverageWidth: U32,
+  coverageHeight: U32,
+  coverageLayers: U32
+) {
+  if (coverageWidth == 0u32 || coverageHeight == 0u32 || coverageLayers == 0u32) { return }
+  val base = index *% GPU_PATH_FILL_STRIDE
+  val clipField = sliceU32(paths, base +% 1u64)
+  val pathBoundsX = sliceF32(paths, base +% 4u64)
+  val pathBoundsY = sliceF32(paths, base +% 5u64)
+  val pathBoundsWidth = sliceF32(paths, base +% 6u64)
+  val pathBoundsHeight = sliceF32(paths, base +% 7u64)
+  val colorRed = sliceF32(paths, base +% 8u64)
+  val colorGreen = sliceF32(paths, base +% 9u64)
+  val colorBlue = sliceF32(paths, base +% 10u64)
+  val colorAlpha = sliceF32(paths, base +% 11u64)
+  val coverageLayer = sliceU32(paths, base +% 13u64)
+  val offsetX = sliceF32(paths, base +% 14u64)
+  val offsetY = sliceF32(paths, base +% 15u64)
+
+  if (!allFinite4(pathBoundsX, pathBoundsY, pathBoundsWidth, pathBoundsHeight) ||
+      pathBoundsWidth <= 0.0f32 ||
+      pathBoundsHeight <= 0.0f32 ||
+      !f32IsFinite(colorAlpha) ||
+      colorAlpha <= 0.0f32 ||
+      !allFinite2(offsetX, offsetY)) {
+    return
+  }
+  val clipIndex = checkedClipIdx(clipField, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip)) { return }
+
+  val boundsX = mapRectX(pathBoundsX, clip.transformScale, clip.transformOffsetX)
+  val boundsY = mapRectY(pathBoundsY, clip.transformScale, clip.transformOffsetY)
+  val boundsWidth = pathBoundsWidth * clip.transformScale
+  val boundsHeight = pathBoundsHeight * clip.transformScale
+  if (!allFinite4(boundsX, boundsY, boundsWidth, boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32) {
+    return
+  }
+
+  val span = coverSpan(
+    pass,
+    f32Floor(boundsX),
+    f32Floor(boundsY),
+    f32Ceil(boundsX + boundsWidth),
+    f32Ceil(boundsY + boundsHeight),
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  val layer = minU32(coverageLayer, satSubU32(coverageLayers, 1u32)).toU64()
+  val lastX = satSubU32(coverageWidth, 1u32).toF32()
+  val lastY = satSubU32(coverageHeight, 1u32).toF32()
+  val coverageWidthU64 = coverageWidth.toU64()
+  val layerOffset = layer *% coverageHeight.toU64() *% coverageWidthU64
+
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    val texelY = f32NonNegToU32(f32Clamp(f32Floor(pointY + offsetY), 0.0f32, lastY)).toU64()
+    val rowOffset = layerOffset +% texelY *% coverageWidthU64
+    for (x in span.startX until span.endX) {
+      val pointX = pass.originX + x.toF32() + 0.5f32
+      val texelX = f32NonNegToU32(f32Clamp(f32Floor(pointX + offsetX), 0.0f32, lastX)).toU64()
+      val coverage = sliceU8(coverageBuffer, rowOffset +% texelX).toU32().toF32() / 255.0f32
+      var alpha = colorAlpha * coverage
+      if (alpha != 0.0f32) {
+        if (roundedClip) {
+          alpha = alpha * clipCoverage(pointX, pointY, clip)
+        }
+        targetBlendPixel(
+          destination,
+          pass.width,
+          x,
+          y,
+          Rgba(colorRed * alpha, colorGreen * alpha, colorBlue * alpha, alpha)
+        )
+      }
+    }
+  }
+}
+
+@noabort
+fun drawPathBatchImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  paths: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>,
+  coverageBuffer: &Slice<U8>,
+  coverageWidth: U32,
+  coverageHeight: U32,
+  coverageLayers: U32
+) {
+  val pathCount = paths.len / GPU_PATH_FILL_STRIDE
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val start = first.toU64()
+  val end = minU64(start +% count.toU64(), pathCount)
+  for (i in start until end) {
+    drawSinglePath(
+      destination,
+      pass,
+      paths,
+      i,
+      clips,
+      totalClips,
+      coverageBuffer,
+      coverageWidth,
+      coverageHeight,
+      coverageLayers
+    )
+  }
+}
+
+test "path 4x MSAA rasterizes full-covered triangle and even-odd cancellation" {
+  // 2x2 coverage buffer, 1 layer
+  var coverage = Bytes.zeros(4u64)
+  var winding = Buf<U32>()
+  for (_index in 0u64 until 16u64) { winding.push(0u32) }
+
+  // Two triangles covering [0,0]..[2,2] (both CW -> winding = 2)
+  var vertices = Buf<U32>()
+  // Tri 1: (0,0), (2,0), (2,2)
+  vertices.push((0.0f32).toBits())
+  vertices.push((0.0f32).toBits())
+  vertices.push((2.0f32).toBits())
+  vertices.push((0.0f32).toBits())
+  vertices.push((2.0f32).toBits())
+  vertices.push((2.0f32).toBits())
+  // Tri 2: (0,0), (2,0), (2,2) duplicate -> winding = 2 on upper-right
+  vertices.push((0.0f32).toBits())
+  vertices.push((0.0f32).toBits())
+  vertices.push((2.0f32).toBits())
+  vertices.push((0.0f32).toBits())
+  vertices.push((2.0f32).toBits())
+  vertices.push((2.0f32).toBits())
+
+  // Non-zero fill: pixel (1,0) has all 4 samples covered -> 255
+  rasterizePathDrawImpl(
+    coverage.sub(0u64, 4u64),
+    2u32,
+    2u32,
+    1u32,
+    winding.sub(0u64, 16u64),
+    vertices.sub(0u64, vertices.len),
+    0i32,
+    0i32,
+    2i32,
+    2i32,
+    0u32,
+    0u32,
+    6u32,
+    0u32
+  )
+  check(coverage[1u64] == 255u8)
+
+  // Even-odd fill on duplicate triangle -> winding 2 cancels to 0
+  rasterizePathDrawImpl(
+    coverage.sub(0u64, 4u64),
+    2u32,
+    2u32,
+    1u32,
+    winding.sub(0u64, 16u64),
+    vertices.sub(0u64, vertices.len),
+    0i32,
+    0i32,
+    2i32,
+    2i32,
+    0u32,
+    0u32,
+    6u32,
+    1u32
+  )
+  check(coverage[1u64] == 0u8)
+}

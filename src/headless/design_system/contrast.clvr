@@ -1,0 +1,289 @@
+package cuju
+
+import self.core.*
+
+// Color luminance, WCAG contrast, mixing and readable-foreground selection (ADR-009, ADR-011).
+// The laws are ordered top-down so `Rec.FromCore` registers composite callers before leaf
+// callees and `autoTotals` proves leaf totality first without unfolding.
+
+// Overflow-safe, division-free 16-segment piecewise-linear sRGB -> linear transfer
+// scaled to [0, 10_000] (max error <= 14.5 / 10_000 across all 256 channel values).
+@noabort
+private fun srgbKnotX10000(segment: U8): U32 =
+  if (segment < 8u8) {
+    if (segment < 4u8) {
+      if (segment < 2u8) {
+        if (segment == 0u8) { 0u32 } else { 52u32 }
+      } else if (segment == 2u8) {
+        144u32
+      } else {
+        296u32
+      }
+    } else if (segment < 6u8) {
+      if (segment == 4u8) { 513u32 } else { 802u32 }
+    } else if (segment == 6u8) {
+      1_170u32
+    } else {
+      1_620u32
+    }
+  } else if (segment < 12u8) {
+    if (segment < 10u8) {
+      if (segment == 8u8) { 2_159u32 } else { 2_789u32 }
+    } else if (segment == 10u8) {
+      3_515u32
+    } else {
+      4_342u32
+    }
+  } else if (segment < 14u8) {
+    if (segment == 12u8) { 5_271u32 } else { 6_308u32 }
+  } else if (segment == 14u8) {
+    7_454u32
+  } else if (segment == 15u8) {
+    8_714u32
+  } else {
+    10_000u32
+  }
+
+@noabort
+private fun srgbInterpSegment(segment: U8, remainder: U32, y0: U32, y1: U32): U32 {
+  val difference = y1 -% y0
+  val interpolated = if (segment == 15u8) {
+    // Segment 15 spans 15 steps (240..255); 17/256 ~= 1/15.059
+    (difference *% remainder *% 17u32 +% 128u32) >> 8u32
+  } else {
+    (difference *% remainder +% 8u32) >> 4u32
+  }
+  minU32(y0 +% interpolated, 10_000u32)
+}
+
+@noabort
+internal fun srgbChannelToLinearU32(channel: U8): U32 =
+  if (channel == 255u8) {
+    10_000u32
+  } else {
+    srgbInterpSegment(
+      channel >> 4u8,
+      (channel & 15u8).toU32(),
+      srgbKnotX10000(channel >> 4u8),
+      srgbKnotX10000((channel >> 4u8) +% 1u8)
+    )
+  }
+
+private data U32Pair(val first: U32, val second: U32)
+
+@noabort
+private fun lumFromLinearX10000(redGreen: U32Pair, linearBlue: U32): U32 {
+  // WCAG 2.x relative luminance weights summing to 10_000: 2126 + 7152 + 722 == 10_000
+  // Max weighted sum: 10_000 * 10_000 + 5_000 = 100_005_000 (overflow-safe in U32)
+  val luminance =
+    (2_126u32 *% redGreen.first +% 7_152u32 *% redGreen.second +% 722u32 *% linearBlue +% 5_000u32) /
+    10_000u32
+  minU32(luminance, 10_000u32)
+}
+
+@noabort
+fun colorRelativeLuminanceX10000(rgba8: U32): U32 =
+  lumFromLinearX10000(
+    U32Pair(srgbChannelToLinearU32(rgbaR(rgba8)), srgbChannelToLinearU32(rgbaG(rgba8))),
+    srgbChannelToLinearU32(rgbaB(rgba8))
+  )
+
+@noabort
+fun colorLuminanceU8(rgba8: U32): U8 {
+  val r = rgbaR(rgba8).toU32()
+  val g = rgbaG(rgba8).toU32()
+  val b = rgbaB(rgba8).toU32()
+  // Rec.709 integer weights summing to 256: 54 + 183 + 19 == 256
+  ((54u32 *% r +% 183u32 *% g +% 19u32 *% b +% 128u32) >> 8u32).truncU8()
+}
+
+@noabort
+private fun orderLumPair(first: U32, second: U32): U32Pair =
+  if (first > second) {
+    U32Pair(first, second)
+  } else if (second > first) {
+    U32Pair(second, first)
+  } else {
+    // Equal luminances always yield WCAG contrast ratio 1.00 (100 / 100)
+    U32Pair(0u32, 0u32)
+  }
+
+@noabort
+private fun contrastFromPair(pair: U32Pair): U32 {
+  // Exact WCAG [100, 2100] scale: (high + 500) * 100 / (low + 500)
+  // Denominator is in [500, 10_500] (never zero), numerator <= 1_050_000.
+  val numerator = (pair.first +% 500u32) *% 100u32
+  val denominator = pair.second +% 500u32
+  if (denominator == 0u32) { 100u32 } else { numerator / denominator }
+}
+
+@noabort
+internal fun contrastRatioFromLumX10000(firstLuminance: U32, secondLuminance: U32): U32 =
+  contrastFromPair(
+    orderLumPair(minU32(firstLuminance, 10_000u32), minU32(secondLuminance, 10_000u32))
+  )
+
+@noabort
+fun colorContrastRatioX100(foregroundRgba8: U32, backgroundRgba8: U32): U32 =
+  contrastRatioFromLumX10000(
+    colorRelativeLuminanceX10000(foregroundRgba8),
+    colorRelativeLuminanceX10000(backgroundRgba8)
+  )
+
+@noabort
+internal fun mixChannelU8(startChannel: U8, endChannel: U8, factorU8: U8): U8 {
+  val factor = factorU8.toU32()
+  val inverseFactor = 255u32 -% factor
+  val numerator = startChannel.toU32() *% inverseFactor +% endChannel.toU32() *% factor +% 127u32
+  (numerator / 255u32).truncU8()
+}
+
+@noabort
+fun colorMixRgba8(startRgba8: U32, endRgba8: U32, factorU8: U8): U32 {
+  val red = mixChannelU8(rgbaR(startRgba8), rgbaR(endRgba8), factorU8)
+  val green = mixChannelU8(rgbaG(startRgba8), rgbaG(endRgba8), factorU8)
+  val blue = mixChannelU8(rgbaB(startRgba8), rgbaB(endRgba8), factorU8)
+  val alpha = mixChannelU8(rgbaA(startRgba8), rgbaA(endRgba8), factorU8)
+  packRgba8(red, green, blue, alpha)
+}
+
+@noabort
+internal fun isOneOfU32Tag(value: U32, first: U32, second: U32): U8 =
+  if (value == first || value == second) { 1u8 } else { 0u8 }
+
+@noabort
+internal fun pickByHigherScoreU32(
+  first: U32,
+  second: U32,
+  firstScore: U32,
+  secondScore: U32
+): U32 = if (firstScore >= secondScore) { first } else { second }
+
+@noabort
+fun pickReadableForeground(
+  backgroundRgba8: U32,
+  lightCandidateRgba8: U32,
+  darkCandidateRgba8: U32
+): U32 {
+  val backgroundLuminance = colorRelativeLuminanceX10000(backgroundRgba8)
+  val lightLuminance = colorRelativeLuminanceX10000(lightCandidateRgba8)
+  val darkLuminance = colorRelativeLuminanceX10000(darkCandidateRgba8)
+  val lightNumerator = maxU32(lightLuminance, backgroundLuminance) +% 500u32
+  val lightDenominator = minU32(lightLuminance, backgroundLuminance) +% 500u32
+  val darkNumerator = maxU32(darkLuminance, backgroundLuminance) +% 500u32
+  val darkDenominator = minU32(darkLuminance, backgroundLuminance) +% 500u32
+  // Cross-multiply positive WCAG contrast fractions (max product 10_500^2 = 110_250_000 < U32.MAX)
+  pickByHigherScoreU32(
+    lightCandidateRgba8,
+    darkCandidateRgba8,
+    lightNumerator *% darkDenominator,
+    darkNumerator *% lightDenominator
+  )
+}
+
+law pickReadableForeground_is_candidate(background: U32, light: U32, dark: U32):
+  isOneOfU32Tag(pickReadableForeground(background, light, dark), light, dark) == 1u8
+  proof by simp [pickByHigherScoreU32_is_one_of, colorRelativeLuminanceX10000_bounds]
+
+law colorContrastRatioX100_bounds(foreground: U32, background: U32):
+  colorContrastRatioX100(foreground, background) >= 100u32 &&
+  colorContrastRatioX100(foreground, background) <= 2100u32
+  proof by simp [contrastRatioFromLumX10000_bounds, colorRelativeLuminanceX10000_bounds]
+
+law colorContrastRatioX100_symmetric(first: U32, second: U32):
+  colorContrastRatioX100(first, second) == colorContrastRatioX100(second, first)
+  proof by
+    use contrastRatioFromLumX10000_symmetric(colorRelativeLuminanceX10000(first), colorRelativeLuminanceX10000(second))
+    simp [contrastRatioFromLumX10000_bounds, colorRelativeLuminanceX10000_bounds]
+
+law colorContrastRatioX100_reflexive(color: U32):
+  colorContrastRatioX100(color, color) == 100u32
+  proof by simp [contrastRatioFromLumX10000_reflexive, colorRelativeLuminanceX10000_bounds]
+
+law contrastRatioFromLumX10000_bounds(firstLuminance: U32, secondLuminance: U32):
+  contrastRatioFromLumX10000(firstLuminance, secondLuminance) >= 100u32 &&
+  contrastRatioFromLumX10000(firstLuminance, secondLuminance) <= 2100u32
+  proof by simp [contrastFromPair_bounds, contrastFromPair_zero]
+
+law contrastRatioFromLumX10000_symmetric(firstLuminance: U32, secondLuminance: U32):
+  contrastRatioFromLumX10000(firstLuminance, secondLuminance) ==
+  contrastRatioFromLumX10000(secondLuminance, firstLuminance)
+  proof by simp [contrastFromPair_bounds, contrastFromPair_zero]
+
+law contrastRatioFromLumX10000_reflexive(luminance: U32):
+  contrastRatioFromLumX10000(luminance, luminance) == 100u32
+  proof by simp
+
+law contrastFromPair_zero():
+  contrastFromPair(U32Pair(0u32, 0u32)) == 100u32
+  proof by decide
+
+law contrastFromPair_bounds(high: U32, low: U32):
+  high > 10_000u32 || low > high ||
+  (contrastFromPair(U32Pair(
+    high,
+    low
+  )) >= 100u32 && contrastFromPair(U32Pair(high, low)) <= 2100u32)
+  proof by simp
+
+law colorRelativeLuminanceX10000_bounds(color: U32):
+  colorRelativeLuminanceX10000(color) <= 10_000u32
+  proof by simp [lumFromLinearX10000_bounds, srgbChannelToLinearU32_bounds]
+
+law colorRelativeLuminanceX10000_extremes(firstAlpha: U8, secondAlpha: U8):
+  colorRelativeLuminanceX10000(packRgba8(0u8, 0u8, 0u8, firstAlpha)) == 0u32 &&
+  colorRelativeLuminanceX10000(packRgba8(255u8, 255u8, 255u8, secondAlpha)) == 10_000u32
+  proof by simp
+
+law lumFromLinearX10000_bounds(linearRed: U32, linearGreen: U32, linearBlue: U32):
+  lumFromLinearX10000(U32Pair(linearRed, linearGreen), linearBlue) <= 10_000u32
+  proof by simp
+
+law srgbChannelToLinearU32_bounds(channel: U8):
+  srgbChannelToLinearU32(channel) <= 10_000u32
+  proof by bv
+
+law srgbChannelToLinearU32_extremes():
+  srgbChannelToLinearU32(0u8) == 0u32 && srgbChannelToLinearU32(255u8) == 10_000u32
+  proof by decide
+
+law srgbChannelToLinearU32_monotonic(first: U8, second: U8):
+  first > second || srgbChannelToLinearU32(first) <= srgbChannelToLinearU32(second)
+  proof by bv
+
+law colorLuminanceU8_extremes(firstAlpha: U8, secondAlpha: U8):
+  colorLuminanceU8(packRgba8(0u8, 0u8, 0u8, firstAlpha)) == 0u8 &&
+  colorLuminanceU8(packRgba8(255u8, 255u8, 255u8, secondAlpha)) == 255u8
+  proof by bv
+
+law colorLuminanceU8_alpha_invariant(color: U32, alpha: U8):
+  colorLuminanceU8(rgbaWithAlpha(color, alpha)) == colorLuminanceU8(color)
+  proof by bv
+
+law colorMixRgba8_endpoints(startColor: U32, endColor: U32):
+  colorMixRgba8(startColor, endColor, 0u8) == startColor &&
+  colorMixRgba8(startColor, endColor, 255u8) == endColor
+  proof by bv
+
+law dsUnpackRgba8_roundtrip(color: U32):
+  packRgba8(rgbaR(color), rgbaG(color), rgbaB(color), rgbaA(color)) == color
+  proof by bv
+
+law mixChannelU8_same(channel: U8, factor: U8): mixChannelU8(channel, channel, factor) == channel
+  proof by bv
+
+law colorMixRgba8_same(color: U32, factor: U8): colorMixRgba8(color, color, factor) == color
+  proof by simp [mixChannelU8_same, dsUnpackRgba8_roundtrip]
+
+law pickByHigherScoreU32_optimal(first: U32, second: U32, firstScore: U32, secondScore: U32):
+  {
+    val chosen = pickByHigherScoreU32(first, second, firstScore, secondScore)
+    val chosenScore = if (firstScore >= secondScore) { firstScore } else { secondScore }
+    (chosen == first || chosen == second) &&
+      chosenScore >= firstScore && chosenScore >= secondScore
+  }
+  proof by bv
+
+law pickByHigherScoreU32_is_one_of(first: U32, second: U32, firstScore: U32, secondScore: U32):
+  isOneOfU32Tag(pickByHigherScoreU32(first, second, firstScore, secondScore), first, second) == 1u8
+  proof by bv

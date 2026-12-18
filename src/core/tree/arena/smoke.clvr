@@ -1,0 +1,371 @@
+package cuju
+
+import self.core.foundation.*
+
+// Arena module smoke test: ids, tree walks, hit-testing, reordering and the slot table.
+
+// A node without hashes or a paint span.
+private fun arenaSmokeNode(
+  arena: &mut UiArena,
+  parent: U32,
+  nodeId: U64,
+  kind: NodeKind,
+  flags: U32,
+  bounds: Rect
+): U32 = arenaPushNode(arena, parent, nodeId, kind, flags, 0u64, 0u64, bounds, NODE_NONE)
+
+internal data ArenaSmokeIds(
+  val root: U64,
+  val panel: U64,
+  val item0: U64,
+  val item1: U64,
+  val index0: U64
+)
+
+// Indices the nodes of `arenaSmokeTree` get, in push order.
+private const SMOKE_PANEL: U32 = 1u32
+
+private const SMOKE_BTN0: U32 = 2u32
+
+private const SMOKE_BTN1: U32 = 3u32
+
+// Root > clipped panel > two overlapping buttons, plus a hidden button under the root
+internal fun arenaSmokeTree(arena: &mut UiArena, ids: &ArenaSmokeIds): U32 {
+  val rootNode = arenaPushNode(
+    arena,
+    NODE_NONE,
+    ids.root,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE,
+    1u64,
+    1u64,
+    Rect(0.0f32, 0.0f32, 400.0f32, 300.0f32),
+    NODE_NONE
+  )
+  val panelNode = arenaPushNode(
+    arena,
+    rootNode,
+    ids.panel,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE | NODE_FLAG_CLIP,
+    2u64,
+    2u64,
+    Rect(10.0f32, 10.0f32, 100.0f32, 100.0f32),
+    NODE_NONE
+  )
+  val firstButtonNode = arenaPushNode(
+    arena,
+    panelNode,
+    ids.item0,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+    3u64,
+    3u64,
+    Rect(20.0f32, 20.0f32, 120.0f32, 40.0f32),
+    0u32
+  )
+  val secondButtonNode = arenaPushNode(
+    arena,
+    panelNode,
+    ids.item1,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+    4u64,
+    4u64,
+    Rect(30.0f32, 30.0f32, 40.0f32, 20.0f32),
+    1u32
+  )
+  val hiddenNode = arenaPushNode(
+    arena,
+    rootNode,
+    ids.index0,
+    NodeKind.Button,
+    NODE_FLAG_INTERACTIVE,
+    5u64,
+    5u64,
+    Rect(0.0f32, 0.0f32, 400.0f32, 300.0f32),
+    2u32
+  )
+  if (
+    rootNode != 0u32 || panelNode != 1u32 || firstButtonNode != 2u32 ||
+      secondButtonNode != 3u32 || hiddenNode != 4u32
+  ) {
+    return 20u32
+  }
+  if (arenaChildCount(arena, rootNode) != 2u32 || arenaChildCount(arena, panelNode) != 2u32) {
+    return 21u32
+  }
+  if (uiNodeBounds(arena.nodes[panelNode.toU64()]).width != 100.0f32) { return 27u32 }
+
+  var order = Buf<U32>()
+  arenaCollectPreorder(arena, rootNode, order)
+  if (
+    order.len != 5u64 || order[0u64] != 0u32 || order[1u64] != 1u32 || order[2u64] != 2u32 ||
+      order[3u64] != 3u32 || order[4u64] != 4u32
+  ) {
+    return 22u32
+  }
+
+  // Front-to-back hit test: (35, 35) hits secondButtonNode (later sibling over firstButtonNode)
+  if (arenaHitTest(arena, 35.0f32, 35.0f32) != secondButtonNode) { return 23u32 }
+  // (25, 25) hits firstButtonNode (not inside secondButtonNode)
+  if (arenaHitTest(arena, 25.0f32, 25.0f32) != firstButtonNode) { return 24u32 }
+  // (125, 35) is inside firstButtonNode bounds [20..140] BUT outside panelNode clip [10..110], so hits rootNode!
+  if (arenaHitTest(arena, 125.0f32, 35.0f32) != rootNode) { return 25u32 }
+  // Interactive hit test at (125, 35) skips non-interactive rootNode & invisible hiddenNode -> NODE_NONE
+  if (arenaHitTestInteractive(arena, 125.0f32, 35.0f32) != NODE_NONE) { return 26u32 }
+  1u32
+}
+
+// Corrupted sibling links must still terminate cleanly
+internal fun arenaSmokeBrokenLinks(): U32 {
+  var brokenArena = arenaNew()
+  // Stale output of an earlier walk, to be cleared
+  var order = Buf<U32>()
+  order.push(NODE_NONE)
+  val brokenRoot =
+    arenaSmokeNode(brokenArena, NODE_NONE, 1u64, NodeKind.Container, NODE_FLAG_VISIBLE, rectZero())
+  val firstChild =
+    arenaSmokeNode(brokenArena, brokenRoot, 2u64, NodeKind.Box, NODE_FLAG_VISIBLE, rectZero())
+  brokenArena.nodes[firstChild.toU64()] =
+    brokenArena.nodes[firstChild.toU64()].copy(nextSibling = firstChild)
+  arenaCollectPreorder(brokenArena, brokenRoot, order)
+  if (order.len != 2u64 || arenaChildCount(brokenArena, brokenRoot) != 1u32) { return 28u32 }
+
+  // Multi-node sibling cycle (A -> B -> A) must return exact distinct child count (2, not total=4)
+  val secondChild =
+    arenaSmokeNode(brokenArena, brokenRoot, 3u64, NodeKind.Box, NODE_FLAG_VISIBLE, rectZero())
+  arenaSmokeNode(brokenArena, NODE_NONE, 4u64, NodeKind.Box, NODE_FLAG_VISIBLE, rectZero())
+  brokenArena.nodes[firstChild.toU64()] =
+    brokenArena.nodes[firstChild.toU64()].copy(nextSibling = secondChild)
+  brokenArena.nodes[secondChild.toU64()] =
+    brokenArena.nodes[secondChild.toU64()].copy(nextSibling = firstChild)
+  if (arenaChildCount(brokenArena, brokenRoot) != 2u32) { return 29u32 }
+  1u32
+}
+
+// Slot table put / get / encode / decode / sweep
+internal fun arenaSmokeSlotTable(item0Id: U64, item1Id: U64): U32 {
+  var slots = slotTableNew()
+  slotTablePut(slots, item1Id, SlotKind.Popup, 1u64, b"scroll=42")
+  slotTablePut(slots, item0Id, SlotKind.F32, 2u64, b"cursor=5")
+  if (slotTableLen(slots) != 2u64) { return 30u32 }
+  var encoded = Bytes()
+  encodeSlotTable(encoded, slots)
+  val decoded = decodeSlotTable(encoded, 0u64) ?: return 31u32
+  if (slotTableLen(decoded) != 2u64) { return 32u32 }
+  val firstRecord = slotTableGet(decoded, item0Id) ?: return 33u32
+  if (
+    firstRecord.kindTag != SlotKind.F32 || firstRecord.lastSeenFrame != 2u64 ||
+      firstRecord.payload != b"cursor=5"
+  ) {
+    return 34u32
+  }
+  var mutableDecoded = decoded
+  val swept = slotTableSweep(mutableDecoded, 2u64)
+  if (swept != 1u32 || slotTableLen(mutableDecoded) != 1u64) { return 35u32 }
+  if (slotTableGet(mutableDecoded, item1Id) != null) { return 36u32 }
+  1u32
+}
+
+// Child z-order reordering: make button 0 of `arenaSmokeTree` paint/hit-test above button 1
+internal fun arenaSmokeReorder(arena: &mut UiArena): U32 {
+  var reordered = Buf<U32>()
+  reordered.push(SMOKE_BTN1)
+  reordered.push(SMOKE_BTN0)
+  if (!arenaReorderChildren(arena, SMOKE_PANEL, reordered)) { return 40u32 }
+  if (arenaHitTest(arena, 35.0f32, 35.0f32) != SMOKE_BTN0) { return 41u32 }
+  1u32
+}
+
+// Inverse-transform hit-testing (2.0x Viewbox + nested 0.5x Viewbox inside clipped container)
+internal fun arenaSmokeTransform(): U32 {
+  var transformArena = arenaNew()
+  val transformRoot = arenaSmokeNode(
+    transformArena,
+    NODE_NONE,
+    100u64,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE,
+    Rect(0.0f32, 0.0f32, 400.0f32, 400.0f32)
+  )
+  val transformViewbox = arenaSmokeNode(
+    transformArena,
+    transformRoot,
+    101u64,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE | NODE_FLAG_CLIP,
+    Rect(10.0f32, 10.0f32, 100.0f32, 60.0f32)
+  )
+  // Scale 2.0 around (10, 10) => screen = local * 2.0 + (-10.0, -10.0)
+  if (!arenaSetTransform(transformArena, transformViewbox, 2.0f32, -10.0f32, -10.0f32)) {
+    return 42u32
+  }
+  val transformButton = arenaSmokeNode(
+    transformArena,
+    transformViewbox,
+    102u64,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+    Rect(10.0f32, 10.0f32, 40.0f32, 20.0f32)
+  )
+  // Visual button spans [10..90, 10..50]; (80, 40) hits transformButton, (95, 40) misses, (80, 75) outside clip misses
+  if (arenaHitTestInteractive(transformArena, 80.0f32, 40.0f32) != transformButton) { return 43u32 }
+  if (arenaHitTestInteractive(transformArena, 95.0f32, 40.0f32) != NODE_NONE) { return 44u32 }
+  if (arenaHitTestInteractive(transformArena, 80.0f32, 75.0f32) != NODE_NONE) { return 45u32 }
+
+  // Nested transform: inner 2.0x Viewbox at local (10, 10, 20, 10) => net 4.0x
+  val innerViewbox = arenaSmokeNode(
+    transformArena,
+    transformViewbox,
+    103u64,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE | NODE_FLAG_CLIP,
+    Rect(10.0f32, 10.0f32, 20.0f32, 10.0f32)
+  )
+  if (!arenaSetTransform(transformArena, innerViewbox, 2.0f32, -10.0f32, -10.0f32)) { return 46u32 }
+  val innerButton = arenaSmokeNode(
+    transformArena,
+    innerViewbox,
+    104u64,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+    Rect(10.0f32, 10.0f32, 10.0f32, 5.0f32)
+  )
+  // Inner button local [10..20, 10..15] -> outer local [10..30, 10..20] clipped to [10..30, 10..20]
+  // -> screen [10..50, 10..30]. Click at (45, 25) -> outer local (27.5, 17.5) -> inner local (18.75, 13.75) => HIT!
+  if (arenaHitTestInteractive(transformArena, 45.0f32, 25.0f32) != innerButton) { return 47u32 }
+  1u32
+}
+
+// Overlay z-reordering hit-test: Pass 0 must respect arenaReorderChildren tree pre-order
+internal fun arenaSmokeOverlayReorder(): U32 {
+  var overlayArena = arenaNew()
+  val overlayRoot = arenaSmokeNode(
+    overlayArena,
+    NODE_NONE,
+    200u64,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE | NODE_FLAG_OVERLAY,
+    Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32)
+  )
+  val highOverlay = arenaSmokeNode(
+    overlayArena,
+    overlayRoot,
+    201u64,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_OVERLAY,
+    Rect(10.0f32, 10.0f32, 50.0f32, 50.0f32)
+  )
+  val lowOverlay = arenaSmokeNode(
+    overlayArena,
+    overlayRoot,
+    202u64,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_OVERLAY,
+    Rect(10.0f32, 10.0f32, 50.0f32, 50.0f32)
+  )
+  var overlayOrder = Buf<U32>()
+  overlayOrder.push(lowOverlay)
+  overlayOrder.push(highOverlay)
+  if (!arenaReorderChildren(overlayArena, overlayRoot, overlayOrder)) { return 48u32 }
+  if (arenaHitTestInteractive(overlayArena, 25.0f32, 25.0f32) != highOverlay) { return 49u32 }
+  1u32
+}
+
+private fun arenaSmokeIdIndex(): U32 {
+  var table = Buf<U64>()
+  val count = 1024u64
+  for (i in 0u64 until count) {
+    val key = (i +% 1u64) *% 0x9e37_79b9_7f4a_7c15u64
+    idIndexSet(table, key, i.truncU32())
+  }
+  if (idIndexLen(table) != count) { return 50u32 }
+  for (i in 0u64 until count) {
+    val key = (i +% 1u64) *% 0x9e37_79b9_7f4a_7c15u64
+    if (idIndexGet(table, key) != i.truncU32()) { return 51u32 }
+  }
+  // Remove every even key via backward-shift deletion and verify all odd keys stay reachable
+  for (i in 0u64 until count) {
+    if ((i & 1u64) == 0u64) {
+      val key = (i +% 1u64) *% 0x9e37_79b9_7f4a_7c15u64
+      if (!idIndexRemove(table, key)) { return 52u32 }
+    }
+  }
+  if (idIndexLen(table) != count / 2u64) { return 53u32 }
+  for (i in 0u64 until count) {
+    val key = (i +% 1u64) *% 0x9e37_79b9_7f4a_7c15u64
+    val got = idIndexGet(table, key)
+    if ((i & 1u64) == 0u64) {
+      if (got != NODE_NONE) { return 54u32 }
+    } else if (got != i.truncU32()) {
+      return 55u32
+    }
+  }
+  // Verify arenaFindByNodeId on 1024 nodes
+  var bigArena = arenaNew()
+  val root = arenaPushNode(
+    bigArena,
+    NODE_NONE,
+    1u64,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE,
+    1u64,
+    0u64,
+    Rect(0.0f32, 0.0f32, 800.0f32, 600.0f32),
+    NODE_NONE
+  )
+  for (i in 0u64 until count) {
+    val nodeId = (i +% 10u64) *% 0x9e37_79b9_7f4a_7c15u64
+    val pushed = arenaPushNode(
+      bigArena,
+      root,
+      nodeId,
+      NodeKind.Button,
+      NODE_FLAG_VISIBLE,
+      nodeId,
+      0u64,
+      Rect(0.0f32, i.toF32(), 80.0f32, 20.0f32),
+      NODE_NONE
+    )
+    if (pushed == NODE_NONE) { return 56u32 }
+  }
+  for (i in 0u64 until count) {
+    val nodeId = (i +% 10u64) *% 0x9e37_79b9_7f4a_7c15u64
+    if (arenaFindByNodeId(bigArena, nodeId) != (i +% 1u64).truncU32()) { return 57u32 }
+  }
+  if (arenaFindByNodeId(bigArena, 0xdead_beef_cafe_0001u64) != NODE_NONE) { return 58u32 }
+  1u32
+}
+
+fun arenaSmoke(): U32 {
+  var ids = idStackNew(FNV1A_OFFSET_64)
+  val rootId = idStackPushTag(ids, "root")
+  val panelId = idStackPushTag(ids, "panel")
+  val item0Id = idStackPushKey(ids, 100u64)
+  if (!idStackPop(ids)) { return 10u32 }
+  val item1Id = idStackPushKey(ids, 101u64)
+  if (!idStackPop(ids)) { return 11u32 }
+  val index0Id = idStackPushIndex(ids, 0u32)
+  if (!idStackPop(ids)) { return 12u32 }
+  if (item0Id == item1Id || item0Id == index0Id || rootId == panelId) { return 13u32 }
+  if (!idStackPop(ids) || !idStackPop(ids)) { return 14u32 }
+  if (idStackPop(ids)) { return 15u32 }
+  if (idStackCurrent(idStackNew()) != FNV1A_OFFSET_64) { return 16u32 }
+
+  val nodeIds = ArenaSmokeIds(rootId, panelId, item0Id, item1Id, index0Id)
+  var arena = arenaNew()
+  val tree = arenaSmokeTree(arena, nodeIds)
+  if (tree != 1u32) { return tree }
+  val broken = arenaSmokeBrokenLinks()
+  if (broken != 1u32) { return broken }
+  val slots = arenaSmokeSlotTable(item0Id, item1Id)
+  if (slots != 1u32) { return slots }
+  val reorder = arenaSmokeReorder(arena)
+  if (reorder != 1u32) { return reorder }
+  val transform = arenaSmokeTransform()
+  if (transform != 1u32) { return transform }
+  val overlay = arenaSmokeOverlayReorder()
+  if (overlay != 1u32) { return overlay }
+  arenaSmokeIdIndex()
+}

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `checked_clip`, `is_identity`, `keeps_texels` and `map_rect`. That WGSL file is derived from
+// Fuju's `shaders/wgsl/Fuju.wgsl` (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju /
+// Copyright 2026 Tryanks") and is under the Apache License, Version 2.0
+// (`LICENSES/Apache-2.0.txt`). The translated portions are modified (translated from WGSL to
+// Clever and adapted to a CPU renderer by the Cuju contributors) and remain under Apache-2.0.
+// Other code in this file is offered under the MIT License. See `NOTICE` and section 1.1 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Pixel rectangles, pass descriptors, clip decoding, finiteness checks, and transforms.
+
+const CLIP_STRIDE: U64 = 12u64
+const PX_RECT_STRIDE: U64 = 4u64
+
+@derive(Eq)
+data PxRect(val x: I32, val y: I32, val width: I32, val height: I32)
+
+data PassInfo(
+  val originX: F32,
+  val originY: F32,
+  val width: U32,
+  val height: U32,
+  val bounds: PxRect,
+  val scissor: PxRect
+)
+
+data ClipData(
+  val boundsX: F32,
+  val boundsY: F32,
+  val boundsWidth: F32,
+  val boundsHeight: F32,
+  val topLeftRadius: F32,
+  val topRightRadius: F32,
+  val bottomRightRadius: F32,
+  val bottomLeftRadius: F32,
+  val transformScale: F32,
+  val transformOffsetX: F32,
+  val transformOffsetY: F32,
+  val flags: U32
+)
+
+@noabort
+internal fun pxRectEmpty(): PxRect = PxRect(0i32, 0i32, 0i32, 0i32)
+
+@noabort
+internal fun pxRectIsEmpty(rectangle: PxRect): Bool =
+  rectangle.width <= 0i32 || rectangle.height <= 0i32
+
+@noabort
+internal fun pxRectFromSurface(width: U32, height: U32): PxRect {
+  val widthSigned = if (width > I32_MAX_U32) { 2147483647i32 } else { width.truncI32() }
+  val heightSigned = if (height > I32_MAX_U32) { 2147483647i32 } else { height.truncI32() }
+  PxRect(0i32, 0i32, widthSigned, heightSigned)
+}
+
+@noabort
+internal fun allFinite2(first: F32, second: F32): Bool = f32IsFinite(first) && f32IsFinite(second)
+
+@noabort
+internal fun allFinite3(first: F32, second: F32, third: F32): Bool =
+  f32IsFinite(first) && f32IsFinite(second) && f32IsFinite(third)
+
+@noabort
+internal fun allFinite4(first: F32, second: F32, third: F32, fourth: F32): Bool =
+  f32IsFinite(first) && f32IsFinite(second) && f32IsFinite(third) && f32IsFinite(fourth)
+
+@noabort
+internal fun clipIsFinite(clip: ClipData): Bool =
+  allFinite4(clip.boundsX, clip.boundsY, clip.boundsWidth, clip.boundsHeight) &&
+  allFinite3(clip.transformScale, clip.transformOffsetX, clip.transformOffsetY)
+
+@noabort
+fun roundUpGranularityImpl(value: U32, granularity: U32): U32 {
+  val minimumOne = maxU32(value, 1u32)
+  if (granularity == 0u32) { return minimumOne }
+  val step = granularity.toU64()
+  val quotient = (minimumOne.toU64() +% step -% 1u64) / step
+  val product = satMulU64(quotient, step)
+  minU64(product, U32_MAX_U64).truncU32()
+}
+
+@noabort
+internal fun pxRectCover(boundsX: F32, boundsY: F32, boundsWidth: F32, boundsHeight: F32): PxRect {
+  if (!allFinite4(boundsX, boundsY, boundsWidth, boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32) {
+    return pxRectEmpty()
+  }
+  val rightFloat = boundsX + boundsWidth
+  val bottomFloat = boundsY + boundsHeight
+  if (!f32IsFinite(rightFloat) || !f32IsFinite(bottomFloat)) {
+    return pxRectEmpty()
+  }
+  val left = f32ToI32Sat(f32Clamp(f32Floor(boundsX), -1.0e7f32, 1.0e7f32))
+  val top = f32ToI32Sat(f32Clamp(f32Floor(boundsY), -1.0e7f32, 1.0e7f32))
+  val right = f32ToI32Sat(f32Clamp(f32Ceil(rightFloat), -1.0e7f32, 1.0e7f32))
+  val bottom = f32ToI32Sat(f32Clamp(f32Ceil(bottomFloat), -1.0e7f32, 1.0e7f32))
+  if (right <= left || bottom <= top) {
+    pxRectEmpty()
+  } else {
+    PxRect(left, top, right -% left, bottom -% top)
+  }
+}
+
+@noabort
+internal fun pxRectIntersect(first: PxRect, second: PxRect): PxRect {
+  if (pxRectIsEmpty(first) || pxRectIsEmpty(second)) { return pxRectEmpty() }
+  val left = maxI64(first.x.toI64(), second.x.toI64())
+  val top = maxI64(first.y.toI64(), second.y.toI64())
+  val right =
+    minI64(first.x.toI64() +% first.width.toI64(), second.x.toI64() +% second.width.toI64())
+  val bottom =
+    minI64(first.y.toI64() +% first.height.toI64(), second.y.toI64() +% second.height.toI64())
+  if (right > left && bottom > top) {
+    val clampedLeft = clampI64(left, I32_MIN_I64, I32_MAX_I64).truncI32()
+    val clampedTop = clampI64(top, I32_MIN_I64, I32_MAX_I64).truncI32()
+    val clampedWidth = minI64(right -% left, I32_MAX_I64).truncI32()
+    val clampedHeight = minI64(bottom -% top, I32_MAX_I64).truncI32()
+    PxRect(clampedLeft, clampedTop, clampedWidth, clampedHeight)
+  } else {
+    pxRectEmpty()
+  }
+}
+
+@noabort
+internal fun pxRectInflate(rectangle: PxRect, amount: I32): PxRect {
+  if (pxRectIsEmpty(rectangle)) { return pxRectEmpty() }
+  val delta = amount.toI64()
+  var left = clampI64(rectangle.x.toI64() -% delta, I32_MIN_I64, I32_MAX_I64)
+  var top = clampI64(rectangle.y.toI64() -% delta, I32_MIN_I64, I32_MAX_I64)
+  var right =
+    clampI64(rectangle.x.toI64() +% rectangle.width.toI64() +% delta, I32_MIN_I64, I32_MAX_I64)
+  var bottom =
+    clampI64(rectangle.y.toI64() +% rectangle.height.toI64() +% delta, I32_MIN_I64, I32_MAX_I64)
+
+  val halfMaximum = 1073741823i64
+  if (right -% left > I32_MAX_I64) {
+    left = maxI64(left, 0i64 -% halfMaximum)
+    right = minI64(right, halfMaximum)
+  }
+  if (bottom -% top > I32_MAX_I64) {
+    top = maxI64(top, 0i64 -% halfMaximum)
+    bottom = minI64(bottom, halfMaximum)
+  }
+  if (right > left && bottom > top) {
+    PxRect(left.truncI32(), top.truncI32(), (right -% left).truncI32(), (bottom -% top).truncI32())
+  } else {
+    pxRectEmpty()
+  }
+}
+
+@noabort
+internal fun loadPxRect(buffer: &Slice<U32>, index: U64): PxRect {
+  val base = index *% PX_RECT_STRIDE
+  PxRect(
+    sliceI32(buffer, base),
+    sliceI32(buffer, base +% 1u64),
+    sliceI32(buffer, base +% 2u64),
+    sliceI32(buffer, base +% 3u64)
+  )
+}
+
+@noabort
+internal fun loadPxRectMut(buffer: &mut Slice<U32>, index: U64): PxRect {
+  val base = index *% PX_RECT_STRIDE
+  PxRect(
+    sliceI32Mut(buffer, base),
+    sliceI32Mut(buffer, base +% 1u64),
+    sliceI32Mut(buffer, base +% 2u64),
+    sliceI32Mut(buffer, base +% 3u64)
+  )
+}
+
+@noabort
+internal fun storePxRect(buffer: &mut Slice<U32>, index: U64, rectangle: PxRect) {
+  val base = index *% PX_RECT_STRIDE
+  setU32(buffer, base, rectangle.x.truncU32())
+  setU32(buffer, base +% 1u64, rectangle.y.truncU32())
+  setU32(buffer, base +% 2u64, rectangle.width.truncU32())
+  setU32(buffer, base +% 3u64, rectangle.height.truncU32())
+}
+
+@noabort
+internal fun clipCount(clips: &Slice<U32>): U64 = clips.len / CLIP_STRIDE
+
+@noabort
+internal fun checkedClipIdx(clip: U32, count: U64): U64 =
+  if (clip.toU64() < count) { clip.toU64() } else { 0u64 }
+
+@noabort
+internal fun loadClip(clips: &Slice<U32>, index: U64): ClipData {
+  val base = index *% CLIP_STRIDE
+  ClipData(
+    sliceF32(clips, base),
+    sliceF32(clips, base +% 1u64),
+    sliceF32(clips, base +% 2u64),
+    sliceF32(clips, base +% 3u64),
+    sliceF32(clips, base +% 4u64),
+    sliceF32(clips, base +% 5u64),
+    sliceF32(clips, base +% 6u64),
+    sliceF32(clips, base +% 7u64),
+    sliceF32(clips, base +% 8u64),
+    sliceF32(clips, base +% 9u64),
+    sliceF32(clips, base +% 10u64),
+    sliceU32(clips, base +% 11u64)
+  )
+}
+
+@noabort
+internal fun isIdentityTransform(scale: F32, offsetX: F32, offsetY: F32): Bool =
+  scale == 1.0f32 && offsetX == 0.0f32 && offsetY == 0.0f32
+
+@noabort
+internal fun keepsTexelsTransform(scale: F32, offsetX: F32, offsetY: F32): Bool =
+  scale == 1.0f32 && f32Floor(offsetX) == offsetX && f32Floor(offsetY) == offsetY
+
+@noabort
+internal fun mapRectX(x: F32, scale: F32, offsetX: F32): F32 = x * scale + offsetX
+
+@noabort
+internal fun mapRectY(y: F32, scale: F32, offsetY: F32): F32 = y * scale + offsetY
+
+test "geometry PxRect and roundUpGranularity" {
+  check(roundUpGranularityImpl(0u32, 64u32) == 64u32)
+  check(roundUpGranularityImpl(1u32, 64u32) == 64u32)
+  check(roundUpGranularityImpl(64u32, 64u32) == 64u32)
+  check(roundUpGranularityImpl(65u32, 64u32) == 128u32)
+
+  val first = pxRectCover(1.2f32, 2.8f32, 10.1f32, 5.5f32)
+  check(first == PxRect(1i32, 2i32, 11i32, 7i32))
+  val second = PxRect(5i32, 4i32, 10i32, 10i32)
+  check(pxRectIntersect(first, second) == PxRect(5i32, 4i32, 7i32, 5i32))
+  check(pxRectInflate(
+    PxRect(10i32, 20i32, 30i32, 40i32),
+    5i32
+  ) == PxRect(5i32, 15i32, 40i32, 50i32))
+}

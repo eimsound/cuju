@@ -1,0 +1,482 @@
+package cuju.i18n
+
+import self.pure.*
+import cuju.core.*
+import cuju.headless.*
+import i18n.*
+
+// Sections of `bridgeSmoke` (bridge.clvr).
+
+private fun makeTagList(first: String, second: String, third: String): Buf<String> {
+  var list = Buf<String>()
+  list.push(first)
+  list.push(second)
+  list.push(third)
+  list
+}
+
+// One event-free GPU frame.
+private fun bridgeSmokeStep(runtime: &mut UiRuntime, build: once(&mut Ui).() -> Unit) {
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    scene,
+    paint,
+    commands,
+    a11y,
+    build,
+  )
+}
+
+// Versions are non-zero, stable per tag and distinct across tags.
+internal fun bridgeSmokeLocaleVersions(): I32 {
+  val englishVersion = localeVersionFromTag("en")
+  val englishVersionSecond = localeVersionFromTag("en")
+  val chineseVersion = localeVersionFromTag("zh-Hant")
+  val arabicVersion = localeVersionFromTag("ar-EG")
+  val emptyTagVersion = localeVersionFromTag("")
+  if (
+    englishVersion == 0u32 ||
+      chineseVersion == 0u32 ||
+      arabicVersion == 0u32 ||
+      emptyTagVersion == 0u32
+  ) {
+    return 10i32
+  }
+  if (englishVersion != englishVersionSecond) { return 11i32 }
+  if (
+    englishVersion == chineseVersion ||
+      englishVersion == arabicVersion ||
+      chineseVersion == arabicVersion
+  ) {
+    return 12i32
+  }
+  1i32
+}
+
+// Direction follows the script, `forceLtr` overrides it, malformed tags are rejected. `arabicState` is "ar_eg" parsed.
+internal fun bridgeSmokeTagDirection(arabicState: &I18nState): I32 {
+  if (
+    arabicState.tag != "ar-EG" ||
+      arabicState.direction != TextDirection.Rtl ||
+      !arabicState.isRtl()
+  ) {
+    return 14i32
+  }
+  val arabicForcedLtr = arabicState.withForceLtr(true)
+  if (arabicForcedLtr.direction != TextDirection.Rtl || arabicForcedLtr.isRtl()) { return 15i32 }
+
+  val arabicLatinResult = i18nStateFromTag("ar-Latn", false)
+  val arabicLatinState = when (arabicLatinResult) {
+    is Ok -> arabicLatinResult.value.share()
+    is Err -> return 16i32
+  }
+  if (arabicLatinState.direction != TextDirection.Ltr || arabicLatinState.isRtl()) { return 17i32 }
+
+  val invalidTagResult = i18nStateFromTag("en--US", false)
+  val invalidTagRejected = when (invalidTagResult) {
+    is Ok -> false
+    is Err -> true
+  }
+  if (!invalidTagRejected) { return 18i32 }
+  1i32
+}
+
+// Fallback chain, malformed supported tags and empty lists.
+internal fun bridgeSmokeNegotiation(): I32 {
+  // Negotiation chain: zh-Hant-HK -> zh-Hant -> zh -> en
+  val fullSupportedTags = makeTagList("en", "zh", "zh-Hant")
+  if (negotiateLocaleTag("zh-Hant-HK", fullSupportedTags, 0u64) != 2u64) { return 19i32 }
+
+  var supportedWithoutTraditional = Buf<String>()
+  supportedWithoutTraditional.push("en")
+  supportedWithoutTraditional.push("zh")
+  if (negotiateLocaleTag("zh-Hant-HK", supportedWithoutTraditional, 0u64) != 1u64) { return 20i32 }
+
+  var supportedEnglishAndGerman = Buf<String>()
+  supportedEnglishAndGerman.push("en")
+  supportedEnglishAndGerman.push("de")
+  if (negotiateLocaleTag("zh-Hant-HK", supportedEnglishAndGerman, 0u64) != 0u64) { return 21i32 }
+  if (negotiateLocaleTag("", fullSupportedTags, 1u64) != 1u64) { return 22i32 }
+  if (negotiateLocaleTag("en--bad", fullSupportedTags, 2u64) != 2u64) { return 23i32 }
+  val emptyList = Buf<String>()
+  if (negotiateLocaleTag("en", emptyList, 5u64) != 0u64) { return 24i32 }
+
+  // Malformed entries in supportedTags before/at defaultIndex preserve original indices
+  val supportedWithInvalidBeforeDefault = makeTagList("en--bad", "zh-Hant", "en")
+  if (negotiateLocaleTag("zh-Hant-HK", supportedWithInvalidBeforeDefault, 2u64) != 1u64) {
+    return 25i32
+  }
+  if (negotiateLocaleTag("fr-FR", supportedWithInvalidBeforeDefault, 2u64) != 2u64) {
+    return 26i32
+  }
+  val supportedWithInvalidAtDefault = makeTagList("en--bad", "bad--default", "de")
+  if (negotiateLocaleTag("fr-FR", supportedWithInvalidAtDefault, 1u64) != 2u64) { return 27i32 }
+  if (negotiateLocaleTag("de-DE", supportedWithInvalidAtDefault, 1u64) != 2u64) { return 28i32 }
+  var supportedAllInvalid = Buf<String>()
+  supportedAllInvalid.push("bad--1")
+  supportedAllInvalid.push("bad--2")
+  if (negotiateLocaleTag("en", supportedAllInvalid, 1u64) != 1u64) { return 29i32 }
+  1i32
+}
+
+// I18nContext selection and forceLtr.
+internal fun bridgeSmokeContext(): I32 {
+  var context = i18nContextNew(makeTagList("en", "zh-Hant", "ar-EG"), 0u64)
+  if (context.state.tag != "en" || context.state.isRtl()) { return 30i32 }
+  val selectedChineseIndex = i18nContextSelect(context, "zh-Hant-HK")
+  if (selectedChineseIndex != 1u64 || context.state.tag != "zh-Hant") { return 31i32 }
+  val selectedArabicIndex = i18nContextSelect(context, "ar-EG")
+  if (selectedArabicIndex != 2u64 || context.state.tag != "ar-EG" || !context.state.isRtl()) {
+    return 32i32
+  }
+  i18nContextSetForceLtr(context, true)
+  if (context.state.isRtl()) { return 33i32 }
+  1i32
+}
+
+// State encode / decode round trip; trailing, truncated and corrupted bytes are rejected.
+internal fun bridgeSmokeCodec(arabicState: &I18nState): I32 {
+  val state = arabicState.withForceLtr(true)
+  var encodedBytes = Bytes()
+  encodeI18nState(encodedBytes, state)
+  val decodedState = decodeI18nState(encodedBytes, 0u64)
+  if (decodedState == null || !i18nStateEq(decodedState, state)) { return 34i32 }
+
+  // Trailing byte rejected
+  var encodedWithTrailingByte = encodedBytes.share()
+  encodedWithTrailingByte.push(0xAAu8)
+  if (decodeI18nState(encodedWithTrailingByte, 0u64) != null) { return 35i32 }
+
+  // Truncated rejected
+  var encodedTruncated = Bytes()
+  for (i in 0u64 until 10u64) {
+    if (i < encodedBytes.len) { encodedTruncated.push(encodedBytes[i]) }
+  }
+  if (decodeI18nState(encodedTruncated, 0u64) != null) { return 36i32 }
+
+  // Corrupted magic rejected
+  var encodedWithBadMagic = encodedBytes.share()
+  if (encodedWithBadMagic.len > 0u64) {
+    encodedWithBadMagic[0u64] = encodedWithBadMagic[0u64] ^ 0xFFu8
+  }
+  if (decodeI18nState(encodedWithBadMagic, 0u64) != null) { return 37i32 }
+
+  // Corrupted flags rejected (unknown bit set)
+  var encodedWithBadFlags = encodedBytes.share()
+  if (encodedWithBadFlags.len > 8u64) { encodedWithBadFlags[8u64] = 0x02u8 }
+  if (decodeI18nState(encodedWithBadFlags, 0u64) != null) { return 38i32 }
+  1i32
+}
+
+// Well-formed encodings of a non-canonical, empty or overlong tag or a zero version are rejected.
+internal fun bridgeSmokeCodecInvalidState(): I32 {
+  // Non-canonical tag rejected
+  var encodedNonCanonical = Bytes()
+  writeU32Le(encodedNonCanonical, I18N_STATE_MAGIC)
+  writeU32Le(encodedNonCanonical, I18N_STATE_VERSION)
+  writeU8(encodedNonCanonical, 0u8)
+  writeU32Le(encodedNonCanonical, 7u32)
+  writeBytesPrefixed(encodedNonCanonical, b"ar_eg")
+  if (decodeI18nState(encodedNonCanonical, 0u64) != null) { return 39i32 }
+
+  // Zero localeVersion rejected
+  var encodedZeroVersion = Bytes()
+  writeU32Le(encodedZeroVersion, I18N_STATE_MAGIC)
+  writeU32Le(encodedZeroVersion, I18N_STATE_VERSION)
+  writeU8(encodedZeroVersion, 0u8)
+  writeU32Le(encodedZeroVersion, 0u32)
+  writeBytesPrefixed(encodedZeroVersion, b"en")
+  if (decodeI18nState(encodedZeroVersion, 0u64) != null) { return 40i32 }
+
+  // Empty tag rejected
+  var encodedEmptyTag = Bytes()
+  writeU32Le(encodedEmptyTag, I18N_STATE_MAGIC)
+  writeU32Le(encodedEmptyTag, I18N_STATE_VERSION)
+  writeU8(encodedEmptyTag, 0u8)
+  writeU32Le(encodedEmptyTag, 7u32)
+  writeBytesPrefixed(encodedEmptyTag, Bytes())
+  if (decodeI18nState(encodedEmptyTag, 0u64) != null) { return 41i32 }
+
+  // Overlong tag (> I18N_STATE_MAX_TAG_LEN) rejected
+  var overlongTag = Bytes()
+  for (_ in 0u64 until I18N_STATE_MAX_TAG_LEN +% 1u64) {
+    overlongTag.push(97u8)
+  }
+  var encodedOverlongTag = Bytes()
+  writeU32Le(encodedOverlongTag, I18N_STATE_MAGIC)
+  writeU32Le(encodedOverlongTag, I18N_STATE_VERSION)
+  writeU8(encodedOverlongTag, 0u8)
+  writeU32Le(encodedOverlongTag, 7u32)
+  writeBytesPrefixed(encodedOverlongTag, overlongTag)
+  if (decodeI18nState(encodedOverlongTag, 0u64) != null) { return 42i32 }
+  1i32
+}
+
+private fun readLocaleFromImmutableUi(ui: &Ui): String = ui.readLocaleTag()
+
+private fun readStateFromImmutableUi(ui: &Ui): I18nState = ui.readI18nState()
+
+// Applying a locale synchronizes UiRuntime and DESIGN_ENV_SLOT_ID under SlotKind.DesignToken,
+// reads are pure `&Ui` operations, and the slot survives past the 64-frame TTL sweep without touches.
+internal fun bridgeSmokeRuntime(arabicState: &I18nState): I32 {
+  val arabicForcedLtr = arabicState.withForceLtr(true)
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val appliedResult = applyLocaleTagToRuntime(runtime, "ar-EG", false)
+  val appliedSucceeded = when (appliedResult) {
+    is Ok -> true
+    is Err -> false
+  }
+  if (!appliedSucceeded || runtime.localeVersion != arabicState.localeVersion || !runtime.isRtl) {
+    return 43i32
+  }
+  var stepTagArabic = ""
+  var stepSystemEnvTagArabic = ""
+  var stepStateArabicMatched = false
+  bridgeSmokeStep(runtime) {
+    stepTagArabic = readLocaleFromImmutableUi(this)
+    stepSystemEnvTagArabic = systemEnv().localeTag.share()
+    val state = readStateFromImmutableUi(this)
+    stepStateArabicMatched =
+      state.tag == "ar-EG" &&
+      state.direction == TextDirection.Rtl &&
+      !state.forceLtr &&
+      state.isRtl() &&
+      state.localeVersion == arabicState.localeVersion
+  }
+  if (stepTagArabic != "ar-EG" || stepSystemEnvTagArabic != "ar-EG" || !stepStateArabicMatched) {
+    return 44i32
+  }
+
+  // Applying arabicForcedLtr updates DESIGN_ENV_SLOT_ID & runtime cleanly while preserving forceLtr
+  applyI18nToRuntime(runtime, arabicForcedLtr)
+  if (runtime.localeVersion != arabicForcedLtr.localeVersion || runtime.isRtl) { return 45i32 }
+  var stepTagForced = ""
+  var stepStateForcedMatched = false
+  bridgeSmokeStep(runtime) {
+    stepTagForced = localeTag()
+    val state = i18nState()
+    stepStateForcedMatched =
+      state.tag == "ar-EG" &&
+      state.direction == TextDirection.Rtl &&
+      state.forceLtr &&
+      !state.isRtl() &&
+      state.localeVersion == arabicForcedLtr.localeVersion
+  }
+  if (stepTagForced != "ar-EG" || !stepStateForcedMatched) { return 46i32 }
+
+  // SlotKind.DesignToken contract + pure read check: readLocaleTag / readI18nState do NOT mutate lastSeenFrame
+  val slotBeforeRead = slotTableGet(runtime.slotTable, DESIGN_ENV_SLOT_ID)
+  if (slotBeforeRead == null || slotBeforeRead.kindTag != SlotKind.DesignToken) { return 47i32 }
+  val frameBeforeRead = slotBeforeRead.lastSeenFrame
+  var pureReadMatched = false
+  bridgeSmokeStep(runtime) {
+    val readTag = readLocaleFromImmutableUi(this)
+    val readState = readStateFromImmutableUi(this)
+    pureReadMatched = readTag == "ar-EG" && readState.tag == "ar-EG"
+  }
+  if (!pureReadMatched) { return 66i32 }
+  val slotAfterRead = slotTableGet(runtime.slotTable, DESIGN_ENV_SLOT_ID)
+  if (
+    slotAfterRead == null ||
+      slotAfterRead.kindTag != SlotKind.DesignToken ||
+      slotAfterRead.lastSeenFrame != frameBeforeRead
+  ) {
+    return 48i32
+  }
+
+  // Survives > 64 frames of SlotTable TTL sweep without explicit touching
+  for (_ in 0u32 until 70u32) {
+    bridgeSmokeStep(runtime) {}
+  }
+  var tagAfterSweep = ""
+  var systemEnvTagAfterSweep = ""
+  bridgeSmokeStep(runtime) {
+    tagAfterSweep = readLocaleFromImmutableUi(this)
+    systemEnvTagAfterSweep = systemEnv().localeTag.share()
+  }
+  if (tagAfterSweep != "ar-EG" || systemEnvTagAfterSweep != "ar-EG") { return 65i32 }
+  1i32
+}
+
+// How often each memo body of the scoped-locale frames ran.
+private data BridgeMemoRuns(val localeCardRuns: U32, val ltrCardRuns: U32)
+
+private fun bridgeSmokeLocCard(ui: &mut Ui, runs: &mut BridgeMemoRuns) {
+  ui.memo("loc-card", true, 11u64) {
+    runs = runs.copy(localeCardRuns = runs.localeCardRuns +% 1u32)
+    val _ = pushArenaNode(
+      childId("lbox"),
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      1u64,
+      1u64,
+      Rect(0.0f32, 0.0f32, 40.0f32, 20.0f32),
+      NODE_NONE,
+    )
+  }
+}
+
+private fun bridgeSmokeLtrCard(ui: &mut Ui, runs: &mut BridgeMemoRuns) {
+  ui.memo("ltr-card", true, 22u64) {
+    runs = runs.copy(ltrCardRuns = runs.ltrCardRuns +% 1u32)
+    val _ = pushArenaNode(
+      childId("fbox"),
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      2u64,
+      2u64,
+      Rect(0.0f32, 24.0f32, 40.0f32, 20.0f32),
+      NODE_NONE,
+    )
+  }
+}
+
+// Multi-frame withLocale / withForceLtr on one runtime: memo hits, invalidation, envEpoch mixing and restore
+internal fun bridgeSmokeScopedLocale(): I32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var runs = BridgeMemoRuns(0u32, 0u32)
+  val seeded = bridgeSmokeSeedMemos(runtime, runs)
+  if (seeded != 1i32) { return seeded }
+
+  // Frame 2: identical "ar-EG" + withForceLtr -> BOTH memos MUST HIT (no body re-runs)
+  bridgeSmokeStep(runtime) {
+    withLocale("ar-EG") {
+      bridgeSmokeLocCard(this, runs)
+      withForceLtr { bridgeSmokeLtrCard(this, runs) }
+    }
+  }
+  if (runs.localeCardRuns != 1u32 || runs.ltrCardRuns != 1u32) { return 53i32 }
+
+  // Frame 3: toggle withForceLtr OFF while staying in "ar-EG" -> ltr-card memo MUST INVALIDATE,
+  // while loc-card memo MUST STILL HIT!
+  bridgeSmokeStep(runtime) {
+    withLocale("ar-EG") {
+      bridgeSmokeLocCard(this, runs)
+      bridgeSmokeLtrCard(this, runs)
+    }
+  }
+  if (runs.localeCardRuns != 1u32 || runs.ltrCardRuns != 2u32) { return 54i32 }
+
+  val switched = bridgeSmokeSwitchLocale(runtime, runs)
+  if (switched != 1i32) { return switched }
+
+  // Frame 5: persistent setLocale updates runtime localeVersion & isRtl
+  var sawTagInside = ""
+  bridgeSmokeStep(runtime) {
+    val _ = setLocale("he-IL", false)
+    sawTagInside = readLocaleTag()
+  }
+  if (
+    sawTagInside != "he-IL" || !runtime.isRtl ||
+      runtime.localeVersion != localeVersionFromTag("he-IL")
+  ) {
+    return 59i32
+  }
+  1i32
+}
+
+// Frame 1: seed memo under "ar-EG" (RTL) and nested withForceLtr (LTR)
+private fun bridgeSmokeSeedMemos(runtime: &mut UiRuntime, runs: &mut BridgeMemoRuns): I32 {
+  var sawTagInside = ""
+  var sawRtlInside = false
+  var sawLtrInside = true
+  var sawRestoredRtl = true
+  var sawRestoredTag = ""
+  var sawOuterAfterAll = true
+  var sawForceLtrEpochMixed = false
+  var sawForceLtrEpochRestored = false
+  var sawForceLtrMutationRestored = false
+  bridgeSmokeStep(runtime) {
+    withLocale("ar-EG") {
+      sawTagInside = localeTag()
+      sawRtlInside = this.st.isRtl
+      val outerEpoch = this.st.environmentEpoch
+      val outerLocaleVersion = this.st.localeVersion
+      bridgeSmokeLocCard(this, runs)
+      withForceLtr {
+        sawLtrInside = this.st.isRtl
+        sawForceLtrEpochMixed = this.st.environmentEpoch != outerEpoch
+        bridgeSmokeLtrCard(this, runs)
+        // Mutate inner state (slot) and verify outer envEpoch/localeVersion/isRtl still restore cleanly
+        saveBytes("inner-mut-slot", b"ok")
+      }
+      sawRestoredRtl = this.st.isRtl
+      sawForceLtrEpochRestored =
+        this.st.environmentEpoch == outerEpoch &&
+        this.st.localeVersion == outerLocaleVersion &&
+        localeTag() == "ar-EG"
+      val innerMutation = rememberBytes("inner-mut-slot", b"")
+      sawForceLtrMutationRestored = innerMutation == b"ok"
+    }
+    sawRestoredTag = localeTag()
+    sawOuterAfterAll = this.st.isRtl
+  }
+  if (runs.localeCardRuns != 1u32 || runs.ltrCardRuns != 1u32) { return 49i32 }
+  if (sawTagInside != "ar-EG" || !sawRtlInside || sawLtrInside) { return 50i32 }
+  if (!sawRestoredRtl || sawRestoredTag != "en" || sawOuterAfterAll) { return 51i32 }
+  if (!sawForceLtrEpochMixed || !sawForceLtrEpochRestored || !sawForceLtrMutationRestored) {
+    return 52i32
+  }
+  1i32
+}
+
+// Frame 4: switch locale to "zh-Hant" -> BOTH memos MUST INVALIDATE; also test nested withLocale,
+// ui.i18nState(), and invalid-tag graceful no-op (no envEpoch churn).
+private fun bridgeSmokeSwitchLocale(runtime: &mut UiRuntime, runs: &mut BridgeMemoRuns): I32 {
+  var sawTagInside = ""
+  var sawRtlInside = true
+  var sawNestedTag = ""
+  var sawAfterNestedTag = ""
+  var sawStateForceLtr = false
+  var sawInvalidUnchangedTag = ""
+  var sawInvalidNoEpochChurn = false
+  bridgeSmokeStep(runtime) {
+    withLocale("zh-Hant") {
+      sawTagInside = localeTag()
+      sawRtlInside = this.st.isRtl
+      bridgeSmokeLocCard(this, runs)
+      withForceLtr { bridgeSmokeLtrCard(this, runs) }
+      withLocale("ar-SA") {
+        sawNestedTag = localeTag()
+        withForceLtr {
+          val stateInside = i18nState()
+          sawStateForceLtr =
+            stateInside.forceLtr && !stateInside.isRtl() && stateInside.tag == "ar-SA"
+        }
+      }
+      sawAfterNestedTag = localeTag()
+      val epochBeforeInvalid = this.st.environmentEpoch
+      withLocale("en--invalid") {
+        sawInvalidUnchangedTag = localeTag()
+        sawInvalidNoEpochChurn = this.st.environmentEpoch == epochBeforeInvalid
+      }
+    }
+  }
+  if (runs.localeCardRuns != 2u32 || runs.ltrCardRuns != 3u32) { return 55i32 }
+  if (sawTagInside != "zh-Hant" || sawRtlInside) { return 56i32 }
+  if (sawNestedTag != "ar-SA" || sawAfterNestedTag != "zh-Hant") { return 57i32 }
+  if (!sawStateForceLtr || sawInvalidUnchangedTag != "zh-Hant" || !sawInvalidNoEpochChurn) {
+    return 58i32
+  }
+  1i32
+}
+
+// Bidi isolate helpers emit exact UAX #9 isolate pairs.
+internal fun bridgeSmokeBidiIsolates(): I32 {
+  val url = "https://cuju.dev/docs"
+  val isolatedFirstStrong = bidiIsolateText(url)
+  val isolatedLtr = bidiIsolateLtr(url)
+  val isolatedRtl = bidiIsolateRtl("مرحبا")
+  if (isolatedFirstStrong != isolate(url)) { return 60i32 }
+  if (isolatedLtr != isolateDir(url, TextDirection.Ltr)) { return 61i32 }
+  if (isolatedRtl != isolateDir("مرحبا", TextDirection.Rtl)) { return 62i32 }
+  if (bidiIsolateIfRtl(url, true) != isolatedLtr) { return 63i32 }
+  if (bidiIsolateIfRtl(url, false) != url) { return 64i32 }
+  1i32
+}

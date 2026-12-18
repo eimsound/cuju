@@ -1,0 +1,244 @@
+import cuju.*
+import i18n.*
+import cuju.i18n.*
+
+export fun consumerSmoke(): I32 {
+  if (bridgeSmoke() != 1i32) { return 10i32 }
+  if (formatterSmoke() != 1i32) { return 20i32 }
+
+  // Verify consumer ergonomics when importing cuju.*, i18n.*, and cuju.i18n.* together
+  val formatter = cujuL10nFormatter()
+  val decimalAmount = decimalValue(false, 9876u64, 5u64, 1u8)
+  val formattedCurrency =
+    formatCurrencyForUi(formatter, "de-DE", decimalAmount, "EUR", CurrencyDisplay.Symbol, false)
+  if (formattedCurrency != "€9.876,50") { return 30i32 }
+
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var sawArabicRtl = false
+  var sawForcedLtr = true
+  var sawReadTag = ""
+  var sawReadForceLtr = false
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y,
+  ) {
+    withLocale("ar-EG") {
+      sawArabicRtl = this.st.isRtl
+      sawReadTag = readLocaleTag()
+      withForceLtr {
+        sawForcedLtr = this.st.isRtl
+        sawReadForceLtr = readI18nState().forceLtr
+      }
+    }
+  }
+  if (!sawArabicRtl || sawForcedLtr || sawReadTag != "ar-EG" || !sawReadForceLtr) { return 40i32 }
+
+  1i32
+}
+
+test "cuju.i18n bridge and formatter smoke" {
+  checkEq(consumerSmoke(), 1i32)
+}
+
+// Applying a locale updates locale fields, envEpoch, and the DesignToken design-env slot while keeping unrelated runtime state.
+test "applyI18nToRuntime keeps unrelated runtime state" {
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.5f32, ThemeMode.Dark)
+  uiRuntimeSetScrollBarMode(runtime, ScrollBarMode.AlwaysShown)
+  runtime = runtime.copy(
+    slotTable = runtime.slotTable.share(),
+    memoTable = runtime.memoTable.share(),
+    prevArena = runtime.prevArena.share(),
+    prevScene = runtime.prevScene.share(),
+    prevPaintSink = runtime.prevPaintSink.share(),
+    prevA11y = runtime.prevA11y.share(),
+    envEpoch = 41u64,
+    nextFrameId = 9u64,
+    focusedId = 5u64,
+    clipboardText = "clip",
+  )
+  runtime.putSlot(77u64, SlotKind.Bytes, b"keep")
+  val previousLocaleVersion = runtime.prevLocaleVersion
+  val themeEpoch = runtime.themeEpoch
+
+  val arabicState = i18nStateFromTagOrDefault("ar-EG", false)
+  applyI18nToRuntime(runtime, arabicState)
+
+  checkEq(runtime.localeVersion, localeVersionFromTag("ar-EG"))
+  check(runtime.isRtl)
+  // The previous-frame values stay, so the next frame sees the locale change as a boundary.
+  checkEq(runtime.prevLocaleVersion, previousLocaleVersion)
+  check(!runtime.prevRtl)
+  check(runtime.scrollBarMode == ScrollBarMode.AlwaysShown)
+  check(runtime.prevScrollBarMode == ScrollBarMode.AutoHide)
+  // envEpoch advances on change and stays stable on idempotent re-application.
+  check(runtime.envEpoch != 41u64)
+  val epochAfterApply = runtime.envEpoch
+  checkEq(runtime.themeEpoch, themeEpoch)
+  checkEq(runtime.nextFrameId, 9u64)
+  checkEq(runtime.focusedId, 5u64)
+  check(runtime.clipboardText.utf8 == b"clip")
+  check(runtime.themeMode == ThemeMode.Dark)
+  val kept = slotTableGet(runtime.slotTable, 77u64)
+  check(kept != null && kept.payload == b"keep")
+  val environmentRecord = slotTableGet(runtime.slotTable, DESIGN_ENV_SLOT_ID)
+  check(
+    environmentRecord != null &&
+      environmentRecord.kindTag == SlotKind.DesignToken &&
+      environmentRecord.lastSeenFrame == 9u64
+  )
+
+  applyI18nToRuntime(runtime, arabicState)
+  checkEq(runtime.envEpoch, epochAfterApply)
+}
+
+private fun stepEmptyFrame(runtime: &mut UiRuntime, build: once(&mut Ui).() -> Unit) {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y,
+    build,
+  )
+}
+
+private fun readLocaleTagImmutable(ui: &Ui): String = ui.readLocaleTag()
+
+private fun readI18nStateImmutable(ui: &Ui): I18nState = ui.readI18nState()
+
+test "applyI18nToRuntime stores DesignToken and survives 64-frame TTL sweep" {
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  applyI18nToRuntime(runtime, i18nStateFromTagOrDefault("ar-EG", false))
+  check(runtime.hasSlotOfKind(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken))
+
+  var firstSystemTag = ""
+  var firstReadTag = ""
+  stepEmptyFrame(runtime) {
+    firstSystemTag = systemEnv().localeTag.share()
+    firstReadTag = readLocaleTagImmutable(this)
+  }
+  checkEq(firstSystemTag, "ar-EG")
+  checkEq(firstReadTag, "ar-EG")
+
+  // Step >64 frames without touching DESIGN_ENV_SLOT_ID; SlotKind.DesignToken must not be evicted.
+  for (_ in 0u32 until 70u32) {
+    stepEmptyFrame(runtime) {}
+  }
+
+  var afterSweepSystemTag = ""
+  var afterSweepReadTag = ""
+  var afterSweepStateTag = ""
+  stepEmptyFrame(runtime) {
+    afterSweepSystemTag = systemEnv().localeTag.share()
+    afterSweepReadTag = readLocaleTagImmutable(this)
+    afterSweepStateTag = readI18nStateImmutable(this).tag.share()
+  }
+  checkEq(afterSweepSystemTag, "ar-EG")
+  checkEq(afterSweepReadTag, "ar-EG")
+  checkEq(afterSweepStateTag, "ar-EG")
+}
+
+test "readLocaleTag and readI18nState are pure immutable Ui reads" {
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  applyI18nToRuntime(runtime, i18nStateFromTagOrDefault("zh-Hant", false))
+  val initialRecord = slotTableGet(runtime.slotTable, DESIGN_ENV_SLOT_ID)
+  if (initialRecord != null) {
+    check(initialRecord.kindTag == SlotKind.DesignToken)
+    val initialFrame = initialRecord.lastSeenFrame
+
+    // Advance frames and read exclusively via immutable `&Ui` helpers.
+    stepEmptyFrame(runtime) {}
+    var observedTag = ""
+    var observedFreeTag = ""
+    var observedStateTag = ""
+    var observedFreeStateTag = ""
+    stepEmptyFrame(runtime) {
+      observedTag = readLocaleTagImmutable(this)
+      observedFreeTag = uiReadLocaleTag(this)
+      observedStateTag = readI18nStateImmutable(this).tag.share()
+      observedFreeStateTag = uiReadI18nState(this).tag.share()
+    }
+    checkEq(observedTag, "zh-Hant")
+    checkEq(observedFreeTag, "zh-Hant")
+    checkEq(observedStateTag, "zh-Hant")
+    checkEq(observedFreeStateTag, "zh-Hant")
+
+    val afterReadRecord = slotTableGet(runtime.slotTable, DESIGN_ENV_SLOT_ID)
+    check(
+      afterReadRecord != null &&
+        afterReadRecord.kindTag == SlotKind.DesignToken &&
+        afterReadRecord.lastSeenFrame == initialFrame
+    )
+  } else {
+    check(false)
+  }
+}
+
+test "UiRuntime systemEnv and setSystemEnv preserve globalScale round-trip" {
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+
+  // Frame 1: request user globalScale = 2.0 (takes effect on next frame).
+  stepEmptyFrame(runtime) {
+    setGlobalScale(2.0f32)
+  }
+
+  // Frame 2: effective scale is 2.0 on both Ui and UiRuntime.
+  var capturedUiEnv = systemEnvDefault()
+  stepEmptyFrame(runtime) {
+    capturedUiEnv = systemEnv()
+  }
+  checkEq(f32ToBits(capturedUiEnv.scale), f32ToBits(2.0f32))
+  checkEq(f32ToBits(runtime.systemEnv().scale), f32ToBits(2.0f32))
+
+  // Round-trip Ui.systemEnv() back into UiRuntime.setSystemEnv: must NOT double scale to 4.0!
+  runtime.setSystemEnv(capturedUiEnv)
+  checkEq(runtime.scaleBits, f32ToBits(1.0f32))
+  checkEq(runtime.userScaleBits, f32ToBits(2.0f32))
+  checkEq(f32ToBits(runtime.systemEnv().scale), f32ToBits(2.0f32))
+
+  var scaleAfterRoundTrip = 0.0f32
+  stepEmptyFrame(runtime) {
+    scaleAfterRoundTrip = systemEnv().scale
+  }
+  checkEq(f32ToBits(scaleAfterRoundTrip), f32ToBits(2.0f32))
+
+  // Applying i18n state on runtime while globalScale == 2.0 must also preserve effective scale.
+  applyI18nToRuntime(runtime, i18nStateFromTagOrDefault("ar-EG", false))
+  checkEq(runtime.scaleBits, f32ToBits(1.0f32))
+  checkEq(runtime.userScaleBits, f32ToBits(2.0f32))
+  checkEq(f32ToBits(runtime.systemEnv().scale), f32ToBits(2.0f32))
+
+  var scaleAfterI18n = 0.0f32
+  var tagAfterI18n = ""
+  stepEmptyFrame(runtime) {
+    val environment = systemEnv()
+    scaleAfterI18n = environment.scale
+    tagAfterI18n = environment.localeTag.share()
+  }
+  checkEq(f32ToBits(scaleAfterI18n), f32ToBits(2.0f32))
+  checkEq(tagAfterI18n, "ar-EG")
+
+  // Idempotent re-application with a different scale field in input keeps effective scale & envEpoch.
+  val differentScaleInput = systemEnvDefault().copy(themeMode = ThemeMode.Dark, scale = 1.0f32)
+  runtime.setSystemEnv(differentScaleInput)
+  val epochAfterDark = runtime.envEpoch
+  checkEq(f32ToBits(runtime.systemEnv().scale), f32ToBits(2.0f32))
+  runtime.setSystemEnv(differentScaleInput)
+  checkEq(runtime.envEpoch, epochAfterDark)
+  checkEq(runtime.scaleBits, f32ToBits(1.0f32))
+}

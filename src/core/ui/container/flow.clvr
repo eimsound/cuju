@@ -1,0 +1,324 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.ui.*
+
+// Flow containers: column, row, stack, wrap, grid and box.
+
+impl Ui {
+  // --- Declarative Containers, Scroll, Popup & Subtree Memoization ---
+
+  fun column(&mut this, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val resolvedStyle = style ?: Style()
+    val size = styleSize(this, resolvedStyle)
+    val effectiveId =
+      if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "column" }
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.Column,
+        gap = resolvedStyle.gap,
+        padding = Some(edgesUniform(resolvedStyle.pad)),
+        align = resolvedStyle.align,
+        justify = resolvedStyle.justify,
+        width = size.width,
+        height = size.height,
+        limits = Some(styleLimits(resolvedStyle))
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun row(&mut this, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val resolvedStyle = style ?: Style()
+    val size = styleSize(this, resolvedStyle)
+    val effectiveId = if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "row" }
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.Row,
+        gap = resolvedStyle.gap,
+        padding = Some(edgesUniform(resolvedStyle.pad)),
+        align = resolvedStyle.align,
+        justify = resolvedStyle.justify,
+        width = size.width,
+        height = size.height,
+        limits = Some(styleLimits(resolvedStyle))
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun stack(&mut this, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val resolvedStyle = style ?: Style()
+    val size = styleSize(this, resolvedStyle)
+    val effectiveId = if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "stack" }
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.Stack,
+        padding = Some(edgesUniform(resolvedStyle.pad)),
+        width = size.width,
+        height = size.height,
+        limits = Some(styleLimits(resolvedStyle))
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun wrap(&mut this, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val resolvedStyle = style ?: Style()
+    val effectiveId = if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "wrap" }
+    val horizontalGap = sanitizeNonNegF32(resolvedStyle.gap)
+    val verticalGap = if (f32IsFinite(resolvedStyle.rowGap) && resolvedStyle.rowGap >= 0.0f32) {
+      resolvedStyle.rowGap
+    } else {
+      horizontalGap
+    }
+    val size = styleSize(this, resolvedStyle)
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.Wrap,
+        gap = horizontalGap,
+        lineGap = verticalGap,
+        padding = Some(edgesUniform(sanitizeNonNegF32(resolvedStyle.pad))),
+        align = resolvedStyle.align,
+        justify = resolvedStyle.justify,
+        width = size.width,
+        height = size.height,
+        limits = Some(styleLimits(resolvedStyle))
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun gridTracks(
+    &mut this,
+    tracks: &Buf<GridTrack>,
+    style: Style? = null,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val resolvedStyle = style ?: Style()
+    val effectiveId = if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "grid" }
+    val columnGap = sanitizeNonNegF32(resolvedStyle.gap)
+    val effectiveRowGap = if (f32IsFinite(resolvedStyle.rowGap) && resolvedStyle.rowGap >= 0.0f32) {
+      resolvedStyle.rowGap
+    } else {
+      columnGap
+    }
+    val padding = edgesUniform(sanitizeNonNegF32(resolvedStyle.pad))
+    val size = styleSize(this, resolvedStyle)
+    val limits = styleLimits(resolvedStyle)
+    val effectiveAvailableWidth =
+      if (size.width > 0.0f32) { size.width } else { limitWidth(limits, availableWidth()) }
+    val innerAvailableWidth = f32Max(0.0f32, effectiveAvailableWidth - edgesHorizontal(padding))
+    val snapScale = uiEffectiveSnapScale(this)
+
+    var effectiveTracks = Buf<GridTrack>()
+    if (tracks.len == 0u64) {
+      effectiveTracks.push(gridTrackStar(1.0f32, 0.0f32, f32PosInf()))
+    } else {
+      for (i in 0u64 until tracks.len) {
+        effectiveTracks.push(tracks[i])
+      }
+    }
+    var emptyAutomaticSizes = Buf<F32>()
+    var columnWidths = Buf<F32>()
+    val _ =
+      gridTrackSizes(
+        effectiveTracks,
+        emptyAutomaticSizes,
+        innerAvailableWidth,
+        columnGap,
+        snapScale,
+        columnWidths
+      )
+    val snappedColumnGap = uiRoundToPixel(this, columnGap)
+    var columnOffsets = Buf<F32>.withCapacity(columnWidths.len)
+    var offset = 0.0f32
+    for (i in 0u64 until columnWidths.len) {
+      columnOffsets.push(offset)
+      offset = offset + columnWidths[i] + snappedColumnGap
+    }
+
+    val spanStart = sceneBeginSpan(this.scene)
+    {
+      val _ = uiBeginContainer(
+        this,
+        effectiveId,
+        ContainerSpec(
+          kind = ContainerKind.Grid,
+          gap = columnGap,
+          lineGap = effectiveRowGap,
+          gridColumnWidths = columnWidths,
+          gridColumnOffsets = columnOffsets,
+          padding = Some(padding),
+          align = resolvedStyle.align,
+          justify = resolvedStyle.justify,
+          width = size.width,
+          height = size.height,
+          limits = Some(limits)
+        )
+      )
+    }
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun grid(&mut this, columns: U32, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val count = if (columns == 0u32) { 1u32 } else { columns }
+    var tracks = Buf<GridTrack>.withCapacity(count.toU64())
+    for (_ in 0u32 until count) {
+      tracks.push(gridTrackStar(1.0f32, 0.0f32, f32PosInf()))
+    }
+    gridTracks(tracks, style, body)
+  }
+
+  fun box(&mut this, id: String, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    namedBox(id, style ?: Style(), null, "", body)
+  }
+
+  /// A `box` with a role and a label for assistive technology.
+  fun namedBox(
+    &mut this,
+    id: String,
+    style: Style,
+    a11yRole: A11yRole?,
+    a11yLabel: String,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val size = styleSize(this, style)
+    val surfaceFrame = uiBeginContainerWithSurface(
+      this,
+      id,
+      ContainerSpec(
+        kind = ContainerKind.Box,
+        gap = style.gap,
+        padding = Some(edgesUniform(style.pad)),
+        width = size.width,
+        height = size.height,
+        background = style.bg,
+        border = style.border,
+        borderWidth = style.borderWidth,
+        radius = style.radius,
+        shadowSigma = style.shadowSigma,
+        shadowColor = style.shadowColor,
+        shadowOffsetY = style.shadowOffsetY,
+        clip = style.clip,
+        limits = Some(styleLimits(style)),
+        a11yRole = a11yRole,
+        a11yLabel = a11yLabel
+      )
+    )
+    body(this)
+    val _ = uiEndContainerWithSurface(this, true, Some(surfaceFrame.share()))
+    val span = endSpan(surfaceFrame.spanStart)
+    recordChildMeta(surfaceFrame.arenaIndex, span)
+  }
+
+  /// Opens an adaptive surface container with optional shadow, border, corner radius, clipping,
+  /// horizontal or vertical flow, explicit or content-sized dimensions, and PaintSink auto-size
+  /// prefix rewriting. Must be paired with `endSurface`.
+  fun beginSurface(&mut this, id: String, style: SurfaceStyle? = null): SurfaceFrame {
+    val resolved = style ?: SurfaceStyle()
+    val limits = SizeLimits(
+      sanitizeNonNegF32(resolved.minWidth),
+      sanitizeNonNegF32(resolved.maxWidth),
+      sanitizeNonNegF32(resolved.minHeight),
+      sanitizeNonNegF32(resolved.maxHeight)
+    )
+    val rawWidth = sanitizeNonNegF32(resolved.width)
+    val rawHeight = sanitizeNonNegF32(resolved.height)
+    val explicitWidth = if (rawWidth > 0.0f32) { limitWidth(limits, rawWidth) } else { 0.0f32 }
+    val explicitHeight = if (rawHeight > 0.0f32) { limitHeight(limits, rawHeight) } else { 0.0f32 }
+    val safeShadowBlur = sanitizeNonNegF32(resolved.shadowBlur)
+    val shadowSigma =
+      if (safeShadowBlur > 0.0f32 && resolved.shadowColor != 0u32) {
+        safeShadowBlur * 0.5f32
+      } else {
+        0.0f32
+      }
+    val safeShadowOffsetY =
+      if (f32IsFinite(resolved.shadowOffsetY)) { resolved.shadowOffsetY } else { 0.0f32 }
+    uiBeginContainerWithSurface(
+      this,
+      id,
+      ContainerSpec(
+        kind = if (resolved.horizontal) { ContainerKind.Row } else { ContainerKind.Column },
+        gap = sanitizeNonNegF32(resolved.gap),
+        padding = Some(edgesUniform(sanitizeNonNegF32(resolved.padding))),
+        align = resolved.align,
+        justify = resolved.justify,
+        width = explicitWidth,
+        height = explicitHeight,
+        background = resolved.background,
+        border = resolved.borderColor,
+        borderWidth = sanitizeNonNegF32(resolved.borderWidth),
+        radius = sanitizeNonNegF32(resolved.cornerRadius),
+        shadowSigma = shadowSigma,
+        shadowColor = resolved.shadowColor,
+        shadowOffsetY = safeShadowOffsetY,
+        clip = resolved.clipChildren,
+        a11yRole = resolved.a11yRole,
+        a11yLabel = resolved.a11yLabel.share(),
+        limits = Some(limits),
+        testId = resolved.testId.share(),
+        pushId = resolved.pushId,
+        appearanceKey = resolved.appearanceKey
+      )
+    )
+  }
+
+  /// Closes a surface container previously opened by `beginSurface`, committing final bounds to
+  /// arena, accessibility, GPU shadow/fill/clip, and PaintSink prefix, and returns final bounds.
+  fun endSurface(&mut this, frame: &SurfaceFrame, a11yLabel: String = ""): Rect {
+    val bounds = uiEndContainerWithSurface(this, true, Some(frame.share()), a11yLabel)
+    val finalSpan = endSpan(frame.spanStart)
+    recordChildMeta(frame.arenaIndex, finalSpan)
+    bounds
+  }
+
+  /// Closure-based adaptive surface container backed by `beginSurface` and `endSurface`.
+  fun surface(
+    &mut this,
+    id: String,
+    style: SurfaceStyle? = null,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val frame = beginSurface(id, style)
+    body(this)
+    val _ = endSurface(frame)
+  }
+}

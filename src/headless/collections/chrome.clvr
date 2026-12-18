@@ -1,0 +1,104 @@
+package cuju
+
+import self.core.*
+
+// Theme-aware default colors, item labels and nested-scroll detection shared by the collection widgets.
+
+@noabort
+internal fun colHoverFillDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0xffff_ff0fu32
+  ThemeMode.HighContrast -> 0x0000_00ffu32
+  ThemeMode.Light -> 0x0000_000au32
+}
+
+@noabort
+internal fun colPressedFillDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0xffff_ff0au32
+  ThemeMode.HighContrast -> 0x0000_00ffu32
+  ThemeMode.Light -> 0x0000_0006u32
+}
+
+@noabort
+internal fun colAccentDefault(mode: ThemeMode, runtimeAccent: U32): U32 =
+  if (mode == ThemeMode.HighContrast) {
+    0x1aeb_ffffu32
+  } else if (runtimeAccent != 0u32) {
+    runtimeAccent
+  } else if (mode == ThemeMode.Dark) {
+    0x60cd_ffffu32
+  } else {
+    0x005f_b8ffu32
+  }
+
+@noabort
+internal fun colOnAccentDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0x0000_00ffu32
+  ThemeMode.HighContrast -> 0x0000_00ffu32
+  ThemeMode.Light -> 0xffff_ffffu32
+}
+
+@noabort
+internal fun colOnAccentDisabledDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0xffff_ff87u32
+  ThemeMode.HighContrast -> 0x0000_00ffu32
+  ThemeMode.Light -> 0xffff_ffffu32
+}
+
+@noabort
+internal fun colAccentDisabledDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0xffff_ff28u32
+  ThemeMode.HighContrast -> 0x3ff2_3fffu32
+  ThemeMode.Light -> 0x0000_0037u32
+}
+
+@noabort
+internal fun colChevronDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0xffff_ffc8u32
+  ThemeMode.HighContrast -> 0xffff_ffffu32
+  ThemeMode.Light -> 0x0000_009bu32
+}
+
+@noabort
+internal fun colFocusRingDefault(mode: ThemeMode): U32 = when (mode) {
+  ThemeMode.Dark -> 0xffff_ffffu32
+  ThemeMode.HighContrast -> 0xffff_00ffu32
+  ThemeMode.Light -> 0x0000_00e4u32
+}
+
+/// Label of item `index`, or `fallback` when the app gave none.
+internal fun collectionItemLabel(labels: &Buf<String>, index: U32, fallback: String): String {
+  val label = labels.get(index.toU64()) ?: return fallback
+  if (label.len > 0u64) { label.share() } else { fallback }
+}
+
+internal fun colHasDescendantScrollAt(
+  arena: &UiArena,
+  ancestorNodeId: U64,
+  pointX: F32,
+  pointY: F32
+): Bool {
+  val ancestorIndex = arenaFindByNodeId(arena, ancestorNodeId)
+  if (ancestorIndex == NODE_NONE) { return false }
+  val nodeCount = arena.nodes.len
+  for (i in 0u64 until nodeCount) {
+    val nodeOption = arena.nodes.get(i)
+    if (nodeOption != null) {
+      val node = nodeOption
+      if (
+        node.kind == NodeKind.Scroll && i != ancestorIndex.toU64() &&
+          rectContains(rectFromBits(node.boundsBits), pointX, pointY)
+      ) {
+        var currentIndex = node.parent
+        var steps = 64u32
+        while (currentIndex != NODE_NONE && steps > 0u32) decreases (steps) {
+          if (currentIndex == ancestorIndex) { return true }
+          val parentOption = arena.nodes.get(currentIndex.toU64())
+          if (parentOption == null) { break }
+          currentIndex = parentOption.parent
+          steps = steps -% 1u32
+        }
+      }
+    }
+  }
+  false
+}

@@ -1,0 +1,243 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+
+// Retained stepping, GPU scene output: patching the previous scene in place or rebuilding it.
+
+private fun childShadowBounds(bounds: Rect, sigma: F32): Rect {
+  val padding = f32Max(0.0f32, sigma)
+  Rect(
+    bounds.x - padding,
+    bounds.y - padding,
+    bounds.width + padding * 2.0f32,
+    bounds.height + padding * 2.0f32
+  )
+}
+
+private fun emitChildToScene(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  child: &RetainedChildSpec,
+  scale: F32
+): PrimitiveSpan {
+  val start = sceneBeginSpan(scene)
+  if (child.hasShadow) {
+    val shadowBounds = snapRect(childShadowBounds(bounds, child.shadowSigma), scale)
+    scenePushShadow(
+      scene,
+      shadowBounds,
+      child.radii,
+      bounds,
+      child.radii,
+      child.shadowColor,
+      child.shadowSigma,
+      0u32
+    )
+  }
+  scenePushQuad(scene, bounds, child.background, child.borderColor, child.borderWidths, child.radii)
+  if (child.hasUnderline) {
+    val underlineRectangle = childUnderlineRect(bounds, child, scale, true)
+    scenePushUnderline(
+      scene,
+      underlineRectangle,
+      child.underlineColor,
+      child.underlineThickness,
+      1.0f32,
+      4.0f32,
+      child.underlineWavy
+    )
+  }
+  sceneEndSpan(scene, start)
+}
+
+internal fun canPatchChildInScene(
+  scene: &GpuScene,
+  span: PrimitiveSpan,
+  bounds: Rect,
+  child: &RetainedChildSpec,
+  scale: F32
+): Bool {
+  val quadCount = sceneSpanLen(span.quadStart, span.quadEnd)
+  val quadCulled = sceneIsCulledByClip(scene, bounds, SCENE_CLIP_ROOT)
+  if (quadCulled && quadCount != 0u32) { return false }
+  if (!quadCulled && quadCount != 1u32) { return false }
+  val underlineCount = sceneSpanLen(span.underlineStart, span.underlineEnd)
+  if (child.hasUnderline) {
+    if (
+      underlineCount != 1u32 || child.underlineWidth <= 0.0f32 || child.underlineThickness <= 0.0f32
+    ) {
+      return false
+    }
+    val underlineRectangle = childUnderlineRect(bounds, child, scale, true)
+    if (underlineRectangle.width <= 0.0f32 || underlineRectangle.height <= 0.0f32) { return false }
+    if (span.underlineStart.toU64() >= scene.underlines.len) { return false }
+    val underlineClip = scene.underlines[span.underlineStart.toU64()].clip
+    if (sceneIsCulledByClip(scene, underlineRectangle, underlineClip)) { return false }
+  } else if (underlineCount != 0u32) {
+    return false
+  }
+  true
+}
+
+private fun patchChildInScene(
+  scene: &mut GpuScene,
+  span: PrimitiveSpan,
+  bounds: Rect,
+  child: &RetainedChildSpec,
+  scale: F32
+): Bool {
+  if (!canPatchChildInScene(scene, span, bounds, child, scale)) { return false }
+  var patched = true
+  if (span.quadStart < span.quadEnd) {
+    patched = scenePatchQuadAppearance(
+      scene,
+      span.quadStart,
+      child.background,
+      child.borderColor,
+      child.borderWidths,
+      child.radii
+    )
+  }
+  if (patched && child.hasUnderline && span.underlineStart < span.underlineEnd) {
+    val underlineRectangle = childUnderlineRect(bounds, child, scale, true)
+    patched = scenePatchUnderline(
+      scene,
+      span.underlineStart,
+      underlineRectangle,
+      child.underlineColor,
+      child.underlineThickness,
+      child.underlineWavy
+    )
+  }
+  patched
+}
+
+private fun childIdsMatch(previous: &Buf<U64>, children: &Buf<RetainedChildSpec>): Bool {
+  if (previous.len != children.len) { return false }
+  for (i in 0u64 until previous.len) {
+    if (previous[i] != children[i].nodeId) { return false }
+  }
+  true
+}
+
+// Patches the appearance of every changed child in copies of scene and memo table. False leaves them
+// half patched, so the caller drops them and rebuilds.
+private fun patchStepScene(
+  runtime: &RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  plan: &StepPlan,
+  scene: &mut GpuScene,
+  memo: &mut MemoTable
+): Bool {
+  scene.damageRects.clear()
+  for (i in 0u64 until specification.children.len) {
+    val child = specification.children[i].share()
+    val rectangle = plan.rectangles[i]
+    val previous = memoTableGet(runtime.memo, child.nodeId)
+    val span = if (previous != null) { previous.span } else { primitiveSpanEmpty() }
+    if (plan.decisions[i] == RetainedDecision.PatchAppearance) {
+      if (!patchChildInScene(scene, span, rectangle, child, plan.scale)) { return false }
+    }
+    memoTablePut(memo, stepMemoEntry(plan, child, rectangle, span))
+  }
+  true
+}
+
+// Replays, replays and patches, or emits one child according to its decision.
+private fun emitPlannedChild(
+  runtime: &RetainedRuntime,
+  plan: &StepPlan,
+  index: U64,
+  child: &RetainedChildSpec,
+  built: &mut GpuScene
+): PrimitiveSpan {
+  val rectangle = plan.rectangles[index]
+  val decision = plan.decisions[index]
+  val previous = memoTableGet(runtime.memo, child.nodeId)
+  if (previous == null || decision == RetainedDecision.FullRebuild) {
+    return emitChildToScene(built, rectangle, child, plan.scale)
+  }
+  val patches = decision == RetainedDecision.PatchAppearance
+  if (patches && !canPatchChildInScene(
+    runtime.scene,
+    previous.span,
+    rectangle,
+    child,
+    plan.scale
+  )) {
+    return emitChildToScene(built, rectangle, child, plan.scale)
+  }
+  val replayed = sceneReplaySpan(
+    runtime.scene,
+    previous.span,
+    built,
+    0.0f32,
+    0.0f32,
+    SCENE_CLIP_ROOT,
+    SCENE_LAYER_ROOT
+  )
+  if (patches && !patchChildInScene(built, replayed, rectangle, child, plan.scale)) {
+    emitChildToScene(built, rectangle, child, plan.scale)
+  } else {
+    replayed
+  }
+}
+
+private fun rebuildStepScene(
+  runtime: &RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  plan: &StepPlan,
+  memo: &mut MemoTable
+): GpuScene {
+  var built = sceneNewPhysical(
+    specification.environment.widthPx,
+    specification.environment.heightPx,
+    plan.scale
+  )
+  scenePushQuad(
+    built,
+    plan.viewport,
+    specification.rootBackground,
+    specification.rootBorderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  for (i in 0u64 until specification.children.len) {
+    val child = specification.children[i].share()
+    val span = emitPlannedChild(runtime, plan, i, child, built)
+    memoTablePut(memo, stepMemoEntry(plan, child, plan.rectangles[i], span))
+  }
+  sceneSortByLayerAndOrder(built)
+  built.damageRects.clear()
+  built
+}
+
+// Next GPU scene; `memo` receives this frame's entries.
+internal fun stepScene(
+  runtime: &RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  plan: &StepPlan,
+  memo: &mut MemoTable
+): GpuScene {
+  val rootUnchanged =
+    !plan.rebuild && runtime.previousRootId == specification.rootId &&
+    runtime.previousRootBackgroundHash == plan.rootBackgroundHash
+  val canPatchInPlace =
+    rootUnchanged && plan.fullRebuilds == 0u32 && plan.patchHits > 0u32 &&
+    childIdsMatch(runtime.previousChildIds, specification.children) &&
+    runtime.scene.quads.len > 0u64
+  if (canPatchInPlace) {
+    var patchedScene = runtime.scene.share()
+    var patchedMemo = memo.share()
+    if (patchStepScene(runtime, specification, plan, patchedScene, patchedMemo)) {
+      memo = patchedMemo
+      return patchedScene
+    }
+  }
+  rebuildStepScene(runtime, specification, plan, memo)
+}

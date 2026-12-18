@@ -1,0 +1,325 @@
+package cuju
+
+// Default font size and approximate proportional advance widths per code point.
+
+const DEFAULT_FONT_SIZE: F32 = 14.0f32
+
+@noabort
+fun uiIsWideCodepoint(codepoint: U32): Bool =
+  (codepoint >= 0x1100u32 && codepoint <= 0x115Fu32) ||
+  (codepoint >= 0x2E80u32 && codepoint <= 0x3029u32) ||
+  (codepoint >= 0x3030u32 && codepoint <= 0x3098u32) ||
+  (codepoint >= 0x309Bu32 && codepoint <= 0x9FFFu32) ||
+  (codepoint >= 0xAC00u32 && codepoint <= 0xD7A3u32) ||
+  (codepoint >= 0xF900u32 && codepoint <= 0xFAFFu32) ||
+  (codepoint >= 0xFE10u32 && codepoint <= 0xFE1Fu32) ||
+  (codepoint >= 0xFE30u32 && codepoint <= 0xFE6Fu32) ||
+  (codepoint >= 0xFF01u32 && codepoint <= 0xFF60u32) ||
+  (codepoint >= 0xFFE0u32 && codepoint <= 0xFFE6u32) ||
+  (codepoint >= 0x20000u32 && codepoint <= 0x2FFFFu32)
+
+// Advances of ' ' .. '@': punctuation, symbols and digits
+private fun asciiSymbolAdvanceMilli(codepoint: U32): U32 = when (codepoint) {
+  32u32 -> 224u32 // ' '
+  33u32 -> 323u32 // '!'
+  34u32 -> 474u32 // '"'
+  35u32 -> 555u32 // '#'
+  36u32 -> 555u32 // '$'
+  37u32 -> 921u32 // '%'
+  38u32 -> 680u32 // '&'
+  39u32 -> 278u32 // '\''
+  40u32 -> 338u32 // '('
+  41u32 -> 338u32 // ')'
+  42u32 -> 467u32 // '*'
+  43u32 -> 555u32 // '+'
+  44u32 -> 278u32 // ','
+  45u32 -> 347u32 // '-'
+  46u32 -> 278u32 // '.'
+  47u32 -> 392u32 // '/'
+  48u32 -> 555u32 // '0'
+  49u32 -> 555u32 // '1'
+  50u32 -> 555u32 // '2'
+  51u32 -> 555u32 // '3'
+  52u32 -> 555u32 // '4'
+  53u32 -> 555u32 // '5'
+  54u32 -> 555u32 // '6'
+  55u32 -> 555u32 // '7'
+  56u32 -> 555u32 // '8'
+  57u32 -> 555u32 // '9'
+  58u32 -> 278u32 // ':'
+  59u32 -> 278u32 // ';'
+  60u32 -> 555u32 // '<'
+  61u32 -> 555u32 // '='
+  62u32 -> 555u32 // '>'
+  63u32 -> 474u32 // '?'
+  64u32 -> 946u32 // '@'
+  else -> 550u32
+}
+
+// Advances of 'A' .. '~': letters and the punctuation between and after them
+private fun asciiLetterAdvanceMilli(codepoint: U32): U32 = when (codepoint) {
+  65u32 -> 608u32 // 'A'
+  66u32 -> 657u32 // 'B'
+  67u32 -> 638u32 // 'C'
+  68u32 -> 688u32 // 'D'
+  69u32 -> 589u32 // 'E'
+  70u32 -> 552u32 // 'F'
+  71u32 -> 689u32 // 'G'
+  72u32 -> 728u32 // 'H'
+  73u32 -> 293u32 // 'I'
+  74u32 -> 535u32 // 'J'
+  75u32 -> 646u32 // 'K'
+  76u32 -> 543u32 // 'L'
+  77u32 -> 812u32 // 'M'
+  78u32 -> 723u32 // 'N'
+  79u32 -> 742u32 // 'O'
+  80u32 -> 633u32 // 'P'
+  81u32 -> 742u32 // 'Q'
+  82u32 -> 635u32 // 'R'
+  83u32 -> 596u32 // 'S'
+  84u32 -> 599u32 // 'T'
+  85u32 -> 721u32 // 'U'
+  86u32 -> 575u32 // 'V'
+  87u32 -> 878u32 // 'W'
+  88u32 -> 573u32 // 'X'
+  89u32 -> 531u32 // 'Y'
+  90u32 -> 603u32 // 'Z'
+  91u32 -> 338u32 // '['
+  92u32 -> 392u32 // '\\'
+  93u32 -> 338u32 // ']'
+  94u32 -> 555u32 // '^'
+  95u32 -> 559u32 // '_'
+  96u32 -> 606u32 // '`'
+  97u32 -> 563u32 // 'a'
+  98u32 -> 618u32 // 'b'
+  99u32 -> 510u32 // 'c'
+  100u32 -> 620u32 // 'd'
+  101u32 -> 554u32 // 'e'
+  102u32 -> 325u32 // 'f'
+  103u32 -> 564u32 // 'g'
+  104u32 -> 607u32 // 'h'
+  105u32 -> 275u32 // 'i'
+  106u32 -> 275u32 // 'j'
+  107u32 -> 552u32 // 'k'
+  108u32 -> 284u32 // 'l'
+  109u32 -> 926u32 // 'm'
+  110u32 -> 610u32 // 'n'
+  111u32 -> 606u32 // 'o'
+  112u32 -> 620u32 // 'p'
+  113u32 -> 620u32 // 'q'
+  114u32 -> 388u32 // 'r'
+  115u32 -> 468u32 // 's'
+  116u32 -> 377u32 // 't'
+  117u32 -> 607u32 // 'u'
+  118u32 -> 521u32 // 'v'
+  119u32 -> 802u32 // 'w'
+  120u32 -> 498u32 // 'x'
+  121u32 -> 521u32 // 'y'
+  122u32 -> 475u32 // 'z'
+  123u32 -> 338u32 // '{'
+  124u32 -> 270u32 // '|'
+  125u32 -> 338u32 // '}'
+  126u32 -> 555u32 // '~'
+  else -> 550u32
+}
+
+/// Proportional sans-serif advance width in 1/1000 em (calibrated to Noto Sans / Segoe UI / Inter).
+fun uiCodepointAdvanceMilli(codepoint: U32): U32 {
+  if (codepoint == 9u32) { return 896u32 }
+  if (codepoint < 32u32) { return 0u32 }
+  if (codepoint <= 64u32) { return asciiSymbolAdvanceMilli(codepoint) }
+  if (codepoint <= 126u32) { return asciiLetterAdvanceMilli(codepoint) }
+  if (isZeroAdvanceCodepoint(codepoint)) { return 0u32 }
+  if (codepoint == 0x2014u32) { return 1000u32 } // em dash '—'
+  if (codepoint == 0x2013u32) { return 500u32 } // en dash '–'
+  if (codepoint == 0x2022u32) { return 420u32 } // bullet '•'
+  if (codepoint == 0x2026u32) { return 834u32 } // ellipsis '…'
+  if (uiIsWideCodepoint(codepoint)) { return 1000u32 }
+  symbolAdvanceMilli(codepoint) ?: 550u32
+}
+
+fun uiCodepointAdvancePx(codepoint: U32, fontSize: F32): F32 {
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  resolvedFontSize * (uiCodepointAdvanceMilli(codepoint).toF32() * 0.001f32)
+}
+
+@noabort
+fun uiIsZeroWidthCodepoint(codepoint: U32): Bool =
+  (codepoint >= 0x0300u32 && codepoint <= 0x036Fu32) ||
+  (codepoint >= 0x1AB0u32 && codepoint <= 0x1AFFu32) ||
+  (codepoint >= 0x1DC0u32 && codepoint <= 0x1DFFu32) ||
+  (codepoint >= 0x200Bu32 && codepoint <= 0x200Fu32) ||
+  (codepoint >= 0x202Au32 && codepoint <= 0x202Eu32) ||
+  (codepoint >= 0x2060u32 && codepoint <= 0x206Fu32) ||
+  (codepoint >= 0x20D0u32 && codepoint <= 0x20FFu32) ||
+  (codepoint >= 0xFE00u32 && codepoint <= 0xFE0Fu32) ||
+  (codepoint >= 0xFE20u32 && codepoint <= 0xFE2Fu32) || codepoint == 0xFEFFu32 ||
+  (codepoint >= 0xE0000u32 && codepoint <= 0xE007Fu32) ||
+  (codepoint >= 0xE0100u32 && codepoint <= 0xE01EFu32)
+
+@noabort
+fun uiIsEmojiWideCodepoint(codepoint: U32): Bool =
+  codepoint >= 0x1F300u32 && codepoint <= 0x1FAFFu32
+
+/// Monospace cell widths in 1/1000 em: narrow and wide (CJK) cells of the regular and bold
+/// faces, and the emoji cell. Hosts report their fonts' real widths in `InputEvent.FontMetrics`.
+@derive(Eq)
+data MonoAdvances(
+  val regular: U32,
+  val regularWide: U32,
+  val bold: U32,
+  val boldWide: U32,
+  val emoji: U32
+)
+
+/// Cell widths until a host reports its fonts.
+@noabort
+fun monoAdvancesDefault(): MonoAdvances =
+  MonoAdvances(
+    regular = 600u32,
+    regularWide = 1200u32,
+    bold = 600u32,
+    boldWide = 1200u32,
+    emoji = 1200u32
+  )
+
+@noabort
+private fun validAdvance(advanceThousandths: U32): Bool =
+  advanceThousandths > 0u32 && advanceThousandths <= 4000u32
+
+/// Whether every cell width is positive and at most 4 em.
+@noabort
+fun monoAdvancesValid(metrics: MonoAdvances): Bool =
+  validAdvance(metrics.regular) && validAdvance(metrics.regularWide) &&
+  validAdvance(metrics.bold) &&
+  validAdvance(metrics.boldWide) && validAdvance(metrics.emoji)
+
+/// Monospace advance width in 1/1000 em: 0 for zero-width/control/combining, the wide cell for
+/// CJK, the emoji cell for emoji, four narrow cells for tab, and one narrow cell otherwise.
+@noabort
+fun uiMonoCodepointAdvanceMilli(codepoint: U32, cells: MonoAdvances, bold: Bool = false): U32 {
+  val narrow = if (bold) { cells.bold } else { cells.regular }
+  if (codepoint == 9u32) { return narrow *% 4u32 }
+  if (codepoint < 32u32 || codepoint == 0x7Fu32 || isZeroAdvanceCodepoint(codepoint)) { return 0u32 }
+  if (uiIsEmojiWideCodepoint(codepoint)) { return cells.emoji }
+  if (uiIsWideCodepoint(codepoint)) { return if (bold) { cells.boldWide } else { cells.regularWide } }
+  narrow
+}
+
+/// Entries of `InputEvent.BoldAdvances`: the proportional bold advances, in 1/1000 em, of ' ' to
+/// '~', en dash, em dash, bullet, ellipsis, a wide (CJK) code point and any other one.
+const BOLD_ADVANCE_COUNT: U64 = 101u64
+
+/// Whether `boldAdvances` has every entry, each positive and at most 4 em.
+fun boldAdvancesValid(boldAdvances: &Buf<U32>): Bool {
+  if (boldAdvances.len != BOLD_ADVANCE_COUNT) { return false }
+  for (advanceThousandths in boldAdvances) {
+    if (!validAdvance(advanceThousandths)) { return false }
+  }
+  true
+}
+
+private fun boldAdvanceIndex(codepoint: U32): U64 =
+  if (codepoint >= 32u32 && codepoint <= 126u32) {
+    (codepoint - 32u32).toU64()
+  } else if (codepoint == 0x2013u32) {
+    95u64
+  } else if (codepoint == 0x2014u32) {
+    96u64
+  } else if (codepoint == 0x2022u32) {
+    97u64
+  } else if (codepoint == 0x2026u32) {
+    98u64
+  } else if (uiIsWideCodepoint(codepoint)) {
+    99u64
+  } else {
+    100u64
+  }
+
+// Bold faces are about 7.5 % wider, except for full-width code points and fallback symbols.
+private fun estimatedBoldAdvanceMilli(codepoint: U32): U32 {
+  val regular = uiCodepointAdvanceMilli(codepoint)
+  if (
+    isZeroAdvanceCodepoint(codepoint) || uiIsWideCodepoint(codepoint) ||
+      symbolAdvanceMilli(codepoint) != null
+  ) {
+    regular
+  } else {
+    regular *% 43u32 / 40u32
+  }
+}
+
+/// Proportional regular advance width in 1/1000 em: the host's own in `regularAdvances` when it
+/// reported them, else the built-in proportional heuristic.
+fun uiRegularCodepointAdvanceMilli(codepoint: U32, regularAdvances: &Buf<U32>): U32 {
+  if (regularAdvances.len != BOLD_ADVANCE_COUNT) { return uiCodepointAdvanceMilli(codepoint) }
+  if (codepoint == 9u32) { return regularAdvances[0u64] *% 4u32 }
+  if (codepoint < 32u32) { return 0u32 }
+  if (isZeroAdvanceCodepoint(codepoint)) { return 0u32 }
+  if (!uiIsWideCodepoint(codepoint)) {
+    val symbolAdvance = symbolAdvanceMilli(codepoint)
+    if (symbolAdvance != null) { return symbolAdvance }
+  }
+  regularAdvances[boldAdvanceIndex(codepoint)]
+}
+
+/// Proportional bold advance width in 1/1000 em: the host's own in `boldAdvances` when it reported
+/// them, else an estimate.
+fun uiBoldCodepointAdvanceMilli(codepoint: U32, boldAdvances: &Buf<U32>): U32 {
+  if (boldAdvances.len != BOLD_ADVANCE_COUNT) { return estimatedBoldAdvanceMilli(codepoint) }
+  if (codepoint == 9u32) { return boldAdvances[0u64] *% 4u32 }
+  if (codepoint < 32u32) { return 0u32 }
+  if (isZeroAdvanceCodepoint(codepoint)) { return 0u32 }
+  // Fallback fonts draw symbols at any weight alike.
+  if (!uiIsWideCodepoint(codepoint)) {
+    val symbolAdvance = symbolAdvanceMilli(codepoint)
+    if (symbolAdvance != null) { return symbolAdvance }
+  }
+  boldAdvances[boldAdvanceIndex(codepoint)]
+}
+
+/// Weight proportional text is drawn in, for measuring it; `boldAdvances` and `regularAdvances`
+/// are the host's.
+data TextFace(
+  val bold: Bool = false,
+  val boldAdvances: Buf<U32> = Buf<U32>(),
+  val regularAdvances: Buf<U32> = Buf<U32>()
+)
+
+fun textFaceAdvanceMilli(codepoint: U32, face: &TextFace): U32 =
+  if (face.bold) {
+    uiBoldCodepointAdvanceMilli(codepoint, face.boldAdvances)
+  } else {
+    uiRegularCodepointAdvanceMilli(codepoint, face.regularAdvances)
+  }
+
+fun textFaceAdvancePx(codepoint: U32, fontSize: F32, face: &TextFace): F32 {
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  resolvedFontSize * (textFaceAdvanceMilli(codepoint, face).toF32() * 0.001f32)
+}
+
+fun uiMeasureBytesPrefixWidth(
+  bytes: &Bytes,
+  byteLimit: U64,
+  fontSize: F32,
+  face: TextFace? = null
+): F32 {
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val limit = if (byteLimit < bytes.len) { byteLimit } else { bytes.len }
+  val effectiveFace = face ?: TextFace()
+  var position = 0u64
+  var totalThousandths = 0u64
+  while (position < limit) decreases (limit - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val nextPosition =
+      if (decoded.nextPosition > position && decoded.nextPosition <= bytes.len) {
+        decoded.nextPosition
+      } else {
+        position +% 1u64
+      }
+    totalThousandths =
+      totalThousandths +% textFaceAdvanceMilli(decoded.codepoint, effectiveFace).toU64()
+    position = nextPosition
+  }
+  resolvedFontSize * (totalThousandths.toF32() * 0.001f32)
+}

@@ -1,0 +1,468 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.scene.*
+
+// Smoke test for damage merging and the tracker.
+
+fun damageSmoke(): U32 {
+  val viewportWidth = 1280i32
+  val viewportHeight = 720i32
+  var tracker = damageTrackerNew(viewportWidth, viewportHeight)
+
+  // Frame 1: initial frame must be FULL
+  damageTrackerBeginFrame(tracker, viewportWidth, viewportHeight)
+  damageTrackerRecordPrimHash(tracker, IntRect(10i32, 10i32, 50i32, 50i32), 0x1111u64)
+  val frame1Result = damageTrackerEndFrame(tracker)
+  if (frame1Result.kind != DamageKind.Full) { return 10u32 }
+
+  // Frame 2: identical primitive -> NONE
+  damageTrackerBeginFrame(tracker, viewportWidth, viewportHeight)
+  damageTrackerRecordPrimHash(tracker, IntRect(10i32, 10i32, 50i32, 50i32), 0x1111u64)
+  val frame2Result = damageTrackerEndFrame(tracker)
+  if (frame2Result.kind != DamageKind.None || frame2Result.rectangles.len != 0u64) { return 11u32 }
+
+  // Frame 3: change tile (0,0) hash -> PARTIAL covering [0,0,64,64]
+  damageTrackerBeginFrame(tracker, viewportWidth, viewportHeight)
+  damageTrackerRecordPrimHash(tracker, IntRect(10i32, 10i32, 50i32, 50i32), 0x2222u64)
+  val frame3Result = damageTrackerEndFrame(tracker)
+  if (frame3Result.kind != DamageKind.Partial || frame3Result.rectangles.len != 1u64) {
+    return 12u32
+  }
+  if (!intRectContains(frame3Result.rectangles[0u64], IntRect(10i32, 10i32, 50i32, 50i32))) {
+    return 13u32
+  }
+
+  // Frame 4: keep tile (0,0) same, add blur-inflated change at (400, 300)
+  val blurPadding = damageBlurPadPx(4.0f32)
+  if (blurPadding != 12i32) { return 14u32 }
+  damageTrackerBeginFrame(tracker, viewportWidth, viewportHeight)
+  damageTrackerRecordPrimHash(tracker, IntRect(10i32, 10i32, 50i32, 50i32), 0x2222u64)
+  damageTrackerRecordPrimHashInflated(
+    tracker,
+    IntRect(400i32, 300i32, 40i32, 40i32),
+    blurPadding,
+    0x3333u64
+  )
+  val frame4Result = damageTrackerEndFrame(tracker)
+  if (frame4Result.kind != DamageKind.Partial || frame4Result.rectangles.len != 1u64) {
+    return 15u32
+  }
+  if (!intRectContains(frame4Result.rectangles[0u64], IntRect(388i32, 288i32, 64i32, 64i32))) {
+    return 16u32
+  }
+
+  // Query bufferAge = 2 (frames 3 + 4): must cover BOTH tile (0,0) and (400,300)!
+  val queryAge2 = damageTrackerQueryBufferAge(tracker, 2u32)
+  if (queryAge2.kind != DamageKind.Partial || queryAge2.rectangles.len != 2u64) { return 17u32 }
+  var coversFirst = false
+  var coversSecond = false
+  for (i in 0u64 until queryAge2.rectangles.len) {
+    if (intRectContains(queryAge2.rectangles[i], IntRect(10i32, 10i32, 50i32, 50i32))) {
+      coversFirst = true
+    }
+    if (intRectContains(queryAge2.rectangles[i], IntRect(388i32, 288i32, 64i32, 64i32))) {
+      coversSecond = true
+    }
+  }
+  if (!coversFirst || !coversSecond) { return 18u32 }
+
+  // Advance 6 more partial frames (frames 5..10) so frame 1 (FULL) ages out of the 8-frame window!
+  for (frameOffsetU32 in 0u32 until 6u32) {
+    val frameOffset = frameOffsetU32.truncI32()
+    damageTrackerBeginFrame(tracker, viewportWidth, viewportHeight)
+    damageTrackerRecordPrimHash(tracker, IntRect(10i32, 10i32, 50i32, 50i32), 0x2222u64)
+    damageTrackerRecordPrimHashInflated(
+      tracker,
+      IntRect(400i32, 300i32, 40i32, 40i32),
+      blurPadding,
+      0x3333u64
+    )
+    damageTrackerRecordPrimHash(
+      tracker,
+      IntRect(700i32 +% frameOffset *% 64i32, 100i32, 20i32, 20i32),
+      0x5000u64 +% frameOffsetU32.toU64()
+    )
+    val frameResult = damageTrackerEndFrame(tracker)
+    if (frameResult.kind != DamageKind.Partial) { return 19u32 }
+  }
+  // bufferAge = 8 (frames 3..10, all partial/none) must return PARTIAL
+  val queryAge8 = damageTrackerQueryBufferAge(tracker, 8u32)
+  if (
+    queryAge8.kind != DamageKind.Partial ||
+      queryAge8.rectangles.len == 0u64 || queryAge8.rectangles.len > 16u64
+  ) {
+    return 20u32
+  }
+  // bufferAge = 9 (>8) must fallback to FULL
+  val queryAge9 = damageTrackerQueryBufferAge(tracker, 9u32)
+  if (queryAge9.kind != DamageKind.Full) { return 21u32 }
+
+  // Viewport resize forces FULL
+  damageTrackerBeginFrame(tracker, 800i32, 600i32)
+  val resizeResult = damageTrackerEndFrame(tracker)
+  if (resizeResult.kind != DamageKind.Full) { return 22u32 }
+
+  // Merge >20 overlapping + scattered rects into <=16 pairwise-disjoint rects covering every input
+  var manyRectangles = Buf<IntRect>()
+  for (indexU32 in 0u32 until 24u32) {
+    val index = indexU32.truncI32()
+    val x = (index % 6i32) *% 180i32 +% (index % 2i32) *% 10i32
+    val y = (index / 6i32) *% 140i32 +% (index % 3i32) *% 8i32
+    manyRectangles.push(IntRect(x, y, 45i32, 35i32))
+  }
+  // Add an overlapping pair and an out-of-bounds rect
+  manyRectangles.push(IntRect(20i32, 20i32, 60i32, 50i32))
+  manyRectangles.push(IntRect(-10i32, -10i32, 30i32, 30i32))
+  val merged = damageMergeRects(manyRectangles, DAMAGE_MAX_RECTS, viewportWidth, viewportHeight)
+  if (merged.len == 0u64 || merged.len > 16u64) { return 30u32 }
+
+  // Check pairwise disjointness and viewport bounds
+  for (i in 0u64 until merged.len) {
+    if (!intRectContains(IntRect(0i32, 0i32, viewportWidth, viewportHeight), merged[i])) {
+      return 31u32
+    }
+    for (j in (i +% 1u64) until merged.len) {
+      if (!intRectDisjoint(merged[i], merged[j])) { return 32u32 }
+    }
+  }
+  // Check every clipped input rect is fully contained in some output rect
+  for (i in 0u64 until manyRectangles.len) {
+    val clipped = intRectClip(manyRectangles[i], viewportWidth, viewportHeight)
+    if (!intRectIsEmpty(clipped)) {
+      var covered = false
+      for (j in 0u64 until merged.len) {
+        if (intRectContains(merged[j], clipped)) {
+          covered = true
+          break
+        }
+      }
+      if (!covered) { return 33u32 }
+    }
+  }
+
+  // Scene integration check
+  var scene = sceneNewPhysical(800u32, 600u32, 1.0f32)
+  damageTrackerBeginFrame(tracker, 800i32, 600i32)
+  damageTrackerRecordRect(tracker, IntRect(100i32, 100i32, 60i32, 60i32))
+  val committedKind = damageTrackerCommitToScene(tracker, scene, 1u32)
+  if (committedKind != DamageKind.Partial || scene.damageRects.len == 0u64) { return 40u32 }
+
+  // Regression: extreme I32 inflation & negative-origin wide rects must never lose visible positive-X damage
+  val inflatedMaximum = damageRectInflateClipped(
+    IntRect(-100i32, 0i32, 200i32, 100i32),
+    2_147_483_647i32,
+    viewportWidth,
+    viewportHeight
+  )
+  if (!intRectEq(inflatedMaximum, IntRect(0i32, 0i32, viewportWidth, viewportHeight))) {
+    return 41u32
+  }
+
+  val wideRectangle = IntRect(-2_147_483_640i32, 0i32, 2_147_483_647i32, 100i32)
+  val inflatedWide = damageRectInflateClipped(wideRectangle, 12i32, viewportWidth, viewportHeight)
+  if (!intRectEq(inflatedWide, IntRect(0i32, 0i32, 19i32, 112i32))) { return 42u32 }
+
+  // Standalone damageRectInflate followed by intRectClip also preserves visible positive-X regions
+  val inflatedMaximumStandalone = intRectClip(
+    damageRectInflate(IntRect(-100i32, 0i32, 200i32, 100i32), 2_147_483_647i32),
+    viewportWidth,
+    viewportHeight
+  )
+  if (!intRectEq(inflatedMaximumStandalone, IntRect(0i32, 0i32, viewportWidth, viewportHeight))) {
+    return 43u32
+  }
+  val inflatedWideStandalone =
+    intRectClip(damageRectInflate(wideRectangle, 12i32), viewportWidth, viewportHeight)
+  if (!intRectEq(inflatedWideStandalone, IntRect(0i32, 0i32, 19i32, 112i32))) { return 44u32 }
+
+  // damageTrackerRecordPrimHashInflated marks tile (0, 0) dirty for wide negative-origin rect
+  var wideTracker = damageTrackerNew(viewportWidth, viewportHeight)
+  damageTrackerBeginFrame(wideTracker, viewportWidth, viewportHeight)
+  damageTrackerEndFrame(wideTracker)
+  damageTrackerBeginFrame(wideTracker, viewportWidth, viewportHeight)
+  damageTrackerRecordPrimHashInflated(wideTracker, wideRectangle, 12i32, 0x9999u64)
+  val wideResult = damageTrackerEndFrame(wideTracker)
+  if (wideResult.kind != DamageKind.Partial || wideResult.rectangles.len == 0u64) { return 45u32 }
+  if (!intRectContains(wideResult.rectangles[0u64], IntRect(0i32, 0i32, 19i32, 112i32))) {
+    return 46u32
+  }
+
+  // Scene tile-diff check: unchanged -> None; single small quad change -> local Partial << 10%;
+  // insertion that shifts later draw-order ids -> only inserted tile is dirty.
+  var firstScene = sceneNewPhysical(1280u32, 800u32, 1.0f32)
+  scenePushQuad(
+    firstScene,
+    Rect(0.0f32, 0.0f32, 1280.0f32, 800.0f32),
+    ColorF32(0.95f32, 0.95f32, 0.95f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  scenePushQuad(
+    firstScene,
+    Rect(20.0f32, 20.0f32, 40.0f32, 20.0f32),
+    ColorF32(0.2f32, 0.4f32, 0.9f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiUniform(10.0f32)
+  )
+  scenePushQuad(
+    firstScene,
+    Rect(400.0f32, 300.0f32, 300.0f32, 200.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    ColorF32(0.8f32, 0.8f32, 0.8f32, 1.0f32),
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(8.0f32)
+  )
+  val firstGrid = sceneComputeTileHashes(firstScene, 1280i32, 800i32)
+
+  // Identical scene -> DamageKind.None
+  val diffSame = sceneDiffTileHashes(
+    firstGrid.columns,
+    firstGrid.rows,
+    firstGrid.hashes,
+    firstGrid,
+    1280i32,
+    800i32
+  )
+  if (diffSame.kind != DamageKind.None || diffSame.rectangles.len != 0u64) { return 47u32 }
+
+  // Insert an extra quad at (20, 20, 40, 20) BEFORE cardA (shifting cardA's order!) -> only switch tile dirty
+  var secondScene = sceneNewPhysical(1280u32, 800u32, 1.0f32)
+  scenePushQuad(
+    secondScene,
+    Rect(0.0f32, 0.0f32, 1280.0f32, 800.0f32),
+    ColorF32(0.95f32, 0.95f32, 0.95f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  scenePushQuad(
+    secondScene,
+    Rect(20.0f32, 20.0f32, 40.0f32, 20.0f32),
+    ColorF32(0.1f32, 0.7f32, 0.3f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiUniform(10.0f32)
+  )
+  scenePushQuad(
+    secondScene,
+    Rect(42.0f32, 23.0f32, 14.0f32, 14.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiUniform(7.0f32)
+  )
+  scenePushQuad(
+    secondScene,
+    Rect(400.0f32, 300.0f32, 300.0f32, 200.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    ColorF32(0.8f32, 0.8f32, 0.8f32, 1.0f32),
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(8.0f32)
+  )
+  val secondGrid = sceneComputeTileHashes(secondScene, 1280i32, 800i32)
+  val diffSwitch = sceneDiffTileHashes(
+    firstGrid.columns,
+    firstGrid.rows,
+    firstGrid.hashes,
+    secondGrid,
+    1280i32,
+    800i32
+  )
+  if (diffSwitch.kind != DamageKind.Partial || diffSwitch.rectangles.len != 1u64) { return 48u32 }
+  val damageArea = intRectAreaI64(diffSwitch.rectangles[0u64])
+  // 1 tile = 64x64 = 4096 px (< 0.5% of 1280x800 = 1,024,000 px)
+  if (
+    !intRectContains(diffSwitch.rectangles[0u64], IntRect(20i32, 20i32, 40i32, 20i32)) ||
+      damageArea *% 100i64 > 1280i64 *% 800i64
+  ) {
+    return 49u32
+  }
+
+  // Regression (Finding 1): downward mixing prevents high-bit cancellation when toggling bg+border
+  // alpha 0 <-> 1 on a 120x32 rgb(0, 120, 212) quad at (32, 72) AND on bit-63 pair flips.
+  val highBit = 0x8000_0000_0000_0000u64
+  val mixPairFirst = damageMixHash(damageMixHash(DAMAGE_HASH_SEED, 0x1234_5678u64), 0x9abc_def0u64)
+  val mixPairSecond = damageMixHash(
+    damageMixHash(DAMAGE_HASH_SEED, 0x1234_5678u64 ^ highBit),
+    0x9abc_def0u64 ^ highBit
+  )
+  if (mixPairFirst == mixPairSecond) { return 50u32 }
+  val mixZeroFirst = damageMixHash(damageMixHash(DAMAGE_HASH_SEED, 0u64), 0u64)
+  val mixZeroSecond = damageMixHash(damageMixHash(DAMAGE_HASH_SEED, highBit), highBit)
+  if (mixZeroFirst == mixZeroSecond) { return 51u32 }
+
+  val brandRed = 0.0f32
+  val brandGreen = 120.0f32 / 255.0f32
+  val brandBlue = 212.0f32 / 255.0f32
+  val quadRectangle = Rect(32.0f32, 72.0f32, 120.0f32, 32.0f32)
+  var sceneAlpha0 = sceneNewPhysical(800u32, 600u32, 1.0f32)
+  scenePushQuad(
+    sceneAlpha0,
+    quadRectangle,
+    ColorF32(brandRed, brandGreen, brandBlue, 0.0f32),
+    ColorF32(brandRed, brandGreen, brandBlue, 0.0f32),
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(4.0f32)
+  )
+  var sceneAlpha1 = sceneNewPhysical(800u32, 600u32, 1.0f32)
+  scenePushQuad(
+    sceneAlpha1,
+    quadRectangle,
+    ColorF32(brandRed, brandGreen, brandBlue, 1.0f32),
+    ColorF32(brandRed, brandGreen, brandBlue, 1.0f32),
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(4.0f32)
+  )
+  val gridAlpha0 = sceneComputeTileHashes(sceneAlpha0, 800i32, 600i32)
+  val gridAlpha1 = sceneComputeTileHashes(sceneAlpha1, 800i32, 600i32)
+  val diffAlpha01 = sceneDiffTileHashes(
+    gridAlpha0.columns,
+    gridAlpha0.rows,
+    gridAlpha0.hashes,
+    gridAlpha1,
+    800i32,
+    600i32
+  )
+  if (diffAlpha01.kind != DamageKind.Partial || diffAlpha01.rectangles.len == 0u64) { return 52u32 }
+  if (!intRectContains(
+    diffAlpha01.rectangles[0u64],
+    IntRect(32i32, 72i32, 120i32, 32i32)
+  )) { return 53u32 }
+  val diffAlpha10 = sceneDiffTileHashes(
+    gridAlpha1.columns,
+    gridAlpha1.rows,
+    gridAlpha1.hashes,
+    gridAlpha0,
+    800i32,
+    600i32
+  )
+  if (diffAlpha10.kind != DamageKind.Partial || diffAlpha10.rectangles.len == 0u64) { return 54u32 }
+
+  // Bit-63 pair flip in consecutive quad words (bgA and bcA toggled +0.0 vs -0.0 = bit 63)
+  var sceneNegativeZero = sceneNewPhysical(800u32, 600u32, 1.0f32)
+  scenePushQuad(
+    sceneNegativeZero,
+    quadRectangle,
+    ColorF32(brandRed, brandGreen, brandBlue, bitsToF32(0x8000_0000u32)),
+    ColorF32(brandRed, brandGreen, brandBlue, bitsToF32(0x8000_0000u32)),
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(4.0f32)
+  )
+  val gridNegativeZero = sceneComputeTileHashes(sceneNegativeZero, 800i32, 600i32)
+  val diffBit63 = sceneDiffTileHashes(
+    gridAlpha0.columns,
+    gridAlpha0.rows,
+    gridAlpha0.hashes,
+    gridNegativeZero,
+    800i32,
+    600i32
+  )
+  if (diffBit63.kind != DamageKind.Partial || diffBit63.rectangles.len == 0u64) { return 55u32 }
+
+  // Regression (Finding 4): swapping cross-kind draw order (Quad vs MonoSprite) inside an
+  // offscreen layer (layer = 1) must change the layer hash and emit damage for the layer's bounds.
+  val layerBounds = Rect(140.0f32, 140.0f32, 100.0f32, 50.0f32)
+  var sceneQuadThenMonochrome = sceneNewPhysical(800u32, 600u32, 1.0f32)
+  scenePushQuad(
+    sceneQuadThenMonochrome,
+    Rect(0.0f32, 0.0f32, 800.0f32, 600.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  val layerIdQuadThenMonochrome = scenePushLayer(sceneQuadThenMonochrome)
+  scenePushQuad(
+    sceneQuadThenMonochrome,
+    Rect(150.0f32, 150.0f32, 60.0f32, 30.0f32),
+    ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  scenePushMonoSprite(
+    sceneQuadThenMonochrome,
+    1u32,
+    Rect(155.0f32, 155.0f32, 16.0f32, 16.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    0.0f32,
+    0.0f32,
+    16.0f32,
+    16.0f32
+  )
+  scenePopLayer(sceneQuadThenMonochrome)
+  scenePushLayerComposite(
+    sceneQuadThenMonochrome,
+    layerIdQuadThenMonochrome,
+    layerBounds,
+    cornerRadiiZero(),
+    layerBounds,
+    0.75f32,
+    0.0f32,
+    0u32
+  )
+  sceneSortByLayerAndOrder(sceneQuadThenMonochrome)
+
+  var sceneMonochromeThenQuad = sceneNewPhysical(800u32, 600u32, 1.0f32)
+  scenePushQuad(
+    sceneMonochromeThenQuad,
+    Rect(0.0f32, 0.0f32, 800.0f32, 600.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  val layerIdMonochromeThenQuad = scenePushLayer(sceneMonochromeThenQuad)
+  scenePushMonoSprite(
+    sceneMonochromeThenQuad,
+    1u32,
+    Rect(155.0f32, 155.0f32, 16.0f32, 16.0f32),
+    ColorF32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    0.0f32,
+    0.0f32,
+    16.0f32,
+    16.0f32
+  )
+  scenePushQuad(
+    sceneMonochromeThenQuad,
+    Rect(150.0f32, 150.0f32, 60.0f32, 30.0f32),
+    ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  scenePopLayer(sceneMonochromeThenQuad)
+  scenePushLayerComposite(
+    sceneMonochromeThenQuad,
+    layerIdMonochromeThenQuad,
+    layerBounds,
+    cornerRadiiZero(),
+    layerBounds,
+    0.75f32,
+    0.0f32,
+    0u32
+  )
+  sceneSortByLayerAndOrder(sceneMonochromeThenQuad)
+
+  val gridQuadThenMonochrome = sceneComputeTileHashes(sceneQuadThenMonochrome, 800i32, 600i32)
+  val gridMonochromeThenQuad = sceneComputeTileHashes(sceneMonochromeThenQuad, 800i32, 600i32)
+  val diffLayerSwap = sceneDiffTileHashes(
+    gridQuadThenMonochrome.columns,
+    gridQuadThenMonochrome.rows,
+    gridQuadThenMonochrome.hashes,
+    gridMonochromeThenQuad,
+    800i32,
+    600i32
+  )
+  if (diffLayerSwap.kind != DamageKind.Partial || diffLayerSwap.rectangles.len == 0u64) {
+    return 56u32
+  }
+  if (!intRectContains(diffLayerSwap.rectangles[0u64], IntRect(140i32, 140i32, 100i32, 50i32))) {
+    return 57u32
+  }
+
+  1u32
+}

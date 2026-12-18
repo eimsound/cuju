@@ -1,0 +1,39 @@
+package cuju
+
+// Shared zero-heap node sentinel and 64-bit mixing primitives used across foundation, render,
+// tree, and UI layers.
+
+const NODE_NONE: U32 = 0xffff_ffffu32
+
+const FNV1A_OFFSET_64: U64 = 0xcbf2_9ce4_8422_2325u64
+
+const FNV1A_PRIME_64: U64 = 0x0000_0100_0000_01b3u64
+
+const FOLDHASH_MIX_64: U64 = 0x9e37_79b9_7f4a_7c15u64
+
+const FOLDHASH_MUL_64: U64 = 0xbf58_476d_1ce4_e5b9u64
+
+@noabort
+fun foldHash64(value: U64): U64 {
+  val firstMix = (value ^ (value >> 30u64)) *% FOLDHASH_MUL_64
+  val secondMix = (firstMix ^ (firstMix >> 27u64)) *% FOLDHASH_MIX_64
+  secondMix ^ (secondMix >> 31u64)
+}
+
+@noabort
+fun widgetIdMixU64(parentId: U64, value: U64): U64 {
+  val mixed = (parentId ^ value ^ FOLDHASH_MIX_64) *% FNV1A_PRIME_64
+  foldHash64(mixed)
+}
+
+@noabort
+fun widgetIdMixKey(parentId: U64, itemKey: U64): U64 {
+  val tagged = (parentId ^ 0x4b45_595f_5441_4731u64) *% FNV1A_PRIME_64
+  widgetIdMixU64(tagged, itemKey)
+}
+
+@noabort
+fun widgetIdMixIndex(parentId: U64, index: U32): U64 {
+  val tagged = (parentId ^ 0x4944_585f_5441_4732u64) *% FNV1A_PRIME_64
+  widgetIdMixU64(tagged, index.toU64())
+}

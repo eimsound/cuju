@@ -1,0 +1,250 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Adaptive curve flattening and fill triangulation.
+
+private fun curveSegmentsFromDeviation(squaredDeviation: F32): U32 {
+  if (!f32IsFinite(squaredDeviation) || squaredDeviation <= 0.0f32) { return 1u32 }
+  val segmentCountFloat = squaredDeviation.sqrt().ceil()
+  if (!f32IsFinite(segmentCountFloat) || segmentCountFloat <= 1.0f32) { return 1u32 }
+  if (segmentCountFloat >= PATH_MAX_CURVE_SEGMENTS.toF32()) { return PATH_MAX_CURVE_SEGMENTS }
+  arcSegmentCount(segmentCountFloat.truncU32(), PATH_MAX_CURVE_SEGMENTS)
+}
+
+internal fun pushContourPoint(points: &mut Buf<Point>, x: F32, y: F32) {
+  if (points.len >= PATH_MAX_TOTAL_POINTS) { return }
+  if (!f32IsFinite(x) || !f32IsFinite(y)) { return }
+  points.push(Point(x, y))
+}
+
+// Where path coordinates land: origin plus uniform scale.
+private data PathPlacement(val originX: F32, val originY: F32, val scale: F32)
+
+// Walks the coordinate stream; `contourStart` indexes the first point of the open subpath.
+private data FlattenCursor(
+  val coordinateIndex: U64,
+  val contourStart: U64,
+  val open: Bool,
+  val last: Point,
+  val subpathStart: Point
+)
+
+private fun placedPoint(commands: &SvgPathCmds, index: U64, placement: PathPlacement): Point =
+  Point(
+    placement.originX + commands.coordinates[index] * placement.scale,
+    placement.originY + commands.coordinates[index +% 1u64] * placement.scale
+  )
+
+// Record the open subpath, if it has any points.
+private fun finishSubpath(output: &mut PathContours, cursor: FlattenCursor, closed: U8) {
+  if (cursor.open && output.points.len > cursor.contourStart) {
+    output.contourStarts.push(cursor.contourStart)
+    output.contourCounts.push(output.points.len -% cursor.contourStart)
+    output.contourClosed.push(closed)
+  }
+}
+
+private fun startSubpath(
+  output: &mut PathContours,
+  cursor: FlattenCursor,
+  point: Point
+): FlattenCursor {
+  val start = output.points.len
+  pushContourPoint(output.points, point.x, point.y)
+  cursor.copy(contourStart = start, open = true, last = point, subpathStart = point)
+}
+
+// Drawing after a close (or with no Move) reopens a subpath at the current point.
+private fun ensureSubpath(output: &mut PathContours, cursor: FlattenCursor): FlattenCursor =
+  if (cursor.open) { cursor } else { startSubpath(output, cursor, cursor.last) }
+
+private fun flattenQuad(
+  points: &mut Buf<Point>,
+  startPoint: Point,
+  controlPoint: Point,
+  endPoint: Point,
+  tolerance: F32
+) {
+  val secondDeltaX = startPoint.x - 2.0f32 * controlPoint.x + endPoint.x
+  val secondDeltaY = startPoint.y - 2.0f32 * controlPoint.y + endPoint.y
+  val segments = curveSegmentsFromDeviation(
+    (secondDeltaX * secondDeltaX + secondDeltaY * secondDeltaY).sqrt() / (4.0f32 * tolerance)
+  )
+  val inverseSegments = 1.0f32 / segments.toF32()
+  for (i in 1u32 until segments) {
+    val t = i.toF32() * inverseSegments
+    val oneMinusT = 1.0f32 - t
+    val pointX =
+      oneMinusT * oneMinusT * startPoint.x + 2.0f32 * oneMinusT * t * controlPoint.x +
+      t * t * endPoint.x
+    val pointY =
+      oneMinusT * oneMinusT * startPoint.y + 2.0f32 * oneMinusT * t * controlPoint.y +
+      t * t * endPoint.y
+    pushContourPoint(points, pointX, pointY)
+  }
+  pushContourPoint(points, endPoint.x, endPoint.y)
+}
+
+private fun flattenCubic(
+  points: &mut Buf<Point>,
+  startPoint: Point,
+  firstControl: Point,
+  secondControl: Point,
+  endPoint: Point,
+  tolerance: F32
+) {
+  val firstDeltaX = startPoint.x - 2.0f32 * firstControl.x + secondControl.x
+  val firstDeltaY = startPoint.y - 2.0f32 * firstControl.y + secondControl.y
+  val secondDeltaX = firstControl.x - 2.0f32 * secondControl.x + endPoint.x
+  val secondDeltaY = firstControl.y - 2.0f32 * secondControl.y + endPoint.y
+  val maxDeviation = 6.0f32 * f32Max(
+    firstDeltaX * firstDeltaX + firstDeltaY * firstDeltaY,
+    secondDeltaX * secondDeltaX + secondDeltaY * secondDeltaY
+  ).sqrt()
+  val segments = curveSegmentsFromDeviation(maxDeviation / (8.0f32 * tolerance))
+  val inverseSegments = 1.0f32 / segments.toF32()
+  for (i in 1u32 until segments) {
+    val t = i.toF32() * inverseSegments
+    val oneMinusT = 1.0f32 - t
+    val weight0 = oneMinusT * oneMinusT * oneMinusT
+    val weight1 = 3.0f32 * oneMinusT * oneMinusT * t
+    val weight2 = 3.0f32 * oneMinusT * t * t
+    val weight3 = t * t * t
+    val pointX =
+      weight0 * startPoint.x + weight1 * firstControl.x + weight2 * secondControl.x +
+      weight3 * endPoint.x
+    val pointY =
+      weight0 * startPoint.y + weight1 * firstControl.y + weight2 * secondControl.y +
+      weight3 * endPoint.y
+    pushContourPoint(points, pointX, pointY)
+  }
+  pushContourPoint(points, endPoint.x, endPoint.y)
+}
+
+// Append one verb; a verb whose coordinates are missing adds no points.
+private fun flattenVerb(
+  output: &mut PathContours,
+  commands: &SvgPathCmds,
+  verb: PathVerb,
+  placement: PathPlacement,
+  tolerance: F32,
+  from: FlattenCursor
+): FlattenCursor {
+  val coordinateIndex = from.coordinateIndex
+  when (verb) {
+    PathVerb.Move -> {
+      finishSubpath(output, from, 0u8)
+      if (coordinateIndex +% 1u64 >= commands.coordinates.len) { return from }
+      startSubpath(
+        output,
+        from.copy(coordinateIndex = coordinateIndex +% 2u64),
+        placedPoint(commands, coordinateIndex, placement)
+      )
+    }
+    PathVerb.Line -> {
+      if (coordinateIndex +% 1u64 >= commands.coordinates.len) { return from }
+      val end = placedPoint(commands, coordinateIndex, placement)
+      val cursor = ensureSubpath(output, from)
+      pushContourPoint(output.points, end.x, end.y)
+      cursor.copy(coordinateIndex = coordinateIndex +% 2u64, last = end)
+    }
+    PathVerb.Quad -> {
+      if (coordinateIndex +% 3u64 >= commands.coordinates.len) { return from }
+      val control = placedPoint(commands, coordinateIndex, placement)
+      val end = placedPoint(commands, coordinateIndex +% 2u64, placement)
+      val cursor = ensureSubpath(output, from)
+      flattenQuad(output.points, cursor.last, control, end, tolerance)
+      cursor.copy(coordinateIndex = coordinateIndex +% 4u64, last = end)
+    }
+    PathVerb.Cubic -> {
+      if (coordinateIndex +% 5u64 >= commands.coordinates.len) { return from }
+      val firstControl = placedPoint(commands, coordinateIndex, placement)
+      val secondControl = placedPoint(commands, coordinateIndex +% 2u64, placement)
+      val end = placedPoint(commands, coordinateIndex +% 4u64, placement)
+      val cursor = ensureSubpath(output, from)
+      flattenCubic(output.points, cursor.last, firstControl, secondControl, end, tolerance)
+      cursor.copy(coordinateIndex = coordinateIndex +% 6u64, last = end)
+    }
+    PathVerb.Close -> {
+      finishSubpath(output, from, 1u8)
+      from.copy(open = false, last = from.subpathStart)
+    }
+  }
+}
+
+fun pathFlattenCommands(
+  commands: &SvgPathCmds,
+  originX: F32,
+  originY: F32,
+  scale: F32,
+  tolerance: F32
+): PathContours {
+  val safeScale = if (f32IsFinite(scale) && scale > 0.0f32) { scale } else { 1.0f32 }
+  val safeTolerance = if (f32IsFinite(tolerance) && tolerance > 1.0e-4f32) {
+    tolerance
+  } else {
+    PATH_FLATTEN_TOLERANCE
+  }
+  val placement = PathPlacement(originX, originY, safeScale)
+  var output = PathContours(Buf<Point>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+  val origin = Point(originX, originY)
+  var cursor = FlattenCursor(0u64, 0u64, false, origin, origin)
+  for (verbIndex in 0u64 until commands.verbs.len) {
+    cursor =
+      flattenVerb(output, commands, commands.verbs[verbIndex], placement, safeTolerance, cursor)
+  }
+  finishSubpath(output, cursor, 0u8)
+  output
+}
+
+fun pathTriangulateFill(contours: &PathContours): TriangulatedPath {
+  var worldPoints = Buf<Point>()
+  var minX = f32PosInf()
+  var minY = f32PosInf()
+  var maxX = -f32PosInf()
+  var maxY = -f32PosInf()
+
+  for (contourIndex in 0u64 until contours.contourStarts.len) {
+    if (contourIndex >= contours.contourCounts.len) { break }
+    val start = contours.contourStarts[contourIndex]
+    val count = contours.contourCounts[contourIndex]
+    if (count >= 3u64 && start <= contours.points.len && count <= contours.points.len -% start) {
+      val firstPoint = contours.points[start]
+      for (k in 1u64 until (count -% 1u64)) {
+        val secondPoint = contours.points[start +% k]
+        val thirdPoint = contours.points[start +% k +% 1u64]
+        val doubleArea =
+          (secondPoint.x - firstPoint.x) * (thirdPoint.y - firstPoint.y) -
+          (secondPoint.y - firstPoint.y) * (thirdPoint.x - firstPoint.x)
+        if (f32IsFinite(doubleArea) && doubleArea != 0.0f32) {
+          worldPoints.push(firstPoint)
+          worldPoints.push(secondPoint)
+          worldPoints.push(thirdPoint)
+          minX = f32Min(minX, f32Min(firstPoint.x, f32Min(secondPoint.x, thirdPoint.x)))
+          minY = f32Min(minY, f32Min(firstPoint.y, f32Min(secondPoint.y, thirdPoint.y)))
+          maxX = f32Max(maxX, f32Max(firstPoint.x, f32Max(secondPoint.x, thirdPoint.x)))
+          maxY = f32Max(maxY, f32Max(firstPoint.y, f32Max(secondPoint.y, thirdPoint.y)))
+        }
+      }
+    }
+  }
+
+  if (
+    worldPoints.len == 0u64 || !f32IsFinite(minX) || !f32IsFinite(minY) || !f32IsFinite(maxX) ||
+      !f32IsFinite(maxY)
+  ) {
+    return TriangulatedPath(rectZero(), Buf<PathVertexCmd>())
+  }
+
+  val bounds = Rect(minX, minY, f32Max(0.0f32, maxX - minX), f32Max(0.0f32, maxY - minY))
+  var vertices = Buf<PathVertexCmd>()
+  for (i in 0u64 until worldPoints.len) {
+    val point = worldPoints[i]
+    val localX = point.x - bounds.x
+    val localY = point.y - bounds.y
+    vertices.push(PathVertexCmd(f32ToBits(localX), f32ToBits(localY), 0u32, 0u32))
+  }
+  TriangulatedPath(bounds, vertices)
+}

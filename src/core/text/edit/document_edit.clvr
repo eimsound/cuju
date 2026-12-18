@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: `textDocRecordUndo` (3-way edit coalescing for `Typing`, `DeleteBackward` and
+// `DeleteForward`) is ported from `UndoHistory.Record` in `src/Fuju/Controls/UndoHistory.cs` of
+// Fuju (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks"),
+// modified (translated from C# to Clever UTF-8 byte storage by the Cuju contributors) and
+// remaining under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). Other code in this
+// file is offered under the MIT License. See `NOTICE` and section 1.5 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju
+
+import self.core.foundation.*
+import self.core.text.unicode.*
+
+// TextDocument mutations with coalescing undo/redo.
+
+// `head[0 .. headColumn)` + `middle` + `tail[tailColumn ..)` as one line
+private fun textDocJoinLine(
+  head: &Bytes,
+  headColumn: U64,
+  middle: &Bytes,
+  tail: &Bytes,
+  tailColumn: U64
+): Bytes {
+  val tailLength = if (tailColumn <= tail.len) { tail.len -% tailColumn } else { 0u64 }
+  var merged = Bytes.withCapacity(headColumn +% middle.len +% tailLength)
+  taAppendSlice(merged, head, 0u64, headColumn)
+  taAppendSlice(merged, middle, 0u64, middle.len)
+  taAppendSlice(merged, tail, tailColumn, tailLength)
+  merged
+}
+
+// Replace the bytes of one existing line -> O(lineLength), zero line-table shift!
+private fun textDocReplaceLine(
+  document: &mut TextDocument,
+  line: U64,
+  merged: Bytes,
+  nextTotal: U64
+) {
+  val newLineLength = merged.len
+  var edits = document.lineEditIds.share()
+  var editedLines = document.editedLines.share()
+  var lengths = document.lineLengths.share()
+  val existingEdit = if (line < edits.len) { edits[line] } else { NODE_NONE }
+  if (existingEdit != NODE_NONE && existingEdit.toU64() < editedLines.len) {
+    editedLines[existingEdit.toU64()] = merged
+  } else {
+    val newIndex = editedLines.len.truncU32()
+    editedLines.push(merged)
+    if (line < edits.len) {
+      edits[line] = newIndex
+    }
+  }
+  if (line < lengths.len) {
+    lengths[line] = newLineLength
+  }
+  val nextValid =
+    if (document.validStarts <= line +% 1u64) { document.validStarts } else { line +% 1u64 }
+  document = document.copy(
+    lineLengths = lengths,
+    lineEditIds = edits,
+    editedLines = editedLines,
+    validStarts = nextValid,
+    totalLength = nextTotal,
+    version = document.version +% 1u64
+  )
+}
+
+// Lines that replace `head`'s line through `tail`'s line after a splice.
+private fun textDocSplicedLines(
+  head: &Bytes,
+  headColumn: U64,
+  replacement: &Bytes,
+  tail: &Bytes,
+  tailColumn: U64
+): Buf<Bytes> {
+  val replacementLines = taSplitLinesRaw(replacement)
+  val replacementCount = replacementLines.len
+  var newSegments = Buf<Bytes>.withCapacity(replacementCount)
+  if (replacementCount == 1u64) {
+    newSegments.push(textDocJoinLine(head, headColumn, replacementLines[0u64], tail, tailColumn))
+    return newSegments
+  }
+  val firstReplacement = replacementLines[0u64].share()
+  var first = Bytes.withCapacity(headColumn +% firstReplacement.len)
+  taAppendSlice(first, head, 0u64, headColumn)
+  taAppendSlice(first, firstReplacement, 0u64, firstReplacement.len)
+  newSegments.push(first)
+
+  var rowIndex = 1u64
+  while (rowIndex +% 1u64 < replacementCount) decreases (replacementCount -% rowIndex) {
+    newSegments.push(taCopyBytes(replacementLines[rowIndex]))
+    rowIndex = rowIndex +% 1u64
+  }
+
+  val lastReplacement = replacementLines[replacementCount -% 1u64].share()
+  val tailLength = if (tailColumn <= tail.len) { tail.len -% tailColumn } else { 0u64 }
+  var last = Bytes.withCapacity(lastReplacement.len +% tailLength)
+  taAppendSlice(last, lastReplacement, 0u64, lastReplacement.len)
+  taAppendSlice(last, tail, tailColumn, tailLength)
+  newSegments.push(last)
+  newSegments
+}
+
+// Rebuild the line table with lines firstLine..lastLine replaced by `newSegments`.
+private fun textDocSpliceLineTable(
+  document: &mut TextDocument,
+  firstLine: U64,
+  lastLine: U64,
+  newSegments: &Buf<Bytes>,
+  nextTotal: U64
+) {
+  val oldCount = document.lineLengths.len
+  val afterCount = if (lastLine +% 1u64 < oldCount) { oldCount -% (lastLine +% 1u64) } else { 0u64 }
+  val newCount = firstLine +% newSegments.len +% afterCount
+
+  var nextOffsets = Buf<U64>.withCapacity(newCount)
+  var nextLengths = Buf<U64>.withCapacity(newCount)
+  var nextEdits = Buf<U32>.withCapacity(newCount)
+  var nextStarts = Buf<U64>.withCapacity(newCount)
+  var editedLines = document.editedLines.share()
+
+  val previousValid =
+    if (document.validStarts <= document.lineStarts.len) { document.validStarts } else { document.lineStarts.len }
+
+  for (i in 0u64 until firstLine) {
+    nextOffsets.push(if (i < document.lineBaseOffsets.len) { document.lineBaseOffsets[i] } else { 0u64 })
+    nextLengths.push(if (i < document.lineLengths.len) { document.lineLengths[i] } else { 0u64 })
+    nextEdits.push(if (i < document.lineEditIds.len) { document.lineEditIds[i] } else { NODE_NONE })
+    nextStarts.push(if (i < previousValid) { document.lineStarts[i] } else { 0u64 })
+  }
+
+  for (j in 0u64 until newSegments.len) {
+    val segment = newSegments[j].share()
+    val segmentLength = segment.len
+    val editId = editedLines.len.truncU32()
+    editedLines.push(segment)
+    nextOffsets.push(0u64)
+    nextLengths.push(segmentLength)
+    nextEdits.push(editId)
+    val startValue =
+      if (j == 0u64 && firstLine < previousValid) { document.lineStarts[firstLine] } else { 0u64 }
+    nextStarts.push(startValue)
+  }
+
+  var tailIndex = lastLine +% 1u64
+  while (tailIndex < oldCount) decreases (oldCount -% tailIndex) {
+    nextOffsets.push(if (tailIndex < document.lineBaseOffsets.len) { document.lineBaseOffsets[tailIndex] } else { 0u64 })
+    nextLengths.push(if (tailIndex < document.lineLengths.len) { document.lineLengths[tailIndex] } else { 0u64 })
+    nextEdits.push(if (tailIndex < document.lineEditIds.len) { document.lineEditIds[tailIndex] } else { NODE_NONE })
+    nextStarts.push(0u64)
+    tailIndex = tailIndex +% 1u64
+  }
+
+  val nextValid =
+    if (previousValid <= firstLine +% 1u64) { previousValid } else { firstLine +% 1u64 }
+  document = document.copy(
+    lineBaseOffsets = nextOffsets,
+    lineLengths = nextLengths,
+    lineEditIds = nextEdits,
+    editedLines = editedLines,
+    lineStarts = nextStarts,
+    validStarts = nextValid,
+    totalLength = nextTotal,
+    version = document.version +% 1u64
+  )
+}
+
+private fun textDocApplyRaw(
+  document: &mut TextDocument,
+  start: U64,
+  end: U64,
+  normalizedReplacement: &Bytes
+): TextDocChange {
+  val clampedStart = textDocClampOffset(document, start)
+  val clampedEnd = textDocClampOffset(document, end)
+  val low = if (clampedStart <= clampedEnd) { clampedStart } else { clampedEnd }
+  val high = if (clampedStart >= clampedEnd) { clampedStart } else { clampedEnd }
+  val removedLength = high -% low
+  val insertedLength = normalizedReplacement.len
+  val startPosition = textDocPosOf(document, low)
+  val endPosition = textDocPosOf(document, high)
+
+  val firstLine = startPosition.line
+  val lastLine = endPosition.line
+  val removedLines = (lastLine -% firstLine) +% 1u64
+
+  val firstBytes = textDocGetLineBytes(document, firstLine)
+  val lastBytes =
+    if (firstLine == lastLine) { firstBytes.share() } else { textDocGetLineBytes(
+      document,
+      lastLine
+    ) }
+
+  val nextTotal = (document.totalLength -% removedLength) +% insertedLength
+
+  if (firstLine == lastLine && !taBytesContainsNewline(normalizedReplacement)) {
+    val merged = textDocJoinLine(
+      firstBytes,
+      startPosition.column,
+      normalizedReplacement,
+      lastBytes,
+      endPosition.column
+    )
+    textDocReplaceLine(document, firstLine, merged, nextTotal)
+    return TextDocChange(low, removedLength, insertedLength, firstLine, 1u64, 1u64)
+  }
+  val newSegments = textDocSplicedLines(
+    firstBytes,
+    startPosition.column,
+    normalizedReplacement,
+    lastBytes,
+    endPosition.column
+  )
+  textDocSpliceLineTable(document, firstLine, lastLine, newSegments, nextTotal)
+  TextDocChange(low, removedLength, insertedLength, firstLine, removedLines, newSegments.len)
+}
+
+private fun textDocRecordUndo(
+  document: &mut TextDocument,
+  kind: TextDocEditKind,
+  start: U64,
+  removed: Bytes,
+  inserted: Bytes,
+  beforeAnchor: U64,
+  beforeCursor: U64,
+  afterAnchor: U64,
+  afterCursor: U64
+) {
+  var undo = document.undoStack.share()
+  val emptyRedo = Buf<TextDocUndoEntry>()
+  if (document.coalesce && undo.len > 0u64 && kind != TextDocEditKind.Other) {
+    val lastIndex = undo.len -% 1u64
+    val last = undo[lastIndex].share()
+    if (last.kind == kind) {
+      if (
+        kind == TextDocEditKind.Typing && removed.len == 0u64 &&
+          last.start +% last.inserted.len == start &&
+          !taBytesStartsWord(last.inserted, inserted) &&
+          !taBytesContainsNewline(inserted)
+      ) {
+        var mergedInserted = taCopyBytes(last.inserted)
+        taAppendSlice(mergedInserted, inserted, 0u64, inserted.len)
+        undo[lastIndex] = last.copy(
+          inserted = mergedInserted,
+          afterAnchor = afterAnchor,
+          afterCursor = afterCursor
+        )
+        document = document.copy(undoStack = undo, redoStack = emptyRedo, coalesce = true)
+        return
+      } else if (
+        kind == TextDocEditKind.DeleteBackward && inserted.len == 0u64 &&
+          start +% removed.len == last.start
+      ) {
+        var mergedRemoved = taCopyBytes(removed)
+        taAppendSlice(mergedRemoved, last.removed, 0u64, last.removed.len)
+        undo[lastIndex] = last.copy(
+          start = start,
+          removed = mergedRemoved,
+          afterAnchor = afterAnchor,
+          afterCursor = afterCursor
+        )
+        document = document.copy(undoStack = undo, redoStack = emptyRedo, coalesce = true)
+        return
+      } else if (
+        kind == TextDocEditKind.DeleteForward && inserted.len == 0u64 &&
+          start == last.start
+      ) {
+        var mergedRemoved = taCopyBytes(last.removed)
+        taAppendSlice(mergedRemoved, removed, 0u64, removed.len)
+        undo[lastIndex] = last.copy(
+          removed = mergedRemoved,
+          afterAnchor = afterAnchor,
+          afterCursor = afterCursor
+        )
+        document = document.copy(undoStack = undo, redoStack = emptyRedo, coalesce = true)
+        return
+      }
+    }
+  }
+
+  undo.push(
+    TextDocUndoEntry(
+      kind = kind,
+      start = start,
+      removed = removed,
+      inserted = inserted,
+      beforeAnchor = beforeAnchor,
+      beforeCursor = beforeCursor,
+      afterAnchor = afterAnchor,
+      afterCursor = afterCursor
+    )
+  )
+  val limit =
+    if (document.undoLimit > 0u64) { document.undoLimit } else { TEXT_DOC_DEFAULT_UNDO_LIMIT }
+  if (undo.len > limit) {
+    var trimmed = Buf<TextDocUndoEntry>.withCapacity(limit)
+    val drop = undo.len -% limit
+    var i = drop
+    while (i < undo.len) decreases (undo.len -% i) {
+      trimmed.push(undo[i].share())
+      i = i +% 1u64
+    }
+    undo = trimmed
+  }
+  val nextCoalesce = kind != TextDocEditKind.Other
+  document = document.copy(undoStack = undo, redoStack = emptyRedo, coalesce = nextCoalesce)
+}
+
+fun textDocReplaceWithHistory(
+  document: &mut TextDocument,
+  start: U64,
+  end: U64,
+  replacement: &Bytes,
+  kind: TextDocEditKind,
+  beforeAnchor: U64,
+  beforeCursor: U64,
+  afterAnchor: U64,
+  afterCursor: U64
+): TextDocChange? {
+  if (document.readOnly) { return null }
+  if (!isValidUtf8(replacement)) { return null }
+  val clampedStart = textDocClampOffset(document, start)
+  val clampedEnd = textDocClampOffset(document, end)
+  val low = if (clampedStart <= clampedEnd) { clampedStart } else { clampedEnd }
+  val high = if (clampedStart >= clampedEnd) { clampedStart } else { clampedEnd }
+  val normalized = taNormalizeNewlines(replacement)
+  if (low == high && normalized.len == 0u64) { return null }
+  val removed = textDocGetRangeBytes(document, low, high)
+  val change = textDocApplyRaw(document, low, high, normalized)
+  textDocRecordUndo(
+    document,
+    kind,
+    low,
+    removed,
+    normalized,
+    beforeAnchor,
+    beforeCursor,
+    afterAnchor,
+    afterCursor
+  )
+  change
+}
+
+fun textDocReplace(document: &mut TextDocument, start: U64, end: U64, replacement: &String): Bool {
+  if (document.readOnly) { return false }
+  val clampedStart = textDocClampOffset(document, start)
+  val clampedEnd = textDocClampOffset(document, end)
+  val low = if (clampedStart <= clampedEnd) { clampedStart } else { clampedEnd }
+  val normalized = taNormalizeNewlines(replacement.utf8)
+  val nextPosition = low +% normalized.len
+  val change = textDocReplaceWithHistory(
+    document,
+    start,
+    end,
+    replacement.utf8,
+    TextDocEditKind.Other,
+    start,
+    end,
+    nextPosition,
+    nextPosition
+  )
+  change != null
+}
+
+fun textDocInsert(document: &mut TextDocument, offset: U64, text: &String): Bool =
+  textDocReplace(document, offset, offset, text)
+
+fun textDocDelete(document: &mut TextDocument, start: U64, end: U64): Bool {
+  val empty = ""
+  textDocReplace(document, start, end, empty)
+}
+
+fun textDocSetText(document: &mut TextDocument, text: &String): Bool {
+  if (document.readOnly) { return false }
+  if (!isValidUtf8(text.utf8)) { return false }
+  val nextVersion = document.version +% 1u64
+  val limit = document.undoLimit
+  val fresh = textDocNew(text, false)
+  document = fresh.copy(version = nextVersion, undoLimit = limit)
+  true
+}
+
+fun textDocUndo(document: &mut TextDocument): TextDocUndoResult {
+  if (document.readOnly || document.undoStack.len == 0u64) {
+    return TextDocUndoResult(false, 0u64, 0u64)
+  }
+  var undo = document.undoStack.share()
+  var redo = document.redoStack.share()
+  val topIndex = undo.len -% 1u64
+  val entry = undo[topIndex].share()
+  undo.truncate(topIndex)
+  redo.push(entry.share())
+  document = document.copy(undoStack = undo, redoStack = redo, coalesce = false)
+  val _ = textDocApplyRaw(document, entry.start, entry.start +% entry.inserted.len, entry.removed)
+  TextDocUndoResult(true, entry.beforeAnchor, entry.beforeCursor)
+}
+
+fun textDocRedo(document: &mut TextDocument): TextDocUndoResult {
+  if (document.readOnly || document.redoStack.len == 0u64) {
+    return TextDocUndoResult(false, 0u64, 0u64)
+  }
+  var undo = document.undoStack.share()
+  var redo = document.redoStack.share()
+  val topIndex = redo.len -% 1u64
+  val entry = redo[topIndex].share()
+  redo.truncate(topIndex)
+  undo.push(entry.share())
+  document = document.copy(undoStack = undo, redoStack = redo, coalesce = false)
+  val _ = textDocApplyRaw(document, entry.start, entry.start +% entry.removed.len, entry.inserted)
+  TextDocUndoResult(true, entry.afterAnchor, entry.afterCursor)
+}

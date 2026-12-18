@@ -1,0 +1,698 @@
+package cuju
+
+import self.core.*
+
+// =============================================================================
+// Pure Clever Router Navigation Stack, URL/Pattern/Query Matcher & Hot-Reload Codec
+// (ADR-005, ADR-009, ADR-013 — 100% OS/GPU/DOM-Independent Pure Clever)
+// =============================================================================
+
+const ROUTER_MAX_ALLOWED_HISTORY: U32 = 4096u32
+
+// Wire protocol constants ("CJRT")
+internal const ROUTER_WIRE_MAGIC: U32 = 0x434a_5254u32
+internal const ROUTER_WIRE_VERSION: U32 = 1u32
+internal const ROUTER_WIRE_HEADER_BYTES: U64 = 20u64
+internal const ROUTER_MIN_ENTRY_BYTES: U64 = 16u64 // 8-byte stateTag + 4-byte pathLen + 4-byte queryLen
+
+// =============================================================================
+// Data Model
+// =============================================================================
+
+@derive(Eq)
+data RouteParam(val key: String, val value: String)
+
+@derive(Eq)
+data RouteEntry(val path: String, val query: String, val stateTag: U64)
+
+data RouterState(val entries: Buf<RouteEntry>, val cursor: U32, val maxHistory: U32)
+
+// =============================================================================
+// Pure Verified Index-Transition Kernels (`@noabort` + `clever prove`)
+// =============================================================================
+
+@noabort
+internal fun routerClampMaxHistory(raw: U32): U32 =
+  if (raw < 1u32) {
+    1u32
+  } else if (raw > ROUTER_MAX_ALLOWED_HISTORY) {
+    ROUTER_MAX_ALLOWED_HISTORY
+  } else {
+    raw
+  }
+
+@noabort
+internal fun routerBackConsumed(cursor: U32): Bool = cursor > 0u32
+
+@noabort
+internal fun routerCursorOnBack(cursor: U32): U32 =
+  if (cursor > 0u32) {
+    cursor -% 1u32
+  } else {
+    0u32
+  }
+
+@noabort
+internal fun routerCursorOnForward(cursor: U32, length: U32): U32 =
+  if (length == 0u32) {
+    0u32
+  } else if (cursor >= length) {
+    length -% 1u32
+  } else if (cursor +% 1u32 < length) {
+    cursor +% 1u32
+  } else {
+    cursor
+  }
+
+@noabort
+private fun routerRawLenOnPush(cursor: U32, length: U32, capacity: U32): U32 {
+  val kept = if (length == 0u32) {
+    0u32
+  } else if (cursor >= length) {
+    length
+  } else {
+    cursor +% 1u32
+  }
+  val cappedKept = if (kept > capacity) { capacity } else { kept }
+  cappedKept +% 1u32
+}
+
+@noabort
+internal fun routerNextLenOnPush(cursor: U32, length: U32, maxHistory: U32): U32 {
+  val capacity = routerClampMaxHistory(maxHistory)
+  val rawLength = routerRawLenOnPush(cursor, length, capacity)
+  if (rawLength > capacity) { capacity } else { rawLength }
+}
+
+@noabort
+internal fun routerCursorOnPush(cursor: U32, length: U32, maxHistory: U32): U32 =
+  routerNextLenOnPush(cursor, length, maxHistory) -% 1u32
+
+@noabort
+internal fun routerTrimCountOnPush(cursor: U32, length: U32, maxHistory: U32): U32 {
+  val capacity = routerClampMaxHistory(maxHistory)
+  val rawLength = routerRawLenOnPush(cursor, length, capacity)
+  if (rawLength > capacity) { rawLength -% capacity } else { 0u32 }
+}
+
+// =============================================================================
+// Internal Safe Byte / String Helpers (Zero Input Trap Sites)
+// =============================================================================
+
+private fun rtReadU32(bytes: &Bytes, cursor: &mut U64): U32? {
+  if (cursor > bytes.len || 4u64 > bytes.len -% cursor) { return null }
+  val value = readU32Le(bytes, cursor) ?: return null
+  cursor = cursor +% 4u64
+  Some(value)
+}
+
+private fun rtReadU64(bytes: &Bytes, cursor: &mut U64): U64? {
+  if (cursor > bytes.len || 8u64 > bytes.len -% cursor) { return null }
+  val value = readU64Le(bytes, cursor) ?: return null
+  cursor = cursor +% 8u64
+  Some(value)
+}
+
+private fun rtReadString(bytes: &Bytes, cursor: &mut U64): String? {
+  val lengthU32 = rtReadU32(bytes, cursor) ?: return null
+  val length = lengthU32.toU64()
+  if (cursor > bytes.len || length > bytes.len -% cursor) { return null }
+  val rawBytes = sliceBytes(bytes, ByteSpan(cursor, length))
+  cursor = cursor +% length
+  String.fromUtf8(rawBytes)
+}
+
+private fun rtWriteString(output: &mut Buf<U8>, text: &String) {
+  val utf8 = text.utf8
+  writeBytesPrefixed(output, utf8)
+}
+
+private fun rtSplitSegments(normalizedPath: &String): Buf<String> {
+  var segments = Buf<String>()
+  val bytes = normalizedPath.utf8
+  var segmentStart = 0u64
+  for (i in 0u64 until bytes.len) {
+    val byteValue = bytes.get(i) ?: break
+    if (byteValue == 47u8) {
+      if (i > segmentStart) {
+        val segment =
+          String.fromUtf8(sliceBytes(bytes, ByteSpan(segmentStart, i -% segmentStart)))
+        if (segment != null) { segments.push(segment) }
+      }
+      segmentStart = i +% 1u64
+    }
+  }
+  if (segmentStart < bytes.len) {
+    val segment =
+      String.fromUtf8(sliceBytes(bytes, ByteSpan(segmentStart, bytes.len -% segmentStart)))
+    if (segment != null) { segments.push(segment) }
+  }
+  segments
+}
+
+private fun rtMakeEntry(path: String, query: String, stateTag: U64): RouteEntry {
+  if (query.len == 0u64) {
+    val parsed = routerParseUrl(path)
+    RouteEntry(parsed.path.share(), parsed.query.share(), stateTag)
+  } else {
+    RouteEntry(routerNormalizePath(path), query, stateTag)
+  }
+}
+
+private fun rtEntriesEq(left: &Buf<RouteEntry>, right: &Buf<RouteEntry>): Bool {
+  if (left.len != right.len) { return false }
+  for (i in 0u64 until left.len) {
+    val leftEntry = left.get(i) ?: return false
+    val rightEntry = right.get(i) ?: return false
+    if (
+      leftEntry.path != rightEntry.path || leftEntry.query != rightEntry.query ||
+        leftEntry.stateTag != rightEntry.stateTag
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+// =============================================================================
+// Path Normalization, URL Parsing, Pattern Matching & Query Extraction
+// =============================================================================
+
+/// Ensures a leading `/`, collapses consecutive `/` bytes, and strips trailing `/` except for `"/"`.
+fun routerNormalizePath(raw: &String): String {
+  val sourceBytes = raw.utf8
+  if (sourceBytes.len == 0u64) { return "/" }
+  var output = Bytes.withCapacity(sourceBytes.len +% 1u64)
+  output.push(47u8) // '/'
+  var previousSlash = true
+  for (i in 0u64 until sourceBytes.len) {
+    val byteValue = sourceBytes.get(i) ?: break
+    if (byteValue == 47u8) {
+      if (!previousSlash) {
+        output.push(47u8)
+        previousSlash = true
+      }
+    } else {
+      output.push(byteValue)
+      previousSlash = false
+    }
+  }
+  if (output.len > 1u64 && output.get(output.len -% 1u64) == Some(47u8)) {
+    output.truncate(output.len -% 1u64)
+  }
+  String.fromUtf8(output) ?: "/"
+}
+
+/// Splits `path?query` into a normalized `RouteEntry` with `stateTag = 0u64`.
+fun routerParseUrl(rawUrl: &String): RouteEntry {
+  val bytes = rawUrl.utf8
+  var queryPosition = bytes.len
+  for (i in 0u64 until bytes.len) {
+    if (bytes.get(i) == Some(63u8)) { // '?'
+      queryPosition = i
+      break
+    }
+  }
+  if (queryPosition >= bytes.len) {
+    RouteEntry(routerNormalizePath(rawUrl), "", 0u64)
+  } else {
+    val rawPath = String.fromUtf8(sliceBytes(bytes, ByteSpan(0u64, queryPosition))) ?: "/"
+    val queryStart = queryPosition +% 1u64
+    val queryLength = bytes.len -% queryStart
+    val query = String.fromUtf8(sliceBytes(bytes, ByteSpan(queryStart, queryLength))) ?: ""
+    RouteEntry(routerNormalizePath(rawPath), query, 0u64)
+  }
+}
+
+/// Matches a route pattern containing static segments and `:param` captures
+/// (e.g. `"/items/:id/edit"` matching `"/items/42/edit"` -> `id="42"`).
+/// Always clears `outputParameters` first and populates captures only when the pattern matches.
+fun routerMatchPattern(
+  pattern: &String,
+  path: &String,
+  outputParameters: &mut Buf<RouteParam>
+): Bool {
+  outputParameters.clear()
+  val normalizedPattern = routerNormalizePath(pattern)
+  val normalizedPath = routerNormalizePath(path)
+  val patternSegments = rtSplitSegments(normalizedPattern)
+  val pathSegments = rtSplitSegments(normalizedPath)
+  if (patternSegments.len != pathSegments.len) {
+    return false
+  }
+  var captured = Buf<RouteParam>()
+  for (i in 0u64 until patternSegments.len) {
+    val patternSegment = patternSegments.get(i) ?: return false
+    val pathSegment = pathSegments.get(i) ?: return false
+    val patternBytes = patternSegment.utf8
+    if (patternBytes.len > 1u64 && patternBytes.get(0u64) == Some(58u8)) { // ':'
+      val key =
+        String.fromUtf8(sliceBytes(patternBytes, ByteSpan(1u64, patternBytes.len -% 1u64)))
+        ?: return false
+      captured.push(RouteParam(key, pathSegment))
+    } else if (patternSegment != pathSegment) {
+      return false
+    }
+  }
+  for (i in 0u64 until captured.len) {
+    val parameter = captured.get(i)
+    if (parameter != null) {
+      outputParameters.push(parameter)
+    }
+  }
+  true
+}
+
+/// Extracts the first query parameter matching `key` from `a=1&b=2` (accepts optional leading `?`).
+fun routerQueryParam(query: &String, key: &String): String? {
+  if (key.len == 0u64) { return null }
+  val bytes = query.utf8
+  var start = if (bytes.len > 0u64 && bytes.get(0u64) == Some(63u8)) { 1u64 } else { 0u64 }
+  var i = start
+  while (i <= bytes.len)
+    decreases (bytes.len +% 1u64 -% i)
+  {
+    val atEnd = i == bytes.len
+    val isAmpersand = !atEnd && bytes.get(i) == Some(38u8) // '&'
+    if (atEnd || isAmpersand) {
+      if (i > start) {
+        var equalsPosition = i
+        for (j in start until i) {
+          if (bytes.get(j) == Some(61u8)) { // '='
+            equalsPosition = j
+            break
+          }
+        }
+        val keyTextOption =
+          String.fromUtf8(sliceBytes(bytes, ByteSpan(start, equalsPosition -% start)))
+        if (keyTextOption != null) {
+          val keyText = keyTextOption
+          if (keyText == key) {
+            if (equalsPosition < i) {
+              val valueStart = equalsPosition +% 1u64
+              val valueText =
+                String.fromUtf8(sliceBytes(bytes, ByteSpan(valueStart, i -% valueStart))) ?: ""
+              return Some(valueText)
+            } else {
+              return Some("")
+            }
+          }
+        }
+      }
+      start = i +% 1u64
+    }
+    i = i +% 1u64
+  }
+  null
+}
+
+// =============================================================================
+// Navigation Stack Operations
+// =============================================================================
+
+fun routerNew(initialPath: String, maxHistory: U32 = 64u32): RouterState {
+  val capacity = routerClampMaxHistory(maxHistory)
+  var entries = Buf<RouteEntry>()
+  entries.push(routerParseUrl(initialPath))
+  RouterState(entries, 0u32, capacity)
+}
+
+fun routerCurrent(router: &RouterState): RouteEntry {
+  val currentOption = router.entries.get(router.cursor.toU64())
+  if (currentOption != null) {
+    currentOption
+  } else {
+    val firstOption = router.entries.get(0u64)
+    if (firstOption != null) {
+      firstOption
+    } else {
+      RouteEntry("/", "", 0u64)
+    }
+  }
+}
+
+fun routerCanGoBack(router: &RouterState): Bool =
+  router.entries.len > 1u64 && routerBackConsumed(router.cursor)
+
+fun routerCanGoForward(router: &RouterState): Bool =
+  router.entries.len > 0u64 && router.cursor.toU64() +% 1u64 < router.entries.len
+
+fun routerPush(
+  router: RouterState,
+  path: String,
+  query: String = "",
+  stateTag: U64 = 0u64
+): RouterState {
+  val capacity = routerClampMaxHistory(router.maxHistory)
+  val currentLength = router.entries.len.truncU32()
+  val nextLength = routerNextLenOnPush(router.cursor, currentLength, capacity)
+  val trimCount = routerTrimCountOnPush(router.cursor, currentLength, capacity)
+  val keptCount = if (currentLength == 0u32) {
+    0u64
+  } else if (router.cursor >= currentLength) {
+    currentLength.toU64()
+  } else {
+    (router.cursor +% 1u32).toU64()
+  }
+  val cappedKept = if (keptCount > capacity.toU64()) { capacity.toU64() } else { keptCount }
+  val startCopy = if (cappedKept > trimCount.toU64()) {
+    trimCount.toU64()
+  } else {
+    cappedKept
+  }
+  var nextEntries = Buf<RouteEntry>.withCapacity(nextLength.toU64())
+  for (i in startCopy until cappedKept) {
+    val item = router.entries.get(i)
+    if (item != null) {
+      nextEntries.push(item)
+    }
+  }
+  nextEntries.push(rtMakeEntry(path, query, stateTag))
+  val finalCursor = if (nextEntries.len > 0u64) {
+    (nextEntries.len -% 1u64).truncU32()
+  } else {
+    0u32
+  }
+  RouterState(nextEntries, finalCursor, capacity)
+}
+
+fun routerReplace(
+  router: RouterState,
+  path: String,
+  query: String = "",
+  stateTag: U64 = 0u64
+): RouterState {
+  val capacity = routerClampMaxHistory(router.maxHistory)
+  val entry = rtMakeEntry(path, query, stateTag)
+  if (router.entries.len == 0u64) {
+    var single = Buf<RouteEntry>()
+    single.push(entry)
+    return RouterState(single, 0u32, capacity)
+  }
+  val index = if (router.cursor.toU64() < router.entries.len) {
+    router.cursor
+  } else {
+    (router.entries.len -% 1u64).truncU32()
+  }
+  var nextEntries = router.entries.share()
+  nextEntries[index.toU64()] = entry
+  RouterState(nextEntries, index, capacity)
+}
+
+fun routerBack(router: RouterState): RouterState {
+  val capacity = routerClampMaxHistory(router.maxHistory)
+  if (router.entries.len == 0u64) {
+    return routerNew("/", capacity)
+  }
+  val clampedCursor = if (router.cursor.toU64() < router.entries.len) {
+    router.cursor
+  } else {
+    (router.entries.len -% 1u64).truncU32()
+  }
+  val nextCursor = routerCursorOnBack(clampedCursor)
+  RouterState(router.entries.share(), nextCursor, capacity)
+}
+
+fun routerForward(router: RouterState): RouterState {
+  val capacity = routerClampMaxHistory(router.maxHistory)
+  if (router.entries.len == 0u64) {
+    return routerNew("/", capacity)
+  }
+  val lengthU32 = router.entries.len.truncU32()
+  val nextCursor = routerCursorOnForward(router.cursor, lengthU32)
+  RouterState(router.entries.share(), nextCursor, capacity)
+}
+
+fun routerReset(router: RouterState, path: String): RouterState =
+  routerNew(path, router.maxHistory)
+
+/// Handles mobile system back gesture or Escape key navigation.
+/// Returns `(nextRouter, consumed)` where `consumed == true` iff history stepped back.
+fun routerHandleSystemBack(router: RouterState): (RouterState, Bool) {
+  if (routerCanGoBack(router)) {
+    (routerBack(router), true)
+  } else {
+    (router, false)
+  }
+}
+
+// =============================================================================
+// Hot-Reload Binary Codec (Bounded, OOM-Safe, Zero Input Trap Sites)
+// =============================================================================
+
+fun encodeRouterState(output: &mut Buf<U8>, router: &RouterState) {
+  val capacity = routerClampMaxHistory(router.maxHistory)
+  val count = if (router.entries.len == 0u64) { 1u32 } else { router.entries.len.truncU32() }
+  val effectiveCursor = if (router.entries.len == 0u64) {
+    0u32
+  } else if (router.cursor < count) {
+    router.cursor
+  } else {
+    count -% 1u32
+  }
+  writeU32Le(output, ROUTER_WIRE_MAGIC)
+  writeU32Le(output, ROUTER_WIRE_VERSION)
+  writeU32Le(output, effectiveCursor)
+  writeU32Le(output, capacity)
+  writeU32Le(output, count)
+  if (router.entries.len == 0u64) {
+    writeU64Le(output, 0u64)
+    rtWriteString(output, "/")
+    rtWriteString(output, "")
+  } else {
+    for (i in 0u64 until router.entries.len) {
+      val entry = router.entries.get(i)
+      if (entry != null) {
+        writeU64Le(output, entry.stateTag)
+        rtWriteString(output, entry.path)
+        rtWriteString(output, entry.query)
+      }
+    }
+  }
+}
+
+fun decodeRouterState(bytes: &Bytes, offset: U64 = 0u64): RouterState? {
+  if (offset > bytes.len || ROUTER_WIRE_HEADER_BYTES > bytes.len -% offset) { return null }
+  var byteCursor = offset
+  val magic = rtReadU32(bytes, byteCursor) ?: return null
+  val version = rtReadU32(bytes, byteCursor) ?: return null
+  val cursor = rtReadU32(bytes, byteCursor) ?: return null
+  val maxHistory = rtReadU32(bytes, byteCursor) ?: return null
+  val countU32 = rtReadU32(bytes, byteCursor) ?: return null
+  if (magic != ROUTER_WIRE_MAGIC || version != ROUTER_WIRE_VERSION) { return null }
+  if (maxHistory < 1u32 || maxHistory > ROUTER_MAX_ALLOWED_HISTORY) { return null }
+  if (countU32 < 1u32 || countU32 > maxHistory || cursor >= countU32) { return null }
+
+  val remainingBytes = bytes.len -% byteCursor
+  val count = countU32.toU64()
+  if (count > remainingBytes / ROUTER_MIN_ENTRY_BYTES) { return null }
+
+  var entries = Buf<RouteEntry>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val _ = i
+    val stateTag = rtReadU64(bytes, byteCursor) ?: return null
+    val path = rtReadString(bytes, byteCursor) ?: return null
+    val query = rtReadString(bytes, byteCursor) ?: return null
+    entries.push(RouteEntry(routerNormalizePath(path), query, stateTag))
+  }
+  if (byteCursor != bytes.len) { return null }
+  Some(RouterState(entries, cursor, maxHistory))
+}
+
+// =============================================================================
+// Machine-Checked Formal Laws (`clever prove`)
+// =============================================================================
+
+law routerCursorOnBack_in_bounds(cursor: U32, length: U32):
+  (length == 0u32 || cursor >= length) || routerCursorOnBack(cursor) < length
+  proof by bv
+
+law routerCursorOnForward_in_bounds(cursor: U32, length: U32):
+  (length == 0u32 || cursor >= length) || routerCursorOnForward(cursor, length) < length
+  proof by bv
+
+law routerBack_forward_roundtrip(cursor: U32, length: U32):
+  (length == 0u32 || cursor == 0u32 || cursor >= length) ||
+  routerCursorOnForward(routerCursorOnBack(cursor), length) == cursor
+  proof by bv
+
+law routerForward_back_roundtrip(cursor: U32, length: U32):
+  (length == 0u32 || cursor >= length || cursor +% 1u32 >= length) ||
+  routerCursorOnBack(routerCursorOnForward(cursor, length)) == cursor
+  proof by bv
+
+law routerBackConsumed_decreases_cursor(cursor: U32):
+  !routerBackConsumed(cursor) || routerCursorOnBack(cursor) < cursor
+  proof by bv
+
+law routerCursorOnPush_invariants(cursor: U32, length: U32, maxHistory: U32):
+  (length == 0u32 || cursor >= length || maxHistory < 1u32 ||
+      maxHistory > ROUTER_MAX_ALLOWED_HISTORY) ||
+  (routerNextLenOnPush(cursor, length, maxHistory) >= 1u32 &&
+      routerNextLenOnPush(cursor, length, maxHistory) <= maxHistory &&
+      routerCursorOnPush(cursor, length, maxHistory) <
+      routerNextLenOnPush(cursor, length, maxHistory) &&
+      routerCursorOnPush(cursor, length, maxHistory) ==
+      routerNextLenOnPush(cursor, length, maxHistory) -% 1u32)
+  proof by bv
+
+// =============================================================================
+// Module Smoke Test
+// =============================================================================
+
+export fun routerSmoke(): U32 {
+  // 1. Path normalization & URL parsing
+  if (routerNormalizePath("") != "/") { return 10u32 }
+  if (routerNormalizePath("///") != "/") { return 11u32 }
+  if (routerNormalizePath("items//42/edit/") != "/items/42/edit") { return 12u32 }
+
+  val parsed = routerParseUrl("/items/42/edit?tab=details&mode=full")
+  if (parsed.path != "/items/42/edit" || parsed.query != "tab=details&mode=full") {
+    return 13u32
+  }
+  val queryTab = routerQueryParam(parsed.query, "tab") ?: return 14u32
+  val queryMode = routerQueryParam(parsed.query, "mode") ?: return 15u32
+  if (
+    queryTab != "details" || queryMode != "full" ||
+      routerQueryParam(parsed.query, "missing") != null
+  ) {
+    return 16u32
+  }
+  // Query edge cases: prefix collision, empty value, valueless flag
+  val queryPrefixA = routerQueryParam("ab=1&a=2", "a") ?: return 17u32
+  val queryPrefixAb = routerQueryParam("?ab=1&a=2", "ab") ?: return 41u32
+  val queryEmptyValue = routerQueryParam("a=", "a") ?: return 18u32
+  val queryFlagOnly = routerQueryParam("flag", "flag") ?: return 19u32
+  val queryFlagMiddle = routerQueryParam("x=1&flag&y=2", "flag") ?: return 42u32
+  if (
+    queryPrefixA != "2" || queryPrefixAb != "1" || queryEmptyValue != "" ||
+      queryFlagOnly != "" || queryFlagMiddle != ""
+  ) {
+    return 43u32
+  }
+
+  // 2. Pattern matching with :param captures
+  var parameters = Buf<RouteParam>()
+  if (!routerMatchPattern("/items/:id/edit", "/items/42/edit/", parameters)) { return 20u32 }
+  if (parameters.len != 1u64) { return 21u32 }
+  val firstParameter = parameters.get(0u64) ?: return 22u32
+  if (firstParameter.key != "id" || firstParameter.value != "42") { return 23u32 }
+  if (routerMatchPattern("/items/:id/edit", "/items/42/view", parameters)) { return 24u32 }
+  if (parameters.len != 0u64) { return 29u32 }
+  if (routerMatchPattern("/users/:uid/posts/:pid", "/users/alice/posts/99", parameters)) {
+    val userParameter = parameters.get(0u64) ?: return 25u32
+    val postParameter = parameters.get(1u64) ?: return 26u32
+    if (
+      userParameter.key != "uid" || userParameter.value != "alice" ||
+        postParameter.key != "pid" || postParameter.value != "99"
+    ) {
+      return 27u32
+    }
+  } else {
+    return 28u32
+  }
+  // Root "/" and empty ":/" segment handling (and clearing stale params on mismatch)
+  if (!routerMatchPattern("/", "/", parameters) || parameters.len != 0u64) { return 44u32 }
+  if (!routerMatchPattern("/", "///", parameters) || parameters.len != 0u64) { return 45u32 }
+  if (routerMatchPattern("/", "/a", parameters) || parameters.len != 0u64) { return 46u32 }
+  if (routerMatchPattern(":/", "/foo", parameters) || parameters.len != 0u64) { return 47u32 }
+  if (!routerMatchPattern(":/", "/:", parameters) || parameters.len != 0u64) { return 48u32 }
+
+  // 3. Push / back / forward / truncate-forward / replace / reset / systemBack / maxHistory trim
+  var router = routerNew("/home", 3u32)
+  val initialCurrent = routerCurrent(router)
+  if (routerCanGoBack(router) || routerCanGoForward(router) || initialCurrent.path != "/home") {
+    return 30u32
+  }
+  router = routerPush(router, "/list", "page=1", 10u64)
+  router = routerPush(router, "/items/42", "", 20u64)
+  if (
+    !routerCanGoBack(router) || routerCanGoForward(router) || router.entries.len != 3u64 ||
+      router.cursor != 2u32
+  ) {
+    return 31u32
+  }
+  // Push 4th item with maxHistory = 3 -> trims oldest ("/home")
+  router = routerPush(router, "/settings", "", 30u64)
+  if (router.entries.len != 3u64 || router.cursor != 2u32) { return 32u32 }
+  val firstAfterTrim = router.entries.get(0u64) ?: return 33u32
+  val trimmedCurrent = routerCurrent(router)
+  if (firstAfterTrim.path != "/list" || trimmedCurrent.path != "/settings") { return 34u32 }
+
+  // Back + forward roundtrip
+  router = routerBack(router)
+  val backCurrent = routerCurrent(router)
+  if (backCurrent.path != "/items/42" || !routerCanGoForward(router)) { return 35u32 }
+  router = routerForward(router)
+  val forwardCurrent = routerCurrent(router)
+  if (forwardCurrent.path != "/settings" || routerCanGoForward(router)) { return 36u32 }
+
+  // Back then push truncates forward history ("/settings")
+  router = routerBack(router)
+  router = routerPush(router, "/profile", "view=compact", 40u64)
+  val profileCurrent = routerCurrent(router)
+  if (
+    routerCanGoForward(router) || profileCurrent.path != "/profile" || router.entries.len != 3u64
+  ) {
+    return 37u32
+  }
+
+  // Replace current entry
+  router = routerReplace(router, "/profile/edit", "draft=1", 41u64)
+  val replacedCurrent = routerCurrent(router)
+  if (replacedCurrent.path != "/profile/edit" || replacedCurrent.stateTag != 41u64) {
+    return 38u32
+  }
+
+  // System back consumes until root
+  val (routerAfterFirstBack, firstBackConsumed) = routerHandleSystemBack(router)
+  val firstSystemBackCurrent = routerCurrent(routerAfterFirstBack)
+  if (!firstBackConsumed || firstSystemBackCurrent.path != "/items/42") { return 39u32 }
+  val resetRouter = routerReset(routerAfterFirstBack.share(), "/login")
+  val (routerAfterRootBack, rootBackConsumed) = routerHandleSystemBack(resetRouter)
+  val rootCurrent = routerCurrent(routerAfterRootBack)
+  if (rootBackConsumed || rootCurrent.path != "/login") { return 40u32 }
+
+  // 4. Hot-reload binary codec roundtrip & malformed buffer rejection
+  var wire = Bytes()
+  encodeRouterState(wire, routerAfterFirstBack)
+  val decodedOption = decodeRouterState(wire, 0u64)
+  if (decodedOption == null) { return 50u32 }
+  val decoded = decodedOption
+  if (
+    decoded.cursor != routerAfterFirstBack.cursor ||
+      decoded.maxHistory != routerAfterFirstBack.maxHistory ||
+      !rtEntriesEq(decoded.entries, routerAfterFirstBack.entries)
+  ) {
+    return 51u32
+  }
+
+  // Truncated / empty / OOM / out-of-bounds cursor must return null safely
+  if (decodeRouterState(Bytes(), 0u64) != null) { return 52u32 }
+  if (wire.len > 4u64) {
+    val truncated = sliceBytes(wire, ByteSpan(0u64, wire.len -% 3u64))
+    if (decodeRouterState(truncated, 0u64) != null) { return 53u32 }
+  }
+  var badCursor = Bytes()
+  writeU32Le(badCursor, ROUTER_WIRE_MAGIC)
+  writeU32Le(badCursor, ROUTER_WIRE_VERSION)
+  writeU32Le(badCursor, 5u32) // cursor >= count
+  writeU32Le(badCursor, 16u32)
+  writeU32Le(badCursor, 1u32)
+  if (decodeRouterState(badCursor, 0u64) != null) { return 54u32 }
+
+  var oversizedCountBuffer = Bytes()
+  writeU32Le(oversizedCountBuffer, ROUTER_WIRE_MAGIC)
+  writeU32Le(oversizedCountBuffer, ROUTER_WIRE_VERSION)
+  writeU32Le(oversizedCountBuffer, 0u32)
+  writeU32Le(oversizedCountBuffer, 4096u32)
+  writeU32Le(oversizedCountBuffer, 4096u32)
+  if (decodeRouterState(oversizedCountBuffer, 0u64) != null) { return 55u32 }
+
+  var trailing = Bytes.withCapacity(wire.len +% 1u64)
+  trailing.append(wire)
+  writeU8(trailing, 0xffu8)
+  if (decodeRouterState(trailing, 0u64) != null) { return 56u32 }
+
+  1u32
+}

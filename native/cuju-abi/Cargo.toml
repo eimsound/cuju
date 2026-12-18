@@ -1,0 +1,21 @@
+[package]
+name = "cuju-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+static-app = []
+
+[dependencies]
+cuju-platform.workspace = true
+libloading.workspace = true
+
+[dev-dependencies]
+cuju-abi = { path = ".", features = ["static-app"] }
+
+[build-dependencies]
+cuju-clever-build.workspace = true

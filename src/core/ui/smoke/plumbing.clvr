@@ -1,0 +1,446 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Plumbing smoke: modified Tab, host results and system appearance.
+
+private fun tabTarget(ui: &mut Ui, id: String): U64 {
+  val nodeId = ui.childId(id)
+  val rectangle = ui.allocRect(80.0f32, 20.0f32)
+  val _ = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+    nodeId,
+    1u64,
+    rectangle,
+    NODE_NONE
+  )
+  ui.registerFocusable(nodeId, false)
+  nodeId
+}
+
+private fun tabFrame(runtime: &mut UiRuntime, modifiers: U32, consumed: &mut Bool): U64 =
+  tabInputFrame(runtime, InputEvent.KeyDown(KEY_TAB, modifiers, 0u32), consumed)
+
+// One frame with two focus targets; returns the first one.
+private fun tabInputFrame(runtime: &mut UiRuntime, input: InputEvent, consumed: &mut Bool): U64 {
+  var events = Bytes()
+  encodeInputEvent(events, input)
+  var first = 0u64
+  var keyConsumed = false
+  val _ = uiSmokeFrame(runtime, events) {
+    keyConsumed = this.st.keyConsumed
+    first = tabTarget(this, "tab.a")
+    val _ = tabTarget(this, "tab.b")
+  }
+  consumed = keyConsumed
+  first
+}
+
+// Tab with Ctrl, Alt or Meta moves no focus, shows no focus ring and stays unconsumed; Tab and
+// Shift+Tab still do.
+internal fun uiSmokeModifiedTab(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var consumed = false
+  { val _ = tabFrame(runtime, 0u32, consumed) }
+  val first = tabFrame(runtime, 0u32, consumed)
+  if (!consumed || runtime.focusedId != first || !runtime.focusVisible) { return 702u32 }
+  val click = InputEvent.PointerDown(10.0f32, 10.0f32, PointerButton.Primary, 1u32, 0u32)
+  { val _ = tabInputFrame(runtime, click, consumed) }
+  if (consumed || runtime.focusedId != first || runtime.focusVisible) { return 716u32 }
+  val modified = [MOD_CONTROL, MOD_CONTROL | MOD_SHIFT, MOD_ALT, MOD_META]
+  for (i in 0u64 until 4u64) {
+    val _ = tabFrame(runtime, modified[i], consumed)
+    if (consumed || runtime.focusedId != first) { return 703u32 }
+    if (runtime.focusVisible) { return 717u32 }
+  }
+  { val _ = tabFrame(runtime, MOD_CAPS_LOCK | MOD_NUM_LOCK, consumed) }
+  if (!consumed || runtime.focusedId == first || !runtime.focusVisible) { return 704u32 }
+  val _ = tabFrame(runtime, MOD_SHIFT, consumed)
+  if (!consumed || runtime.focusedId != first) { return 705u32 }
+  1u32
+}
+
+// Every file dialog and image decode result of a frame reaches the app, and only in that frame.
+internal fun uiSmokeHostResults(): U32 {
+  val runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.FileDialogResult(9u32, 1u32, b"/tmp/a"))
+  encodeInputEvent(events, InputEvent.ImageDecoded(11u32, 12u32, 64u32, 32u32, 1u32))
+  encodeInputEvent(events, InputEvent.ImageDecoded(13u32, 0u32, 0u32, 0u32, 0u32))
+  encodeInputEvent(events, InputEvent.FileDialogResult(10u32, 0u32, Bytes()))
+  val ui = uiBeginFrame(runtime, events, RenderMode.GpuScene.discriminant, true, true, false)
+  val files = ui.input.fileDialogResults.share()
+  val images = ui.input.imageDecodeResults.share()
+  if (files.len != 2u64 || images.len != 2u64) { return 706u32 }
+  val picked = files[0u64].share()
+  val cancelled = files[1u64].share()
+  if (
+    picked.requestId != 9u32 || !picked.accepted || picked.path != b"/tmp/a" ||
+      cancelled.requestId != 10u32 || cancelled.accepted || cancelled.path.len != 0u64
+  ) {
+    return 707u32
+  }
+  val decoded = images[0u64]
+  val failed = images[1u64]
+  if (
+    decoded.requestId != 11u32 || decoded.bitmapId != 12u32 || decoded.width != 64u32 ||
+      decoded.height != 32u32 || !decoded.succeeded || failed.requestId != 13u32 || failed.succeeded
+  ) {
+    return 708u32
+  }
+  val next = uiBeginFrame(runtime, Bytes(), RenderMode.GpuScene.discriminant, true, true, false)
+  if (next.input.fileDialogResults.len != 0u64 || next.input.imageDecodeResults.len != 0u64) {
+    return 709u32
+  }
+  1u32
+}
+
+private fun appearanceEvent(reducedMotion: U32, accent: U32): Bytes {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.Appearance(0u32, 0u32, reducedMotion, accent))
+  events
+}
+
+// The app's own reduced-motion and accent choice hides neither system value nor a later change.
+internal fun uiSmokeSystemAppearance(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var systemReduced = true
+  var systemAccent = 1u32
+  {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      systemReduced = systemReducedMotion()
+      systemAccent = systemAccentRgba8()
+    }
+  }
+  if (systemReduced || systemAccent != 0u32) { return 710u32 }
+
+  {
+    val _ = uiSmokeFrame(runtime, appearanceEvent(1u32, 0x1122_33ffu32)) {
+      setReducedMotion(false)
+      uiSetState(this, this.st.copy(accentRgba8 = 0xaabb_ccffu32))
+    }
+  }
+  var ownReduced = true
+  {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      ownReduced = reducedMotion()
+      systemReduced = systemReducedMotion()
+      systemAccent = systemAccentRgba8()
+    }
+  }
+  if (ownReduced || runtime.accentRgba8 != 0xaabb_ccffu32) { return 711u32 }
+  if (!systemReduced || systemAccent != 0x1122_33ffu32) { return 712u32 }
+
+  // The host moves to exactly what the app had chosen: each system value still changes.
+  val fourthFrame = uiSmokeFrame(runtime, appearanceEvent(0u32, 0xaabb_ccffu32)) {
+    systemAccent = systemAccentRgba8()
+    uiSetState(this, this.st.copy(accentRgba8 = 0x1122_33ffu32))
+  }
+  if (systemAccent != 0xaabb_ccffu32 || !fourthFrame.isBoundary) { return 713u32 }
+  val fifthFrame = uiSmokeFrame(runtime, appearanceEvent(0u32, 0x1122_33ffu32)) {
+    systemAccent = systemAccentRgba8()
+    setReducedMotion(true)
+  }
+  if (systemAccent != 0x1122_33ffu32 || !fifthFrame.isBoundary) { return 714u32 }
+  val sixthFrame = uiSmokeFrame(runtime, appearanceEvent(1u32, 0x1122_33ffu32)) {
+    systemReduced = systemReducedMotion()
+  }
+  if (!systemReduced || !sixthFrame.isBoundary) { return 715u32 }
+
+  var wire = Bytes()
+  encodeUiRuntime(wire, runtime)
+  val restored = decodeUiRuntime(wire, 0u64) ?: return 716u32
+  if (!restored.systemReducedMotion || restored.systemAccentRgba8 != 0x1122_33ffu32) {
+    return 717u32
+  }
+  1u32
+}
+
+// A frame that reports a change, if `changes`; returns whether another one follows it.
+private fun settleFrame(runtime: &mut UiRuntime, input: &Bytes, changes: Bool): Bool {
+  val frame = uiSmokeFrame(runtime, input) {
+    if (changes) { markChanged() }
+  }
+  frame.header.nextFrameDelayMs == 0u64
+}
+
+// A change found while building is drawn by one more frame. Content that changes in every frame does
+// not keep the app awake, and neither do the hosts' ticks.
+internal fun uiSmokeSettleFrame(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var tick = Bytes()
+  encodeInputEvent(tick, InputEvent.Tick(1000u64))
+  var key = Bytes()
+  encodeInputEvent(key, InputEvent.KeyDown(KEY_A, 0u32, 0u32))
+  key.append(tick)
+  val _ = settleFrame(runtime, tick, false)
+  if (settleFrame(runtime, tick, false) || settleFrame(runtime, key, false)) { return 2901u32 }
+  if (!settleFrame(runtime, key, true)) { return 2902u32 }
+  if (settleFrame(runtime, tick, true)) { return 2903u32 }
+  if (!settleFrame(runtime, tick, true)) { return 2904u32 }
+  if (!settleFrame(runtime, key, true)) { return 2905u32 }
+  if (settleFrame(runtime, tick, false) || settleFrame(runtime, tick, false)) { return 2906u32 }
+  1u32
+}
+
+private fun cursorMoveBytes(x: F32, y: F32): Bytes {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.PointerMove(x, y, 0u32))
+  events
+}
+
+private fun cursorCmdBytes(shape: CursorShape): Bytes {
+  var output = Bytes()
+  encodePlatformCmd(output, PlatformCmd.SetCursor(shape))
+  output
+}
+
+private fun cursorStep(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  outputCommands: &mut Buf<U8>,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var a11yBytes = Bytes()
+  uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    outputCommands,
+    a11yBytes,
+    build
+  )
+}
+
+private fun cursorHoverLeaveCases(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val textBox = Rect(10.0f32, 10.0f32, 80.0f32, 30.0f32)
+  val pointerBox = Rect(110.0f32, 10.0f32, 80.0f32, 30.0f32)
+  var commands = Bytes()
+
+  // Initial empty frame emits no cursor command.
+  {
+    val _ = cursorStep(runtime, Bytes(), commands) {
+      if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+    }
+  }
+  if (commands.len != 0u64 || runtime.lastCursorShape != CursorShape.Default) { return 2910u32 }
+
+  // Hovering a text target emits Text; moving off onto empty space resets to Default once.
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(25.0f32, 20.0f32), commands) {
+      if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+    }
+  }
+  if (
+    commands != cursorCmdBytes(CursorShape.Text) || runtime.lastCursorShape != CursorShape.Text
+  ) {
+    return 2911u32
+  }
+  val resetFrame = cursorStep(runtime, cursorMoveBytes(250.0f32, 200.0f32), commands) {
+    if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+      emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+    }
+  }
+  if (
+    commands != cursorCmdBytes(CursorShape.Default) ||
+      runtime.lastCursorShape != CursorShape.Default ||
+      (resetFrame.header.flags & FRAME_FLAG_HAS_CHANGES) == 0u32
+  ) {
+    return 2912u32
+  }
+
+  // Subsequent empty-space frames do not emit redundant SetCursor(Default).
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(260.0f32, 210.0f32), commands) {
+      if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+    }
+  }
+  if (commands.len != 0u64 || runtime.lastCursorShape != CursorShape.Default) { return 2913u32 }
+
+  // Moving directly from Text target to Pointer target emits only Pointer.
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(25.0f32, 20.0f32), commands) {
+      if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+      if (rectContains(pointerBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Pointer))
+      }
+    }
+  }
+  if (commands != cursorCmdBytes(CursorShape.Text)) { return 2914u32 }
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(125.0f32, 20.0f32), commands) {
+      if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+      if (rectContains(pointerBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Pointer))
+      }
+    }
+  }
+  if (
+    commands != cursorCmdBytes(CursorShape.Pointer) ||
+      runtime.lastCursorShape != CursorShape.Pointer
+  ) {
+    return 2915u32
+  }
+
+  // Last SetCursor in a frame wins; explicitly resetting to Default does not emit a duplicate.
+  {
+    val _ = cursorStep(runtime, Bytes(), commands) {
+      emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Default))
+    }
+  }
+  var two = cursorCmdBytes(CursorShape.Text)
+  two.append(cursorCmdBytes(CursorShape.Default))
+  if (commands != two || runtime.lastCursorShape != CursorShape.Default) { return 2916u32 }
+  { val _ = cursorStep(runtime, Bytes(), commands) {} }
+  if (commands.len != 0u64) { return 2917u32 }
+
+  // Element disappearing / page changing while hovered resets cursor on the next frame.
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(25.0f32, 20.0f32), commands) {
+      if (rectContains(textBox, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
+      }
+    }
+  }
+  if (
+    commands != cursorCmdBytes(CursorShape.Grab) || runtime.lastCursorShape != CursorShape.Grab
+  ) {
+    return 2918u32
+  }
+  { val _ = cursorStep(runtime, Bytes(), commands) {} }
+  if (
+    commands != cursorCmdBytes(CursorShape.Default) ||
+      runtime.lastCursorShape != CursorShape.Default
+  ) {
+    return 2919u32
+  }
+  val _ = cursorStep(runtime, Bytes(), commands) {}
+  if (commands.len != 0u64) { return 2920u32 }
+  1u32
+}
+
+private fun cursorLeaveMemoCodecCases(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val box = Rect(10.0f32, 10.0f32, 80.0f32, 30.0f32)
+  var commands = Bytes()
+
+  // PointerLeave while hovering clears pointer coordinates so neither leave nor Tick re-emits Text.
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(25.0f32, 20.0f32), commands) {
+      if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+    }
+  }
+  if (commands != cursorCmdBytes(CursorShape.Text)) { return 2921u32 }
+  var leaveEvent = Bytes()
+  encodeInputEvent(leaveEvent, InputEvent.PointerLeave)
+  {
+    val _ = cursorStep(runtime, leaveEvent, commands) {
+      if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+    }
+  }
+  if (
+    commands != cursorCmdBytes(CursorShape.Default) ||
+      runtime.lastCursorShape != CursorShape.Default
+  ) {
+    return 2922u32
+  }
+  var tickEvent = Bytes()
+  encodeInputEvent(tickEvent, InputEvent.Tick(2000u64))
+  {
+    val _ = cursorStep(runtime, tickEvent, commands) {
+      if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+      }
+    }
+  }
+  if (commands.len != 0u64 || runtime.lastCursorShape != CursorShape.Default) { return 2923u32 }
+
+  // A cursor-emitting widget inside `memo` (even without NODE_FLAG_INTERACTIVE) keeps its cursor
+  // across Tick frames, resets to Default on leave, and regains memo hits once idle.
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(25.0f32, 20.0f32), commands) {
+      memo("cur_memo", true, 1u64) {
+        if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+          emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
+        }
+      }
+    }
+  }
+  if (commands != cursorCmdBytes(CursorShape.Grab)) { return 2924u32 }
+  {
+    val _ = cursorStep(runtime, tickEvent, commands) {
+      memo("cur_memo", true, 1u64) {
+        if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+          emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
+        }
+      }
+    }
+  }
+  if (commands != cursorCmdBytes(CursorShape.Grab)) { return 2925u32 }
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(250.0f32, 200.0f32), commands) {
+      memo("cur_memo", true, 1u64) {
+        if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+          emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
+        }
+      }
+    }
+  }
+  if (commands != cursorCmdBytes(CursorShape.Default)) { return 2926u32 }
+  val idleMemoFrame = cursorStep(runtime, cursorMoveBytes(260.0f32, 210.0f32), commands) {
+    memo("cur_memo", true, 1u64) {
+      if (rectContains(box, this.st.pointerX, this.st.pointerY)) {
+        emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
+      }
+    }
+  }
+  if (commands.len != 0u64 || idleMemoFrame.memoHits == 0u32) { return 2927u32 }
+
+  // Runtime codec round-trip preserves `lastCursorShape` without changing wire length.
+  {
+    val _ = cursorStep(runtime, cursorMoveBytes(25.0f32, 20.0f32), commands) {
+      emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.ResizeEw))
+    }
+  }
+  var wire = Bytes()
+  encodeUiRuntime(wire, runtime)
+  val restored = decodeUiRuntime(wire, 0u64) ?: return 2928u32
+  if (restored.lastCursorShape != CursorShape.ResizeEw) { return 2929u32 }
+  var restoredRuntime = restored
+  val _ = cursorStep(restoredRuntime, Bytes(), commands) {}
+  if (commands != cursorCmdBytes(CursorShape.Default)) { return 2930u32 }
+  1u32
+}
+
+// Per-frame cursor lifecycle: automatic reset to Default on leave/disappear, PointerLeave, memo, and codec.
+internal fun uiSmokeCursorReset(): U32 {
+  val hoverLeaveResult = cursorHoverLeaveCases()
+  if (hoverLeaveResult != 1u32) { return hoverLeaveResult }
+  cursorLeaveMemoCodecCases()
+}

@@ -1,0 +1,138 @@
+package cuju
+
+// Draw-order keys: rank/sequence packing and per-layer allocation.
+
+@noabort
+fun primRankCode(rank: PrimRank): U32 = when (rank) {
+  PrimRank.Shadow -> 0u32
+  PrimRank.Quad -> 1u32
+  PrimRank.Underline -> 2u32
+  PrimRank.MonoSprite -> 3u32
+  PrimRank.PolySprite -> 4u32
+  PrimRank.Layer -> 5u32
+  PrimRank.PathFill -> 6u32
+}
+
+@noabort
+fun orderPackRaw(sequence: U32, rank: U32): U32 {
+  val clampedSequence =
+    if (sequence <= SCENE_ORDER_SEQ_MAX) { sequence } else { SCENE_ORDER_SEQ_MAX }
+  (clampedSequence << 3u32) | (rank & 7u32)
+}
+
+@noabort
+fun orderPack(sequence: U32, kindRank: PrimRank): U32 =
+  orderPackRaw(sequence, primRankCode(kindRank))
+
+@noabort
+fun primKeyLt(firstLayer: U32, firstOrder: U32, secondLayer: U32, secondOrder: U32): Bool =
+  firstLayer < secondLayer || (firstLayer == secondLayer && firstOrder < secondOrder)
+
+fun orderTrackerNew(): OrderTracker {
+  var sequences = Buf<U32>()
+  sequences.push(0u32)
+  OrderTracker(sequences)
+}
+
+// Makes room for `layerId`'s sequence counter.
+internal fun orderTrackerCover(tracker: &mut OrderTracker, layerId: U32) {
+  val index = layerId.toU64()
+  while (tracker.layerSeqs.len <= index) decreases (index + 1u64 - tracker.layerSeqs.len) {
+    tracker.layerSeqs.push(0u32)
+  }
+}
+
+fun orderTrackerNext(tracker: &mut OrderTracker, layerId: U32, kindRank: PrimRank): U32 {
+  val index = layerId.toU64()
+  orderTrackerCover(tracker, layerId)
+  val sequence = tracker.layerSeqs[index]
+  val nextSequence =
+    if (sequence < SCENE_ORDER_SEQ_MAX) { sequence + 1u32 } else { SCENE_ORDER_SEQ_MAX }
+  tracker.layerSeqs[index] = nextSequence
+  orderPack(sequence, kindRank)
+}
+
+internal fun sceneAllocOrder(scene: &mut GpuScene, layerId: U32, kindRank: PrimRank): U32 {
+  val baseOrder = orderTrackerNext(scene.orders, layerId, kindRank)
+  if (scene.overlayDepth > 0u32 && layerId == SCENE_LAYER_ROOT) {
+    val bucket = if (scene.overlayDepth >= 3u32) { 3u32 } else { scene.overlayDepth }
+    (bucket << 30u32) | (baseOrder & 0x3fff_ffffu32)
+  } else {
+    baseOrder
+  }
+}
+
+law primRankCode_bounds(rank: PrimRank): primRankCode(rank) <= 6u32
+  proof by cases rank; simp
+
+law orderPackRaw_rank_strict(sequence: U32, firstRank: U32, secondRank: U32):
+  (firstRank >= secondRank || secondRank > 6u32) ||
+  orderPackRaw(sequence, firstRank) < orderPackRaw(sequence, secondRank)
+  proof by bv
+
+law orderPackRaw_seq_monotonic(
+  firstSequence: U32,
+  secondSequence: U32,
+  firstRank: U32,
+  secondRank: U32
+):
+  (
+    firstSequence >= secondSequence || secondSequence > SCENE_ORDER_SEQ_MAX || firstRank > 6u32 ||
+      secondRank > 6u32
+  ) ||
+  orderPackRaw(firstSequence, firstRank) < orderPackRaw(secondSequence, secondRank)
+  proof by bv
+
+law orderPack_rank_strict(sequence: U32, firstRank: PrimRank, secondRank: PrimRank):
+  primRankCode(firstRank) >= primRankCode(secondRank) ||
+  orderPack(sequence, firstRank) < orderPack(sequence, secondRank)
+  proof by lean:
+    intro sequence firstRank secondRank
+    have h := orderPackRaw_rank_strict sequence (primRankCode firstRank) (primRankCode secondRank)
+    have hgt : decide (primRankCode secondRank > (6 : UInt32)) = false := by
+      cases secondRank <;> decide
+    unfold orderPack
+    rw [hgt] at h
+    simpa using h
+
+law orderPack_seq_monotonic(
+  firstSequence: U32,
+  secondSequence: U32,
+  firstRank: PrimRank,
+  secondRank: PrimRank
+):
+  (firstSequence >= secondSequence || secondSequence > SCENE_ORDER_SEQ_MAX) ||
+  orderPack(firstSequence, firstRank) < orderPack(secondSequence, secondRank)
+  proof by lean:
+    intro firstSequence secondSequence firstRank secondRank
+    have h :=
+      orderPackRaw_seq_monotonic
+        firstSequence
+        secondSequence
+        (primRankCode firstRank)
+        (primRankCode secondRank)
+    have hgt1 : decide (primRankCode firstRank > (6 : UInt32)) = false := by
+      cases firstRank <;> decide
+    have hgt2 : decide (primRankCode secondRank > (6 : UInt32)) = false := by
+      cases secondRank <;> decide
+    unfold orderPack
+    rw [hgt1, hgt2] at h
+    simpa using h
+
+law primKeyLt_irrefl(layer: U32, order: U32): !primKeyLt(layer, order, layer, order)
+  proof by bv
+
+law primKeyLt_trans(
+  firstLayer: U32,
+  firstOrder: U32,
+  secondLayer: U32,
+  secondOrder: U32,
+  thirdLayer: U32,
+  thirdOrder: U32
+):
+  (
+    !primKeyLt(firstLayer, firstOrder, secondLayer, secondOrder) ||
+      !primKeyLt(secondLayer, secondOrder, thirdLayer, thirdOrder)
+  ) ||
+  primKeyLt(firstLayer, firstOrder, thirdLayer, thirdOrder)
+  proof by bv

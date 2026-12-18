@@ -1,0 +1,678 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Single-line text field: retained edit state, password masking, IME preedit and clipboard.
+
+private const CTRL_TEXT_DRAG_SALT: U64 = 0x7C0Fu64
+private const CTRL_TEXT_SCROLL_X_SALT: U64 = 0x7C10u64
+
+private fun ctrlEncodeTextEdit(output: &mut Buf<U8>, state: &TextEditState) {
+  writeU32Le(output, state.cursor.truncU32())
+  writeU32Le(output, state.anchor.truncU32())
+  writeBytesPrefixed(output, state.text)
+}
+
+private fun ctrlDecodeTextEdit(bytes: &Bytes): TextEditState? {
+  if (bytes.len < 12u64) { return null }
+  val cursor = (readU32Le(bytes, 0u64) ?: return null).toU64()
+  val anchor = (readU32Le(bytes, 4u64) ?: return null).toU64()
+  val span = readBytesPrefixed(bytes, 8u64) ?: return null
+  val text = sliceBytes(bytes, span)
+  if (!isValidUtf8(text)) { return null }
+  val clampedCursor = utf8ClampBoundary(text, cursor)
+  val clampedAnchor = utf8ClampBoundary(text, anchor)
+  Some(TextEditState(text, clampedCursor, clampedAnchor))
+}
+
+private fun ctrlLoadTextEdit(ui: &mut Ui, slotId: U64, initialText: &String): TextEditState {
+  var decodedOption: TextEditState? = null
+  val _ = ui.withSlotBytesOfKind(slotId, SlotKind.TextEdit) { payload ->
+      decodedOption = ctrlDecodeTextEdit(payload)
+  }
+  val decoded = decodedOption
+  if (decoded != null) {
+    ui.touchSlot(slotId)
+    return decoded
+  }
+  val initialBytes = initialText.utf8
+  var copiedBytes = Bytes.withCapacity(initialBytes.len)
+  copiedBytes.append(initialBytes)
+  val created = textEditNew(copiedBytes)
+  var encoded = Bytes()
+  ctrlEncodeTextEdit(encoded, created)
+  ctrlSaveTextEditSlot(ui, slotId, encoded)
+  created
+}
+
+private fun ctrlSaveTextEditSlot(ui: &mut Ui, slotId: U64, encoded: &Bytes) {
+  ui.putSlot(slotId, SlotKind.TextEdit, encoded)
+}
+
+private const TEXT_FIELD_MASK_CP: U32 = 0x2022u32
+
+private fun ctrlMaskPassword(text: &Bytes): String {
+  var output = Bytes()
+  var i = 0u64
+  while (i < text.len) decreases (text.len - i) {
+    val next = utf8NextChar(text, i)
+    output.push(0xe2u8)
+    output.push(0x80u8)
+    output.push(0xa2u8)
+    i = if (next > i) { next } else { i + 1u64 }
+  }
+  String.fromUtf8(output) ?: ""
+}
+
+private fun ctrlCountCharsUpTo(text: &Bytes, bytePosition: U64): U32 {
+  val limit = if (bytePosition < text.len) { bytePosition } else { text.len }
+  var count = 0u32
+  var i = 0u64
+  while (i < limit) decreases (limit - i) {
+    val next = utf8NextChar(text, i)
+    count = count +% 1u32
+    i = if (next > i) { next } else { i + 1u64 }
+  }
+  count
+}
+
+private const TEXT_FIELD_PAD_X: F32 = 8.0f32
+
+private data TextFieldFlags(val password: Bool, val readOnly: Bool, val disabled: Bool)
+
+private fun ctrlCopyBytes(source: &Bytes): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  output.append(source)
+  output
+}
+
+// Mirrors an edit made in the native <input> of the web host. Returns true when the state changed.
+private fun textFieldSyncNative(ui: &Ui, edit: &mut TextEditState): Bool {
+  val replace = ui.input.nativeTextKind == NativeTextEventKind.Replace
+  if (!replace && ui.input.nativeTextKind != NativeTextEventKind.Selection) { return false }
+  if (replace) {
+    if (!isValidUtf8(ui.input.nativeTextUtf8)) { return false }
+    edit = TextEditState(ctrlCopyBytes(ui.input.nativeTextUtf8), 0u64, 0u64)
+  }
+  val selectionStart = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionStart.toU64())
+  val selectionEnd = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionEnd.toU64())
+  edit = edit.copy(cursor = selectionEnd, anchor = selectionStart)
+  true
+}
+
+// Applies edits made outside the app: the native <input> and the A11y SetValue action.
+private fun textFieldSyncExternal(ui: &Ui, nodeId: U64, edit: &mut TextEditState): Bool {
+  var dirty = false
+  if (ui.input.hasNativeTextEvent && ui.input.nativeTextFieldId == nodeId) {
+    dirty = textFieldSyncNative(ui, edit)
+  }
+  if (
+    ui.input.hasA11yAction && ui.input.a11yTargetId == nodeId &&
+      ui.input.a11yAction == A11yAction.SetValue && isValidUtf8(ui.input.a11yValue)
+  ) {
+    edit = textEditNew(ctrlCopyBytes(ui.input.a11yValue))
+    dirty = true
+  }
+  dirty
+}
+
+private fun textFieldCopyToClipboard(ui: &mut Ui, selected: Bytes) {
+  ui.emitPlatformCmd(PlatformCmd.SetClipboard(selected.share()))
+  val text = String.fromUtf8(selected)
+  if (text != null) { ui.setClipboard(text) }
+}
+
+private fun textFieldMoveCaretTo(edit: &mut TextEditState, position: U64, extend: Bool) {
+  edit = edit.copy(cursor = position, anchor = if (extend) { edit.anchor } else { position })
+}
+
+// Ctrl / Cmd shortcuts: select all, copy, cut, paste. A password never reaches the clipboard.
+// Returns null when the key is not a shortcut, otherwise whether the state changed.
+private fun textFieldShortcut(
+  ui: &mut Ui,
+  flags: TextFieldFlags,
+  edit: &mut TextEditState
+): Bool? {
+  val keyCode = ui.input.keyDownCode
+  if (keyCode == KEY_A) {
+    textEditSelectAll(edit)
+    return true
+  }
+  if (keyCode == KEY_C) {
+    val selected = textEditSelectedBytes(edit)
+    if (selected.len > 0u64 && !flags.password) { textFieldCopyToClipboard(ui, selected) }
+    return false
+  }
+  if (keyCode == KEY_X && !flags.readOnly) {
+    val selected = textEditSelectedBytes(edit)
+    if (selected.len == 0u64) { return false }
+    if (!flags.password) { textFieldCopyToClipboard(ui, selected) }
+    textEditBackspace(edit)
+    return true
+  }
+  if (keyCode == KEY_V && !flags.readOnly) {
+    ui.emitPlatformCmd(PlatformCmd.RequestClipboard)
+    return false
+  }
+  null
+}
+
+// Deletion and caret movement. Returns false when the key does not belong to the field.
+private fun textFieldEditKey(
+  ui: &Ui,
+  readOnly: Bool,
+  edit: &mut TextEditState
+): Bool {
+  val keyCode = ui.input.keyDownCode
+  val shift = (ui.input.keyDownModifiers & MOD_SHIFT) != 0u32
+  if (keyCode == KEY_BACKSPACE && !readOnly) {
+    textEditBackspace(edit)
+  } else if (keyCode == KEY_DELETE && !readOnly) {
+    textEditDeleteForward(edit)
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    textEditMoveLeft(edit, shift)
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    textEditMoveRight(edit, shift)
+  } else if (keyCode == KEY_HOME) {
+    textFieldMoveCaretTo(edit, 0u64, shift)
+  } else if (keyCode == KEY_END) {
+    textFieldMoveCaretTo(edit, edit.text.len, shift)
+  } else {
+    return false
+  }
+  true
+}
+
+private fun textFieldHandleKey(ui: &mut Ui, flags: TextFieldFlags, edit: &mut TextEditState): Bool {
+  if ((ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32) {
+    val handled = textFieldShortcut(ui, flags, edit)
+    if (handled != null) {
+      ui.markKeyConsumed()
+      return handled
+    }
+  }
+  val handled = textFieldEditKey(ui, flags.readOnly, edit)
+  if (handled) { ui.markKeyConsumed() }
+  handled
+}
+
+// Typed text, pasted text and keys while the field owns focus. Returns true when the state changed.
+private fun textFieldHandleFocused(
+  ui: &mut Ui,
+  flags: TextFieldFlags,
+  edit: &mut TextEditState
+): Bool {
+  var dirty = false
+  if (ui.input.hasTextInput && !flags.readOnly && ui.input.textInput.len > 0u64) {
+    { val _ = textEditInsert(edit, ui.input.textInput) }
+    dirty = true
+  }
+  if (ui.input.hasClipboardData && !flags.readOnly && ui.input.clipboardData.len > 0u64) {
+    { val _ = textEditInsert(edit, ui.input.clipboardData) }
+    dirty = true
+  }
+  if (ui.input.keyDown && !ui.st.keyConsumed) {
+    if (textFieldHandleKey(ui, flags, edit)) { dirty = true }
+  }
+  dirty
+}
+
+private data TextFieldColors(val background: U32, val border: U32, val text: U32)
+
+private fun textFieldColors(
+  palette: &ThemePalette,
+  isEmpty: Bool,
+  hovered: Bool,
+  focused: Bool,
+  disabled: Bool
+): TextFieldColors {
+  val background = if (disabled) {
+    palette.controlDisabled
+  } else if (hovered && !focused) {
+    palette.controlHover
+  } else {
+    palette.controlNormal
+  }
+  val text = if (disabled) {
+    palette.textDisabled
+  } else if (isEmpty) {
+    palette.textMuted
+  } else {
+    palette.textPrimary
+  }
+  TextFieldColors(
+    background,
+    if (focused) { palette.accent } else { palette.borderStrong },
+    text
+  )
+}
+
+// Horizontal offset of a byte position; a masked field advances one bullet per character.
+private fun textFieldOffsetAt(
+  edit: &TextEditState,
+  bytePosition: U64,
+  fontSize: F32,
+  password: Bool,
+  face: &TextFace
+): F32 =
+  if (password) {
+    ctrlCountCharsUpTo(edit.text, bytePosition).toF32() *
+      textFaceAdvancePx(TEXT_FIELD_MASK_CP, fontSize, face)
+  } else {
+    uiMeasureBytesPrefixWidth(edit.text, bytePosition, fontSize, face.share())
+  }
+
+private fun textFieldClampScrollX(scrollX: F32, totalWidth: F32, viewportWidth: F32): F32 {
+  if (!(totalWidth > viewportWidth) || !f32IsFinite(scrollX)) { return 0.0f32 }
+  clampF32(scrollX, 0.0f32, f32Max(0.0f32, totalWidth - viewportWidth))
+}
+
+private fun textFieldClipRect(bounds: Rect): Rect = Rect(
+  bounds.x + 2.0f32,
+  bounds.y + 1.0f32,
+  f32Max(1.0f32, bounds.width - 4.0f32),
+  f32Max(1.0f32, bounds.height - 2.0f32)
+)
+
+private fun textFieldPreeditExtraWidth(ui: &Ui, preeditText: &String, fontSize: F32): F32 {
+  if (preeditText.len == 0u64) { return 0.0f32 }
+  2.0f32 + ui.measureText(preeditText, fontSize).width
+}
+
+private fun textFieldPaintSelection(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  bounds: Rect,
+  originX: F32,
+  edit: &TextEditState,
+  password: Bool,
+  face: &TextFace
+) {
+  val scaledFontSize = ui.scaledFontSize(palette.fontSizeBody)
+  val startOffset =
+    textFieldOffsetAt(edit, textEditSelectionStart(edit), scaledFontSize, password, face)
+  val endOffset =
+    textFieldOffsetAt(edit, textEditSelectionEnd(edit), scaledFontSize, password, face)
+  val selectionBounds = Rect(
+    originX + startOffset,
+    bounds.y + 4.0f32,
+    f32Max(2.0f32, endOffset - startOffset),
+    bounds.height - 8.0f32
+  )
+  { val _ = ui.paintQuad(
+    selectionBounds,
+    rgbaWithAlpha(palette.accent, 0x55u8),
+    0u32,
+    0.0f32,
+    2.0f32
+  ) }
+}
+
+// Caret bar, followed by the underlined IME preedit text while composing (never in a password).
+private fun textFieldPaintCaret(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  bounds: Rect,
+  originX: F32,
+  textY: F32,
+  edit: &TextEditState,
+  preeditText: &String,
+  password: Bool,
+  face: &TextFace
+) {
+  val fontSize = palette.fontSizeBody
+  val scaledFontSize = ui.scaledFontSize(fontSize)
+  val caretX = originX + textFieldOffsetAt(edit, edit.cursor, scaledFontSize, password, face)
+  val caretBounds = Rect(caretX, bounds.y + 5.0f32, 1.5f32, bounds.height - 10.0f32)
+  { val _ = ui.paintQuad(caretBounds, palette.textPrimary, 0u32, 0.0f32, 0.0f32) }
+  if (password || preeditText.len == 0u64) { return }
+  ui.paintText(caretX + 2.0f32, textY, preeditText, fontSize, palette.textPrimary, false)
+  val preeditWidth = ui.measureText(preeditText, fontSize).width
+  val underlineBounds = Rect(
+    caretX + 2.0f32,
+    textY + scaledFontSize + 1.0f32,
+    f32Max(4.0f32, preeditWidth),
+    2.0f32
+  )
+  ui.paintUnderline(underlineBounds, palette.accent, 2.0f32, 1u32)
+}
+
+// GPU scene content: selection highlight, text (or placeholder / mask), caret & IME preedit.
+private fun textFieldPaintContent(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  bounds: Rect,
+  scrollX: F32,
+  edit: &TextEditState,
+  placeholder: &String,
+  preeditText: &String,
+  focused: Bool,
+  password: Bool,
+  textColor: U32,
+  face: &TextFace
+) {
+  val fontSize = palette.fontSizeBody
+  val scaledFontSize = ui.scaledFontSize(fontSize)
+  val textY = bounds.y + (bounds.height - scaledFontSize) * 0.5f32
+  val originX = bounds.x + TEXT_FIELD_PAD_X - scrollX
+  val clipOpened = ui.pushTextClip(textFieldClipRect(bounds))
+  if (focused && textEditHasSelection(edit)) {
+    textFieldPaintSelection(ui, palette, bounds, originX, edit, password, face)
+  }
+  val displayText = if (edit.text.len == 0u64) {
+    placeholder.share()
+  } else if (password) {
+    ctrlMaskPassword(edit.text)
+  } else {
+    String.fromUtf8(edit.text.share()) ?: ""
+  }
+  if (displayText.len > 0u64) {
+    val drawX = if (edit.text.len == 0u64) { bounds.x + TEXT_FIELD_PAD_X } else { originX }
+    ui.paintText(drawX, textY, displayText, fontSize, textColor, false)
+  }
+  if (focused) {
+    textFieldPaintCaret(ui, palette, bounds, originX, textY, edit, preeditText, password, face)
+  }
+  ui.popTextClip(clipOpened)
+}
+
+// `PaintOp.PlaceTextField` carries no placeholder: it is painted under the empty native input,
+// where that input starts its own text: on the left, like the text of GPU hosts, also in RTL.
+private fun ctrlPaintNativePlaceholder(
+  ui: &mut Ui,
+  bounds: Rect,
+  placeholder: &String,
+  size: F32,
+  color: U32
+) {
+  if (placeholder.len == 0u64) { return }
+  val scaledFontSize = ui.scaledFontSize(size)
+  val clipOpened = ui.pushTextClip(textFieldClipRect(bounds))
+  ui.paintText(
+    bounds.x + TEXT_FIELD_PAD_X,
+    bounds.y + (bounds.height - scaledFontSize) * 0.5f32,
+    placeholder,
+    size,
+    color,
+    false
+  )
+  ui.popTextClip(clipOpened)
+}
+
+// The web host draws the text itself with a native <input> placed over the field.
+private fun textFieldPlaceNative(
+  ui: &mut Ui,
+  nodeId: U64,
+  bounds: Rect,
+  edit: &TextEditState,
+  flags: TextFieldFlags,
+  focused: Bool,
+  textColor: U32
+) {
+  var fieldFlags = 0u32
+  if (flags.password) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_PASSWORD }
+  if (flags.readOnly) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_READ_ONLY }
+  if (flags.disabled) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_DISABLED }
+  if (focused) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_FOCUSED }
+  val selectionStart = textEditSelectionStart(edit).truncU32()
+  val selectionEnd = textEditSelectionEnd(edit).truncU32()
+  val fontSize = ui.theme().fontSizeBody
+  ui.placeNativeTextField(
+    nodeId,
+    bounds,
+    fieldFlags,
+    selectionStart,
+    selectionEnd,
+    fontSize,
+    textColor,
+    edit.text
+  )
+}
+
+private fun textFieldPushA11y(
+  ui: &mut Ui,
+  nodeId: U64,
+  bounds: Rect,
+  label: String,
+  value: &String,
+  flags: TextFieldFlags
+) {
+  var a11yFlags = A11Y_FLAG_FOCUSABLE
+  if (flags.disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+  if (flags.readOnly) { a11yFlags = a11yFlags | A11Y_FLAG_READ_ONLY }
+  val role = if (flags.password) { A11yRole.PasswordInput } else { A11yRole.TextInput }
+  ui.pushA11yNode(
+    nodeId,
+    role,
+    a11yFlags,
+    bounds,
+    label,
+    if (flags.password) { "" } else { value.share() }
+  )
+}
+
+private fun textFieldHandlePointer(
+  ui: &mut Ui,
+  nodeId: U64,
+  bounds: Rect,
+  scrollX: F32,
+  fontSize: F32,
+  flags: TextFieldFlags,
+  face: &TextFace,
+  edit: &mut TextEditState,
+  drag: &mut TextEditDragState
+): Bool {
+  if (flags.disabled) {
+    drag = drag.copy(dragging = false)
+    return false
+  }
+  if (!ui.st.pointerConsumed && rectContains(bounds, ui.st.pointerX, ui.st.pointerY)) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+  }
+  val originX = bounds.x + TEXT_FIELD_PAD_X - scrollX
+  val maskCodepoint = if (flags.password) { TEXT_FIELD_MASK_CP } else { 0u32 }
+  val primaryUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
+  if (
+    ui.input.pointerDown && !ui.st.pointerConsumed &&
+      ui.input.pointerButton == PointerButton.Primary &&
+      rectContains(bounds, ui.input.pointerX, ui.input.pointerY)
+  ) {
+    val wasFocused = ui.st.previousFocusedId == nodeId
+    ui.requestFocus(nodeId)
+    ui.markPointerConsumed()
+    val hitOffset = textEditHitTestX(
+      edit.text,
+      ui.input.pointerX - originX,
+      fontSize,
+      maskCodepoint,
+      face.share()
+    )
+    val shiftHeld = (ui.input.pointerModifiers & MOD_SHIFT) != 0u32
+    val selectionChanged = textEditPointerDown(
+      edit,
+      drag,
+      hitOffset,
+      ui.input.pointerClickCount,
+      shiftHeld,
+      primaryUp,
+      flags.password,
+      wasFocused
+    )
+    return !wasFocused || selectionChanged
+  }
+  if (
+    drag.dragging && !ui.input.pointerDown && (ui.input.pointerMoved || primaryUp) &&
+      !ui.input.pointerCancel && ui.isFocused(nodeId) && ui.st.windowFocused
+  ) {
+    val hitOffset = textEditHitTestX(
+      edit.text,
+      ui.input.pointerX - originX,
+      fontSize,
+      maskCodepoint,
+      face.share()
+    )
+    return textEditPointerDrag(edit, drag, hitOffset, primaryUp)
+  }
+  if (
+    drag.dragging &&
+      (ui.input.pointerCancel || ui.input.pointerDown || !ui.isFocused(nodeId) ||
+          !ui.st.windowFocused)
+  ) {
+    drag = drag.copy(dragging = false)
+  }
+  false
+}
+
+impl Ui {
+  // textField (TextEditState in SlotTable, IME preedit, clipboard, PaintOp.PlaceTextField)
+  fun textField(
+    &mut this,
+    id: String,
+    initialText: String = "",
+    placeholder: String = "",
+    password: Bool = false,
+    readOnly: Bool = false,
+    enabled: Bool = true,
+    width: F32 = 200.0f32,
+    height: F32 = 32.0f32
+  ): String {
+    val disabled = !enabled
+    val nodeId = childId(id)
+    val bounds = allocRect(f32Max(80.0f32, width), f32Max(28.0f32, height))
+    val flags = TextFieldFlags(password, readOnly, disabled)
+    registerFocusable(nodeId, disabled)
+    val hovered = isHovered(nodeId)
+    val palette = theme()
+
+    var edit = ctrlLoadTextEdit(this, nodeId, initialText)
+    val dragSlot = widgetIdMixU64(nodeId, CTRL_TEXT_DRAG_SALT)
+    var drag = textEditDecodeDrag(rememberBytesById(dragSlot, Bytes()), edit.text)
+    val scaledBodyFontSize = scaledFontSize(palette.fontSizeBody)
+    val face = textFace()
+    val viewportWidth = f32Max(1.0f32, bounds.width - TEXT_FIELD_PAD_X * 2.0f32)
+    val scrollSlot = widgetIdMixU64(nodeId, CTRL_TEXT_SCROLL_X_SALT)
+    val previousScrollX = rememberF32ById(scrollSlot, 0.0f32)
+    val totalWidthBefore =
+      textFieldOffsetAt(edit, edit.text.len, scaledBodyFontSize, password, face)
+    var scrollX = textFieldClampScrollX(previousScrollX, totalWidthBefore, viewportWidth)
+    var dirty = textFieldHandlePointer(
+      this,
+      nodeId,
+      bounds,
+      scrollX,
+      scaledBodyFontSize,
+      flags,
+      face,
+      edit,
+      drag
+    )
+    val focused = isFocused(nodeId) && !disabled
+    val focusVisible = isFocusVisible(nodeId) && !disabled
+
+    if (!disabled && !readOnly && textFieldSyncExternal(this, nodeId, edit)) {
+      drag = drag.copy(dragging = false)
+      dirty = true
+    }
+    if (focused && textFieldHandleFocused(this, flags, edit)) { dirty = true }
+    val totalWidthAfter =
+      textFieldOffsetAt(edit, edit.text.len, scaledBodyFontSize, password, face)
+    val preeditText = syncImePreedit(nodeId, focused && !readOnly && !password)
+    val preeditExtra = textFieldPreeditExtraWidth(this, preeditText, palette.fontSizeBody)
+    val scrollContentWidth = totalWidthAfter + preeditExtra
+    if (!(scrollContentWidth > viewportWidth)) {
+      scrollX = 0.0f32
+    } else {
+      if (focused || dirty) {
+        val caretOffset =
+          textFieldOffsetAt(edit, edit.cursor, scaledBodyFontSize, password, face)
+        val visibleCaretSpan = f32Max(0.0f32, viewportWidth - 2.0f32)
+        val targetRight = caretOffset + preeditExtra
+        if (caretOffset < scrollX) {
+          scrollX = caretOffset
+        } else if (targetRight > scrollX + visibleCaretSpan) {
+          scrollX = f32Min(caretOffset, targetRight - visibleCaretSpan)
+        }
+      }
+      scrollX = textFieldClampScrollX(scrollX, scrollContentWidth, viewportWidth)
+    }
+    if (f32ToBits(scrollX) != f32ToBits(previousScrollX)) { dirty = true }
+    // Claim frame-level 1px caret-tracking IME rect (emitted once at uiEndFrame).
+    // Password fields keep IME enabled for Wayland dead keys / accents while never drawing cleartext preedit.
+    if (focused && !readOnly) {
+      val originX = bounds.x + TEXT_FIELD_PAD_X - scrollX
+      val caretOffset = textFieldOffsetAt(edit, edit.cursor, scaledBodyFontSize, password, face)
+      val caretX =
+        clampF32(originX + caretOffset, bounds.x, bounds.x + f32Max(0.0f32, bounds.width - 1.0f32))
+      claimIme(Rect(caretX, bounds.y, 1.0f32, bounds.height))
+    }
+    var encoded = Bytes()
+    ctrlEncodeTextEdit(encoded, edit)
+    ctrlSaveTextEditSlot(this, nodeId, encoded)
+    saveBytesById(dragSlot, textEditEncodeDrag(drag))
+    saveF32ById(scrollSlot, scrollX)
+    if (dirty) { markChanged() }
+
+    val colors = textFieldColors(palette, edit.text.len == 0u64, hovered, focused, disabled)
+    val leaf = CtrlLeaf(
+      nodeId,
+      NodeKind.Input,
+      bounds,
+      propertiesHash = ctrlHash2(
+        widgetIdMixBytes(widgetIdMixBytes(nodeId, edit.text), preeditText.utf8),
+        (edit.cursor << 16u64) ^ edit.anchor ^ (f32ToBits(scrollX).toU64() << 32u64) ^
+          (if (focused) { 1u64 } else { 0u64 }) ^
+          (if (focusVisible) { 2u64 } else { 0u64 })
+      ),
+      appearanceHash = ctrlHashU32x3(
+        FNV1A_OFFSET_64,
+        colors.background,
+        colors.border,
+        colors.text
+      )
+    )
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    {
+      val _ = paintQuad(
+        bounds,
+        colors.background,
+        colors.border,
+        palette.borderWidth,
+        palette.radiusControl
+      )
+    }
+    if (focusVisible) { paintFocusRing(bounds, palette.radiusControl, palette.focusRingOuter) }
+    if (isPaintSinkMode()) {
+      val composing = syncNativeTextComposing(nodeId, focused)
+      if (edit.text.len == 0u64 && !composing) {
+        ctrlPaintNativePlaceholder(this, bounds, placeholder, palette.fontSizeBody, colors.text)
+      }
+      textFieldPlaceNative(this, nodeId, bounds, edit, flags, focused, colors.text)
+    } else {
+      textFieldPaintContent(
+        this,
+        palette,
+        bounds,
+        scrollX,
+        edit,
+        placeholder,
+        preeditText,
+        focused,
+        password,
+        colors.text,
+        face
+      )
+    }
+    if (opened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    markFullRebuild()
+    ctrlCommitLeaf(this, leaf, span, disabled)
+
+    val value = String.fromUtf8(edit.text.share()) ?: ""
+    val name = if (placeholder.len > 0u64) { placeholder } else { id }
+    textFieldPushA11y(this, nodeId, bounds, name, value, flags)
+    value
+  }
+}

@@ -1,0 +1,195 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.scrollbar.*
+
+// Frame geometry of the editor: font metrics, inner viewport, content extent and text clip.
+
+/// Values fixed for the whole frame once the widget rect is known.
+internal data TaMetrics(
+  val bounds: Rect,
+  val hitBounds: Rect,
+  val fontSize: F32,
+  val lineHeight: F32,
+  val paddingX: F32,
+  val paddingY: F32,
+  val innerWidth: F32,
+  val innerHeight: F32,
+  val approximateVisibleRows: U64,
+  val wrap: Bool,
+  val readOnly: Bool,
+  val disabled: Bool,
+  val face: TextFace = TextFace()
+)
+
+/// Scrollable content size for the current document. `fullWrap` means every visual row is laid out,
+/// which is only affordable for documents up to `TEXT_AREA_WRAP_FULL_THRESHOLD` lines.
+internal data TaExtent(
+  val lineCount: U64,
+  val fullWrap: Bool,
+  val contentWidth: F32,
+  val contentHeight: F32
+)
+
+internal fun taResolveMetrics(
+  ui: &Ui,
+  style: &TextAreaStyle,
+  bounds: Rect,
+  hitBounds: Rect,
+  wrap: Bool,
+  readOnly: Bool,
+  disabled: Bool
+): TaMetrics {
+  val fontSize = ui.scaledFontSize(style.fontSize)
+  val scale = ui.fontScale()
+  val scaledLineHeight = if (style.lineHeight > 0.0f32) {
+    if (scale == 1.0f32) { style.lineHeight } else { style.lineHeight * scale }
+  } else {
+    0.0f32
+  }
+  val lineHeight = if (scaledLineHeight >= fontSize) { scaledLineHeight } else { fontSize * 1.4f32 }
+  val paddingX = f32Max(4.0f32, style.paddingX)
+  val paddingY = f32Max(4.0f32, style.paddingY)
+  val innerHeight = f32Max(lineHeight, bounds.height - paddingY * 2.0f32)
+  TaMetrics(
+    bounds = bounds,
+    hitBounds = hitBounds,
+    fontSize = fontSize,
+    lineHeight = lineHeight,
+    paddingX = paddingX,
+    paddingY = paddingY,
+    innerWidth = f32Max(16.0f32, bounds.width - paddingX * 2.0f32 - SCROLLBAR_THICKNESS),
+    innerHeight = innerHeight,
+    approximateVisibleRows = f32Ceil(innerHeight / lineHeight).truncU64() +% 2u64,
+    wrap = wrap,
+    readOnly = readOnly,
+    disabled = disabled,
+    face = ui.textFace()
+  )
+}
+
+/// Pointer input is tested against last frame's bounds; on the first frame against `bounds`.
+internal fun taPreviousBounds(ui: &Ui, nodeId: U64, bounds: Rect): Rect {
+  val previousIndex = arenaFindByNodeId(ui.previousArena, nodeId)
+  if (previousIndex != NODE_NONE && previousIndex.toU64() < ui.previousArena.nodes.len) {
+    rectFromBits(ui.previousArena.nodes[previousIndex.toU64()].boundsBits)
+  } else {
+    bounds
+  }
+}
+
+internal fun taNeedsVBar(metrics: &TaMetrics, extent: &TaExtent): Bool =
+  extent.contentHeight > metrics.bounds.height
+
+internal fun taNeedsHBar(metrics: &TaMetrics, extent: &TaExtent): Bool =
+  !metrics.wrap && extent.contentWidth > metrics.bounds.width
+
+internal fun taMaxScrollY(metrics: &TaMetrics, extent: &TaExtent): F32 =
+  f32Max(0.0f32, extent.contentHeight - metrics.bounds.height)
+
+internal fun taUnwrappedContentW(metrics: &TaMetrics, maxLineWidth: F32): F32 =
+  f32Max(metrics.innerWidth, maxLineWidth + metrics.paddingX * 2.0f32)
+
+internal fun taContentHeight(metrics: &TaMetrics, rowCount: U64): F32 =
+  rowCount.toF32() * metrics.lineHeight + metrics.paddingY * 2.0f32
+
+/// Left inset of the text when the vertical scrollbar occupies the left edge in RTL.
+internal fun taRtlBarInset(ui: &Ui, metrics: &TaMetrics, extent: &TaExtent): F32 =
+  if (ui.st.isRtl && taNeedsVBar(metrics, extent)) { SCROLLBAR_THICKNESS } else { 0.0f32 }
+
+/// Text region inside the border, excluding the scrollbars.
+internal fun taTextClipRect(metrics: &TaMetrics, extent: &TaExtent, rtlBarInset: F32): Rect {
+  val barWidth = if (taNeedsVBar(metrics, extent)) { SCROLLBAR_THICKNESS } else { 0.0f32 }
+  val barHeight = if (taNeedsHBar(metrics, extent)) { SCROLLBAR_THICKNESS } else { 0.0f32 }
+  Rect(
+    metrics.bounds.x + 1.0f32 + rtlBarInset,
+    metrics.bounds.y + 1.0f32,
+    f32Max(1.0f32, metrics.bounds.width - 2.0f32 - barWidth),
+    f32Max(1.0f32, metrics.bounds.height - 2.0f32 - barHeight)
+  )
+}
+
+/// Lays out every visual row of a document small enough for full wrapping.
+internal fun taBuildAllRows(
+  document: &TextDocument,
+  lineCount: U64,
+  metrics: &TaMetrics
+): Buf<TaVisualRow> =
+  taBuildWrappedRows(
+    document,
+    0u64,
+    if (lineCount > 0u64) { lineCount -% 1u64 } else { 0u64 },
+    metrics.innerWidth,
+    metrics.fontSize,
+    metrics.face
+  )
+
+/// Widest line in `[firstLine, endLine)`.
+internal fun taMeasureLinesWidth(
+  document: &TextDocument,
+  firstLine: U64,
+  endLine: U64,
+  fontSize: F32,
+  face: &TextFace
+): F32 {
+  var maxWidth = 0.0f32
+  for (line in firstLine until endLine) {
+    val lineBytes = textDocGetLineBytes(document, line)
+    val lineWidth = textDocMeasureSliceWidth(lineBytes, 0u64, lineBytes.len, fontSize, face.share())
+    if (lineWidth > maxWidth) { maxWidth = lineWidth }
+  }
+  maxWidth
+}
+
+/// Content extent before this frame's edits, filling `rows` when the document is fully wrapped.
+/// Also clamps `scrollY` and, without wrapping, measures the visible lines so the horizontal
+/// scrollbar already appears on frame 1.
+internal fun taMeasureExtent(
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  rows: &mut Buf<TaVisualRow>
+): TaExtent {
+  val lineCount = textDocLineCount(document)
+  val fullWrap = metrics.wrap && lineCount <= TEXT_AREA_WRAP_FULL_THRESHOLD
+  var contentHeight = taContentHeight(metrics, lineCount)
+  if (fullWrap) {
+    rows = taBuildAllRows(document, lineCount, metrics)
+    contentHeight = taContentHeight(metrics, rows.len)
+  }
+  viewState = viewState.copy(
+    scrollY =
+      clampF32(viewState.scrollY, 0.0f32, f32Max(0.0f32, contentHeight - metrics.bounds.height))
+  )
+  if (!metrics.wrap && lineCount > 0u64) {
+    if (lineCount <= TEXT_AREA_WRAP_FULL_THRESHOLD) {
+      viewState = viewState.copy(maxLineWidth = taMeasureLinesWidth(
+        document,
+        0u64,
+        lineCount,
+        metrics.fontSize,
+        metrics.face
+      ))
+    } else {
+      val firstLine = taClampF32ToU64(viewState.scrollY / metrics.lineHeight, lineCount -% 1u64)
+      val lastCandidate = firstLine +% metrics.approximateVisibleRows
+      val lastLine = if (lastCandidate < lineCount) { lastCandidate } else { lineCount -% 1u64 }
+      val visibleWidth =
+        taMeasureLinesWidth(document, firstLine, lastLine +% 1u64, metrics.fontSize, metrics.face)
+      if (visibleWidth > viewState.maxLineWidth) { viewState = viewState.copy(maxLineWidth = visibleWidth) }
+    }
+  }
+  TaExtent(
+    lineCount = lineCount,
+    fullWrap = fullWrap,
+    contentWidth = if (metrics.wrap) { metrics.innerWidth } else { taUnwrappedContentW(
+      metrics,
+      viewState.maxLineWidth
+    ) },
+    contentHeight = contentHeight
+  )
+}

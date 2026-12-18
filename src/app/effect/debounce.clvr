@@ -1,0 +1,58 @@
+package cuju
+
+import self.core.*
+
+// DebounceTracker: cancel the previous delay and schedule a fresh one.
+
+@noabort
+internal fun debounceShouldReplace(activeTaskId: U64): Bool = activeTaskId != TASK_ID_INVALID
+
+@noabort
+internal fun debounceMatchesFired(activeTaskId: U64, firedTaskId: U64): Bool =
+  activeTaskId != TASK_ID_INVALID && activeTaskId == firedTaskId
+
+@derive(Eq)
+data DebounceTracker(val activeTaskId: U64, val generation: U64)
+
+fun debounceNew(): DebounceTracker = DebounceTracker(TASK_ID_INVALID, 0u64)
+
+fun debounceSchedule(
+  tracker: &mut DebounceTracker,
+  queue: &mut EffectQueue,
+  delayMilliseconds: U64
+): U64 {
+  if (debounceShouldReplace(tracker.activeTaskId)) {
+    val _ = queueCancel(queue, tracker.activeTaskId)
+  }
+  val newTaskId = queueDelay(queue, delayMilliseconds)
+  tracker = DebounceTracker(newTaskId, tracker.generation +% 1u64)
+  newTaskId
+}
+
+fun debounceOnTimerFired(tracker: &mut DebounceTracker, firedTaskId: U64): Bool {
+  if (!debounceMatchesFired(tracker.activeTaskId, firedTaskId)) {
+    return false
+  }
+  tracker = DebounceTracker(TASK_ID_INVALID, tracker.generation)
+  true
+}
+
+fun debounceCancel(tracker: &mut DebounceTracker, queue: &mut EffectQueue): Bool {
+  if (!debounceShouldReplace(tracker.activeTaskId)) {
+    return false
+  }
+  val _ = queueCancel(queue, tracker.activeTaskId)
+  tracker = DebounceTracker(TASK_ID_INVALID, tracker.generation +% 1u64)
+  true
+}
+
+law debounceShouldReplace_spec(taskId: U64):
+  !debounceShouldReplace(TASK_ID_INVALID) &&
+  (taskId == TASK_ID_INVALID || debounceShouldReplace(taskId))
+  proof by bv
+
+law debounceMatchesFired_strict(active: U64, fired: U64):
+  !debounceMatchesFired(TASK_ID_INVALID, fired) &&
+  (active == TASK_ID_INVALID || debounceMatchesFired(active, active)) &&
+  (active == fired || !debounceMatchesFired(active, fired))
+  proof by bv

@@ -1,0 +1,185 @@
+package cuju
+
+import self.core.*
+
+// Type-ahead: typing moves to the next item whose label starts with the typed text.
+
+/// Pause after which typing starts a new query.
+const TYPE_AHEAD_RESET_MS: U64 = 1000u64
+
+private const TYPE_AHEAD_MAX_BYTES: U64 = 64u64
+
+private const TYPE_AHEAD_SLOT: U64 = 0x100au64
+private const TYPE_AHEAD_LABELS_SLOT: U64 = 0x100cu64
+
+data TypeAheadState(val query: String, val lastMilliseconds: U64)
+
+fun typeAheadStart(): TypeAheadState = TypeAheadState("", 0u64)
+
+/// Whether text typed at `nowMilliseconds` continues the query. `nowMilliseconds == 0` (no clock this frame) counts as no pause.
+fun typeAheadContinues(state: &TypeAheadState, nowMilliseconds: U64): Bool =
+  state.query.len > 0u64 &&
+  (nowMilliseconds <= state.lastMilliseconds ||
+      nowMilliseconds -% state.lastMilliseconds < TYPE_AHEAD_RESET_MS)
+
+/// Adds `text` to the query, or starts a new one after a pause. A query never starts with a space.
+fun typeAheadType(state: &TypeAheadState, text: &String, nowMilliseconds: U64): TypeAheadState {
+  val continues = typeAheadContinues(state, nowMilliseconds)
+  var query = Bytes()
+  if (continues && state.query.len +% text.len <= TYPE_AHEAD_MAX_BYTES) {
+    query.append(state.query.utf8)
+  }
+  if (query.len > 0u64 || !typeAheadIsSpace(text)) {
+    query.append(text.utf8)
+  }
+  TypeAheadState(
+    String.fromUtf8(query) ?: "",
+    if (nowMilliseconds > 0u64) { nowMilliseconds } else { state.lastMilliseconds }
+  )
+}
+
+private fun typeAheadIsSpace(text: &String): Bool = text.utf8 == b" "
+
+/// Lower case of one Latin, Greek or Cyrillic letter; every other code point is returned unchanged.
+@noabort
+fun typeAheadFold(codepoint: U32): U32 =
+  if (codepoint < 0x80u32) {
+    if (codepoint >= 65u32 && codepoint <= 90u32) { codepoint +% 32u32 } else { codepoint }
+  } else if (codepoint >= 0xc0u32 && codepoint <= 0xdeu32) {
+    if (codepoint == 0xd7u32) { codepoint } else { codepoint +% 32u32 }
+  } else if (
+    (codepoint >= 0x100u32 && codepoint <= 0x12fu32) ||
+      (codepoint >= 0x14au32 && codepoint <= 0x177u32)
+  ) {
+    codepoint | 1u32
+  } else if (codepoint >= 0x391u32 && codepoint <= 0x3a9u32) {
+    if (codepoint == 0x3a2u32) { codepoint } else { codepoint +% 32u32 }
+  } else if (codepoint >= 0x400u32 && codepoint <= 0x40fu32) {
+    codepoint +% 80u32
+  } else if (codepoint >= 0x410u32 && codepoint <= 0x42fu32) {
+    codepoint +% 32u32
+  } else {
+    codepoint
+  }
+
+private fun typeAheadFolded(text: &String): Buf<U32> {
+  var output = Buf<U32>()
+  for (codepoint in text.codepoints()) {
+    output.push(typeAheadFold(codepoint))
+  }
+  output
+}
+
+private fun typeAheadStartsWith(label: &Buf<U32>, query: &Buf<U32>): Bool {
+  if (query.len > label.len) { return false }
+  for (i in 0u64 until query.len) {
+    if (label[i] != query[i]) { return false }
+  }
+  true
+}
+
+private fun typeAheadIsRepeat(query: &Buf<U32>): Bool {
+  for (i in 1u64 until query.len) {
+    if (query[i] != query[0u64]) { return false }
+  }
+  true
+}
+
+/// Index of the label `query` selects, or `INDEX_NONE`. Case is ignored and the search wraps around.
+/// One character, however often repeated, cycles through the labels it starts, beginning after `current`;
+/// a longer query stays on `current` while that still matches.
+/// Pass `INDEX_NONE` as `current` when nothing is active, and an empty label for an item to skip.
+fun typeAheadFind(labels: &Buf<String>, query: &String, current: U32): U32 {
+  val count = labels.len.truncU32()
+  var wanted = typeAheadFolded(query)
+  if (count == 0u32 || wanted.len == 0u64) { return INDEX_NONE }
+  val cycles = typeAheadIsRepeat(wanted)
+  if (cycles) { wanted.truncate(1u64) }
+  var currentIndex = current
+  if (cycles || currentIndex >= count) {
+    currentIndex = rovingTabIndexStep(currentIndex, count, 1i32, true)
+  }
+  for (_ in 0u32 until count) {
+    val label = labels.get(currentIndex.toU64())
+    if (label != null && typeAheadStartsWith(typeAheadFolded(label), wanted)) {
+      return currentIndex
+    }
+    currentIndex = rovingTabIndexStep(currentIndex, count, 1i32, true)
+  }
+  INDEX_NONE
+}
+
+law typeAheadFold_idempotent(codepoint: U32):
+  typeAheadFold(typeAheadFold(codepoint)) == typeAheadFold(codepoint)
+  proof by
+    simp
+    bv
+
+private fun hlTypeAheadLabelsHash(labels: &Buf<String>): U64 {
+  var hash = labels.len
+  for (label in labels) {
+    hash = widgetIdMixTag(hash, label)
+  }
+  hash
+}
+
+private fun hlEncodeTypeAhead(state: &TypeAheadState): Bytes {
+  var buffer = Bytes()
+  writeU64Le(buffer, state.lastMilliseconds)
+  buffer.append(state.query.utf8)
+  buffer
+}
+
+private fun hlDecodeTypeAhead(bytes: &Bytes): TypeAheadState {
+  val lastMilliseconds = readU64Le(bytes, 0u64) ?: return typeAheadStart()
+  var query = Bytes()
+  query.append(bytes.sub(8u64, bytes.len -% 8u64))
+  TypeAheadState(String.fromUtf8(query) ?: "", lastMilliseconds)
+}
+
+impl Ui {
+  /// Text typed this frame, added to the type-ahead query of the control `nodeId`; the whole query, or null
+  /// when nothing was typed. Call it only while the control has focus, and before it handles Space: a space
+  /// inside a query consumes the key.
+  fun headlessTypeAhead(&mut this, nodeId: U64): String? {
+    if (!this.input.hasTextInput) { return null }
+    if (this.input.keyDown && hasCommandModifier(this.input.keyDownModifiers)) { return null }
+    val text = String.fromUtf8(hlCopyBytes(this.input.textInput)) ?: return null
+    val first = readU8(this.input.textInput, 0u64) ?: return null
+    if (first < 32u8 || first == 127u8) { return null }
+
+    val slotId = hlSlotKey(nodeId, TYPE_AHEAD_SLOT)
+    val previous = hlDecodeTypeAhead(rememberBytesById(slotId, Bytes()))
+    val next = typeAheadType(previous, text, timestampMs())
+    if (next.query.len == 0u64) { return null }
+    saveBytesById(slotId, hlEncodeTypeAhead(next))
+    if (this.input.keyDown && this.input.keyDownCode == KEY_SPACE) { markKeyConsumed() }
+    Some(next.query.share())
+  }
+
+  /// Index of the label that text typed this frame selects, or `INDEX_NONE`; `typeAheadFind` says which that is.
+  /// Call it as `headlessTypeAhead`. Labels that changed since the last key start a new query.
+  fun headlessTypeAheadFind(
+    &mut this,
+    nodeId: U64,
+    labels: &Buf<String>,
+    current: U32
+  ): U32 {
+    if (!this.input.hasTextInput) { return INDEX_NONE }
+    val slotId = hlSlotKey(nodeId, TYPE_AHEAD_LABELS_SLOT)
+    var hash = Bytes()
+    writeU64Le(hash, hlTypeAheadLabelsHash(labels))
+    if (rememberBytesById(slotId, hash) != hash) {
+      headlessTypeAheadReset(nodeId)
+      saveBytesById(slotId, hash)
+    }
+    val query = headlessTypeAhead(nodeId) ?: return INDEX_NONE
+    typeAheadFind(labels, query, current)
+  }
+
+  /// Forgets what was typed into the control `nodeId`, so typing starts a new query. Call it when the list
+  /// that was searched closes or is replaced.
+  fun headlessTypeAheadReset(&mut this, nodeId: U64) {
+    removeSlot(hlSlotKey(nodeId, TYPE_AHEAD_SLOT))
+  }
+}

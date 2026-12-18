@@ -1,0 +1,121 @@
+package cuju.cli.clever
+
+// Locale text-direction detection aligned with `clever-i18n/runtime/src/locale.clvr`.
+
+private fun isRtlScriptSubtag(slice: &Slice<U8>, start: U64, end: U64): Bool =
+  sliceEqBytes(slice, start, end, b"arab") ||
+  sliceEqBytes(slice, start, end, b"hebr") ||
+  sliceEqBytes(slice, start, end, b"syrc") ||
+  sliceEqBytes(slice, start, end, b"thaa") ||
+  sliceEqBytes(slice, start, end, b"nkoo") ||
+  sliceEqBytes(slice, start, end, b"adlm") ||
+  sliceEqBytes(slice, start, end, b"tfng") ||
+  sliceEqBytes(slice, start, end, b"mend") ||
+  sliceEqBytes(slice, start, end, b"rohg") ||
+  sliceEqBytes(slice, start, end, b"samr") ||
+  sliceEqBytes(slice, start, end, b"mand") ||
+  sliceEqBytes(slice, start, end, b"yezi")
+
+private fun isRtlLanguageSubtag(slice: &Slice<U8>, start: U64, end: U64): Bool =
+  sliceEqBytes(slice, start, end, b"ar") ||
+  sliceEqBytes(slice, start, end, b"he") ||
+  sliceEqBytes(slice, start, end, b"iw") ||
+  sliceEqBytes(slice, start, end, b"fa") ||
+  sliceEqBytes(slice, start, end, b"ur") ||
+  sliceEqBytes(slice, start, end, b"ps") ||
+  sliceEqBytes(slice, start, end, b"sd") ||
+  sliceEqBytes(slice, start, end, b"yi") ||
+  sliceEqBytes(slice, start, end, b"ji") ||
+  sliceEqBytes(slice, start, end, b"ug") ||
+  sliceEqBytes(slice, start, end, b"dv") ||
+  sliceEqBytes(slice, start, end, b"syr") ||
+  sliceEqBytes(slice, start, end, b"ckb") ||
+  sliceEqBytes(slice, start, end, b"azb") ||
+  sliceEqBytes(slice, start, end, b"glk") ||
+  sliceEqBytes(slice, start, end, b"mzn") ||
+  sliceEqBytes(slice, start, end, b"nqo") ||
+  sliceEqBytes(slice, start, end, b"pnb") ||
+  sliceEqBytes(slice, start, end, b"prs") ||
+  sliceEqBytes(slice, start, end, b"arc")
+
+private fun isRtlLocaleNormalized(normalizedSlice: &Slice<U8>): Bool {
+  var hasFirst = false
+  var firstStart = 0u64
+  var firstEnd = 0u64
+  var segmentStart = 0u64
+  for (i in 0u64 until normalizedSlice.len +% 1u64) {
+    val isSeparator = i == normalizedSlice.len || sliceByteAt(normalizedSlice, i) == 0x2Du8
+    if (isSeparator) {
+      if (i > segmentStart) {
+        if (!hasFirst) {
+          hasFirst = true
+          firstStart = segmentStart
+          firstEnd = i
+        } else {
+          val segmentLength = i -% segmentStart
+          if (
+            segmentLength == 4u64 &&
+              isAsciiLower(sliceByteAt(normalizedSlice, segmentStart)) &&
+              isAsciiLower(sliceByteAt(normalizedSlice, segmentStart +% 1u64)) &&
+              isAsciiLower(sliceByteAt(normalizedSlice, segmentStart +% 2u64)) &&
+              isAsciiLower(sliceByteAt(normalizedSlice, segmentStart +% 3u64))
+          ) {
+            return isRtlScriptSubtag(normalizedSlice, segmentStart, i)
+          }
+        }
+      }
+      segmentStart = i +% 1u64
+    }
+  }
+  if (!hasFirst) {
+    return false
+  }
+  isRtlLanguageSubtag(normalizedSlice, firstStart, firstEnd)
+}
+
+internal fun isRtlLocaleBool(locale: &Slice<U8>): Bool {
+  val trimmed = trimSliceRange(locale, 0u64, locale.len)
+  if (trimmed.start >= trimmed.end) {
+    return false
+  }
+  var normalized = Bytes()
+  for (i in trimmed.start until trimmed.end) {
+    val byte = sliceByteAt(locale, i)
+    if (byte == 0x5Fu8) {
+      normalized.push(0x2Du8)
+    } else {
+      normalized.push(asciiToLower(byte))
+    }
+  }
+  isRtlLocaleNormalized(normalized.sub(0u64, normalized.len))
+}
+
+internal fun isRtlLocaleU8(locale: &Slice<U8>): U8 =
+  if (isRtlLocaleBool(locale)) {
+    1u8
+  } else {
+    0u8
+  }
+
+test "locale isRtlLocale aligns with clever-i18n" {
+  val arabicLocale = b"ar-EG"
+  checkEq(isRtlLocaleBool(arabicLocale.sub(0u64, arabicLocale.len)), true)
+  val uzbekArabicLocale = b"uz-Arab"
+  checkEq(isRtlLocaleBool(uzbekArabicLocale.sub(0u64, uzbekArabicLocale.len)), true)
+  val azbLocale = b"azb"
+  checkEq(isRtlLocaleBool(azbLocale.sub(0u64, azbLocale.len)), true)
+  val yeziLocale = b"zh-Yezi"
+  checkEq(isRtlLocaleBool(yeziLocale.sub(0u64, yeziLocale.len)), true)
+  val tifinaghLocale = b"ber-Tfng"
+  checkEq(isRtlLocaleBool(tifinaghLocale.sub(0u64, tifinaghLocale.len)), true)
+  val bareTifinagh = b"tfng"
+  checkEq(isRtlLocaleBool(bareTifinagh.sub(0u64, bareTifinagh.len)), false)
+  val kurdishLocale = b"ku"
+  checkEq(isRtlLocaleBool(kurdishLocale.sub(0u64, kurdishLocale.len)), false)
+  val hausaLocale = b"ha"
+  checkEq(isRtlLocaleBool(hausaLocale.sub(0u64, hausaLocale.len)), false)
+  val kurdishLatinLocale = b"ku-Latn"
+  checkEq(isRtlLocaleBool(kurdishLatinLocale.sub(0u64, kurdishLatinLocale.len)), false)
+  val englishLocale = b"en-US"
+  checkEq(isRtlLocaleBool(englishLocale.sub(0u64, englishLocale.len)), false)
+}

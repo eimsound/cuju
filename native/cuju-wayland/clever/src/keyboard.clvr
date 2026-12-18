@@ -1,0 +1,262 @@
+package cuju.wayland.clever
+
+// Standard Cuju virtual key codes emitted in WindowEvent::KeyDown / KeyUp.
+const VK_BACKSPACE: U32 = 8u32
+const VK_TAB: U32 = 9u32
+const VK_ENTER: U32 = 13u32
+const VK_SHIFT: U32 = 16u32
+const VK_CONTROL: U32 = 17u32
+const VK_ALT: U32 = 18u32
+const VK_PAUSE: U32 = 19u32
+const VK_CAPS_LOCK: U32 = 20u32
+const VK_ESCAPE: U32 = 27u32
+const VK_SPACE: U32 = 32u32
+const VK_PAGE_UP: U32 = 33u32
+const VK_PAGE_DOWN: U32 = 34u32
+const VK_END: U32 = 35u32
+const VK_HOME: U32 = 36u32
+const VK_ARROW_LEFT: U32 = 37u32
+const VK_ARROW_UP: U32 = 38u32
+const VK_ARROW_RIGHT: U32 = 39u32
+const VK_ARROW_DOWN: U32 = 40u32
+const VK_PRINT_SCREEN: U32 = 44u32
+const VK_INSERT: U32 = 45u32
+const VK_DELETE: U32 = 46u32
+const VK_META: U32 = 91u32
+const VK_CONTEXT_MENU: U32 = 93u32
+const VK_F1: U32 = 112u32
+const VK_NUM_LOCK: U32 = 144u32
+const VK_SCROLL_LOCK: U32 = 145u32
+
+// XKB keysym constants from <xkbcommon/xkbcommon-keysyms.h>.
+const XKB_KEY_SPACE: U32 = 0x0020u32
+const XKB_KEY_DECIMALPOINT: U32 = 0x0abdu32
+const XKB_KEY_LEFTCARET: U32 = 0x0ba3u32
+const XKB_KEY_RIGHTCARET: U32 = 0x0ba6u32
+const XKB_KEY_UNDERBAR: U32 = 0x0bc6u32
+const XKB_KEY_ISO_LEVEL3_SHIFT: U32 = 0xfe03u32
+const XKB_KEY_ISO_LEFT_TAB: U32 = 0xfe20u32
+const XKB_KEY_BACKSPACE: U32 = 0xff08u32
+const XKB_KEY_TAB: U32 = 0xff09u32
+const XKB_KEY_RETURN: U32 = 0xff0du32
+const XKB_KEY_PAUSE: U32 = 0xff13u32
+const XKB_KEY_SCROLL_LOCK: U32 = 0xff14u32
+const XKB_KEY_ESCAPE: U32 = 0xff1bu32
+const XKB_KEY_HOME: U32 = 0xff50u32
+const XKB_KEY_LEFT: U32 = 0xff51u32
+const XKB_KEY_UP: U32 = 0xff52u32
+const XKB_KEY_RIGHT: U32 = 0xff53u32
+const XKB_KEY_DOWN: U32 = 0xff54u32
+const XKB_KEY_PAGE_UP: U32 = 0xff55u32
+const XKB_KEY_PAGE_DOWN: U32 = 0xff56u32
+const XKB_KEY_END: U32 = 0xff57u32
+const XKB_KEY_PRINT: U32 = 0xff61u32
+const XKB_KEY_INSERT: U32 = 0xff63u32
+const XKB_KEY_MENU: U32 = 0xff67u32
+const XKB_KEY_NUM_LOCK: U32 = 0xff7fu32
+const XKB_KEY_KP_SPACE: U32 = 0xff80u32
+const XKB_KEY_KP_ENTER: U32 = 0xff8du32
+const XKB_KEY_KP_HOME: U32 = 0xff95u32
+const XKB_KEY_KP_LEFT: U32 = 0xff96u32
+const XKB_KEY_KP_UP: U32 = 0xff97u32
+const XKB_KEY_KP_RIGHT: U32 = 0xff98u32
+const XKB_KEY_KP_DOWN: U32 = 0xff99u32
+const XKB_KEY_KP_PAGE_UP: U32 = 0xff9au32
+const XKB_KEY_KP_PAGE_DOWN: U32 = 0xff9bu32
+const XKB_KEY_KP_END: U32 = 0xff9cu32
+const XKB_KEY_KP_INSERT: U32 = 0xff9eu32
+const XKB_KEY_KP_DELETE: U32 = 0xff9fu32
+const XKB_KEY_KP_MULTIPLY: U32 = 0xffaau32
+const XKB_KEY_KP_9: U32 = 0xffb9u32
+const XKB_KEY_KP_EQUAL: U32 = 0xffbdu32
+const XKB_KEY_F1: U32 = 0xffbeu32
+const XKB_KEY_F24: U32 = 0xffd5u32
+const XKB_KEY_SHIFT_L: U32 = 0xffe1u32
+const XKB_KEY_SHIFT_R: U32 = 0xffe2u32
+const XKB_KEY_CONTROL_L: U32 = 0xffe3u32
+const XKB_KEY_CONTROL_R: U32 = 0xffe4u32
+const XKB_KEY_CAPS_LOCK: U32 = 0xffe5u32
+const XKB_KEY_META_L: U32 = 0xffe7u32
+const XKB_KEY_META_R: U32 = 0xffe8u32
+const XKB_KEY_ALT_L: U32 = 0xffe9u32
+const XKB_KEY_ALT_R: U32 = 0xffeau32
+const XKB_KEY_SUPER_L: U32 = 0xffebu32
+const XKB_KEY_SUPER_R: U32 = 0xffecu32
+const XKB_KEY_DELETE: U32 = 0xffffu32
+
+const XKB_UNICODE_ASCII_LO: U32 = 0x0100_0020u32
+const XKB_UNICODE_ASCII_HI: U32 = 0x0100_007eu32
+const XKB_UNICODE_BASE: U32 = 0x0100_0000u32
+
+// Maps an XKB keysym to a Cuju virtual key_code: U32.
+//
+// Letters normalize to uppercase ASCII ('A'..='Z' = 65..=90), digits to '0'..='9' (48..=57),
+// navigation/editing/modifier/function keys to standard DOM/VK codes, keypad and Unicode ASCII
+// keysyms to their ASCII upper-cased codepoints (matching xkb_keysym_to_utf32), and unknown
+// keysyms fall back to the raw keysym value.
+fun keysym_to_keycode(keysym: U32): U32 {
+  if (keysym >= XKB_KEY_F1 && keysym <= XKB_KEY_F24) {
+    return VK_F1 +% (keysym -% XKB_KEY_F1)
+  }
+
+  when (keysym) {
+    XKB_KEY_BACKSPACE -> VK_BACKSPACE
+    XKB_KEY_TAB, XKB_KEY_ISO_LEFT_TAB -> VK_TAB
+    XKB_KEY_RETURN, XKB_KEY_KP_ENTER -> VK_ENTER
+    XKB_KEY_SHIFT_L, XKB_KEY_SHIFT_R -> VK_SHIFT
+    XKB_KEY_CONTROL_L, XKB_KEY_CONTROL_R -> VK_CONTROL
+    XKB_KEY_ALT_L, XKB_KEY_ALT_R, XKB_KEY_ISO_LEVEL3_SHIFT -> VK_ALT
+    XKB_KEY_PAUSE -> VK_PAUSE
+    XKB_KEY_CAPS_LOCK -> VK_CAPS_LOCK
+    XKB_KEY_ESCAPE -> VK_ESCAPE
+    XKB_KEY_SPACE, XKB_KEY_KP_SPACE -> VK_SPACE
+    XKB_KEY_PAGE_UP, XKB_KEY_KP_PAGE_UP -> VK_PAGE_UP
+    XKB_KEY_PAGE_DOWN, XKB_KEY_KP_PAGE_DOWN -> VK_PAGE_DOWN
+    XKB_KEY_END, XKB_KEY_KP_END -> VK_END
+    XKB_KEY_HOME, XKB_KEY_KP_HOME -> VK_HOME
+    XKB_KEY_LEFT, XKB_KEY_KP_LEFT -> VK_ARROW_LEFT
+    XKB_KEY_UP, XKB_KEY_KP_UP -> VK_ARROW_UP
+    XKB_KEY_RIGHT, XKB_KEY_KP_RIGHT -> VK_ARROW_RIGHT
+    XKB_KEY_DOWN, XKB_KEY_KP_DOWN -> VK_ARROW_DOWN
+    XKB_KEY_PRINT -> VK_PRINT_SCREEN
+    XKB_KEY_INSERT, XKB_KEY_KP_INSERT -> VK_INSERT
+    XKB_KEY_DELETE, XKB_KEY_KP_DELETE -> VK_DELETE
+    XKB_KEY_SUPER_L, XKB_KEY_SUPER_R, XKB_KEY_META_L, XKB_KEY_META_R -> VK_META
+    XKB_KEY_MENU -> VK_CONTEXT_MENU
+    XKB_KEY_NUM_LOCK -> VK_NUM_LOCK
+    XKB_KEY_SCROLL_LOCK -> VK_SCROLL_LOCK
+    XKB_KEY_DECIMALPOINT -> 0x2eu32
+    XKB_KEY_LEFTCARET -> 0x3cu32
+    XKB_KEY_RIGHTCARET -> 0x3eu32
+    XKB_KEY_UNDERBAR -> 0x5fu32
+    XKB_KEY_KP_EQUAL -> 0x3du32
+    else -> {
+      if (keysym >= 0x0061u32 && keysym <= 0x007au32) {
+        keysym -% 32u32
+      } else if (keysym >= 0x0020u32 && keysym <= 0x007eu32) {
+        keysym
+      } else if (keysym >= XKB_KEY_KP_MULTIPLY && keysym <= XKB_KEY_KP_9) {
+        keysym -% XKB_KEY_KP_SPACE
+      } else if (keysym >= XKB_UNICODE_ASCII_LO && keysym <= XKB_UNICODE_ASCII_HI) {
+        val unicodeScalar = keysym -% XKB_UNICODE_BASE
+        if (unicodeScalar >= 0x61u32 && unicodeScalar <= 0x7au32) {
+          unicodeScalar -% 32u32
+        } else {
+          unicodeScalar
+        }
+      } else {
+        keysym
+      }
+    }
+  }
+}
+
+// Fallback mapping from Linux evdev scan code (wl_keyboard.key raw value, before + 8)
+// when no XKB keymap has been loaded yet.
+fun evdev_to_fallback_keycode(linux_code: U32): U32 {
+  when (linux_code) {
+    1u32 -> VK_ESCAPE
+    14u32 -> VK_BACKSPACE
+    15u32 -> VK_TAB
+    28u32, 96u32 -> VK_ENTER
+    29u32, 97u32 -> VK_CONTROL
+    42u32, 54u32 -> VK_SHIFT
+    56u32, 100u32 -> VK_ALT
+    57u32 -> VK_SPACE
+    58u32 -> VK_CAPS_LOCK
+    69u32 -> VK_NUM_LOCK
+    102u32 -> VK_HOME
+    103u32 -> VK_ARROW_UP
+    104u32 -> VK_PAGE_UP
+    105u32 -> VK_ARROW_LEFT
+    106u32 -> VK_ARROW_RIGHT
+    107u32 -> VK_END
+    108u32 -> VK_ARROW_DOWN
+    109u32 -> VK_PAGE_DOWN
+    110u32 -> VK_INSERT
+    111u32 -> VK_DELETE
+    125u32, 126u32 -> VK_META
+    else -> linux_code
+  }
+}
+
+test "keysym_to_keycode maps function, control, navigation, ASCII, keypad, and Unicode keysyms" {
+  checkEq(keysym_to_keycode(XKB_KEY_F1), VK_F1)
+  checkEq(keysym_to_keycode(XKB_KEY_F1 +% 11u32), VK_F1 +% 11u32)
+  checkEq(keysym_to_keycode(XKB_KEY_F24), VK_F1 +% 23u32)
+  checkEq(keysym_to_keycode(XKB_KEY_BACKSPACE), VK_BACKSPACE)
+  checkEq(keysym_to_keycode(XKB_KEY_TAB), VK_TAB)
+  checkEq(keysym_to_keycode(XKB_KEY_ISO_LEFT_TAB), VK_TAB)
+  checkEq(keysym_to_keycode(XKB_KEY_RETURN), VK_ENTER)
+  checkEq(keysym_to_keycode(XKB_KEY_KP_ENTER), VK_ENTER)
+  checkEq(keysym_to_keycode(XKB_KEY_SHIFT_L), VK_SHIFT)
+  checkEq(keysym_to_keycode(XKB_KEY_SHIFT_R), VK_SHIFT)
+  checkEq(keysym_to_keycode(XKB_KEY_CONTROL_L), VK_CONTROL)
+  checkEq(keysym_to_keycode(XKB_KEY_CONTROL_R), VK_CONTROL)
+  checkEq(keysym_to_keycode(XKB_KEY_ALT_L), VK_ALT)
+  checkEq(keysym_to_keycode(XKB_KEY_ALT_R), VK_ALT)
+  checkEq(keysym_to_keycode(XKB_KEY_ISO_LEVEL3_SHIFT), VK_ALT)
+  checkEq(keysym_to_keycode(XKB_KEY_ESCAPE), VK_ESCAPE)
+  checkEq(keysym_to_keycode(XKB_KEY_SPACE), VK_SPACE)
+  checkEq(keysym_to_keycode(XKB_KEY_KP_SPACE), VK_SPACE)
+  checkEq(keysym_to_keycode(XKB_KEY_LEFT), VK_ARROW_LEFT)
+  checkEq(keysym_to_keycode(XKB_KEY_KP_RIGHT), VK_ARROW_RIGHT)
+  checkEq(keysym_to_keycode(XKB_KEY_SUPER_L), VK_META)
+  checkEq(keysym_to_keycode(XKB_KEY_META_R), VK_META)
+  checkEq(keysym_to_keycode(XKB_KEY_MENU), VK_CONTEXT_MENU)
+  checkEq(keysym_to_keycode(XKB_KEY_NUM_LOCK), VK_NUM_LOCK)
+  checkEq(keysym_to_keycode(XKB_KEY_SCROLL_LOCK), VK_SCROLL_LOCK)
+
+  // Lowercase ASCII folds to uppercase; uppercase, digits, and punctuation stay as-is.
+  checkEq(keysym_to_keycode(0x0061u32), 65u32)
+  checkEq(keysym_to_keycode(0x007au32), 90u32)
+  checkEq(keysym_to_keycode(0x0041u32), 65u32)
+  checkEq(keysym_to_keycode(0x0030u32), 48u32)
+  checkEq(keysym_to_keycode(0x0039u32), 57u32)
+  checkEq(keysym_to_keycode(0x002fu32), 0x002fu32)
+
+  // Keypad numeric/operator keys and Unicode ASCII keysyms.
+  checkEq(keysym_to_keycode(0xffb0u32), 0x30u32)
+  checkEq(keysym_to_keycode(0xffb9u32), 0x39u32)
+  checkEq(keysym_to_keycode(0xffaau32), 0x2au32)
+  checkEq(keysym_to_keycode(XKB_KEY_KP_EQUAL), 0x3du32)
+  checkEq(keysym_to_keycode(0x0100_0061u32), 65u32)
+  checkEq(keysym_to_keycode(0x0100_002bu32), 0x2bu32)
+  checkEq(keysym_to_keycode(XKB_KEY_DECIMALPOINT), 0x2eu32)
+  checkEq(keysym_to_keycode(XKB_KEY_UNDERBAR), 0x5fu32)
+
+  // Non-ASCII and unknown keysyms pass through unchanged.
+  checkEq(keysym_to_keycode(0x0100_4e2du32), 0x0100_4e2du32)
+  checkEq(keysym_to_keycode(0x1008_ff01u32), 0x1008_ff01u32)
+}
+
+test "evdev_to_fallback_keycode maps standard Linux evdev codes and passes through unknown codes" {
+  checkEq(evdev_to_fallback_keycode(1u32), VK_ESCAPE)
+  checkEq(evdev_to_fallback_keycode(14u32), VK_BACKSPACE)
+  checkEq(evdev_to_fallback_keycode(15u32), VK_TAB)
+  checkEq(evdev_to_fallback_keycode(28u32), VK_ENTER)
+  checkEq(evdev_to_fallback_keycode(96u32), VK_ENTER)
+  checkEq(evdev_to_fallback_keycode(29u32), VK_CONTROL)
+  checkEq(evdev_to_fallback_keycode(97u32), VK_CONTROL)
+  checkEq(evdev_to_fallback_keycode(42u32), VK_SHIFT)
+  checkEq(evdev_to_fallback_keycode(54u32), VK_SHIFT)
+  checkEq(evdev_to_fallback_keycode(56u32), VK_ALT)
+  checkEq(evdev_to_fallback_keycode(100u32), VK_ALT)
+  checkEq(evdev_to_fallback_keycode(57u32), VK_SPACE)
+  checkEq(evdev_to_fallback_keycode(58u32), VK_CAPS_LOCK)
+  checkEq(evdev_to_fallback_keycode(69u32), VK_NUM_LOCK)
+  checkEq(evdev_to_fallback_keycode(102u32), VK_HOME)
+  checkEq(evdev_to_fallback_keycode(103u32), VK_ARROW_UP)
+  checkEq(evdev_to_fallback_keycode(104u32), VK_PAGE_UP)
+  checkEq(evdev_to_fallback_keycode(105u32), VK_ARROW_LEFT)
+  checkEq(evdev_to_fallback_keycode(106u32), VK_ARROW_RIGHT)
+  checkEq(evdev_to_fallback_keycode(107u32), VK_END)
+  checkEq(evdev_to_fallback_keycode(108u32), VK_ARROW_DOWN)
+  checkEq(evdev_to_fallback_keycode(109u32), VK_PAGE_DOWN)
+  checkEq(evdev_to_fallback_keycode(110u32), VK_INSERT)
+  checkEq(evdev_to_fallback_keycode(111u32), VK_DELETE)
+  checkEq(evdev_to_fallback_keycode(125u32), VK_META)
+  checkEq(evdev_to_fallback_keycode(126u32), VK_META)
+  checkEq(evdev_to_fallback_keycode(30u32), 30u32)
+  checkEq(evdev_to_fallback_keycode(999u32), 999u32)
+}

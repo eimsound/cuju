@@ -1,0 +1,90 @@
+import cuju.*
+import cuju.basic.*
+
+// Placeholder of `textField` over a native input (PaintSink mode): shown while the field is empty,
+// hidden by its text and by an IME composition.
+
+private fun stepField(runtime: &mut UiRuntime, events: &Bytes, initial: String = ""): Bytes {
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  // Every node is emitted, so the stream holds the whole frame.
+  val _ =
+    uiStepNaive(runtime, events, RenderMode.PaintSink.discriminant, scene, paint, commands, a11y) {
+      column(Style(id = "root", pad = 16.0f32)) {
+        val _ = textField("name", initialText = initial, placeholder = "Your name")
+      }
+    }
+  paint
+}
+
+private fun glyphSpanX(operation: &PaintOp, expected: &Bytes): F32? = when (operation) {
+  is PaintOp.DrawGlyphSpan -> if (operation.utf8 == expected) { Some(operation.x) } else { null }
+  else -> null
+}
+
+/// Left edge of the painted placeholder, or `-1` when it is not painted.
+private fun placeholderX(paint: &Bytes): F32 {
+  var offset = 0u64
+  while (offset < paint.len) decreases (paint.len - offset) {
+    val decoded = decodePaintOp(paint, offset) ?: return -2.0f32
+    val x = glyphSpanX(decoded.operation, b"Your name")
+    if (x != null) { return x }
+    offset = decoded.nextOffset
+  }
+  -1.0f32
+}
+
+private fun fieldLeft(operation: &PaintOp): F32? = when (operation) {
+  is PaintOp.PlaceTextField -> Some(operation.bounds.x)
+  else -> null
+}
+
+private fun fieldX(paint: &Bytes): F32 {
+  var offset = 0u64
+  while (offset < paint.len) decreases (paint.len - offset) {
+    val decoded = decodePaintOp(paint, offset) ?: return -2.0f32
+    val x = fieldLeft(decoded.operation)
+    if (x != null) { return x }
+    offset = decoded.nextOffset
+  }
+  -1.0f32
+}
+
+private fun shown(paint: &Bytes): Bool = placeholderX(paint) >= 0.0f32
+
+private fun encodeEv(event: InputEvent): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, event)
+  bytes
+}
+
+private fun newRuntime(): UiRuntime = uiRuntimeNew(400u32, 200u32, 1.0f32, ThemeMode.Light)
+
+export fun textFieldPlaceholderSmoke(): U32 {
+  var runtime = newRuntime()
+  // 16px padding plus the 8px at which the native input starts its text
+  if ((placeholderX(stepField(runtime, Bytes())) - 24.0f32).abs() > 0.6f32) { return 10u32 }
+
+  var filled = newRuntime()
+  if (shown(stepField(filled, Bytes(), "Ada"))) { return 11u32 }
+
+  var rtlRuntime = newRuntime()
+  uiRuntimeSetRtl(rtlRuntime, true)
+  // RTL moves the field, not the side on which it starts its text.
+  val rtlPaint = stepField(rtlRuntime, Bytes())
+  if ((placeholderX(rtlPaint) - fieldX(rtlPaint) - 8.0f32).abs() > 0.6f32) { return 12u32 }
+
+  val _ = stepField(runtime, encodeEv(InputEvent.KeyDown(KEY_TAB, 0u32, 0u32)))
+  if (!shown(stepField(runtime, Bytes()))) { return 13u32 }
+  if (shown(stepField(runtime, encodeEv(InputEvent.ImePreedit(0u32, 2u32, b"ni"))))) {
+    return 14u32
+  }
+  // The settle frame after the event carries no preedit, yet the input still shows it.
+  if (shown(stepField(runtime, encodeEv(InputEvent.Tick(2000u64))))) { return 15u32 }
+  if (!shown(stepField(runtime, encodeEv(InputEvent.ImePreedit(0u32, 0u32, Bytes()))))) {
+    return 16u32
+  }
+  1u32
+}

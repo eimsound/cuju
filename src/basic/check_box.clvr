@@ -1,0 +1,118 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Check box: two-state and three-state.
+
+private const CHECK_BOX_SIZE: F32 = 18.0f32
+
+private fun checkBoxFill(
+  palette: &ThemePalette,
+  filled: Bool,
+  hovered: Bool,
+  disabled: Bool
+): U32 =
+  if (disabled) {
+    palette.controlDisabled
+  } else if (filled) {
+    if (hovered) { palette.accentHover } else { palette.accent }
+  } else if (hovered) {
+    palette.controlHover
+  } else {
+    palette.controlNormal
+  }
+
+// A filled square when checked, a dash when indeterminate.
+private fun checkBoxPaintMark(ui: &mut Ui, glyph: Rect, state: CheckState, colorRgba8: U32) {
+  if (state == CheckState.Checked) {
+    val markBounds =
+      Rect(glyph.x + 4.0f32, glyph.y + 4.0f32, CHECK_BOX_SIZE - 8.0f32, CHECK_BOX_SIZE - 8.0f32)
+    val _ = ui.paintQuad(markBounds, colorRgba8, 0u32, 0.0f32, 2.0f32)
+  } else if (state == CheckState.Indeterminate) {
+    val dashBounds = Rect(
+      glyph.x + 4.0f32,
+      glyph.y + CHECK_BOX_SIZE * 0.5f32 - 1.5f32,
+      CHECK_BOX_SIZE - 8.0f32,
+      3.0f32
+    )
+    val _ = ui.paintQuad(dashBounds, colorRgba8, 0u32, 0.0f32, 1.0f32)
+  }
+}
+
+private fun checkBoxPushA11y(
+  ui: &mut Ui,
+  nodeId: U64,
+  bounds: Rect,
+  label: String,
+  state: CheckState,
+  disabled: Bool
+) {
+  val base =
+    A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE |
+    (if (disabled) { A11Y_FLAG_DISABLED } else { 0u32 })
+  val (stateFlag, value) = when (state) {
+    CheckState.Checked -> (A11Y_FLAG_CHECKED, "checked")
+    CheckState.Indeterminate -> (A11Y_FLAG_MIXED, "mixed")
+    CheckState.Unchecked -> (0u32, "unchecked")
+  }
+  ui.pushA11yNode(nodeId, A11yRole.CheckBox, base | stateFlag, bounds, label, value)
+}
+
+impl Ui {
+  // checkBox (2-state & 3-state indeterminate)
+  fun checkBox(
+    &mut this,
+    id: String,
+    state: CheckState,
+    label: String = "",
+    allowIndeterminate: Bool = false,
+    enabled: Bool = true
+  ): CheckState {
+    val disabled = !enabled
+    val nodeId = childId(id)
+    val palette = theme()
+    val bounds = ctrlAllocLabeled(this, label, palette.fontSizeBody, CHECK_BOX_SIZE, 22.0f32)
+    val press = ctrlPress(this, nodeId, false, disabled)
+    val nextState = checkStateNext(state, allowIndeterminate, press.clicked, disabled)
+    if (nextState != state) { markChanged() }
+
+    val glyph = ctrlGlyphRect(this, bounds, label, CHECK_BOX_SIZE, CHECK_BOX_SIZE)
+    val filled = nextState == CheckState.Checked || nextState == CheckState.Indeterminate
+    val background = checkBoxFill(palette, filled, press.hovered, disabled)
+    val border = if (filled) { background } else { palette.borderStrong }
+    val topologyFlags =
+      nextState.discriminant.toU64() | (if (press.focusVisible) { 8u64 } else { 0u64 })
+    val leaf = CtrlLeaf(
+      nodeId,
+      NodeKind.Button,
+      bounds,
+      propertiesHash = ctrlHashStr(ctrlHash2(nodeId, topologyFlags), label),
+      appearanceHash = ctrlHashU32x3(FNV1A_OFFSET_64, background, border, nextState.discriminant)
+    )
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    val _ = paintQuad(glyph, background, border, palette.borderWidth, 3.0f32)
+    checkBoxPaintMark(this, glyph, nextState, palette.textOnAccent)
+    if (press.focusVisible) { paintFocusRing(glyph, 3.0f32, palette.focusRingOuter) }
+    ctrlPaintLabel(this, palette, label, bounds, glyph, disabled)
+    if (opened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    markFullRebuild()
+    ctrlCommitLeaf(this, leaf, span, disabled)
+    checkBoxPushA11y(this, nodeId, bounds, label, nextState, disabled)
+    nextState
+  }
+
+  fun checkBoxBool(
+    &mut this,
+    id: String,
+    checked: Bool,
+    label: String = "",
+    enabled: Bool = true
+  ): Bool {
+    val currentState = if (checked) { CheckState.Checked } else { CheckState.Unchecked }
+    checkBox(id, currentState, label, false, enabled) == CheckState.Checked
+  }
+}

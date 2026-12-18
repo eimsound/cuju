@@ -1,0 +1,234 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// GpuScene storage, primitive ranks and spans, and scene construction.
+
+@derive(Eq, Show)
+enum PrimRank: U32 {
+  Shadow = 0,
+  Quad = 1,
+  Underline = 2,
+  MonoSprite = 3,
+  PolySprite = 4,
+  Layer = 5,
+  PathFill = 6
+}
+
+const SCENE_ORDER_SEQ_MAX: U32 = 0x1fff_fffeu32
+
+const SCENE_CLIP_ROOT: U32 = 0u32
+
+const SCENE_LAYER_ROOT: U32 = 0u32
+
+const CLIP_FLAG_OVERLAY: U32 = 2u32
+
+data PrimitiveSpan(
+  val clipStart: U32,
+  val clipEnd: U32,
+  val quadStart: U32,
+  val quadEnd: U32,
+  val shadowStart: U32,
+  val shadowEnd: U32,
+  val underlineStart: U32,
+  val underlineEnd: U32,
+  val monoStart: U32,
+  val monoEnd: U32,
+  val polyStart: U32,
+  val polyEnd: U32,
+  val layerStart: U32,
+  val layerEnd: U32,
+  val pathFillStart: U32,
+  val pathFillEnd: U32,
+  val pathVertStart: U32,
+  val pathVertEnd: U32
+)
+
+data OrderTracker(val layerSeqs: Buf<U32>)
+
+/// A clip as it was pushed, before clip `around` cut it.
+data ClipShape(val around: U32, val bounds: Rect, val overlayDepth: U32 = 0u32)
+
+data GpuScene(
+  val clips: Buf<ClipCmd>,
+  val quads: Buf<QuadCmd>,
+  val shadows: Buf<ShadowCmd>,
+  val underlines: Buf<UnderlineCmd>,
+  val monoSprites: Buf<MonoSpriteCmd>,
+  val polySprites: Buf<PolySpriteCmd>,
+  val layers: Buf<LayerCmd>,
+  val pathFills: Buf<PathFillCmd>,
+  val pathVertices: Buf<PathVertexCmd>,
+  val damageRects: Buf<DamageRectCmd>,
+  val clipStack: Buf<U32>,
+  val layerStack: Buf<U32>,
+  val orders: OrderTracker,
+  val nextLayerId: U32,
+  val scale: F32,
+  val viewportW: F32,
+  val viewportH: F32,
+  // The shape of each clip.
+  val clipShapes: Buf<ClipShape>,
+  // Open containers whose place is not known yet: the first clip that each may push.
+  val unplaced: Buf<U32>,
+  val overlayDepth: U32 = 0u32
+)
+
+@noabort
+fun sceneSpanLen(start: U32, end: U32): U32 = if (end >= start) { end -% start } else { 0u32 }
+
+fun primitiveSpanEmpty(): PrimitiveSpan = PrimitiveSpan(
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32,
+  0u32
+)
+
+private fun rootClipCmd(physicalWidth: F32, physicalHeight: F32, scale: F32): ClipCmd = ClipCmd(
+  boundsX = f32ToBits(0.0f32),
+  boundsY = f32ToBits(0.0f32),
+  boundsWidth = f32ToBits(f32Max(0.0f32, physicalWidth)),
+  boundsHeight = f32ToBits(f32Max(0.0f32, physicalHeight)),
+  radiusTopLeft = f32ToBits(0.0f32),
+  radiusTopRight = f32ToBits(0.0f32),
+  radiusBottomRight = f32ToBits(0.0f32),
+  radiusBottomLeft = f32ToBits(0.0f32),
+  transformScale = f32ToBits(validScale(scale)),
+  transformTranslateX = f32ToBits(0.0f32),
+  transformTranslateY = f32ToBits(0.0f32),
+  clipFlags = 0u32
+)
+
+fun sceneNewPhysical(widthPixels: U32, heightPixels: U32, scale: F32): GpuScene {
+  val safeScale = validScale(scale)
+  val physicalWidth = widthPixels.toF32()
+  val physicalHeight = heightPixels.toF32()
+  var clips = Buf<ClipCmd>()
+  clips.push(rootClipCmd(physicalWidth, physicalHeight, safeScale))
+  var clipShapes = Buf<ClipShape>()
+  clipShapes.push(ClipShape(NODE_NONE, clipCmdBounds(clips[0u64])))
+  var clipStack = Buf<U32>()
+  clipStack.push(SCENE_CLIP_ROOT)
+  var layerStack = Buf<U32>()
+  layerStack.push(SCENE_LAYER_ROOT)
+  GpuScene(
+    clips = clips,
+    quads = Buf<QuadCmd>(),
+    shadows = Buf<ShadowCmd>(),
+    underlines = Buf<UnderlineCmd>(),
+    monoSprites = Buf<MonoSpriteCmd>(),
+    polySprites = Buf<PolySpriteCmd>(),
+    layers = Buf<LayerCmd>(),
+    pathFills = Buf<PathFillCmd>(),
+    pathVertices = Buf<PathVertexCmd>(),
+    damageRects = Buf<DamageRectCmd>(),
+    clipStack = clipStack,
+    layerStack = layerStack,
+    orders = orderTrackerNew(),
+    nextLayerId = 1u32,
+    scale = safeScale,
+    viewportW = physicalWidth / safeScale,
+    viewportH = physicalHeight / safeScale,
+    overlayDepth = 0u32,
+    clipShapes = clipShapes,
+    unplaced = Buf<U32>()
+  )
+}
+
+fun sceneNew(viewportWidth: F32, viewportHeight: F32, scale: F32): GpuScene {
+  val safeScale = validScale(scale)
+  val clampedWidth = f32Max(0.0f32, viewportWidth)
+  val clampedHeight = f32Max(0.0f32, viewportHeight)
+  var clips = Buf<ClipCmd>()
+  clips.push(rootClipCmd(clampedWidth * safeScale, clampedHeight * safeScale, safeScale))
+  var clipShapes = Buf<ClipShape>()
+  clipShapes.push(ClipShape(NODE_NONE, clipCmdBounds(clips[0u64])))
+  var clipStack = Buf<U32>()
+  clipStack.push(SCENE_CLIP_ROOT)
+  var layerStack = Buf<U32>()
+  layerStack.push(SCENE_LAYER_ROOT)
+  GpuScene(
+    clips = clips,
+    quads = Buf<QuadCmd>(),
+    shadows = Buf<ShadowCmd>(),
+    underlines = Buf<UnderlineCmd>(),
+    monoSprites = Buf<MonoSpriteCmd>(),
+    polySprites = Buf<PolySpriteCmd>(),
+    layers = Buf<LayerCmd>(),
+    pathFills = Buf<PathFillCmd>(),
+    pathVertices = Buf<PathVertexCmd>(),
+    damageRects = Buf<DamageRectCmd>(),
+    clipStack = clipStack,
+    layerStack = layerStack,
+    orders = orderTrackerNew(),
+    nextLayerId = 1u32,
+    scale = safeScale,
+    viewportW = clampedWidth,
+    viewportH = clampedHeight,
+    overlayDepth = 0u32,
+    clipShapes = clipShapes,
+    unplaced = Buf<U32>()
+  )
+}
+
+fun sceneReset(scene: &mut GpuScene, viewportWidth: F32, viewportHeight: F32, scale: F32) {
+  scene = sceneNew(viewportWidth, viewportHeight, scale)
+}
+
+/// Zero-allocation empty scene placeholder used when moving a `GpuScene` temporarily into a target.
+fun sceneEmpty(): GpuScene = GpuScene(
+  clips = Buf<ClipCmd>(),
+  quads = Buf<QuadCmd>(),
+  shadows = Buf<ShadowCmd>(),
+  underlines = Buf<UnderlineCmd>(),
+  monoSprites = Buf<MonoSpriteCmd>(),
+  polySprites = Buf<PolySpriteCmd>(),
+  layers = Buf<LayerCmd>(),
+  pathFills = Buf<PathFillCmd>(),
+  pathVertices = Buf<PathVertexCmd>(),
+  damageRects = Buf<DamageRectCmd>(),
+  clipStack = Buf<U32>(),
+  layerStack = Buf<U32>(),
+  orders = OrderTracker(Buf<U32>()),
+  nextLayerId = 0u32,
+  scale = 1.0f32,
+  viewportW = 0.0f32,
+  viewportH = 0.0f32,
+  clipShapes = Buf<ClipShape>(),
+  unplaced = Buf<U32>(),
+  overlayDepth = 0u32
+)
+
+fun sceneCurrentClip(scene: &GpuScene): U32 =
+  if (scene.clipStack.len == 0u64) {
+    SCENE_CLIP_ROOT
+  } else {
+    scene.clipStack[scene.clipStack.len - 1u64]
+  }
+
+fun sceneCurrentLayer(scene: &GpuScene): U32 =
+  if (scene.layerStack.len == 0u64) {
+    SCENE_LAYER_ROOT
+  } else {
+    scene.layerStack[scene.layerStack.len - 1u64]
+  }
+
+law sceneSpanLen_spec(start: U32, end: U32):
+  (end < start && sceneSpanLen(start, end) == 0u32) ||
+  (end >= start && start +% sceneSpanLen(start, end) == end)
+  proof by bv

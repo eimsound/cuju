@@ -1,0 +1,382 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+
+// Retained stepping of a child list: replay, patch or rebuild, fast and naive.
+
+@derive(Eq)
+data StepStats(
+  val isBoundary: Bool,
+  val fullRebuilds: U32,
+  val memoHits: U32,
+  val patchHits: U32,
+  val droppedNodes: U32,
+  val sceneBytesLength: U64,
+  val paintBytesLength: U64
+)
+
+data RetainedRuntime(
+  val previousEnvironment: FrameEnv,
+  val environmentEpoch: U64,
+  val previousRenderMode: U32,
+  val previousRootId: U64,
+  val previousRootBackgroundHash: U64,
+  val previousChildIds: Buf<U64>,
+  val memo: MemoTable,
+  val arena: UiArena,
+  val scene: GpuScene,
+  val paintSink: PaintSink
+)
+
+fun retainedRuntimeNew(): RetainedRuntime = RetainedRuntime(
+  previousEnvironment = frameEnvZero(),
+  environmentEpoch = 0u64,
+  previousRenderMode = RenderMode.GpuScene.discriminant,
+  previousRootId = 0u64,
+  previousRootBackgroundHash = 0u64,
+  previousChildIds = Buf<U64>(),
+  memo = memoTableNew(),
+  arena = arenaNew(),
+  scene = sceneNew(0.0f32, 0.0f32, 1.0f32),
+  paintSink = paintSinkNew()
+)
+
+// Layout and update decisions of one frame, shared by the scene and paint-sink emitters.
+internal data StepPlan(
+  val isBoundary: Bool,
+  val rebuild: Bool,
+  val environmentEpoch: U64,
+  val scale: F32,
+  val viewport: Rect,
+  val rootBackgroundHash: U64,
+  val rectangles: Buf<Rect>,
+  val decisions: Buf<RetainedDecision>,
+  val fullRebuilds: U32,
+  val memoHits: U32,
+  val patchHits: U32
+)
+
+internal fun childUnderlineRect(
+  bounds: Rect,
+  child: &RetainedChildSpec,
+  scale: F32,
+  snap: Bool
+): Rect {
+  val raw = Rect(
+    bounds.x + child.underlineOffsetX,
+    bounds.y + child.underlineOffsetY,
+    child.underlineWidth,
+    child.underlineThickness
+  )
+  if (snap) { snapRect(raw, scale) } else { raw }
+}
+
+internal fun stepMemoEntry(
+  plan: &StepPlan,
+  child: &RetainedChildSpec,
+  rectangle: Rect,
+  span: PrimitiveSpan
+): MemoEntry = MemoEntry(
+  child.nodeId,
+  child.propertiesHash,
+  child.appearanceHash,
+  plan.environmentEpoch,
+  rectToBits(rectangle),
+  span,
+  true
+)
+
+private fun isGpuSpec(specification: &RetainedFrameSpec): Bool =
+  (specification.renderMode & RENDER_MODE_MASK) == RenderMode.GpuScene.discriminant
+
+// Unified layout pass (identical between stepFast and stepNaive)
+private fun layoutStepChildren(
+  specification: &RetainedFrameSpec,
+  viewport: Rect,
+  scale: F32
+): Buf<Rect> {
+  val contentRectangle = rectInset(viewport, specification.padding)
+  val childCount = specification.children.len
+  var itemSizes = Buf<Size>.withCapacity(childCount)
+  for (i in 0u64 until childCount) {
+    itemSizes.push(specification.children[i].size)
+  }
+  var layoutRectangles = Buf<Rect>()
+  val _ = vstack(
+    contentRectangle.x,
+    contentRectangle.y,
+    contentRectangle.width,
+    contentRectangle.height,
+    itemSizes,
+    specification.gap,
+    Align.Start,
+    Justify.Start,
+    layoutRectangles
+  )
+  val gpu = isGpuSpec(specification)
+  var childRectangles = Buf<Rect>.withCapacity(childCount)
+  for (i in 0u64 until childCount) {
+    val raw = if (i < layoutRectangles.len) { layoutRectangles[i] } else { rectZero() }
+    childRectangles.push(if (gpu) { snapRect(raw, scale) } else { raw })
+  }
+  childRectangles
+}
+
+// 3-tier decision for one child; in GPU mode a patch that does not fit the recorded span is a rebuild.
+private fun decideStepChild(
+  runtime: &RetainedRuntime,
+  configuration: RetainedConfig,
+  environmentEpoch: U64,
+  child: &RetainedChildSpec,
+  rectangle: Rect,
+  scale: F32,
+  gpu: Bool
+): RetainedDecision {
+  val previous = memoTableGet(runtime.memo, child.nodeId)
+  if (previous == null) {
+    return decideSubtreeUpdate(configuration, false, false, false, false, false)
+  }
+  val decision = decideSubtreeUpdate(
+    configuration,
+    true,
+    previous.propsHash == child.propertiesHash,
+    previous.appearanceHash == child.appearanceHash,
+    rectBitsEq(previous.boundsBits, rectToBits(rectangle)),
+    previous.envEpoch == environmentEpoch
+  )
+  if (
+    gpu && decision == RetainedDecision.PatchAppearance &&
+      !canPatchChildInScene(runtime.scene, previous.span, rectangle, child, scale)
+  ) {
+    RetainedDecision.FullRebuild
+  } else {
+    decision
+  }
+}
+
+private fun planStep(
+  runtime: &RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  useMemo: Bool,
+  usePatch: Bool,
+  forceFullRebuild: Bool
+): StepPlan {
+  val isBoundary =
+    isBoundaryTransition(runtime.previousEnvironment, specification.environment) ||
+    isRenderModeSwitch(
+      runtime.previousEnvironment.frameId,
+      runtime.previousRenderMode,
+      specification.renderMode & RENDER_MODE_MASK
+    )
+  val environmentEpoch =
+    if (isBoundary) { runtime.environmentEpoch +% 1u64 } else { runtime.environmentEpoch }
+  val rebuild = forceFullRebuild || isBoundary
+  val configuration = RetainedConfig(
+    useMemo = !rebuild && useMemo,
+    usePatch = !rebuild && usePatch,
+    forceFullRebuild = rebuild
+  )
+  val scale = validScale(bitsToF32(specification.environment.scaleBits))
+  val viewport = Rect(
+    0.0f32,
+    0.0f32,
+    specification.environment.widthPx.toF32() / scale,
+    specification.environment.heightPx.toF32() / scale
+  )
+  val rectangles = layoutStepChildren(specification, viewport, scale)
+
+  var decisions = Buf<RetainedDecision>.withCapacity(specification.children.len)
+  var fullRebuilds = 0u32
+  var memoHits = 0u32
+  var patchHits = 0u32
+  for (i in 0u64 until specification.children.len) {
+    val decision = decideStepChild(
+      runtime,
+      configuration,
+      environmentEpoch,
+      specification.children[i],
+      rectangles[i],
+      scale,
+      isGpuSpec(specification)
+    )
+    decisions.push(decision)
+    when (decision) {
+      RetainedDecision.FullRebuild -> fullRebuilds = fullRebuilds +% 1u32
+      RetainedDecision.ReuseMemo -> memoHits = memoHits +% 1u32
+      RetainedDecision.PatchAppearance -> patchHits = patchHits +% 1u32
+    }
+  }
+  StepPlan(
+    isBoundary = isBoundary,
+    rebuild = rebuild,
+    environmentEpoch = environmentEpoch,
+    scale = scale,
+    viewport = viewport,
+    rootBackgroundHash = hashColorF32(
+      hashColorF32(FNV1A_OFFSET_64, specification.rootBackground),
+      specification.rootBorderColor
+    ),
+    rectangles = rectangles,
+    decisions = decisions,
+    fullRebuilds = fullRebuilds,
+    memoHits = memoHits,
+    patchHits = patchHits
+  )
+}
+
+private fun buildStepArena(specification: &RetainedFrameSpec, plan: &StepPlan): UiArena {
+  var arena = arenaNew()
+  val rootIndex = arenaPushNode(
+    arena,
+    NODE_NONE,
+    specification.rootId,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE,
+    specification.rootId,
+    plan.rootBackgroundHash,
+    plan.viewport,
+    NODE_NONE
+  )
+  for (i in 0u64 until specification.children.len) {
+    val child = specification.children[i].share()
+    val _ = arenaPushNodeBits(
+      arena,
+      rootIndex,
+      child.nodeId,
+      child.kind,
+      child.flags,
+      child.propertiesHash,
+      child.appearanceHash,
+      rectToBits(plan.rectangles[i]),
+      i.truncU32()
+    )
+  }
+  arena
+}
+
+private fun stepChildIds(specification: &RetainedFrameSpec): Buf<U64> {
+  var ids = Buf<U64>.withCapacity(specification.children.len)
+  for (i in 0u64 until specification.children.len) {
+    ids.push(specification.children[i].nodeId)
+  }
+  ids
+}
+
+fun stepCore(
+  runtime: &mut RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  useMemo: Bool,
+  usePatch: Bool,
+  forceFullRebuild: Bool,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintBytes: &mut Buf<U8>
+): StepStats {
+  outputSceneBytes.clear()
+  outputPaintBytes.clear()
+  val plan = planStep(runtime, specification, useMemo, usePatch, forceFullRebuild)
+
+  var nextMemo = runtime.memo.share()
+  if (plan.rebuild) {
+    memoTableClear(nextMemo)
+  } else {
+    memoTableMarkAllDead(nextMemo)
+  }
+  val gpu = isGpuSpec(specification)
+  var nextScene = runtime.scene.share()
+  var nextPaintSink = runtime.paintSink.share()
+  var paintSinkDrops = 0u32
+  if (gpu) {
+    nextScene = stepScene(runtime, specification, plan, nextMemo)
+    val _ = sceneSerialize(nextScene, outputSceneBytes)
+  } else {
+    paintSinkDrops = stepPaint(specification, plan, nextPaintSink, nextMemo, outputPaintBytes)
+  }
+  val memoDrops = memoTableSweepDead(nextMemo)
+
+  runtime = RetainedRuntime(
+    previousEnvironment = specification.environment,
+    environmentEpoch = plan.environmentEpoch,
+    previousRenderMode = specification.renderMode & RENDER_MODE_MASK,
+    previousRootId = specification.rootId,
+    previousRootBackgroundHash = plan.rootBackgroundHash,
+    previousChildIds = stepChildIds(specification),
+    memo = nextMemo,
+    arena = buildStepArena(specification, plan),
+    scene = nextScene,
+    paintSink = nextPaintSink
+  )
+  StepStats(
+    isBoundary = plan.isBoundary,
+    fullRebuilds = plan.fullRebuilds,
+    memoHits = plan.memoHits,
+    patchHits = plan.patchHits,
+    droppedNodes = if (gpu) { memoDrops } else { paintSinkDrops },
+    sceneBytesLength = outputSceneBytes.len,
+    paintBytesLength = outputPaintBytes.len
+  )
+}
+
+fun stepFast(
+  runtime: &mut RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintBytes: &mut Buf<U8>
+): StepStats {
+  val isBoundary =
+    isBoundaryTransition(runtime.previousEnvironment, specification.environment) ||
+    isRenderModeSwitch(
+      runtime.previousEnvironment.frameId,
+      runtime.previousRenderMode,
+      specification.renderMode
+    )
+  val configuration = retainedConfigFromRenderMode(specification.renderMode, isBoundary)
+  stepCore(
+    runtime,
+    specification,
+    configuration.useMemo,
+    configuration.usePatch,
+    configuration.forceFullRebuild,
+    outputSceneBytes,
+    outputPaintBytes
+  )
+}
+
+fun stepNaive(
+  runtime: &mut RetainedRuntime,
+  specification: &RetainedFrameSpec,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintBytes: &mut Buf<U8>
+): StepStats =
+  stepCore(runtime, specification, false, false, true, outputSceneBytes, outputPaintBytes)
+
+fun arenasLayoutEq(first: &UiArena, second: &UiArena): Bool {
+  if (first.root != second.root || first.nodes.len != second.nodes.len) { return false }
+  for (i in 0u64 until first.nodes.len) {
+    val firstNode = first.nodes[i]
+    val secondNode = second.nodes[i]
+    if (
+      firstNode.nodeId != secondNode.nodeId || firstNode.parent != secondNode.parent ||
+        firstNode.firstChild != secondNode.firstChild ||
+        firstNode.lastChild != secondNode.lastChild ||
+        firstNode.nextSibling != secondNode.nextSibling || firstNode.depth != secondNode.depth ||
+        firstNode.kind != secondNode.kind ||
+        !rectBitsEq(firstNode.boundsBits, secondNode.boundsBits)
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+fun scenesPrimitivesEq(first: &GpuScene, second: &GpuScene): Bool {
+  var firstWire = Bytes()
+  var secondWire = Bytes()
+  val firstHeader = sceneSerializeWithoutDamage(first, firstWire)
+  val secondHeader = sceneSerializeWithoutDamage(second, secondWire)
+  firstHeader == secondHeader && firstWire == secondWire
+}

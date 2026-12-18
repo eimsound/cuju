@@ -1,0 +1,432 @@
+package cuju.testing.clever
+
+// Pure deterministic monospace `TextSystem` algorithms for `cuju-testing`:
+// font resolution, font metrics validation & computation, UTF-8 text run shaping,
+// and 5x7 bitmap glyph planning & zero-copy rasterization into Rust-owned pixel buffers.
+// All functions are `@noabort` with 0 runtime trap sites.
+
+const TS_ADVANCE_RATIO: F32 = 0.5f32
+const TS_ASCENT_RATIO: F32 = 0.8f32
+const TS_DESCENT_RATIO: F32 = 0.2f32
+const TS_X_HEIGHT_RATIO: F32 = 0.54f32
+const TS_CAP_HEIGHT_RATIO: F32 = 0.7f32
+const TS_MAX_FONT_SIZE_PX: F32 = 4096.0f32
+
+const TS_FONT_REGULAR: U32 = 1u32
+const TS_FONT_BOLD: U32 = 2u32
+const TS_FONT_WIDE: U32 = 3u32
+const TS_FONT_ITALIC: U32 = 4u32
+
+const TS_GLYPH_OK: U32 = 0u32
+const TS_GLYPH_INVALID_SIZE: U32 = 1u32
+const TS_GLYPH_OVERFLOW: U32 = 2u32
+
+const TS_MAX_GLYPH_PIXELS: U64 = 0xFFFF_FFFFu64
+
+@derive(Eq)
+data TextMetricsRes(
+  val valid: U32,
+  val ascentBits: U32,
+  val descentBits: U32,
+  val lineGapBits: U32,
+  val xHeightBits: U32,
+  val capHeightBits: U32,
+  val unitsPerEm: U32
+)
+
+@derive(Eq)
+data ShapeRunRes(val valid: U32, val glyphCount: U32, val totalWidthBits: U32)
+
+@derive(Eq)
+data GlyphPlanRes(
+  val status: U32,
+  val width: U32,
+  val height: U32,
+  val left: I32,
+  val top: I32,
+  val stride: U32,
+  val byteLength: U64
+)
+
+@noabort
+private fun tsSliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+private fun tsSetU8(slice: &mut Slice<U8>, index: U64, value: U8) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+private fun tsSetU32(slice: &mut Slice<U32>, index: U64, value: U32) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+private fun tsF32IsFinite(value: F32): Bool = (value.toBits() & 0x7F80_0000u32) != 0x7F80_0000u32
+
+@noabort
+private fun tsF32Max(left: F32, right: F32): F32 {
+  if (left != left) { return right }
+  if (right != right) { return left }
+  if (left > right) { left } else { right }
+}
+
+@noabort
+private fun tsF32Trunc(value: F32): F32 {
+  val bits = value.toBits()
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent >= 150u32) { return value }
+  if (exponent < 127u32) { return F32.fromBits(bits & 0x8000_0000u32) }
+  val fractionBits = 150u32 -% exponent
+  if (fractionBits < 32u32) {
+    val mask = (1u32 << fractionBits) -% 1u32
+    F32.fromBits(bits & (~mask))
+  } else {
+    value
+  }
+}
+
+@noabort
+private fun tsF32Ceil(value: F32): F32 {
+  val truncated = tsF32Trunc(value)
+  if (value > 0.0f32 && truncated != value) { truncated + 1.0f32 } else { truncated }
+}
+
+@noabort
+private fun tsAsciiLower(byte: U8): U8 =
+  if (byte >= 0x41u8 && byte <= 0x5Au8) { byte +% 0x20u8 } else { byte }
+
+@noabort
+private fun tsIsValidFontSize(sizePixels: F32): Bool =
+  tsF32IsFinite(sizePixels) && sizePixels > 0.0f32 && sizePixels <= TS_MAX_FONT_SIZE_PX
+
+@noabort
+internal fun tsAdvanceForImpl(fontId: U32, sizePixelsBits: U32): U32 {
+  val sizePixels = F32.fromBits(sizePixelsBits)
+  val advance = if (fontId == TS_FONT_WIDE) { sizePixels } else { sizePixels * TS_ADVANCE_RATIO }
+  advance.toBits()
+}
+
+@noabort
+internal fun tsResolveFontImpl(family: &Slice<U8>, weight: U32, italic: U32): U32 {
+  if (
+    family.len == 4u64 &&
+      tsAsciiLower(tsSliceU8(family, 0u64)) == 0x77u8 &&
+      tsAsciiLower(tsSliceU8(family, 1u64)) == 0x69u8 &&
+      tsAsciiLower(tsSliceU8(family, 2u64)) == 0x64u8 &&
+      tsAsciiLower(tsSliceU8(family, 3u64)) == 0x65u8
+  ) {
+    return TS_FONT_WIDE
+  }
+  if (weight >= 600u32) {
+    TS_FONT_BOLD
+  } else if (italic != 0u32) {
+    TS_FONT_ITALIC
+  } else {
+    TS_FONT_REGULAR
+  }
+}
+
+@noabort
+internal fun tsFontMetricsImpl(_fontId: U32, sizePixelsBits: U32): TextMetricsRes {
+  val sizePixels = F32.fromBits(sizePixelsBits)
+  if (!tsIsValidFontSize(sizePixels)) {
+    return TextMetricsRes(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+  TextMetricsRes(
+    1u32,
+    (sizePixels * TS_ASCENT_RATIO).toBits(),
+    (sizePixels * TS_DESCENT_RATIO).toBits(),
+    (0.0f32).toBits(),
+    (sizePixels * TS_X_HEIGHT_RATIO).toBits(),
+    (sizePixels * TS_CAP_HEIGHT_RATIO).toBits(),
+    1000u32
+  )
+}
+
+/// Decodes one UTF-8 scalar value starting at `position < text.len`, returning `(codepoint, byteStep)`.
+@noabort
+private fun tsDecodeUtf8Next(text: &Slice<U8>, position: U64): (U32, U64) {
+  val length = text.len
+  val remaining = if (position < length) { length -% position } else { 0u64 }
+  if (remaining == 0u64) {
+    return (0u32, 0u64)
+  }
+  val byte0 = tsSliceU8(text, position)
+  if (byte0 < 0x80u8) {
+    return (byte0.toU32(), 1u64)
+  }
+  if ((byte0 & 0xE0u8) == 0xC0u8 && remaining >= 2u64) {
+    val byte1 = tsSliceU8(text, position +% 1u64)
+    val codepoint = ((byte0 & 0x1Fu8).toU32() << 6u32) | (byte1 & 0x3Fu8).toU32()
+    return (codepoint, 2u64)
+  }
+  if ((byte0 & 0xF0u8) == 0xE0u8 && remaining >= 3u64) {
+    val byte1 = tsSliceU8(text, position +% 1u64)
+    val byte2 = tsSliceU8(text, position +% 2u64)
+    val codepoint =
+      ((byte0 & 0x0Fu8).toU32() << 12u32) |
+      ((byte1 & 0x3Fu8).toU32() << 6u32) |
+      (byte2 & 0x3Fu8).toU32()
+    return (codepoint, 3u64)
+  }
+  if ((byte0 & 0xF8u8) == 0xF0u8 && remaining >= 4u64) {
+    val byte1 = tsSliceU8(text, position +% 1u64)
+    val byte2 = tsSliceU8(text, position +% 2u64)
+    val byte3 = tsSliceU8(text, position +% 3u64)
+    val codepoint =
+      ((byte0 & 0x07u8).toU32() << 18u32) |
+      ((byte1 & 0x3Fu8).toU32() << 12u32) |
+      ((byte2 & 0x3Fu8).toU32() << 6u32) |
+      (byte3 & 0x3Fu8).toU32()
+    return (codepoint, 4u64)
+  }
+  (0xFFFDu32, 1u64)
+}
+
+/// Shapes UTF-8 `text` zero-copy into `outputGlyphs` (6 `U32` words per glyph:
+/// `[glyphId, cluster, xOffsetBits, yOffsetBits, xAdvanceBits, yAdvanceBits]`).
+@noabort
+internal fun tsShapeRunImpl(
+  fontId: U32,
+  sizePixelsBits: U32,
+  text: &Slice<U8>,
+  outputGlyphs: &mut Slice<U32>
+): ShapeRunRes {
+  val sizePixels = F32.fromBits(sizePixelsBits)
+  if (!tsIsValidFontSize(sizePixels)) {
+    return ShapeRunRes(0u32, 0u32, 0u32)
+  }
+  val advanceBits = tsAdvanceForImpl(fontId, sizePixelsBits)
+  val advance = F32.fromBits(advanceBits)
+  val zeroBits = (0.0f32).toBits()
+  val length = text.len
+  var position = 0u64
+  var count = 0u32
+  var totalWidth = 0.0f32
+  while (position < length) decreases (length -% position) {
+    val (codepoint, rawStep) = tsDecodeUtf8Next(text, position)
+    val step = if (rawStep == 0u64) { 1u64 } else { rawStep }
+    val base = count.toU64() *% 6u64
+    tsSetU32(outputGlyphs, base, codepoint)
+    tsSetU32(outputGlyphs, base +% 1u64, position.truncU32())
+    tsSetU32(outputGlyphs, base +% 2u64, zeroBits)
+    tsSetU32(outputGlyphs, base +% 3u64, zeroBits)
+    tsSetU32(outputGlyphs, base +% 4u64, advanceBits)
+    tsSetU32(outputGlyphs, base +% 5u64, zeroBits)
+    count = count +% 1u32
+    totalWidth = totalWidth + advance
+    position = position +% step
+  }
+  ShapeRunRes(1u32, count, totalWidth.toBits())
+}
+
+@noabort
+internal fun tsPlanGlyphImpl(fontId: U32, sizePixelsBits: U32, glyphId: U32): GlyphPlanRes {
+  val sizePixels = F32.fromBits(sizePixelsBits)
+  if (!tsIsValidFontSize(sizePixels)) {
+    return GlyphPlanRes(TS_GLYPH_INVALID_SIZE, 0u32, 0u32, 0i32, 0i32, 0u32, 0u64)
+  }
+  if (glyphId == 0u32 || glyphId == 32u32) {
+    return GlyphPlanRes(TS_GLYPH_OK, 0u32, 0u32, 0i32, 0i32, 0u32, 0u64)
+  }
+  val advance = F32.fromBits(tsAdvanceForImpl(fontId, sizePixelsBits))
+  val width = ppF32NonNegToU32(tsF32Max(tsF32Ceil(advance), 1.0f32))
+  val height = ppF32NonNegToU32(tsF32Max(tsF32Ceil(sizePixels * TS_ASCENT_RATIO), 1.0f32))
+  val byteLength = width.toU64() *% height.toU64()
+  if (byteLength > TS_MAX_GLYPH_PIXELS) {
+    return GlyphPlanRes(
+      TS_GLYPH_OVERFLOW,
+      width,
+      height,
+      0i32,
+      height.truncI32(),
+      width,
+      byteLength
+    )
+  }
+  GlyphPlanRes(TS_GLYPH_OK, width, height, 0i32, height.truncI32(), width, byteLength)
+}
+
+/// Deterministic 5x7 ASCII glyph row bits (MSB of lower 5 bits is left column).
+@noabort
+private fun tsAscii5x7Row(codepoint: U32, row: U64): U8 {
+  val clampedRow = if (row > 6u64) { 6u64 } else { row }
+  if (codepoint == 65u32 || codepoint == 97u32) {
+    // 'A' | 'a'
+    if (clampedRow == 0u64) { return 0x0Eu8 }
+    if (clampedRow == 3u64) { return 0x1Fu8 }
+    return 0x11u8
+  }
+  if (codepoint == 66u32 || codepoint == 98u32) {
+    // 'B' | 'b'
+    if (clampedRow == 0u64 || clampedRow == 3u64 || clampedRow == 6u64) { return 0x1Eu8 }
+    return 0x11u8
+  }
+  if (codepoint == 67u32 || codepoint == 99u32) {
+    // 'C' | 'c'
+    if (clampedRow == 0u64 || clampedRow == 6u64) { return 0x0Eu8 }
+    if (clampedRow == 1u64 || clampedRow == 5u64) { return 0x11u8 }
+    return 0x10u8
+  }
+  if (codepoint == 69u32 || codepoint == 101u32) {
+    // 'E' | 'e'
+    if (clampedRow == 0u64 || clampedRow == 6u64) { return 0x1Fu8 }
+    if (clampedRow == 3u64) { return 0x1Eu8 }
+    return 0x10u8
+  }
+  if (codepoint == 72u32 || codepoint == 104u32) {
+    // 'H' | 'h'
+    if (clampedRow == 3u64) { return 0x1Fu8 }
+    return 0x11u8
+  }
+  if (codepoint == 73u32 || codepoint == 105u32) {
+    // 'I' | 'i'
+    if (clampedRow == 0u64 || clampedRow == 6u64) { return 0x0Eu8 }
+    return 0x04u8
+  }
+  if (codepoint == 76u32 || codepoint == 108u32) {
+    // 'L' | 'l'
+    if (clampedRow == 6u64) { return 0x1Fu8 }
+    return 0x10u8
+  }
+  if (codepoint == 79u32 || codepoint == 111u32) {
+    // 'O' | 'o'
+    if (clampedRow == 0u64 || clampedRow == 6u64) { return 0x0Eu8 }
+    return 0x11u8
+  }
+  if (codepoint == 84u32 || codepoint == 116u32) {
+    // 'T' | 't'
+    if (clampedRow == 0u64) { return 0x1Fu8 }
+    return 0x04u8
+  }
+  if (codepoint == 48u32) {
+    // '0'
+    if (clampedRow == 0u64 || clampedRow == 6u64) { return 0x0Eu8 }
+    if (clampedRow == 1u64) { return 0x13u8 }
+    if (clampedRow == 2u64 || clampedRow == 3u64) { return 0x15u8 }
+    if (clampedRow == 4u64) { return 0x19u8 }
+    return 0x11u8
+  }
+  if (codepoint == 49u32) {
+    // '1'
+    if (clampedRow == 1u64) { return 0x0Cu8 }
+    if (clampedRow == 6u64) { return 0x0Eu8 }
+    return 0x04u8
+  }
+  // Default framed glyph box for any other character
+  if (clampedRow == 0u64 || clampedRow == 3u64 || clampedRow == 6u64) { return 0x1Fu8 }
+  if (clampedRow == 1u64 || clampedRow == 5u64) { return 0x11u8 }
+  if ((codepoint & 1u32) == 0u32) { 0x1Fu8 } else { 0x15u8 }
+}
+
+/// Rasterizes `glyphId` into a Rust-owned `width * height` Alpha8 pixel slice zero-copy.
+@noabort
+internal fun tsRasterizeGlyphImpl(
+  glyphId: U32,
+  width: U32,
+  height: U32,
+  outputPixels: &mut Slice<U8>
+): U32 {
+  val widthU64 = width.toU64()
+  val heightU64 = height.toU64()
+  if (widthU64 == 0u64 || heightU64 == 0u64) {
+    return 0u32
+  }
+  val total = widthU64 *% heightU64
+  if (outputPixels.len < total) {
+    return 1u32
+  }
+  for (y in 0u64 until heightU64) {
+    val rowIndex = (y *% 7u64) / heightU64
+    val rowClamped = if (rowIndex < 6u64) { rowIndex } else { 6u64 }
+    val rowBits = tsAscii5x7Row(glyphId, rowClamped)
+    val rowBase = y *% widthU64
+    for (x in 0u64 until widthU64) {
+      val columnIndex = (x *% 5u64) / widthU64
+      val columnClamped = if (columnIndex < 4u64) { columnIndex } else { 4u64 }
+      val shift = (4u64 -% columnClamped).truncU32()
+      val bit = if (shift < 32u32) { (rowBits.toU32() >> shift) & 1u32 } else { 0u32 }
+      tsSetU8(outputPixels, rowBase +% x, if (bit != 0u32) { 255u8 } else { 0u8 })
+    }
+  }
+  0u32
+}
+
+test "headless text_system resolve, metrics, UTF-8 shaping, and 5x7 rasterization" {
+  // Font resolution (case-insensitive "wide", weight >= 600, italic, regular)
+  val wideMixedCase = b"WiDe"
+  val sansFamily = b"sans"
+  check(tsResolveFontImpl(wideMixedCase.sub(0u64, wideMixedCase.len), 400u32, 0u32) == TS_FONT_WIDE)
+  check(tsResolveFontImpl(sansFamily.sub(0u64, sansFamily.len), 700u32, 0u32) == TS_FONT_BOLD)
+  check(tsResolveFontImpl(sansFamily.sub(0u64, sansFamily.len), 400u32, 1u32) == TS_FONT_ITALIC)
+  check(tsResolveFontImpl(sansFamily.sub(0u64, sansFamily.len), 400u32, 0u32) == TS_FONT_REGULAR)
+
+  // Font metrics & size validation
+  val validMetrics = tsFontMetricsImpl(TS_FONT_REGULAR, (20.0f32).toBits())
+  check(validMetrics.valid == 1u32)
+  check(F32.fromBits(validMetrics.ascentBits) == 16.0f32)
+  check(F32.fromBits(validMetrics.descentBits) == 4.0f32)
+  check(validMetrics.unitsPerEm == 1000u32)
+  check(tsFontMetricsImpl(TS_FONT_REGULAR, (0.0f32).toBits()).valid == 0u32)
+  check(tsFontMetricsImpl(TS_FONT_REGULAR, (-4.0f32).toBits()).valid == 0u32)
+  check(tsFontMetricsImpl(TS_FONT_REGULAR, (5000.0f32).toBits()).valid == 0u32)
+  check(tsFontMetricsImpl(TS_FONT_REGULAR, 0x7FC0_0000u32).valid == 0u32) // NaN
+  check(tsFontMetricsImpl(TS_FONT_REGULAR, 0x7F80_0000u32).valid == 0u32) // +Inf
+
+  // UTF-8 shaping: ASCII + 2-byte + 3-byte + 4-byte codepoints
+  // "Aé中😀" -> bytes: 1 + 2 + 3 + 4 = 10, clusters: 0, 1, 3, 6
+  val utf8 = b"A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"
+  var glyphs = Buf<U32>()
+  for (_index in 0u64 until 24u64) { glyphs.push(0u32) }
+  val shaped =
+    tsShapeRunImpl(
+      TS_FONT_REGULAR,
+      (20.0f32).toBits(),
+      utf8.sub(0u64, utf8.len),
+      glyphs.sub(0u64, 24u64)
+    )
+  check(shaped.valid == 1u32 && shaped.glyphCount == 4u32)
+  check(F32.fromBits(shaped.totalWidthBits) == 40.0f32)
+  check(glyphs[0u64] == 65u32 && glyphs[1u64] == 0u32)
+  check(glyphs[6u64] == 0xE9u32 && glyphs[7u64] == 1u32)
+  check(glyphs[12u64] == 0x4E2Du32 && glyphs[13u64] == 3u32)
+  check(glyphs[18u64] == 0x1F600u32 && glyphs[19u64] == 6u32)
+  check(F32.fromBits(glyphs[4u64]) == 10.0f32)
+
+  // Space & NUL produce empty glyph plans
+  val spacePlan = tsPlanGlyphImpl(TS_FONT_REGULAR, (20.0f32).toBits(), 32u32)
+  check(
+    spacePlan.status == TS_GLYPH_OK &&
+      spacePlan.width == 0u32 &&
+      spacePlan.height == 0u32 &&
+      spacePlan.byteLength == 0u64
+  )
+  val nullPlan = tsPlanGlyphImpl(TS_FONT_REGULAR, (20.0f32).toBits(), 0u32)
+  check(nullPlan.status == TS_GLYPH_OK && nullPlan.width == 0u32 && nullPlan.byteLength == 0u64)
+
+  // Rasterizing 'A' at 20px -> 10x16, top=16
+  val letterPlan = tsPlanGlyphImpl(TS_FONT_REGULAR, (20.0f32).toBits(), 65u32)
+  check(
+    letterPlan.status == TS_GLYPH_OK &&
+      letterPlan.width == 10u32 &&
+      letterPlan.height == 16u32 &&
+      letterPlan.top == 16i32
+  )
+  var pixels = Bytes.zeros(letterPlan.byteLength)
+  check(
+    tsRasterizeGlyphImpl(
+      65u32,
+      letterPlan.width,
+      letterPlan.height,
+      pixels.sub(0u64, letterPlan.byteLength)
+    ) == 0u32
+  )
+  // Row 0 of 'A' is 0b01110 -> col 0 is 0, col 2 is 255
+  check(pixels[0u64] == 0u8 && pixels[2u64] == 255u8)
+}

@@ -1,0 +1,360 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Smoke tests for decoupled presentation boundary, TextRun, O(1) memo snap index,
+// UiRuntime scalar updates, and encapsulated Ui accessors.
+
+private fun dummySnap(nodeId: U64, originX: F32, alive: Bool): UiMemoSnap = UiMemoSnap(
+  nodeId = nodeId,
+  propsHash = nodeId,
+  envEpoch = 1u64,
+  themeMode = ThemeMode.Light,
+  isRtl = false,
+  localeVersion = 1u32,
+  scrollBarMode = ScrollBarMode.AutoHide,
+  alwaysRebuild = false,
+  availWBits = f32ToBits(100.0f32),
+  availHBits = f32ToBits(100.0f32),
+  originXBits = f32ToBits(originX),
+  originYBits = f32ToBits(0.0f32),
+  widthBits = f32ToBits(50.0f32),
+  heightBits = f32ToBits(20.0f32),
+  sceneSpan = primitiveSpanEmpty(),
+  arenaStart = 0u32,
+  arenaEnd = 0u32,
+  a11yStart = 0u32,
+  a11yEnd = 0u32,
+  focusIds = Buf<U64>(),
+  slotIds = Buf<U64>(),
+  slotDigest = 0u64,
+  alive = alive
+)
+
+// Direct unit test for O(1) memo snap index: ensure, find, insert, update, and dead-sweep compaction.
+private fun smokeMemoSnapIndex(): U32 {
+  var snapshots = Buf<UiMemoSnap>()
+  var index = Buf<U64>()
+  // Populate without index (simulates codec-restored memoSnaps), then ensure index
+  for (i in 1u64 until 33u64) {
+    snapshots.push(dummySnap(i *% 100u64, i.toF32(), (i & 1u64) == 1u64))
+  }
+  uiSnapEnsureIndex(snapshots, index)
+  if (idIndexLen(index) != 32u64) { return 301u32 }
+  for (i in 1u64 until 33u64) {
+    val found = uiSnapFindIndexed(snapshots, index, i *% 100u64)
+    if (found != (i -% 1u64).truncU32()) { return 302u32 }
+  }
+  if (uiSnapFindIndexed(snapshots, index, 999_999u64) != NODE_NONE) { return 303u32 }
+
+  // Update existing entry in place & insert new entry
+  uiSnapPutIndexed(snapshots, index, dummySnap(300u64, 777.0f32, true))
+  uiSnapPutIndexed(snapshots, index, dummySnap(9900u64, 888.0f32, true))
+  val position300 = uiSnapFindIndexed(snapshots, index, 300u64)
+  val position9900 = uiSnapFindIndexed(snapshots, index, 9900u64)
+  if (
+    position300 != 2u32 ||
+      f32ToBits(bitsToF32(snapshots[position300.toU64()].originXBits)) != f32ToBits(777.0f32)
+  ) {
+    return 304u32
+  }
+  if (position9900 != 32u32 || snapshots.len != 33u64 || idIndexLen(index) != 33u64) { return 305u32 }
+
+  // Sweep dead (even) snaps and verify compacted indices match live entries exactly
+  uiSweepDeadSnapsIndexed(snapshots, index)
+  if (snapshots.len != 17u64 || idIndexLen(index) != 17u64) { return 306u32 }
+  for (i in 1u64 until 33u64) {
+    val nodeId = i *% 100u64
+    val position = uiSnapFindIndexed(snapshots, index, nodeId)
+    if ((i & 1u64) == 1u64) {
+      if (position == NODE_NONE || snapshots[position.toU64()].nodeId != nodeId) { return 307u32 }
+    } else {
+      if (position != NODE_NONE) { return 308u32 }
+    }
+  }
+  val swept9900 = uiSnapFindIndexed(snapshots, index, 9900u64)
+  if (swept9900 == NODE_NONE || snapshots[swept9900.toU64()].nodeId != 9900u64) { return 309u32 }
+  1u32
+}
+
+// Multi-memo parity test (`stepFast == stepNaive`) across mount, hit, partial update, sweep, remount.
+private fun buildMemoParityTree(ui: &mut Ui, count: U32, changedIndex: U32, version: U64) {
+  ui.column(Style(id = "mp_root", gap = 2.0f32, width = 400.0f32)) {
+    for (i in 0u32 until count) {
+      val hash = if (i == changedIndex) { version } else { 1u64 }
+      key(i.toU64()) {
+        memo("item", true, hash) {
+          val rectangle = allocRect(80.0f32, 16.0f32)
+          val color =
+            if (i == changedIndex && version > 1u64) { 0xff44_44ffu32 } else { 0x3366_99ffu32 }
+          val _ = paintQuad(rectangle, color, 0u32, 0.0f32, 2.0f32)
+          paintText(rectangle.x + 2.0f32, rectangle.y + 1.0f32, "Row", 12.0f32, 0xffff_ffffu32)
+        }
+      }
+    }
+  }
+}
+
+private fun smokeMemoIndexFastNaiveParity(): U32 {
+  var fastRuntime = uiRuntimeNew(500u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(500u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fastSceneBytes = Bytes()
+  var fastPaintSinkBytes = Bytes()
+  var fastPlatformCommands = Bytes()
+  var fastA11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintSinkBytes = Bytes()
+  var naivePlatformCommands = Bytes()
+  var naiveA11yBytes = Bytes()
+
+  // Frame 1: mount 16 memo subtrees
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintSinkBytes,
+      fastPlatformCommands,
+      fastA11yBytes
+    ) {
+      buildMemoParityTree(this, 16u32, 99u32, 1u64)
+    }
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintSinkBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      buildMemoParityTree(this, 16u32, 99u32, 1u64)
+    }
+  }
+  if (
+    fastRuntime.memoSnaps.len != 16u64 || idIndexLen(fastRuntime.memoSnapshotsIndex) != 16u64 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 310u32
+  }
+
+  // Frame 2: update only item 7 -> 15 memo hits, exact fast==naive parity
+  val secondFrame = uiStepFast(
+    fastRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    fastSceneBytes,
+    fastPaintSinkBytes,
+    fastPlatformCommands,
+    fastA11yBytes
+  ) {
+    buildMemoParityTree(this, 16u32, 7u32, 2u64)
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintSinkBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      buildMemoParityTree(this, 16u32, 7u32, 2u64)
+    }
+  }
+  if (
+    secondFrame.memoHits != 15u32 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 311u32
+  }
+
+  // Frame 3: shrink to 6 items -> sweeps 10 dead snaps, keeps 6 live indexed snaps
+  val thirdFrame = uiStepFast(
+    fastRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    fastSceneBytes,
+    fastPaintSinkBytes,
+    fastPlatformCommands,
+    fastA11yBytes
+  ) {
+    buildMemoParityTree(this, 6u32, 99u32, 1u64)
+  }
+  val _ = uiStepNaive(
+    naiveRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    naiveSceneBytes,
+    naivePaintSinkBytes,
+    naivePlatformCommands,
+    naiveA11yBytes
+  ) {
+    buildMemoParityTree(this, 6u32, 99u32, 1u64)
+  }
+  if (
+    thirdFrame.memoHits != 6u32 || fastRuntime.memoSnaps.len != 6u64 ||
+      idIndexLen(fastRuntime.memoSnapshotsIndex) != 6u64 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 312u32
+  }
+  1u32
+}
+
+// Verify UiRuntime scalar updates preserve CoW value semantics on a shared snapshot.
+private fun smokeRuntimeScalarUpdates(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val kept = runtime.share()
+  uiRuntimeSetLocale(runtime, 42u32)
+  uiRuntimeSetRtl(runtime, true)
+  uiRuntimeSetScrollBarMode(runtime, ScrollBarMode.AlwaysShown)
+  if (
+    runtime.localeVersion != 42u32 || !runtime.isRtl ||
+      runtime.scrollBarMode != ScrollBarMode.AlwaysShown
+  ) {
+    return 315u32
+  }
+  if (
+    kept.localeVersion != 1u32 || kept.isRtl || kept.scrollBarMode != ScrollBarMode.AutoHide
+  ) {
+    return 316u32
+  }
+  1u32
+}
+
+// Verify TextRun emits exact GPU virtual-font MonoSprites and PaintSink DrawGlyphSpan records.
+private fun verifyGlyphSpanOp(
+  operation: &PaintOp,
+  expectedFontId: U32,
+  expectedFlags: U32
+): Bool =
+  when (operation) {
+    is PaintOp.DrawGlyphSpan ->
+      operation.fontId == expectedFontId && operation.spanFlags == expectedFlags &&
+      operation.utf8 == b"Hi" && operation.advances.len == 2u64
+    else -> false
+  }
+
+private fun smokeTextRunDualBackend(): U32 {
+  var advances = Buf<F32>()
+  advances.push(8.0f32)
+  advances.push(6.0f32)
+  val run = TextRun(
+    x = 10.0f32,
+    y = 20.0f32,
+    text = "Hi",
+    fontSize = 14.0f32,
+    colorRgba8 = 0x1122_33ffu32,
+    bold = true,
+    monospace = true,
+    advances = advances
+  )
+
+  var scene = sceneNewPhysical(400u32, 300u32, 2.0f32)
+  sceneDrawTextRun(scene, run)
+  if (scene.monoSprites.len != 2u64) { return 320u32 }
+  val firstGlyph = scene.monoSprites[0u64]
+  val secondGlyph = scene.monoSprites[1u64]
+  if (
+    firstGlyph.textureId != VIRTUAL_FONT_TEX_MONO_BOLD ||
+      secondGlyph.textureId != VIRTUAL_FONT_TEX_MONO_BOLD ||
+      f32ToBits(bitsToF32(firstGlyph.sourceX)) != f32ToBits(72.0f32) ||
+      f32ToBits(bitsToF32(secondGlyph.sourceX)) != f32ToBits(105.0f32) ||
+      f32ToBits(bitsToF32(firstGlyph.sourceY)) != f32ToBits(28.0f32) ||
+      f32ToBits(bitsToF32(firstGlyph.sourceHeight)) != f32ToBits(0.0f32) ||
+      f32ToBits(bitsToF32(secondGlyph.sourceHeight)) != f32ToBits(1.0f32)
+  ) {
+    return 321u32
+  }
+
+  var paintSink = paintSinkNew()
+  var output = Bytes()
+  psDrawTextRun(paintSink, output, run)
+  val decoded = decodePaintOp(output, 0u64) ?: return 322u32
+  if (!verifyGlyphSpanOp(decoded.operation, 1u32, 3u32)) { return 323u32 }
+  1u32
+}
+
+// Verify all encapsulated Ui read-only state/viewport/node queries and clear-color/slot helpers.
+private fun smokeUiAccessors(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 2.0f32, ThemeMode.Dark)
+  uiRuntimeSetRtl(runtime, true)
+  uiRuntimeSetLocale(runtime, 9u32)
+
+  var boxNodeId = 0u64
+  var firstFramePassed = false
+  {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      val slotId = childId("acc_slot")
+      saveBytesById(slotId, b"payload")
+      val firstChanged = setClearColorIfChanged(0x3344_55ffu32)
+      val secondChanged = setClearColorIfChanged(0x3344_55ffu32)
+      val bounds = allocRect(120.0f32, 40.0f32)
+      boxNodeId = childId("acc_box")
+      val _ =
+        pushArenaNode(boxNodeId, NodeKind.Box, NODE_FLAG_VISIBLE, 1u64, 0u64, bounds, NODE_NONE)
+      val currentBounds = nodeBounds(boxNodeId)
+      val peeked = peekSlotBytes(slotId)
+      firstFramePassed =
+        isRtl() && themeMode() == ThemeMode.Dark && themeEpoch() == 1u32 &&
+        localeVersion() == 9u32 && (currentScale() - 2.0f32).abs() < 1.0e-4f32 &&
+        (viewportWidth() - 400.0f32).abs() < 1.0e-4f32 &&
+        (viewportHeight() - 300.0f32).abs() < 1.0e-4f32 &&
+        openPopupId() == 0u64 && hoveredId() == 0u64 && activeId() == 0u64 &&
+        focusedId() == 0u64 && prevFocusedId() == 0u64 && windowFocused() &&
+        !keyConsumed() && !pointerConsumed() && !scrollConsumed() &&
+        !hasPrevNode(boxNodeId) && prevNodeBounds(boxNodeId) == null &&
+        currentBounds != null && (currentBounds.width - 120.0f32).abs() < 1.0e-4f32 &&
+        firstChanged && !secondChanged && clearColor() == 0x3344_55ffu32 &&
+        hasSlot(slotId) && peeked != null && peeked == b"payload" &&
+        touchSlotIfPresent(slotId) && !touchSlotIfPresent(0xdead_beefu64)
+    }
+  }
+  if (!firstFramePassed) { return 330u32 }
+
+  var pointerEvent = Bytes()
+  encodeInputEvent(pointerEvent, InputEvent.PointerMove(42.0f32, 84.0f32, 0u32))
+  var secondFramePassed = false
+  val _ = uiSmokeFrame(runtime, pointerEvent) {
+    val previousBounds = prevNodeBounds(boxNodeId)
+    val pointerPosition = pointerPos()
+    secondFramePassed =
+      hasPrevNode(boxNodeId) && previousBounds != null &&
+      (previousBounds.width - 120.0f32).abs() < 1.0e-4f32 &&
+      (previousBounds.height - 40.0f32).abs() < 1.0e-4f32 &&
+      (pointerX() - 42.0f32).abs() < 1.0e-4f32 &&
+      (pointerY() - 84.0f32).abs() < 1.0e-4f32 &&
+      (pointerPosition.x - 42.0f32).abs() < 1.0e-4f32 &&
+      (pointerPosition.y - 84.0f32).abs() < 1.0e-4f32 &&
+      pointerButtons() == 0u32 && envEpoch() > 0u64
+  }
+  if (!secondFramePassed) { return 331u32 }
+  1u32
+}
+
+internal fun uiSmokeDecoupling(): U32 {
+  val memoSnapshotIndexResult = smokeMemoSnapIndex()
+  if (memoSnapshotIndexResult != 1u32) { return memoSnapshotIndexResult }
+  val memoIndexParityResult = smokeMemoIndexFastNaiveParity()
+  if (memoIndexParityResult != 1u32) { return memoIndexParityResult }
+  val runtimeScalarUpdatesResult = smokeRuntimeScalarUpdates()
+  if (runtimeScalarUpdatesResult != 1u32) { return runtimeScalarUpdatesResult }
+  val textRunDualBackendResult = smokeTextRunDualBackend()
+  if (textRunDualBackendResult != 1u32) { return textRunDualBackendResult }
+  smokeUiAccessors()
+}

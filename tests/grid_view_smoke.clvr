@@ -1,0 +1,491 @@
+import cuju.*
+
+// GridView: responsive columns, single / multiple / extended selection, 2D key navigation, parity.
+
+private fun smokeBytesEq(first: &Bytes, second: &Bytes): Bool {
+  if (first.len != second.len) { return false }
+  for (i in 0u64 until first.len) {
+    val firstByte = first.get(i) ?: return false
+    val secondByte = second.get(i) ?: return false
+    if (firstByte != secondByte) { return false }
+  }
+  true
+}
+
+private fun evTick(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrDown(
+  x: F32,
+  y: F32,
+  modifiers: U32,
+  clicks: U32,
+  timestampMilliseconds: U64
+): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrUp(x: F32, y: F32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evKeyDown(keyCode: U32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.KeyDown(keyCode, modifiers, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evScroll(x: F32, y: F32, dy: F32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Scroll(x, y, 0.0f32, dy, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+// What one frame of the 5,000-tile "gv_main" grid reported.
+private data GridStep(val result: GridViewResult, val paintedTiles: U32)
+
+// One GPU-scene frame of "gv_main"; `runtime` and `selection` carry the session across frames. Every step clears
+// its output buffers, so fresh ones are equivalent.
+private fun gridMainFrame(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionModel,
+  input: &Bytes
+): GridStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var result = GridViewResult(
+    0u32,
+    0u32,
+    VisibleRange(0u32, 0u32),
+    VisibleRange(0u32, 0u32),
+    0.0f32,
+    0.0f32,
+    INDEX_NONE,
+    false
+  )
+  var paintedTiles = 0u32
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    paintedTiles = 0u32
+    result = gridView("gv_main", 5000u32, 500.0f32, 260.0f32, selection) {
+      index, bounds, selected ->
+        paintedTiles = paintedTiles +% 1u32
+      val _ = paintQuad(bounds, 0xeeeeeeffu32, 0u32, 0.0f32, 2.0f32)
+    }
+  }
+  GridStep(result, paintedTiles)
+}
+
+private fun testGridColumnMath(): I32 {
+  // 1a. Responsive column layout math (default 160x120, 8px spacing)
+  if (gridViewColumnCountF32(150.0f32, 160.0f32, 8.0f32) != 1u32) { return 101i32 }
+  if (gridViewColumnCountF32(328.0f32, 160.0f32, 8.0f32) != 2u32) { return 102i32 }
+  if (gridViewColumnCountF32(496.0f32, 160.0f32, 8.0f32) != 3u32) { return 103i32 }
+  if (gridViewColumnCountF32(680.0f32, 160.0f32, 8.0f32) != 4u32) { return 104i32 }
+  0i32
+}
+
+private fun testGridVirtualizedSelection(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionModel
+): I32 {
+  // Frame 0: 500px wide -> 3 cols (3*160 + 2*8 = 496 <= 500), 260px high -> ~3 visible rows + 1 overscan
+  val initialFrame = gridMainFrame(runtime, selection, evTick(1000u64))
+  if (initialFrame.result.columnCount != 3u32 || initialFrame.result.rowCount != 1667u32) {
+    return 105i32
+  }
+  if (initialFrame.paintedTiles == 0u32 || initialFrame.paintedTiles > 24u32) { return 106i32 }
+
+  // Frame 1: Click tile 0 (around x=40, y=40) -> selects tile 0 & focuses GridView
+  {
+    val _ =
+      gridMainFrame(runtime, selection, evPtrDown(40.0f32, 40.0f32, 0u32, 1u32, 1020u64))
+  }
+  if (!selectionModelIsSelected(selection, 0u32) || selectionModelCount(selection) != 1u32) {
+    return 107i32
+  }
+
+  // Frame 2: Ctrl+Click tile 2 (col 2: x = 2*(160+8)+40 = 376, y = 40) -> Extended toggle adds tile 2
+  {
+    val _ =
+      gridMainFrame(runtime, selection, evPtrDown(376.0f32, 40.0f32, MOD_CONTROL, 1u32, 1040u64))
+  }
+  if (
+    !selectionModelIsSelected(selection, 0u32) || !selectionModelIsSelected(selection, 2u32)
+  ) {
+    return 108i32
+  }
+  if (selectionModelCount(selection) != 2u32) { return 109i32 }
+  0i32
+}
+
+private fun testGridKeyboardNav(runtime: &mut UiRuntime, selection: &mut SelectionModel): I32 {
+  // Frame 3: Shift+ArrowDown -> moves from 2 to 5 and selects range [2..5] (4 items)
+  { val _ = gridMainFrame(runtime, selection, evKeyDown(KEY_ARROW_DOWN, MOD_SHIFT, 1060u64)) }
+  if (selection.activeIndex != 5u32 || selectionModelCount(selection) != 4u32) { return 110i32 }
+  if (
+    !selectionModelIsSelected(selection, 2u32) || !selectionModelIsSelected(selection, 5u32)
+  ) {
+    return 111i32
+  }
+
+  // Frame 4: ArrowLeft -> active 4, single select 4
+  { val _ = gridMainFrame(runtime, selection, evKeyDown(KEY_ARROW_LEFT, 0u32, 1080u64)) }
+  if (
+    selection.activeIndex != 4u32 || selectionModelCount(selection) != 1u32 ||
+      !selectionModelIsSelected(selection, 4u32)
+  ) {
+    return 112i32
+  }
+
+  // Frame 5: Enter -> invokes tile 4
+  val invokeFrame = gridMainFrame(runtime, selection, evKeyDown(KEY_ENTER, 0u32, 1100u64))
+  if (invokeFrame.result.invokedIndex != 4u32) { return 113i32 }
+
+  // Frame 6: End -> jumps to tile 4999 and scrolls into view
+  val endFrame = gridMainFrame(runtime, selection, evKeyDown(KEY_END, 0u32, 1120u64))
+  if (selection.activeIndex != 4999u32 || !(endFrame.result.scrollY > 100000.0f32)) {
+    return 114i32
+  }
+
+  // Frame 7: Home -> back to tile 0, scrollY = 0
+  val homeFrame = gridMainFrame(runtime, selection, evKeyDown(KEY_HOME, 0u32, 1140u64))
+  if (selection.activeIndex != 0u32 || homeFrame.result.scrollY > 1.0f32) { return 115i32 }
+  0i32
+}
+
+private fun testGridScrollBarClick(runtime: &mut UiRuntime, selection: &mut SelectionModel): I32 {
+  // 1c. Two-phase scrollbar track click (right edge x=492, y=180) scrolls WITHOUT stealing tile click
+  val scrollClickFrame =
+    gridMainFrame(runtime, selection, evPtrDown(492.0f32, 180.0f32, 0u32, 1u32, 1160u64))
+  if (
+    !(scrollClickFrame.result.scrollY > 100.0f32) || scrollClickFrame.result.selectionChanged ||
+      selection.activeIndex != 0u32
+  ) {
+    return 116i32
+  }
+  val _ = gridMainFrame(runtime, selection, evPtrUp(492.0f32, 180.0f32, 0u32, 1180u64))
+  0i32
+}
+
+private fun testGridSelectionModes(): I32 {
+  // 1d. Single & Multi selection modes
+  var multipleSelection = selectionModelNew(SelectionMode.Multi, 12u32)
+  selectionModelSelectIndex(multipleSelection, 0u32, true, false)
+  selectionModelSelectIndex(multipleSelection, 3u32, true, false)
+  if (selectionModelCount(multipleSelection) != 2u32) { return 117i32 }
+  var singleSelection = selectionModelNew(SelectionMode.Single, 12u32)
+  selectionModelSelectIndex(singleSelection, 1u32, true, false)
+  selectionModelSelectIndex(singleSelection, 2u32, true, false)
+  if (
+    selectionModelCount(singleSelection) != 1u32 ||
+      !selectionModelIsSelected(singleSelection, 2u32)
+  ) {
+    return 118i32
+  }
+  testGridSpaceToggle()
+}
+
+private fun testGridSpaceToggle(): I32 {
+  // Multi mode: Space toggles the active tile of a focused grid and keeps the others.
+  var runtime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  var selection = selectionModelNew(SelectionMode.Multi, 5000u32)
+  { val _ = gridMainFrame(runtime, selection, evTick(2000u64)) }
+  {
+    val _ =
+      gridMainFrame(runtime, selection, evPtrDown(40.0f32, 40.0f32, 0u32, 1u32, 2020u64))
+  }
+  {
+    val _ =
+      gridMainFrame(runtime, selection, evPtrDown(376.0f32, 40.0f32, 0u32, 1u32, 2040u64))
+  }
+  if (selectionModelCount(selection) != 2u32 || selection.activeIndex != 2u32) { return 128i32 }
+  val toggledOff = gridMainFrame(runtime, selection, evKeyDown(KEY_SPACE, 0u32, 2060u64))
+  if (!toggledOff.result.selectionChanged || selectionModelIsSelected(selection, 2u32)) {
+    return 129i32
+  }
+  if (!selectionModelIsSelected(selection, 0u32) || selectionModelCount(selection) != 1u32) {
+    return 130i32
+  }
+  val toggledOn = gridMainFrame(runtime, selection, evKeyDown(KEY_SPACE, 0u32, 2080u64))
+  if (!toggledOn.result.selectionChanged || !selectionModelIsSelected(selection, 2u32)) {
+    return 131i32
+  }
+  if (!selectionModelIsSelected(selection, 0u32) || selectionModelCount(selection) != 2u32) {
+    return 132i32
+  }
+  0i32
+}
+
+// What one right-to-left "gv_rtl" frame painted: the x of the first three tiles.
+private data GridRtlStep(
+  val firstTileX: F32,
+  val secondTileX: F32,
+  val thirdTileX: F32,
+  val paintSinkLength: U64
+)
+
+private fun gridRtlFrame(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionModel,
+  input: &Bytes,
+  renderMode: U32
+): GridRtlStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var firstTileX = 0.0f32
+  var secondTileX = 0.0f32
+  var thirdTileX = 0.0f32
+  val _ = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    setRtl(true)
+    val _ = gridView("gv_rtl", 9u32, 500.0f32, 300.0f32, selection) { index, bounds, _ ->
+        if (index == 0u32) { firstTileX = bounds.x }
+      if (index == 1u32) { secondTileX = bounds.x }
+      if (index == 2u32) { thirdTileX = bounds.x }
+    }
+  }
+  GridRtlStep(firstTileX, secondTileX, thirdTileX, paintSinkBytes.len)
+}
+
+// Arena node id of the box around tile `column` in the first "gv_rtl" row.
+private fun gridRtlTileBoxId(column: U64, tag: &String): U64 {
+  val rootId = widgetIdMixTag(FNV1A_OFFSET_64, "root")
+  val gridViewId = widgetIdMixTag(rootId, "gv_rtl")
+  val rowId = widgetIdMixTag(gridViewId, "gv_row_0")
+  widgetIdMixTag(widgetIdMixKey(rowId, column), tag)
+}
+
+// Verify actual arena tile box bounds sit inside [0..500] and match contentRect + 2px inset
+private fun testGridRtlArenaBounds(runtime: &UiRuntime, painted: &GridRtlStep): I32 {
+  val firstTileIndex = arenaFindByNodeId(runtime.prevArena, gridRtlTileBoxId(0u64, "gv_tile_0"))
+  val secondTileIndex = arenaFindByNodeId(runtime.prevArena, gridRtlTileBoxId(1u64, "gv_tile_1"))
+  val thirdTileIndex = arenaFindByNodeId(runtime.prevArena, gridRtlTileBoxId(2u64, "gv_tile_2"))
+  if (
+    firstTileIndex == NODE_NONE || secondTileIndex == NODE_NONE || thirdTileIndex == NODE_NONE
+  ) {
+    return 123i32
+  }
+  val firstTileBounds = rectFromBits(runtime.prevArena.nodes[firstTileIndex.toU64()].boundsBits)
+  val secondTileBounds = rectFromBits(runtime.prevArena.nodes[secondTileIndex.toU64()].boundsBits)
+  val thirdTileBounds = rectFromBits(runtime.prevArena.nodes[thirdTileIndex.toU64()].boundsBits)
+  // 500px viewport, 3 tiles * 160 + 2 * 8 = 496 -> leading 4px: [4..164], [172..332], [340..500]
+  if (
+    (firstTileBounds.x - 340.0f32).abs() > 0.5f32 ||
+      (firstTileBounds.width - 160.0f32).abs() > 0.5f32 ||
+      (firstTileBounds.x + 2.0f32 - painted.firstTileX).abs() > 0.5f32
+  ) {
+    return 124i32
+  }
+  if (
+    (secondTileBounds.x - 172.0f32).abs() > 0.5f32 ||
+      (secondTileBounds.x + 2.0f32 - painted.secondTileX).abs() > 0.5f32 ||
+      (thirdTileBounds.x - 4.0f32).abs() > 0.5f32 ||
+      (thirdTileBounds.x + 2.0f32 - painted.thirdTileX).abs() > 0.5f32
+  ) {
+    return 125i32
+  }
+  0i32
+}
+
+private fun testGridRtl(): I32 {
+  // 1e. RTL column mirroring + actual arena box bounds + RTL ArrowLeft moves forward (0 -> 1)
+  var rtlRuntime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var rtlSelection = selectionModelNew(SelectionMode.Single, 9u32)
+  selectionModelSelectIndex(rtlSelection, 0u32, false, false)
+  val painted =
+    gridRtlFrame(rtlRuntime, rtlSelection, evTick(2000u64), RenderMode.GpuScene.discriminant)
+  // In RTL, column 0 is on the RIGHT (larger X than column 1 > column 2)
+  if (!(painted.firstTileX > painted.secondTileX && painted.secondTileX > painted.thirdTileX)) {
+    return 119i32
+  }
+  val bounds = testGridRtlArenaBounds(rtlRuntime, painted)
+  if (bounds != 0i32) { return bounds }
+  // Verify RTL tile box bounds in PaintSink mode too
+  val rtlPaintSink =
+    gridRtlFrame(rtlRuntime, rtlSelection, evTick(2010u64), RenderMode.PaintSink.discriminant)
+  val paintSinkFirstTileIndex =
+    arenaFindByNodeId(rtlRuntime.prevArena, gridRtlTileBoxId(0u64, "gv_tile_0"))
+  if (paintSinkFirstTileIndex == NODE_NONE) { return 126i32 }
+  val paintSinkFirstTileBounds =
+    rectFromBits(rtlRuntime.prevArena.nodes[paintSinkFirstTileIndex.toU64()].boundsBits)
+  if (
+    (paintSinkFirstTileBounds.x - 340.0f32).abs() > 0.5f32 || rtlPaintSink.paintSinkLength == 0u64
+  ) {
+    return 127i32
+  }
+
+  // Click tile 0 in RTL and press ArrowLeft -> moves to index 1
+  {
+    val _ = gridRtlFrame(
+      rtlRuntime,
+      rtlSelection,
+      evPtrDown(painted.firstTileX + 20.0f32, 40.0f32, 0u32, 1u32, 2020u64),
+      RenderMode.GpuScene.discriminant
+    )
+  }
+  {
+    val _ = gridRtlFrame(
+      rtlRuntime,
+      rtlSelection,
+      evKeyDown(KEY_ARROW_LEFT, 0u32, 2040u64),
+      RenderMode.GpuScene.discriminant
+    )
+  }
+  if (rtlSelection.activeIndex != 1u32 || !selectionModelIsSelected(rtlSelection, 1u32)) {
+    return 120i32
+  }
+  0i32
+}
+
+private fun gridParityPage(ui: &mut Ui, selection: &mut SelectionModel) {
+  val _ = ui.gridView("gv_par", 24u32, 500.0f32, 260.0f32, selection) { index, bounds, isSelected ->
+      val background = if (isSelected) { 0x334455ffu32 } else { 0x222222ffu32 }
+    val _ = paintQuad(bounds, background, 0u32, 0.0f32, 2.0f32)
+    paintText(bounds.x + 8.0f32, bounds.y + 8.0f32, "Tile $index", 13.0f32, 0xffff_ffffu32, false)
+  }
+}
+
+private data GridBytes(val scene: Bytes, val paintSink: Bytes)
+
+private fun gridParityFast(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionModel,
+  input: &Bytes,
+  renderMode: U32
+): GridBytes {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    gridParityPage(this, selection)
+  }
+  GridBytes(sceneBytes, paintSinkBytes)
+}
+
+private fun gridParityNaive(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionModel,
+  input: &Bytes,
+  renderMode: U32
+): GridBytes {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepNaive(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    gridParityPage(this, selection)
+  }
+  GridBytes(sceneBytes, paintSinkBytes)
+}
+
+private fun testGridPaintParity(): I32 {
+  // 1f. PaintSink rendering + stepFast == stepNaive byte-for-byte parity
+  var fastRuntime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Dark)
+  var naiveRuntime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Dark)
+  var fastSelection = selectionModelNew(SelectionMode.Extended, 24u32)
+  var naiveSelection = selectionModelNew(SelectionMode.Extended, 24u32)
+  selectionModelSelectIndex(fastSelection, 1u32, false, false)
+  selectionModelSelectIndex(naiveSelection, 1u32, false, false)
+
+  val tickEvent = evTick(3000u64)
+  val initialFast =
+    gridParityFast(fastRuntime, fastSelection, tickEvent, RenderMode.GpuScene.discriminant)
+  val initialNaive =
+    gridParityNaive(naiveRuntime, naiveSelection, tickEvent, RenderMode.GpuScene.discriminant)
+  if (initialFast.scene.len == 0u64 || !smokeBytesEq(initialFast.scene, initialNaive.scene)) {
+    return 121i32
+  }
+
+  // PaintSink mode parity
+  val scrollEvent = evScroll(100.0f32, 100.0f32, 48.0f32, 3032u64)
+  val scrolledFast =
+    gridParityFast(fastRuntime, fastSelection, scrollEvent, RenderMode.PaintSink.discriminant)
+  val scrolledNaive =
+    gridParityNaive(naiveRuntime, naiveSelection, scrollEvent, RenderMode.PaintSink.discriminant)
+  if (
+    scrolledFast.paintSink.len == 0u64 ||
+      !smokeBytesEq(scrolledFast.paintSink, scrolledNaive.paintSink)
+  ) {
+    return 122i32
+  }
+  0i32
+}
+
+private fun testGridView(): I32 {
+  val math = testGridColumnMath()
+  if (math != 0i32) { return math }
+
+  // 1b. Virtualization over 5,000 tiles + Single / Multi / Extended selection + 2D keyboard nav.
+  // Selection, keyboard and scrollbar scenarios run in order on one runtime and selection model.
+  var runtime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetScrollBarMode(runtime, ScrollBarMode.AlwaysShown)
+  var selection = selectionModelNew(SelectionMode.Extended, 5000u32)
+  val selectionResult = testGridVirtualizedSelection(runtime, selection)
+  if (selectionResult != 0i32) { return selectionResult }
+  val keys = testGridKeyboardNav(runtime, selection)
+  if (keys != 0i32) { return keys }
+  val scrollBar = testGridScrollBarClick(runtime, selection)
+  if (scrollBar != 0i32) { return scrollBar }
+
+  val modes = testGridSelectionModes()
+  if (modes != 0i32) { return modes }
+  val rtl = testGridRtl()
+  if (rtl != 0i32) { return rtl }
+  testGridPaintParity()
+}
+
+export fun gridViewSmoke(): I32 {
+  if (collectionsSmoke() != 1i32) { return 10i32 }
+  val gridViewResult = testGridView()
+  if (gridViewResult != 0i32) { return gridViewResult }
+  1i32
+}

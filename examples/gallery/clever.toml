@@ -1,0 +1,5 @@
+[package]
+name = "cuju.gallery"
+
+[deps]
+cuju = { path = "../.." }

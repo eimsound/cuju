@@ -1,0 +1,473 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.text.unicode.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Frame input, container stack, persistent runtime and per-frame Ui records.
+
+// Container layout kinds
+@derive(Eq, Show)
+enum ContainerKind {
+  Column,
+  Row,
+  Stack,
+  Box,
+  Scroll,
+  Popup,
+  Wrap,
+  Grid,
+  Absolute,
+  RelativePanel,
+  Viewbox
+}
+
+/// How much of the frame's input content sees. `Chrome` is the pointer and assistive technology, for the window's own buttons.
+@derive(Eq)
+enum InputReach: U8 {
+  All = 0,
+  Chrome = 1,
+  None = 2
+}
+
+data UiMemoSnap(
+  val nodeId: U64,
+  val propsHash: U64,
+  val envEpoch: U64,
+  val themeMode: ThemeMode,
+  val isRtl: Bool,
+  val localeVersion: U32,
+  val scrollBarMode: ScrollBarMode,
+  // The body asked for a frame or built a live part: never replayed.
+  val alwaysRebuild: Bool,
+  val availWBits: U32,
+  val availHBits: U32,
+  val originXBits: U32,
+  val originYBits: U32,
+  val widthBits: U32,
+  val heightBits: U32,
+  val sceneSpan: PrimitiveSpan,
+  val arenaStart: U32,
+  val arenaEnd: U32,
+  val a11yStart: U32,
+  val a11yEnd: U32,
+  val focusIds: Buf<U64>,
+  val slotIds: Buf<U64>,
+  // Digest of the contents of `slotIds` when the body finished; a write from outside the
+  // subtree changes it and forces a rebuild.
+  val slotDigest: U64,
+  val alive: Bool,
+  // The `uiInputMark` the body was built with.
+  val inputMark: U32 = 0u32,
+  // What had the focus when the body started.
+  val focusId: U64 = 0u64
+)
+
+data FileDialogOutcome(val requestId: U32, val accepted: Bool, val path: Bytes)
+
+data ImageDecodeOutcome(
+  val requestId: U32,
+  val bitmapId: U32,
+  val width: U32,
+  val height: U32,
+  val succeeded: Bool
+)
+
+data FrameInput(
+  val pointerMoved: Bool,
+  val pointerDown: Bool,
+  val pointerUp: Bool,
+  val pointerLeave: Bool,
+  val pointerCancel: Bool,
+  val pointerX: F32,
+  val pointerY: F32,
+  val pointerButton: PointerButton,
+  val pointerClickCount: U32,
+  val pointerModifiers: U32,
+  val hasScroll: Bool,
+  val scrollX: F32,
+  val scrollY: F32,
+  val scrollDeltaX: F32,
+  val scrollDeltaY: F32,
+  val keyDown: Bool,
+  val keyDownCode: U32,
+  val keyDownModifiers: U32,
+  val keyRepeat: Bool,
+  val keyUp: Bool,
+  val keyUpCode: U32,
+  val keyUpModifiers: U32,
+  val hasTextInput: Bool,
+  val textInput: Bytes,
+  val hasImePreedit: Bool,
+  val imePreedit: Bytes,
+  val imeCursorStart: U32,
+  val imeCursorEnd: U32,
+  val hasClipboardData: Bool,
+  val clipboardData: Bytes,
+  val hasNativeTextEvent: Bool,
+  val nativeTextFieldId: U64,
+  val nativeTextKind: NativeTextEventKind?,
+  val nativeTextSelectionStart: U32,
+  val nativeTextSelectionEnd: U32,
+  val nativeTextUtf8: Bytes,
+  val hasA11yAction: Bool,
+  val a11yTargetId: U64,
+  val a11yAction: A11yAction?,
+  val a11yValue: Bytes,
+  val closeRequested: Bool,
+  val timestampMilliseconds: U64,
+  val hadAnyEvent: Bool,
+  // Every result that arrived this frame, oldest first.
+  val fileDialogResults: Buf<FileDialogOutcome>,
+  val imageDecodeResults: Buf<ImageDecodeOutcome>
+)
+
+data AbsoluteContainerData(
+  val placements: Buf<AbsolutePlacement>,
+  val paintStarts: Buf<U64>,
+  val paintEnds: Buf<U64>
+)
+
+data RelativeContainerData(val keys: Buf<String>, val placements: Buf<RelativePlacement>)
+
+data ViewboxContainerData(
+  val stretch: StretchMode,
+  val direction: StretchDirection,
+  val alignX: F32,
+  val alignY: F32,
+  val availableWidth: F32,
+  val availableHeight: F32,
+  val paintTransformOffset: U64,
+  val paintTransformOpened: Bool,
+  val paintClipOffset: U64
+)
+
+data ContainerFrame(
+  val kind: ContainerKind,
+  val arenaIndex: U32,
+  val nodeId: U64,
+  val originX: F32,
+  val originY: F32,
+  val availableWidth: F32,
+  val availableHeight: F32,
+  val cursorX: F32,
+  val cursorY: F32,
+  val contentWidth: F32,
+  val contentHeight: F32,
+  val gap: F32,
+  val lineGap: F32,
+  val lineWidth: F32,
+  val lineHeight: F32,
+  val lineCount: U32,
+  val gridColumnWidths: Buf<F32>,
+  val gridColumnOffsets: Buf<F32>,
+  val padding: Edges,
+  val align: Align,
+  val justify: Justify,
+  val rtl: Bool,
+  val childCount: U32,
+  val backgroundQuadIndex: U32,
+  val clip: Bool,
+  val clipIndex: U32,
+  val parentClipIndex: U32,
+  val selfPainted: Bool,
+  val appearanceHash: U64,
+  val spanStart: PrimitiveSpan,
+  val paintSinkOpened: Bool,
+  val paintClipOpened: Bool,
+  val scrollOffsetY: F32,
+  val scrollOffsetX: F32 = 0.0f32,
+  val explicitWidth: F32,
+  val explicitHeight: F32,
+  val childArenaIndices: Buf<U32>,
+  val childSizes: Buf<Size>,
+  val childSpans: Buf<PrimitiveSpan>,
+  val absoluteData: AbsoluteContainerData? = null,
+  val relativeData: RelativeContainerData? = null,
+  val viewboxData: ViewboxContainerData? = null,
+  val limits: SizeLimits? = null,
+  val settleOffset: U64? = null
+)
+
+// A plain column frame: no gap, padding, clip or painting of its own.
+internal fun uiColumnFrame(
+  arenaIndex: U32,
+  nodeId: U64,
+  origin: Point,
+  available: Size,
+  explicit: Size,
+  rtl: Bool,
+  spanStart: PrimitiveSpan,
+  paintSinkOpened: Bool
+): ContainerFrame =
+  ContainerFrame(
+    kind = ContainerKind.Column,
+    arenaIndex = arenaIndex,
+    nodeId = nodeId,
+    originX = origin.x,
+    originY = origin.y,
+    availableWidth = available.width,
+    availableHeight = available.height,
+    cursorX = origin.x,
+    cursorY = origin.y,
+    contentWidth = 0.0f32,
+    contentHeight = 0.0f32,
+    gap = 0.0f32,
+    lineGap = 0.0f32,
+    lineWidth = 0.0f32,
+    lineHeight = 0.0f32,
+    lineCount = 0u32,
+    gridColumnWidths = Buf<F32>(),
+    gridColumnOffsets = Buf<F32>(),
+    padding = edgesZero(),
+    align = Align.Start,
+    justify = Justify.Start,
+    rtl = rtl,
+    childCount = 0u32,
+    backgroundQuadIndex = NODE_NONE,
+    clip = false,
+    clipIndex = SCENE_CLIP_ROOT,
+    parentClipIndex = SCENE_CLIP_ROOT,
+    selfPainted = false,
+    appearanceHash = 0u64,
+    spanStart = spanStart,
+    paintSinkOpened = paintSinkOpened,
+    paintClipOpened = false,
+    scrollOffsetY = 0.0f32,
+    explicitWidth = explicit.width,
+    explicitHeight = explicit.height,
+    childArenaIndices = Buf<U32>(),
+    childSizes = Buf<Size>(),
+    childSpans = Buf<PrimitiveSpan>()
+  )
+
+data UiRuntime(
+  val slotTable: SlotTable,
+  val memoTable: MemoTable,
+  val memoSnaps: Buf<UiMemoSnap>,
+  val prevArena: UiArena,
+  // In emission order: the spans of `memoTable` and `memoSnaps` index its primitives.
+  val prevScene: GpuScene,
+  val prevPaintSink: PaintSink,
+  val prevA11y: A11yTree,
+  val prevEnv: FrameEnv,
+  val envEpoch: U64,
+  val prevRenderMode: U32,
+  val hoveredId: U64,
+  val activeId: U64,
+  val focusedId: U64,
+  val focusVisible: Bool,
+  val lastInputWasKeyboard: Bool,
+  val prevTimestampMs: U64,
+  val pointerX: F32,
+  val pointerY: F32,
+  val pointerButtons: U32,
+  val prevFocusOrder: Buf<U64>,
+  val themeMode: ThemeMode,
+  val themeEpoch: U32,
+  val accentRgba8: U32,
+  val reducedMotion: Bool,
+  val localeVersion: U32,
+  val prevLocaleVersion: U32,
+  val isRtl: Bool,
+  val prevRtl: Bool,
+  val prevImeActive: Bool,
+  val prevImeRect: Rect,
+  val clipboardText: String,
+  val openPopupId: U64,
+  val windowFocused: Bool,
+  val nextFrameId: U64,
+  val widthPx: U32,
+  val heightPx: U32,
+  val scaleBits: U32,
+  val userScaleBits: U32,
+  val prevUserScaleBits: U32,
+  val scrollBarMode: ScrollBarMode,
+  val prevScrollBarMode: ScrollBarMode,
+  val fontFamily: String,
+  val monoFontFamily: String,
+  val fontScaleBits: U32,
+  val fontEpoch: U32,
+  val prevFontEpoch: U32,
+  val fontConfigSynced: Bool,
+  val monoAdvances: MonoAdvances,
+  // Last values the host reported; `accentRgba8` and `reducedMotion` may be app overrides.
+  val systemAccentRgba8: U32 = 0u32,
+  val systemReducedMotion: Bool = false,
+  // Focus the last frame started with; scroll views have shown it.
+  val settledFocusId: U64 = 0u64,
+  // The last frame changed something and asked for the one that shows it.
+  val settling: Bool = false,
+  // Of the last frame's `Ui`; the first only while a button is held.
+  val heldClips: Buf<U64> = Buf<U64>(),
+  val pointerPopups: Buf<U64> = Buf<U64>(),
+  // Reported proportional bold and regular advances, empty before a host reports them.
+  val boldAdvances: Buf<U32> = Buf<U32>(),
+  val regularAdvances: Buf<U32> = Buf<U32>(),
+  // Previous frame's 64x64 tile-hash grid for conservative partial damage diffing.
+  val prevTileCols: I32 = 0i32,
+  val prevTileRows: I32 = 0i32,
+  val prevTileHashes: Buf<U64> = Buf<U64>(),
+  // O(1) open-addressing hash index mapping `UiMemoSnap.nodeId` -> index in `memoSnaps`.
+  val memoSnapshotsIndex: Buf<U64> = Buf<U64>(),
+  // Cursor shape last committed to the host; `uiEndFrame` resets to `Default` when a frame sets none.
+  val lastCursorShape: CursorShape
+)
+
+@derive(Eq)
+data UiFrameResult(
+  val header: FrameHeader,
+  val isBoundary: Bool,
+  val memoHits: U32,
+  val patchHits: U32,
+  val fullRebuilds: U32,
+  val droppedNodes: U32,
+  val a11yOperations: U32,
+  val quitRequested: Bool
+)
+
+/// Input of a part of the frame. `pointer` is `ui.st`'s; `event` and `wheel` are `ui.input`'s.
+data InputScope(
+  val reach: InputReach,
+  val pointer: Point,
+  val buttons: U32,
+  val event: Point,
+  val wheel: Point
+)
+
+// Pure value state (zero heap fields -> fast `.copy(...)` everywhere)
+data UiState(
+  val themeMode: ThemeMode,
+  val themeEpoch: U32,
+  val clearColorRgba8: U32,
+  val accentRgba8: U32,
+  val reducedMotion: Bool,
+  val environment: FrameEnv,
+  val operatingSystemScaleBits: U32,
+  val userScaleBits: U32,
+  val pendingUserScaleBits: U32,
+  val environmentEpoch: U64,
+  val renderMode: RenderMode,
+  val retainedConfiguration: RetainedConfig,
+  val isBoundary: Bool,
+  val localeVersion: U32,
+  val frameStartLocaleVersion: U32,
+  val isRtl: Bool,
+  val frameStartRtl: Bool,
+  val previousImeActive: Bool,
+  val previousImeRectangle: Rect,
+  val imeActiveThisFrame: Bool,
+  val imeRectangleThisFrame: Rect,
+  val hoveredId: U64,
+  val previousHoveredId: U64,
+  val activeId: U64,
+  val previousActiveId: U64,
+  val focusedId: U64,
+  val previousFocusedId: U64,
+  val focusVisible: Bool,
+  val lastInputWasKeyboard: Bool,
+  val deltaMilliseconds: U64,
+  val nextFrameDelayMilliseconds: U64,
+  val openPopupId: U64,
+  val previousOpenPopupId: U64,
+  val popupDismissedThisFrame: Bool,
+  val overlayDepth: U32,
+  val pointerX: F32,
+  val pointerY: F32,
+  val pointerButtons: U32,
+  val windowFocused: Bool,
+  val rootId: U64,
+  val rootIndex: U32,
+  val memoHits: U32,
+  val patchHits: U32,
+  val fullRebuilds: U32,
+  val quitRequested: Bool,
+  // Building the frame changed something that it may have shown already.
+  val hasChanges: Bool,
+  val keyConsumed: Bool,
+  val pointerConsumed: Bool,
+  val scrollConsumed: Bool,
+  val scrollBarMode: ScrollBarMode,
+  val frameStartScrollBarMode: ScrollBarMode,
+  val fontScaleBits: U32,
+  val fontEpoch: U32,
+  val frameStartFontEpoch: U32,
+  val fontConfigurationSynchronized: Bool,
+  val monospaceAdvances: MonoAdvances,
+  val systemAccentRgba8: U32,
+  val systemReducedMotion: Bool,
+  // Parts built so far this frame that a memo cannot replay: overlays, and window chrome that works
+  // behind a modal.
+  val liveParts: U32 = 0u32,
+  // Popup or modal this frame's wheel belongs to, 0 for the page or once that layer was built.
+  val wheelLayer: U64 = 0u64,
+  // Overlay depth the wheel's layer was opened at, 0 before that or outside any overlay.
+  val wheelLayerDepth: U32 = 0u32,
+  // Popup being built, 0 outside any.
+  val popupScope: U64 = 0u64,
+  // Open modal that this frame has not built yet, else 0.
+  val modalId: U64 = 0u64,
+  // Focus when the last frame started and when this one did.
+  val settledFocusId: U64 = 0u64,
+  val startFocusId: U64 = 0u64,
+  // Input events came in, not just the time.
+  val hadInput: Bool = false,
+  // The press of this frame only dismisses light-dismiss popups, see `outside_press.clvr`.
+  val closingPress: Bool = false,
+  // Cursor shape requested during this frame (last `PlatformCmd.SetCursor` wins).
+  val cursorSetThisFrame: Bool = false,
+  val cursorShapeThisFrame: CursorShape
+)
+
+data Ui(
+  val arena: UiArena,
+  val previousArena: UiArena,
+  val idStack: IdStack,
+  val scene: GpuScene,
+  val previousScene: GpuScene,
+  val paintSink: PaintSink,
+  val paintSinkBytes: Buf<U8>,
+  val a11y: A11yTree,
+  val previousA11y: A11yTree,
+  val a11yParentStack: Buf<U64>,
+  val platformCommands: Buf<U8>,
+  val slotTable: SlotTable,
+  val memoTable: MemoTable,
+  val previousMemoTable: MemoTable,
+  val memoSnapshots: Buf<UiMemoSnap>,
+  val previousMemoSnapshots: Buf<UiMemoSnap>,
+  val memoSlotIds: Buf<U64>,
+  val memoSlotFrameStarts: Buf<U64>,
+  val clipboardText: String,
+  val fontFamily: String,
+  val monospaceFontFamily: String,
+  val input: FrameInput,
+  val containerStack: Buf<ContainerFrame>,
+  val focusOrder: Buf<U64>,
+  val st: UiState,
+  val inputReach: InputReach,
+  // One element: the frame's whole input, of which `input` may be only a part.
+  val wholeInput: Buf<FrameInput>,
+  // The window's scope and then the ones that are open.
+  val inputScopes: Buf<InputScope>,
+  // Nodes that have a context menu.
+  val contextAreas: Buf<U64>,
+  // Clipping containers that the pointer was in when the button that is held went down.
+  val heldClips: Buf<U64>,
+  // Nodes of the popup that has the pointer, empty when the page has it.
+  val pointerPopups: Buf<U64>,
+  // Reported proportional bold and regular advances, empty before a host reports them.
+  val boldAdvances: Buf<U32> = Buf<U32>(),
+  val regularAdvances: Buf<U32> = Buf<U32>(),
+  // O(1) open-addressing hash indices synchronized with `memoSnapshots` and `previousMemoSnapshots`.
+  val memoSnapshotsIndex: Buf<U64> = Buf<U64>(),
+  val previousMemoSnapshotsIndex: Buf<U64> = Buf<U64>(),
+  // Previous-frame arena indices of light-dismiss popups that this frame's press is outside of.
+  val pressedAwayPopups: Buf<U32> = Buf<U32>()
+)

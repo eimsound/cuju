@@ -1,0 +1,116 @@
+package cuju
+
+import self.core.foundation.*
+
+// Track, thumb and arrow geometry.
+
+internal data SbMetrics(
+  val barRectangle: Rect,
+  val thumbHitRectangle: Rect,
+  val arrowLength: F32,
+  val showArrows: Bool,
+  val trackStart: F32,
+  val trackLength: F32,
+  val thumbLength: F32,
+  val travel: F32,
+  val maxOffset: F32,
+  val clampedOffset: F32
+)
+
+internal fun sbComputeMetrics(
+  containerRectangle: Rect,
+  scrollOffset: F32,
+  viewportExtent: F32,
+  contentExtent: F32,
+  isVertical: Bool,
+  rtl: Bool,
+  cornerInset: F32
+): SbMetrics {
+  val margin = SCROLLBAR_EDGE_MARGIN
+  val thickness = SCROLLBAR_THICKNESS
+  val safeCorner = f32Max(0.0f32, cornerInset)
+  val barRectangle = if (isVertical) {
+    val barWidth = f32Min(thickness, f32Max(0.0f32, containerRectangle.width - 2.0f32 * margin))
+    val barHeight = f32Max(0.0f32, containerRectangle.height - 2.0f32 * margin - safeCorner)
+    val barX = if (rtl) {
+      containerRectangle.x + margin
+    } else {
+      containerRectangle.x + containerRectangle.width - barWidth - margin
+    }
+    Rect(barX, containerRectangle.y + margin, barWidth, barHeight)
+  } else {
+    val barWidth = f32Max(0.0f32, containerRectangle.width - 2.0f32 * margin - safeCorner)
+    val barHeight = f32Min(thickness, f32Max(0.0f32, containerRectangle.height - 2.0f32 * margin))
+    val barX = if (rtl) {
+      containerRectangle.x + margin + safeCorner
+    } else {
+      containerRectangle.x + margin
+    }
+    val barY = containerRectangle.y + containerRectangle.height - barHeight - margin
+    Rect(barX, barY, barWidth, barHeight)
+  }
+  val barLength = if (isVertical) { barRectangle.height } else { barRectangle.width }
+  val showArrows = barLength >= SCROLLBAR_ARROW_LENGTH * 2.0f32 + 4.0f32
+  val arrowLength = if (showArrows) { SCROLLBAR_ARROW_LENGTH } else { 0.0f32 }
+  val trackStart = arrowLength
+  val trackLength = f32Max(0.0f32, barLength - 2.0f32 * arrowLength)
+  val maxOffset = f32Max(0.0f32, contentExtent - viewportExtent)
+  val safeScroll = if (f32IsFinite(scrollOffset)) { scrollOffset } else { 0.0f32 }
+  val clampedOffset = clampF32(safeScroll, 0.0f32, maxOffset)
+  val ratio =
+    if (contentExtent > 0.0f32) {
+      clampF32(viewportExtent / contentExtent, 0.0f32, 1.0f32)
+    } else {
+      1.0f32
+    }
+  val thumbLength = f32Min(trackLength, f32Max(SCROLLBAR_MIN_THUMB, trackLength * ratio))
+  val travel = f32Max(0.0f32, trackLength - thumbLength)
+  val fraction =
+    if (maxOffset > 0.0f32) { clampF32(clampedOffset / maxOffset, 0.0f32, 1.0f32) } else { 0.0f32 }
+  val along = trackStart + travel * fraction
+  val thumbHitRectangle = if (isVertical) {
+    Rect(barRectangle.x, barRectangle.y + along, barRectangle.width, thumbLength)
+  } else {
+    val thumbX = if (rtl) {
+      barRectangle.x + barRectangle.width - along - thumbLength
+    } else {
+      barRectangle.x + along
+    }
+    Rect(thumbX, barRectangle.y, thumbLength, barRectangle.height)
+  }
+  SbMetrics(
+    barRectangle = barRectangle,
+    thumbHitRectangle = thumbHitRectangle,
+    arrowLength = arrowLength,
+    showArrows = showArrows,
+    trackStart = trackStart,
+    trackLength = trackLength,
+    thumbLength = thumbLength,
+    travel = travel,
+    maxOffset = maxOffset,
+    clampedOffset = clampedOffset
+  )
+}
+
+internal fun sbHitArrow(
+  barRectangle: Rect,
+  pointerX: F32,
+  pointerY: F32,
+  isVertical: Bool,
+  rtl: Bool,
+  arrowLength: F32
+): I32 {
+  if (!(arrowLength > 0.0f32) || !rectContains(barRectangle, pointerX, pointerY)) { return 0i32 }
+  val length = if (isVertical) { barRectangle.height } else { barRectangle.width }
+  val along = if (isVertical) {
+    pointerY - barRectangle.y
+  } else if (rtl) {
+    barRectangle.x + barRectangle.width - pointerX
+  } else {
+    pointerX - barRectangle.x
+  }
+  val half = length * 0.5f32
+  if (along < arrowLength && along < half) { return -1i32 }
+  if (along >= length - arrowLength && along >= half) { return 1i32 }
+  0i32
+}

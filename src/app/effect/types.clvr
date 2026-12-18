@@ -1,0 +1,193 @@
+package cuju
+
+import self.core.*
+
+// Effect commands and events: the declarative async channel between app and host
+// (ADR-005, ADR-009, ADR-013; independent of OS, GPU and DOM).
+
+// Effect command kind constants
+// Effect command kind enum (Clever -> host async effects)
+@derive(Eq, Show)
+enum EffectCmdKind: U32 {
+  Delay = 1,
+  HttpRequest = 2,
+  ReadFile = 3,
+  WriteFile = 4,
+  OpenUrl = 5,
+  StorageGet = 6,
+  StorageSet = 7,
+  StorageRemove = 8,
+  CancelTask = 9,
+  OpenWindow = 10,
+  CloseWindow = 11,
+  Notification = 12
+}
+
+// Effect event kind enum (host -> Clever next frame)
+@derive(Eq, Show)
+enum EffectEventKind: U32 {
+  TimerFired = 1,
+  HttpResponse = 2,
+  FileData = 3,
+  StorageValue = 4,
+  TaskOk = 5,
+  TaskError = 6,
+  FilesDropped = 7,
+  UrlNavigated = 8,
+  Notification = 9
+}
+
+data EffectCmd(
+  val kind: EffectCmdKind,
+  val taskId: U64,
+  val delayMilliseconds: U64,
+  val targetTaskId: U64,
+  val windowId: U64,
+  val parentWindowId: U64,
+  val widthPixels: U32,
+  val heightPixels: U32,
+  val modal: Bool,
+  val method: String,
+  val target: String,
+  val headers: String,
+  val payload: Bytes
+)
+
+data EffectEvent(
+  val kind: EffectEventKind,
+  val taskId: U64,
+  val statusCode: U32,
+  val errorCode: U32,
+  val found: Bool,
+  val text: String,
+  val payload: Bytes
+)
+
+internal fun effCopyBytes(source: &Bytes): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  output.append(source)
+  output
+}
+
+private fun effBytesEq(left: &Bytes, right: &Bytes): Bool {
+  if (left.len != right.len) { return false }
+  for (i in 0u64 until left.len) {
+    val leftByte = left.get(i) ?: return false
+    val rightByte = right.get(i) ?: return false
+    if (leftByte != rightByte) { return false }
+  }
+  true
+}
+
+internal fun effCmdEq(left: &EffectCmd, right: &EffectCmd): Bool =
+  left.kind == right.kind && left.taskId == right.taskId &&
+  left.delayMilliseconds == right.delayMilliseconds &&
+  left.targetTaskId == right.targetTaskId && left.windowId == right.windowId &&
+  left.parentWindowId == right.parentWindowId && left.widthPixels == right.widthPixels &&
+  left.heightPixels == right.heightPixels && left.modal == right.modal &&
+  left.method == right.method && left.target == right.target && left.headers == right.headers &&
+  effBytesEq(left.payload, right.payload)
+
+internal fun effEventEq(left: &EffectEvent, right: &EffectEvent): Bool =
+  left.kind == right.kind && left.taskId == right.taskId && left.statusCode == right.statusCode &&
+  left.errorCode == right.errorCode && left.found == right.found && left.text == right.text &&
+  effBytesEq(left.payload, right.payload)
+
+internal fun effCmdEmpty(kind: EffectCmdKind, taskId: U64): EffectCmd = EffectCmd(
+  kind = kind,
+  taskId = taskId,
+  delayMilliseconds = 0u64,
+  targetTaskId = 0u64,
+  windowId = 0u64,
+  parentWindowId = 0u64,
+  widthPixels = 0u32,
+  heightPixels = 0u32,
+  modal = false,
+  method = "",
+  target = "",
+  headers = "",
+  payload = Bytes()
+)
+
+internal fun effEventEmpty(kind: EffectEventKind, taskId: U64): EffectEvent = EffectEvent(
+  kind = kind,
+  taskId = taskId,
+  statusCode = 0u32,
+  errorCode = 0u32,
+  found = false,
+  text = "",
+  payload = Bytes()
+)
+
+fun effectEventTimerFired(taskId: U64): EffectEvent =
+  effEventEmpty(EffectEventKind.TimerFired, taskId)
+
+fun effectEventHttpResponse(taskId: U64, statusCode: U32, body: &Bytes): EffectEvent =
+  effEventEmpty(EffectEventKind.HttpResponse, taskId).copy(
+    statusCode = statusCode,
+    payload = effCopyBytes(body)
+  )
+
+fun effectEventFileData(taskId: U64, fileBytes: &Bytes): EffectEvent =
+  effEventEmpty(EffectEventKind.FileData, taskId).copy(payload = effCopyBytes(fileBytes))
+
+fun effectEventStorageValue(
+  taskId: U64,
+  found: Bool,
+  key: String,
+  value: &Bytes
+): EffectEvent = effEventEmpty(EffectEventKind.StorageValue, taskId).copy(
+  found = found,
+  text = key,
+  payload = effCopyBytes(value)
+)
+
+fun effectEventTaskOk(taskId: U64): EffectEvent = effEventEmpty(EffectEventKind.TaskOk, taskId)
+
+fun effectEventTaskError(taskId: U64, errorCode: U32, message: String): EffectEvent =
+  effEventEmpty(EffectEventKind.TaskError, taskId).copy(errorCode = errorCode, text = message)
+
+fun effectEventFilesDropped(taskId: U64, newlineSeparatedPaths: String): EffectEvent =
+  effEventEmpty(EffectEventKind.FilesDropped, taskId).copy(text = newlineSeparatedPaths)
+
+fun effectEventUrlNavigated(taskId: U64, urlPath: String): EffectEvent =
+  effEventEmpty(EffectEventKind.UrlNavigated, taskId).copy(text = urlPath)
+
+/// Splits newline-separated UTF-8 paths from an `EffectEventKind.FilesDropped` event.
+fun effectSplitDroppedPaths(event: &EffectEvent): Buf<String> {
+  var output = Buf<String>()
+  if (event.kind != EffectEventKind.FilesDropped) { return output }
+  val raw = event.text.utf8
+  var segmentStart = 0u64
+  for (i in 0u64 until raw.len) {
+    val byteValue = raw.get(i) ?: break
+    if (byteValue == 10u8) {
+      val segmentLength = i -% segmentStart
+      if (segmentLength > 0u64) {
+        val trimmedLength = if (raw.get(segmentStart +% segmentLength -% 1u64) == Some(13u8)) {
+          segmentLength -% 1u64
+        } else {
+          segmentLength
+        }
+        if (trimmedLength > 0u64) {
+          val segmentText = String.fromUtf8(sliceBytes(raw, ByteSpan(segmentStart, trimmedLength)))
+          if (segmentText != null) { output.push(segmentText) }
+        }
+      }
+      segmentStart = i +% 1u64
+    }
+  }
+  if (segmentStart < raw.len) {
+    val segmentLength = raw.len -% segmentStart
+    val trimmedLength = if (raw.get(segmentStart +% segmentLength -% 1u64) == Some(13u8)) {
+      segmentLength -% 1u64
+    } else {
+      segmentLength
+    }
+    if (trimmedLength > 0u64) {
+      val segmentText = String.fromUtf8(sliceBytes(raw, ByteSpan(segmentStart, trimmedLength)))
+      if (segmentText != null) { output.push(segmentText) }
+    }
+  }
+  output
+}

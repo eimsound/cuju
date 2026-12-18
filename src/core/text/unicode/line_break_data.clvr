@@ -1,0 +1,108 @@
+package cuju
+
+// Line_Break property classes (UAX #14).
+
+@derive(Eq, Show)
+enum LineBreakClass {
+  Bk,
+  Cr,
+  Lf,
+  Cm,
+  Wj,
+  Zw,
+  Gl,
+  Sp,
+  Zwj,
+  Ba,
+  Hy,
+  Cl,
+  Cp,
+  Ex,
+  Op,
+  Ns,
+  Is,
+  Nu,
+  Id,
+  Al,
+  Ri
+}
+
+@noabort
+fun unicodeIsCjkOrIdeograph(codepoint: U32): Bool =
+  (codepoint >= 0x3040u32 && codepoint <= 0x30ffu32) ||
+  (codepoint >= 0x3400u32 && codepoint <= 0x4dbfu32) ||
+  (codepoint >= 0x4e00u32 && codepoint <= 0x9fffu32) ||
+  (codepoint >= 0xac00u32 && codepoint <= 0xd7a3u32) ||
+  (codepoint >= 0xf900u32 && codepoint <= 0xfaffu32) ||
+  (codepoint >= 0x20000u32 && codepoint <= 0x2a6dfu32)
+
+@noabort
+fun unicodeLineBreakClass(codepoint: U32): LineBreakClass {
+  if (codepoint == 0x000du32) { return LineBreakClass.Cr }
+  if (codepoint == 0x000au32) { return LineBreakClass.Lf }
+  if (
+    codepoint == 0x000bu32 || codepoint == 0x000cu32 || codepoint == 0x0085u32 ||
+      codepoint == 0x2028u32 || codepoint == 0x2029u32
+  ) {
+    return LineBreakClass.Bk
+  }
+  if (codepoint == 0x2060u32 || codepoint == 0xfeffu32) { return LineBreakClass.Wj }
+  if (codepoint == 0x200bu32) { return LineBreakClass.Zw }
+  if (codepoint == 0x200du32) { return LineBreakClass.Zwj }
+  if (codepoint == 0x0020u32) { return LineBreakClass.Sp }
+  if (codepoint == 0x00a0u32 || codepoint == 0x2011u32 || codepoint == 0x202fu32) { return LineBreakClass.Gl }
+  if (unicodeIsCombiningMark(codepoint) || (codepoint >= 0x1f3fbu32 && codepoint <= 0x1f3ffu32)) {
+    return LineBreakClass.Cm
+  }
+  if (codepoint == 0x002du32) { return LineBreakClass.Hy }
+  if (
+    codepoint == 0x0009u32 || codepoint == 0x002fu32 || codepoint == 0x00adu32 ||
+      codepoint == 0x2013u32 || codepoint == 0x2014u32 ||
+      (codepoint >= 0x2000u32 && codepoint <= 0x200au32)
+  ) {
+    return LineBreakClass.Ba
+  }
+  if (
+    codepoint == 0x0028u32 || codepoint == 0x005bu32 || codepoint == 0x007bu32 ||
+      codepoint == 0x00abu32 || codepoint == 0x2018u32 || codepoint == 0x201cu32 ||
+      codepoint == 0x3008u32 || codepoint == 0x300au32 || codepoint == 0x300cu32 ||
+      codepoint == 0x300eu32 || codepoint == 0x3010u32 || codepoint == 0xff08u32
+  ) {
+    return LineBreakClass.Op
+  }
+  if (codepoint == 0x0029u32 || codepoint == 0x005du32) { return LineBreakClass.Cp }
+  if (
+    codepoint == 0x007du32 || codepoint == 0x00bbu32 ||
+      codepoint == 0x2019u32 || codepoint == 0x201du32 || codepoint == 0x3001u32 ||
+      codepoint == 0x3002u32 || codepoint == 0x3009u32 || codepoint == 0x300bu32 ||
+      codepoint == 0x300du32 || codepoint == 0x300fu32 || codepoint == 0x3011u32 ||
+      codepoint == 0xff09u32 || codepoint == 0xff0cu32 || codepoint == 0xff0eu32
+  ) {
+    return LineBreakClass.Cl
+  }
+  if (codepoint == 0x0021u32 || codepoint == 0x003fu32 || codepoint == 0xff01u32 || codepoint == 0xff1fu32) {
+    return LineBreakClass.Ex
+  }
+  if (codepoint == 0x002cu32 || codepoint == 0x002eu32 || codepoint == 0x003au32 || codepoint == 0x003bu32) {
+    return LineBreakClass.Is
+  }
+  if (
+    codepoint == 0x3005u32 || codepoint == 0x301cu32 || codepoint == 0x309du32 ||
+      codepoint == 0x309eu32 ||
+      codepoint == 0x30fbu32 || codepoint == 0x30fcu32 || codepoint == 0x30fdu32 ||
+      codepoint == 0x30feu32 ||
+      codepoint == 0xff1au32 || codepoint == 0xff1bu32
+  ) {
+    return LineBreakClass.Ns
+  }
+  if (
+    (codepoint >= 0x0030u32 && codepoint <= 0x0039u32) ||
+      (codepoint >= 0x0660u32 && codepoint <= 0x0669u32) ||
+      (codepoint >= 0x06f0u32 && codepoint <= 0x06f9u32)
+  ) {
+    return LineBreakClass.Nu
+  }
+  if (codepoint >= 0x1f1e6u32 && codepoint <= 0x1f1ffu32) { return LineBreakClass.Ri }
+  if (unicodeIsCjkOrIdeograph(codepoint) || unicodeIsExtendedPictographic(codepoint)) { return LineBreakClass.Id }
+  LineBreakClass.Al
+}

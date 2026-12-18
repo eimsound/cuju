@@ -1,0 +1,322 @@
+package cuju
+
+import self.core.*
+
+// Bounded, OOM-safe little-endian TLV codec for effect command and event batches.
+
+// Wire protocol constants ("CJEF")
+const EFFECT_WIRE_MAGIC: U32 = 0x434a_4546u32
+const EFFECT_WIRE_VERSION: U32 = 1u32
+@derive(Eq, Show)
+internal enum EffectBatchTag: U32 {
+  Cmd = 1,
+  Event = 2
+}
+
+internal const EFFECT_WIRE_HEADER_BYTES: U64 = 16u64
+internal const EFFECT_MIN_RECORD_BYTES: U64 = 14u64 // 6-byte RecordHeader + 8-byte taskId
+internal const EFFECT_MAX_BATCH_ITEMS: U32 = 65536u32
+
+@noabort
+internal fun effectWireVersionValid(magic: U32, version: U32): Bool =
+  magic == EFFECT_WIRE_MAGIC && version == EFFECT_WIRE_VERSION
+
+private fun effReadU32Bounded(bytes: &Bytes, cursor: &mut U64, limit: U64): U32? {
+  if (cursor > limit || 4u64 > limit -% cursor) { return null }
+  val value = readU32Le(bytes, cursor) ?: return null
+  cursor = cursor +% 4u64
+  Some(value)
+}
+
+private fun effReadU64Bounded(bytes: &Bytes, cursor: &mut U64, limit: U64): U64? {
+  if (cursor > limit || 8u64 > limit -% cursor) { return null }
+  val value = readU64Le(bytes, cursor) ?: return null
+  cursor = cursor +% 8u64
+  Some(value)
+}
+
+private fun effReadBytesBounded(bytes: &Bytes, cursor: &mut U64, limit: U64): Bytes? {
+  val lengthU32 = effReadU32Bounded(bytes, cursor, limit) ?: return null
+  val length = lengthU32.toU64()
+  if (cursor > limit || length > limit -% cursor) { return null }
+  val rawBytes = sliceBytes(bytes, ByteSpan(cursor, length))
+  cursor = cursor +% length
+  Some(rawBytes)
+}
+
+private fun effReadStringBounded(bytes: &Bytes, cursor: &mut U64, limit: U64): String? {
+  val rawBytes = effReadBytesBounded(bytes, cursor, limit) ?: return null
+  String.fromUtf8(rawBytes)
+}
+
+private fun effWriteStringPrefixed(output: &mut Buf<U8>, text: &String) {
+  val utf8 = text.utf8
+  writeBytesPrefixed(output, utf8)
+}
+
+fun encodeEffectBatch(output: &mut Buf<U8>, commands: &Buf<EffectCmd>) {
+  writeU32Le(output, EFFECT_WIRE_MAGIC)
+  writeU32Le(output, EFFECT_WIRE_VERSION)
+  writeU32Le(output, EffectBatchTag.Cmd.discriminant)
+  writeU32Le(output, commands.len.truncU32())
+  for (i in 0u64 until commands.len) {
+    val commandOption = commands.get(i)
+    if (commandOption != null) {
+      val command = commandOption
+      var body = Bytes()
+      writeU64Le(body, command.taskId)
+      val flags =
+        if (command.kind == EffectCmdKind.OpenWindow && command.modal) { 1u8 } else { 0u8 }
+      when (command.kind) {
+        EffectCmdKind.Delay -> writeU64Le(body, command.delayMilliseconds)
+        EffectCmdKind.HttpRequest -> {
+          effWriteStringPrefixed(body, command.method)
+          effWriteStringPrefixed(body, command.target)
+          effWriteStringPrefixed(body, command.headers)
+          writeBytesPrefixed(body, command.payload)
+        }
+        EffectCmdKind.ReadFile -> effWriteStringPrefixed(body, command.target)
+        EffectCmdKind.OpenUrl -> effWriteStringPrefixed(body, command.target)
+        EffectCmdKind.StorageGet -> effWriteStringPrefixed(body, command.target)
+        EffectCmdKind.StorageRemove -> effWriteStringPrefixed(body, command.target)
+        EffectCmdKind.WriteFile -> {
+          effWriteStringPrefixed(body, command.target)
+          writeBytesPrefixed(body, command.payload)
+        }
+        EffectCmdKind.StorageSet -> {
+          effWriteStringPrefixed(body, command.target)
+          writeBytesPrefixed(body, command.payload)
+        }
+        EffectCmdKind.CancelTask -> writeU64Le(body, command.targetTaskId)
+        EffectCmdKind.OpenWindow -> {
+          writeU64Le(body, command.windowId)
+          writeU64Le(body, command.parentWindowId)
+          writeU32Le(body, command.widthPixels)
+          writeU32Le(body, command.heightPixels)
+          effWriteStringPrefixed(body, command.target)
+        }
+        EffectCmdKind.CloseWindow -> writeU64Le(body, command.windowId)
+        EffectCmdKind.Notification -> writeBytesPrefixed(body, command.payload)
+      }
+      writeRecord(output, command.kind.discriminant.truncU8(), flags, body)
+    }
+  }
+}
+
+fun decodeEffectBatch(bytes: &Bytes, offset: U64 = 0u64): Buf<EffectCmd>? {
+  if (offset > bytes.len || EFFECT_WIRE_HEADER_BYTES > bytes.len -% offset) { return null }
+  val magic = readU32Le(bytes, offset) ?: return null
+  val version = readU32Le(bytes, offset +% 4u64) ?: return null
+  val batchTag = readU32Le(bytes, offset +% 8u64) ?: return null
+  val countU32 = readU32Le(bytes, offset +% 12u64) ?: return null
+  if (!effectWireVersionValid(magic, version) || batchTag != EffectBatchTag.Cmd.discriminant) {
+    return null
+  }
+  if (countU32 > EFFECT_MAX_BATCH_ITEMS) { return null }
+  var position = offset +% EFFECT_WIRE_HEADER_BYTES
+  val remainingBytes = bytes.len -% position
+  val count = countU32.toU64()
+  if (count > remainingBytes / EFFECT_MIN_RECORD_BYTES) { return null }
+
+  var output = Buf<EffectCmd>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val _ = i
+    val record = readRecordHeader(bytes, position) ?: return null
+    val kind = EffectCmdKind.fromDiscriminant(record.operation.toU32()) ?: return null
+    var cursor = record.payloadOffset
+    val limit = record.nextOffset
+    val taskId = effReadU64Bounded(bytes, cursor, limit) ?: return null
+    var command = effCmdEmpty(kind, taskId)
+
+    when (kind) {
+      EffectCmdKind.Delay -> {
+        val delayMilliseconds = effReadU64Bounded(bytes, cursor, limit) ?: return null
+        command = command.copy(delayMilliseconds = delayMilliseconds)
+      }
+      EffectCmdKind.HttpRequest -> {
+        val method = effReadStringBounded(bytes, cursor, limit) ?: return null
+        val url = effReadStringBounded(bytes, cursor, limit) ?: return null
+        val headers = effReadStringBounded(bytes, cursor, limit) ?: return null
+        val payload = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(method = method, target = url, headers = headers, payload = payload)
+      }
+      EffectCmdKind.ReadFile -> {
+        val target = effReadStringBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(target = target)
+      }
+      EffectCmdKind.OpenUrl -> {
+        val target = effReadStringBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(target = target)
+      }
+      EffectCmdKind.StorageGet -> {
+        val target = effReadStringBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(target = target)
+      }
+      EffectCmdKind.StorageRemove -> {
+        val target = effReadStringBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(target = target)
+      }
+      EffectCmdKind.WriteFile -> {
+        val target = effReadStringBounded(bytes, cursor, limit) ?: return null
+        val payload = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(target = target, payload = payload)
+      }
+      EffectCmdKind.StorageSet -> {
+        val target = effReadStringBounded(bytes, cursor, limit) ?: return null
+        val payload = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(target = target, payload = payload)
+      }
+      EffectCmdKind.CancelTask -> {
+        val targetTaskId = effReadU64Bounded(bytes, cursor, limit) ?: return null
+        command = command.copy(targetTaskId = targetTaskId)
+      }
+      EffectCmdKind.OpenWindow -> {
+        val windowId = effReadU64Bounded(bytes, cursor, limit) ?: return null
+        val parentWindowId = effReadU64Bounded(bytes, cursor, limit) ?: return null
+        val widthPixels = effReadU32Bounded(bytes, cursor, limit) ?: return null
+        val heightPixels = effReadU32Bounded(bytes, cursor, limit) ?: return null
+        val title = effReadStringBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(
+          windowId = windowId,
+          parentWindowId = parentWindowId,
+          widthPixels = widthPixels,
+          heightPixels = heightPixels,
+          modal = (record.flags & 1u8) != 0u8,
+          target = title
+        )
+      }
+      EffectCmdKind.CloseWindow -> {
+        val windowId = effReadU64Bounded(bytes, cursor, limit) ?: return null
+        command = command.copy(windowId = windowId)
+      }
+      EffectCmdKind.Notification -> {
+        val payload = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        command = command.copy(payload = payload)
+      }
+    }
+
+    if (cursor != limit) { return null }
+    output.push(command)
+    position = record.nextOffset
+  }
+  if (position != bytes.len) { return null }
+  Some(output)
+}
+
+fun encodeEffectEventBatch(output: &mut Buf<U8>, events: &Buf<EffectEvent>) {
+  writeU32Le(output, EFFECT_WIRE_MAGIC)
+  writeU32Le(output, EFFECT_WIRE_VERSION)
+  writeU32Le(output, EffectBatchTag.Event.discriminant)
+  writeU32Le(output, events.len.truncU32())
+  for (i in 0u64 until events.len) {
+    val eventOption = events.get(i)
+    if (eventOption != null) {
+      val event = eventOption
+      var body = Bytes()
+      writeU64Le(body, event.taskId)
+      val hasFlag =
+        event.kind == EffectEventKind.StorageValue || event.kind == EffectEventKind.Notification
+      val flags = if (hasFlag && event.found) { 1u8 } else { 0u8 }
+      when (event.kind) {
+        EffectEventKind.HttpResponse -> {
+          writeU32Le(body, event.statusCode)
+          writeBytesPrefixed(body, event.payload)
+        }
+        EffectEventKind.FileData -> writeBytesPrefixed(body, event.payload)
+        EffectEventKind.StorageValue -> {
+          effWriteStringPrefixed(body, event.text)
+          writeBytesPrefixed(body, event.payload)
+        }
+        EffectEventKind.TaskError -> {
+          writeU32Le(body, event.errorCode)
+          effWriteStringPrefixed(body, event.text)
+        }
+        EffectEventKind.FilesDropped -> effWriteStringPrefixed(body, event.text)
+        EffectEventKind.UrlNavigated -> effWriteStringPrefixed(body, event.text)
+        EffectEventKind.Notification -> {
+          writeU32Le(body, event.statusCode)
+          effWriteStringPrefixed(body, event.text)
+        }
+        EffectEventKind.TimerFired -> {}
+        EffectEventKind.TaskOk -> {}
+      }
+      writeRecord(output, event.kind.discriminant.truncU8(), flags, body)
+    }
+  }
+}
+
+fun decodeEffectEventBatch(bytes: &Bytes, offset: U64 = 0u64): Buf<EffectEvent>? {
+  if (offset > bytes.len || EFFECT_WIRE_HEADER_BYTES > bytes.len -% offset) { return null }
+  val magic = readU32Le(bytes, offset) ?: return null
+  val version = readU32Le(bytes, offset +% 4u64) ?: return null
+  val batchTag = readU32Le(bytes, offset +% 8u64) ?: return null
+  val countU32 = readU32Le(bytes, offset +% 12u64) ?: return null
+  if (!effectWireVersionValid(magic, version) || batchTag != EffectBatchTag.Event.discriminant) {
+    return null
+  }
+  if (countU32 > EFFECT_MAX_BATCH_ITEMS) { return null }
+  var position = offset +% EFFECT_WIRE_HEADER_BYTES
+  val remainingBytes = bytes.len -% position
+  val count = countU32.toU64()
+  if (count > remainingBytes / EFFECT_MIN_RECORD_BYTES) { return null }
+
+  var output = Buf<EffectEvent>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val _ = i
+    val record = readRecordHeader(bytes, position) ?: return null
+    val kind = EffectEventKind.fromDiscriminant(record.operation.toU32()) ?: return null
+    var cursor = record.payloadOffset
+    val limit = record.nextOffset
+    val taskId = effReadU64Bounded(bytes, cursor, limit) ?: return null
+    var event = effEventEmpty(kind, taskId)
+
+    when (kind) {
+      EffectEventKind.TimerFired -> {}
+      EffectEventKind.TaskOk -> {}
+      EffectEventKind.HttpResponse -> {
+        val statusCode = effReadU32Bounded(bytes, cursor, limit) ?: return null
+        val body = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        event = event.copy(statusCode = statusCode, payload = body)
+      }
+      EffectEventKind.FileData -> {
+        val fileBytes = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        event = event.copy(payload = fileBytes)
+      }
+      EffectEventKind.StorageValue -> {
+        val key = effReadStringBounded(bytes, cursor, limit) ?: return null
+        val value = effReadBytesBounded(bytes, cursor, limit) ?: return null
+        event = event.copy(found = (record.flags & 1u8) != 0u8, text = key, payload = value)
+      }
+      EffectEventKind.TaskError -> {
+        val errorCode = effReadU32Bounded(bytes, cursor, limit) ?: return null
+        val message = effReadStringBounded(bytes, cursor, limit) ?: return null
+        event = event.copy(errorCode = errorCode, text = message)
+      }
+      EffectEventKind.FilesDropped -> {
+        val text = effReadStringBounded(bytes, cursor, limit) ?: return null
+        event = event.copy(text = text)
+      }
+      EffectEventKind.UrlNavigated -> {
+        val text = effReadStringBounded(bytes, cursor, limit) ?: return null
+        event = event.copy(text = text)
+      }
+      EffectEventKind.Notification -> {
+        val change = effReadU32Bounded(bytes, cursor, limit) ?: return null
+        val actionId = effReadStringBounded(bytes, cursor, limit) ?: return null
+        event =
+          event.copy(statusCode = change, found = (record.flags & 1u8) != 0u8, text = actionId)
+      }
+    }
+
+    if (cursor != limit) { return null }
+    output.push(event)
+    position = record.nextOffset
+  }
+  if (position != bytes.len) { return null }
+  Some(output)
+}
+
+law effectWireVersionValid_exact(magic: U32, version: U32):
+  effectWireVersionValid(magic, version) ==
+  (magic == EFFECT_WIRE_MAGIC && version == EFFECT_WIRE_VERSION)
+  proof by bv

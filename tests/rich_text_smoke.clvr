@@ -1,0 +1,724 @@
+import cuju.*
+
+// RichText links and inline objects, StreamingText tail layout, and TextReveal staggering.
+
+private fun encodeEv(event: InputEvent): Bytes {
+  var buffer = Bytes()
+  encodeInputEvent(buffer, event)
+  buffer
+}
+
+private fun encodeEv2(firstEvent: InputEvent, secondEvent: InputEvent): Bytes {
+  var buffer = Bytes()
+  encodeInputEvent(buffer, firstEvent)
+  encodeInputEvent(buffer, secondEvent)
+  buffer
+}
+
+// Text, code, link and six inline objects (tall, baseline, raised, center, top, bottom).
+private fun richDemoSpans(): Buf<RichTextSpan> {
+  var spans = Buf<RichTextSpan>()
+  spans.push(richSpan("Run "))
+  spans.push(richCodeSpan("clever check", 0x0000_0018u32, 0x1111_11ffu32, 4.0f32, 4.0f32))
+  spans.push(richSpan(" or see "))
+  spans.push(richHyperlinkSpan("the docs", "open_docs"))
+  spans.push(richSpan(" "))
+  spans.push(richInlineObjectSpan(
+    40.0f32,
+    40.0f32,
+    "tall",
+    InlineObjectAlign.Baseline,
+    0.0f32,
+    "T"
+  ))
+  spans.push(richSpan(" "))
+  spans.push(richInlineObjectSpan(
+    12.0f32,
+    12.0f32,
+    "base",
+    InlineObjectAlign.Baseline,
+    0.0f32,
+    "B"
+  ))
+  spans.push(richSpan(" "))
+  spans.push(richInlineObjectSpan(
+    12.0f32,
+    12.0f32,
+    "raised",
+    InlineObjectAlign.Baseline,
+    6.0f32,
+    "R"
+  ))
+  spans.push(richSpan(" "))
+  spans.push(richInlineObjectSpan(
+    12.0f32,
+    12.0f32,
+    "center",
+    InlineObjectAlign.Center,
+    0.0f32,
+    "C"
+  ))
+  spans.push(richSpan(" "))
+  spans.push(richInlineObjectSpan(12.0f32, 12.0f32, "top", InlineObjectAlign.Top, 0.0f32, "Tp"))
+  spans.push(richSpan(" "))
+  spans.push(richInlineObjectSpan(
+    12.0f32,
+    12.0f32,
+    "bottom",
+    InlineObjectAlign.Bottom,
+    0.0f32,
+    "Bt"
+  ))
+  spans
+}
+
+// Verify pure layout & inline object alignments on one wide line
+private fun testInlineObjectAlignment(layout: &RichTextLayout): U32 {
+  if (layout.lines.len != 1u64) { return 300u32 }
+  // Find inline object Ys: Top <= Raised < Baseline; Center strictly between Top and Bottom
+  var tallY = 0.0f32
+  var baselineY = 0.0f32
+  var raisedY = 0.0f32
+  var centerY = 0.0f32
+  var topY = 0.0f32
+  var bottomY = 0.0f32
+  var objectCount = 0u32
+  for (i in 0u64 until layout.pieces.len) {
+    val piece = layout.pieces[i].share()
+    if (piece.kind == RichTextSpanKind.InlineObject) {
+      if (objectCount == 0u32) { tallY = piece.y }
+      else if (objectCount == 1u32) { baselineY = piece.y }
+      else if (objectCount == 2u32) { raisedY = piece.y }
+      else if (objectCount == 3u32) { centerY = piece.y }
+      else if (objectCount == 4u32) { topY = piece.y }
+      else if (objectCount == 5u32) { bottomY = piece.y }
+      objectCount = objectCount +% 1u32
+    }
+  }
+  if (objectCount != 6u32) { return 301u32 }
+  if (!(raisedY < baselineY)) { return 302u32 }
+  if (!(topY <= centerY && centerY <= bottomY)) { return 303u32 }
+  if (!(tallY <= baselineY)) { return 304u32 }
+  0u32
+}
+
+private fun testWrappedCodeSpanPadding(): U32 {
+  // Verify wrapping an inline code span applies leftPad only on first piece and rightPad only on last
+  var wrapCode = Buf<RichTextSpan>()
+  wrapCode.push(richCodeSpan(
+    "alpha beta gamma delta epsilon",
+    0x0000_0020u32,
+    0u32,
+    4.0f32,
+    4.0f32
+  ))
+  val codeLayout = richTextLayoutCompute(wrapCode, 90.0f32, 14.0f32, 1.4f32)
+  if (codeLayout.lines.len < 2u64 || codeLayout.pieces.len < 2u64) { return 305u32 }
+  if (!codeLayout.pieces[0u64].hasLeftPadding || codeLayout.pieces[0u64].hasRightPadding) {
+    return 306u32
+  }
+  val lastCode = codeLayout.pieces[codeLayout.pieces.len -% 1u64].share()
+  if (lastCode.hasLeftPadding || !lastCode.hasRightPadding) { return 307u32 }
+  0u32
+}
+
+// Center of the last hyperlink piece in `layout`.
+private fun richLinkCenter(layout: &RichTextLayout): Point {
+  var linkPieceX = 0.0f32
+  var linkPieceY = 0.0f32
+  for (i in 0u64 until layout.pieces.len) {
+    val piece = layout.pieces[i].share()
+    if (piece.kind == RichTextSpanKind.Hyperlink) {
+      linkPieceX = piece.x + piece.width * 0.5f32
+      linkPieceY = piece.y + piece.height * 0.5f32
+    }
+  }
+  Point(linkPieceX, linkPieceY)
+}
+
+private fun testHyperlinkHoverAndClick(spans: &Buf<RichTextSpan>, link: Point): U32 {
+  // Interactive hyperlink hover & click
+  var runtime = uiRuntimeNew(1000u32, 400u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var result = RichTextResult("", "", rectZero(), 0u32, Buf<Rect>())
+
+  val clickLinkEvent = encodeEv(
+    InputEvent.PointerDown(link.x, link.y, PointerButton.Primary, 1u32, 0u32)
+  )
+  val _ = uiStepFast(
+    runtime,
+    clickLinkEvent,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    result = richText("rt_demo", spans, 1000.0f32, 14.0f32)
+  }
+  if (result.clickedLinkId != "open_docs" || result.hoveredLinkId != "open_docs") { return 308u32 }
+  if (result.inlineObjectRectangles.len != 6u64) { return 309u32 }
+  0u32
+}
+
+private fun testWrappedHyperlinkFocusAndA11y(): U32 {
+  // Fix #4: Wrapped hyperlink deduplicates focus registration and A11yRole.Link (with union rect)
+  var wrapLinkSpans = Buf<RichTextSpan>()
+  wrapLinkSpans.push(richSpan("See "))
+  wrapLinkSpans.push(richHyperlinkSpan("very long wrapped hyperlink documentation guide", "wl_1"))
+  var wrappedLinkRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  val _ = uiStepFast(
+    wrappedLinkRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    val _ = richText("wl_rt", wrapLinkSpans, 95.0f32, 14.0f32)
+  }
+  if (wrappedLinkRuntime.prevFocusOrder.len != 1u64) { return 310u32 }
+  var linkA11yCount = 0u32
+  var linkUnionHeight = 0.0f32
+  for (i in 0u64 until wrappedLinkRuntime.prevA11y.nodes.len) {
+    val a11yNode = wrappedLinkRuntime.prevA11y.nodes[i].share()
+    if (a11yNode.role == A11yRole.Link) {
+      linkA11yCount = linkA11yCount +% 1u32
+      linkUnionHeight = rectFromBits(a11yNode.boundsBits).height
+    }
+  }
+  if (linkA11yCount != 1u32 || !(linkUnionHeight > 24.0f32)) { return 311u32 }
+  0u32
+}
+
+private fun testRichText(): U32 {
+  val spans = richDemoSpans()
+  val layout = richTextLayoutCompute(spans, 1000.0f32, 14.0f32, 1.4f32)
+  val align = testInlineObjectAlignment(layout)
+  if (align != 0u32) { return align }
+  val code = testWrappedCodeSpanPadding()
+  if (code != 0u32) { return code }
+  val link = testHyperlinkHoverAndClick(spans, richLinkCenter(layout))
+  if (link != 0u32) { return link }
+  testWrappedHyperlinkFocusAndA11y()
+}
+
+private fun testStreamingText(): U32 {
+  var document = streamingTextNew()
+  streamingTextAppend(document, "Line one of the streamed answer.\n")
+  streamingTextAppend(document, "Line two arrives cleanly.\n")
+  streamingTextAppend(document, "Line three starts ")
+
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var result = RichTextResult("", "", rectZero(), 0u32, Buf<Rect>())
+
+  // Initial full layout
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      result = streamingText("stream1", document, 360.0f32, 14.0f32)
+    }
+  }
+  if (document.fullLayoutCount != 1u64 || document.incrementalLayoutCount != 0u64) { return 500u32 }
+  if (result.lineCount != 3u32) { return 501u32 }
+
+  // Select "streamed" in line 0 (bytes 16..24)
+  streamingTextSetSelection(document, 16u64, 24u64)
+  if (streamingTextSelectedText(document) != "streamed") { return 502u32 }
+
+  // Append more tokens + a bold span + a trailing clickable hyperlink
+  streamingTextAppend(document, "growing with ")
+  streamingTextAppendSpan(document, richSpan("bold", 0.0f32, true))
+  streamingTextAppend(document, " and ")
+  streamingTextAppendSpan(document, richHyperlinkSpan("Ask again", "ask_again"))
+
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      result = streamingText("stream1", document, 360.0f32, 14.0f32)
+    }
+  }
+  // Must have used incremental layout (NOT full rebuild!) and preserved lines 0 & 1!
+  if (document.fullLayoutCount != 1u64 || document.incrementalLayoutCount != 1u64) { return 503u32 }
+  if (document.lastPreservedLines != 2u64) { return 504u32 }
+  // Selection in earlier text must be preserved verbatim!
+  if (streamingTextSelectedText(document) != "streamed") { return 505u32 }
+
+  // Click trailing hyperlink
+  var linkX = 0.0f32
+  var linkY = 0.0f32
+  for (i in 0u64 until document.cachedPieces.len) {
+    val piece = document.cachedPieces[i].share()
+    if (piece.kind == RichTextSpanKind.Hyperlink) {
+      linkX = result.bounds.x + piece.x + piece.width * 0.5f32
+      linkY = result.bounds.y + piece.y + piece.height * 0.5f32
+    }
+  }
+  val linkClick = encodeEv(InputEvent.PointerDown(linkX, linkY, PointerButton.Primary, 1u32, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      linkClick,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      result = streamingText("stream1", document, 360.0f32, 14.0f32)
+    }
+  }
+  if (result.clickedLinkId != "ask_again") { return 506u32 }
+
+  // Fix #2a: StreamingText trailing '\n' preserves finalized line and starts next chunk on line 2
+  var newlineDocument = streamingTextNew()
+  streamingTextAppend(newlineDocument, "Line 1\n")
+  streamingTextLayoutIncremental(newlineDocument, 240.0f32, 14.0f32, 1.4f32)
+  if (newlineDocument.cachedLines.len != 1u64) { return 507u32 }
+  streamingTextAppend(newlineDocument, "Line 2")
+  streamingTextLayoutIncremental(newlineDocument, 240.0f32, 14.0f32, 1.4f32)
+  val newlineReference = richTextLayoutCompute(newlineDocument.spans, 240.0f32, 14.0f32, 1.4f32)
+  if (newlineDocument.cachedLines.len != 2u64 || newlineReference.lines.len != 2u64) {
+    return 508u32
+  }
+  if (newlineDocument.lastPreservedLines != 1u64) { return 509u32 }
+  if (
+    newlineDocument.cachedPieces.len != newlineReference.pieces.len ||
+      newlineDocument.cachedPieces.len != 2u64
+  ) {
+    return 510u32
+  }
+  if (
+    newlineDocument.cachedPieces[0u64].text != "Line 1" ||
+      newlineDocument.cachedPieces[1u64].text != "Line 2"
+  ) {
+    return 511u32
+  }
+  if (
+    f32ToBits(newlineDocument.cachedLines[1u64].y) !=
+      f32ToBits(newlineReference.lines[1u64].y)
+  ) {
+    return 512u32
+  }
+
+  // Fix #2b: Mid-word token append across chunks wraps at word boundary matching full layout
+  var splitWordDocument = streamingTextNew()
+  streamingTextAppend(splitWordDocument, "Hello wor")
+  streamingTextLayoutIncremental(splitWordDocument, 85.0f32, 14.0f32, 1.4f32)
+  streamingTextAppend(splitWordDocument, "ldwide")
+  streamingTextLayoutIncremental(splitWordDocument, 85.0f32, 14.0f32, 1.4f32)
+  val splitWordReference = richTextLayoutCompute(splitWordDocument.spans, 85.0f32, 14.0f32, 1.4f32)
+  if (
+    splitWordDocument.cachedLines.len != splitWordReference.lines.len ||
+      splitWordDocument.cachedPieces.len != splitWordReference.pieces.len
+  ) {
+    return 513u32
+  }
+  for (i in 0u64 until splitWordReference.pieces.len) {
+    if (
+      splitWordDocument.cachedPieces[i].text != splitWordReference.pieces[i].text ||
+        splitWordDocument.cachedPieces[i].lineIndex != splitWordReference.pieces[i].lineIndex
+    ) {
+      return 514u32
+    }
+  }
+  0u32
+}
+
+private fun testTextReveal(): U32 {
+  // Grapheme safety: "A😀🇯🇵!" -> 4 grapheme clusters ('A', '😀', '🇯🇵', '!')
+  val emojiSample = "A😀🇯🇵!"
+  val graphemeUnits = textRevealSegmentUnits(emojiSample.utf8, TextRevealUnit.Grapheme)
+  if (graphemeUnits.len != 4u64) { return 600u32 }
+  if (
+    graphemeUnits[0u64].length != 1u64 || graphemeUnits[1u64].length != 4u64 ||
+      graphemeUnits[2u64].length != 8u64 || graphemeUnits[3u64].length != 1u64
+  ) {
+    return 601u32
+  }
+
+  // Word segmentation: "Hello world!" -> 2 words
+  val wordSample = "Hello world!"
+  val wordUnits = textRevealSegmentUnits(wordSample.utf8, TextRevealUnit.Word)
+  if (wordUnits.len != 2u64) { return 602u32 }
+
+  // Line segmentation: explicit newline -> 2 lines
+  val lineSample = "First line\nSecond line"
+  val lineUnits = textRevealSegmentUnits(lineSample.utf8, TextRevealUnit.Line, 300.0f32, 14.0f32)
+  if (lineUnits.len != 2u64) { return 603u32 }
+
+  // Pure effect math: FadeRise mid-animation vs settled vs reduced-motion snap
+  val middle = textRevealEvalUnit(TextRevealMode.FadeRise, 100u64, 300u64, 10.0f32, false)
+  if (!(middle.opacity > 0.0f32 && middle.opacity < 1.0f32)) { return 604u32 }
+  if (!(middle.offsetY > 0.0f32 && middle.offsetY < 10.0f32)) { return 605u32 }
+  val wave = textRevealEvalUnit(TextRevealMode.WaveSlide, 100u64, 300u64, 10.0f32, false)
+  if (!(wave.offsetX > 0.0f32 && wave.offsetY > 0.0f32)) { return 606u32 }
+  val snapped = textRevealEvalUnit(TextRevealMode.FadeRise, 0u64, 300u64, 10.0f32, true)
+  if (snapped.opacity != 1.0f32 || snapped.offsetY != 0.0f32 || snapped.offsetX != 0.0f32) {
+    return 607u32
+  }
+
+  // End-to-end Ui.revealingText animation -> settles after duration -> reducedMotion snaps immediately
+  var revealState = textRevealStateNew()
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var active = false
+
+  val initialTick = encodeEv(InputEvent.Tick(1000u64))
+  {
+    val _ = uiStepFast(
+      runtime,
+      initialTick,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      active = revealingText(
+        "rev1",
+        "Hi 😀🚀!",
+        revealState,
+        TextRevealMode.FadeRise,
+        TextRevealUnit.Grapheme,
+        200u64,
+        20u64,
+        8.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  if (!active || revealState.unitArrivalMilliseconds.len != 6u64) { return 608u32 }
+  if (
+    revealState.unitArrivalMilliseconds[0u64] != 1000u64 ||
+      revealState.unitArrivalMilliseconds[2u64] != 1040u64
+  ) {
+    return 609u32
+  }
+
+  // After total duration (1000 + 5*20 + 200 = 1300ms), animation settles!
+  val endTick = encodeEv(InputEvent.Tick(1500u64))
+  {
+    val _ = uiStepFast(
+      runtime,
+      endTick,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      active = revealingText(
+        "rev1",
+        "Hi 😀🚀!",
+        revealState,
+        TextRevealMode.FadeRise,
+        TextRevealUnit.Grapheme,
+        200u64,
+        20u64,
+        8.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  if (active) { return 610u32 }
+
+  // Streaming append preserves earlier arrival timestamps and animates only new units
+  val appendTick = encodeEv(InputEvent.Tick(1600u64))
+  {
+    val _ = uiStepFast(
+      runtime,
+      appendTick,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      active = revealingText(
+        "rev1",
+        "Hi 😀🚀! More",
+        revealState,
+        TextRevealMode.FadeRise,
+        TextRevealUnit.Grapheme,
+        200u64,
+        20u64,
+        8.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  if (
+    !active || revealState.unitArrivalMilliseconds[0u64] != 1000u64 ||
+      revealState.unitArrivalMilliseconds[6u64] != 1600u64
+  ) {
+    return 611u32
+  }
+
+  // Reduced motion snaps immediately on frame 0
+  var reducedRevealState = textRevealStateNew()
+  val appearanceEvent = encodeEv2(
+    InputEvent.Appearance(0u32, 0u32, 1u32, 0u32),
+    InputEvent.Tick(2000u64)
+  )
+  {
+    val _ = uiStepFast(
+      runtime,
+      appearanceEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      active = revealingText(
+        "rev_rm",
+        "Instant reveal",
+        reducedRevealState,
+        TextRevealMode.FadeRise,
+        TextRevealUnit.Word,
+        400u64,
+        50u64,
+        12.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  if (active) { return 612u32 }
+  0u32
+}
+
+private fun testFontScaleConsistency(): U32 {
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+
+  // 1. TextReveal animated vs reducedMotion static under fontScale = 1.5 (no double-scaling)
+  var animatedRevealState = textRevealStateNew()
+  var staticRevealState = textRevealStateNew()
+  val firstTick = encodeEv(InputEvent.Tick(1000u64))
+  {
+    val _ = uiStepFast(
+      runtime,
+      firstTick,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      setFontConfig("", "", 1.5f32)
+      val _ = revealingText(
+        "rev_scale_anim",
+        "Ab",
+        animatedRevealState,
+        TextRevealMode.Fade,
+        TextRevealUnit.Grapheme,
+        200u64,
+        0u64,
+        0.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  val secondTick = encodeEv(InputEvent.Tick(1100u64))
+  {
+    val _ = uiStepFast(
+      runtime,
+      secondTick,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = revealingText(
+        "rev_scale_anim",
+        "Ab",
+        animatedRevealState,
+        TextRevealMode.Fade,
+        TextRevealUnit.Grapheme,
+        200u64,
+        0u64,
+        0.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  if (runtime.prevScene.monoSprites.len != 2u64) { return 701u32 }
+  val animatedPhysicalSize = bitsToF32(runtime.prevScene.monoSprites[0u64].sourceY)
+  if ((animatedPhysicalSize - 21.0f32).abs() > 1.0e-3f32) { return 702u32 }
+
+  val reducedMotionEvent = encodeEv2(
+    InputEvent.Appearance(0u32, 0u32, 1u32, 0u32),
+    InputEvent.Tick(1100u64)
+  )
+  {
+    val _ = uiStepFast(
+      runtime,
+      reducedMotionEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = revealingText(
+        "rev_scale_static",
+        "Ab",
+        staticRevealState,
+        TextRevealMode.Fade,
+        TextRevealUnit.Grapheme,
+        200u64,
+        0u64,
+        0.0f32,
+        300.0f32,
+        14.0f32
+      )
+    }
+  }
+  if (runtime.prevScene.monoSprites.len != 2u64) { return 703u32 }
+  val staticPhysicalSize = bitsToF32(runtime.prevScene.monoSprites[0u64].sourceY)
+  if ((staticPhysicalSize - animatedPhysicalSize).abs() > 1.0e-3f32) { return 704u32 }
+
+  // 2. RichText inline-object label & explicit span fontSize under fontScale = 1.5
+  var mixedSpans = Buf<RichTextSpan>()
+  mixedSpans.push(richSpan("a"))
+  mixedSpans.push(richSpan("H").copy(fontSize = 20.0f32))
+  mixedSpans.push(
+    richInlineObjectSpan(80.0f32, 24.0f32, "badge", InlineObjectAlign.Baseline, 0.0f32, "K")
+  )
+  val baseLayout = richTextLayoutCompute(mixedSpans, 400.0f32, 14.0f32, 1.4f32)
+  val explicitBaseLayout = richTextLayoutCompute(mixedSpans, 400.0f32, 14.0f32, 1.4f32, 1.0f32)
+  if (
+    f32ToBits(baseLayout.width) != f32ToBits(explicitBaseLayout.width) ||
+      f32ToBits(baseLayout.height) != f32ToBits(explicitBaseLayout.height)
+  ) {
+    return 705u32
+  }
+  val scaledLayout = richTextLayoutCompute(mixedSpans, 400.0f32, 14.0f32, 1.4f32, 1.5f32)
+  if (scaledLayout.pieces.len != 3u64 || baseLayout.pieces.len != 3u64) { return 706u32 }
+  if (
+    (scaledLayout.pieces[1u64].height - baseLayout.pieces[1u64].height * 1.5f32).abs() > 1.0e-2f32
+  ) {
+    return 707u32
+  }
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = richText("rt_scaled", mixedSpans, 400.0f32, 14.0f32)
+    }
+  }
+  if (runtime.prevScene.monoSprites.len != 3u64) { return 708u32 }
+  val defaultSpanSize = bitsToF32(runtime.prevScene.monoSprites[0u64].sourceY)
+  val explicitSpanSize = bitsToF32(runtime.prevScene.monoSprites[1u64].sourceY)
+  val objectLabelSize = bitsToF32(runtime.prevScene.monoSprites[2u64].sourceY)
+  if (
+    (defaultSpanSize - 21.0f32).abs() > 1.0e-3f32 ||
+      (explicitSpanSize - 30.0f32).abs() > 1.0e-3f32 ||
+      (objectLabelSize - 20.0f32).abs() > 1.0e-3f32
+  ) {
+    return 709u32
+  }
+
+  // 3. StreamingText with explicit span size scales consistently under fontScale = 1.5
+  var streamDocument = streamingTextNew()
+  streamingTextAppendSpan(streamDocument, richSpan("Z").copy(fontSize = 20.0f32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = streamingText("st_scaled", streamDocument, 400.0f32, 14.0f32)
+    }
+  }
+  if (runtime.prevScene.monoSprites.len != 1u64) { return 710u32 }
+  if ((bitsToF32(runtime.prevScene.monoSprites[0u64].sourceY) - 30.0f32).abs() > 1.0e-3f32) {
+    return 711u32
+  }
+
+  // 4. selectableParticipant labels scale once and respect box clamp (no double-scaling)
+  var selectionState = selectionAreaStateNew()
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      { val _ = selectableParticipant(selectionState, "sp_small", 80.0f32, 24.0f32, "c1", "A") }
+      { val _ = selectableParticipant(selectionState, "sp_tall", 80.0f32, 40.0f32, "c2", "B") }
+    }
+  }
+  if (runtime.prevScene.monoSprites.len != 2u64) { return 712u32 }
+  val smallLabelSize = bitsToF32(runtime.prevScene.monoSprites[0u64].sourceY)
+  val tallLabelSize = bitsToF32(runtime.prevScene.monoSprites[1u64].sourceY)
+  if ((smallLabelSize - 20.0f32).abs() > 1.0e-3f32 || (tallLabelSize - 21.0f32).abs() > 1.0e-3f32) {
+    return 713u32
+  }
+  0u32
+}
+
+export fun richTextSmoke(): U32 {
+  val richTextResult = testRichText()
+  if (richTextResult != 0u32) { return richTextResult }
+  val streamingResult = testStreamingText()
+  if (streamingResult != 0u32) { return streamingResult }
+  val revealResult = testTextReveal()
+  if (revealResult != 0u32) { return revealResult }
+  val fontScaleResult = testFontScaleConsistency()
+  if (fontScaleResult != 0u32) { return fontScaleResult }
+  richTextBoldSmoke()
+}

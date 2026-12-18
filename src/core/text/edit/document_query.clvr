@@ -1,0 +1,233 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.unicode.*
+
+// TextDocument line, offset and range lookups.
+
+fun textDocLineLen(document: &TextDocument, line: U64): U64 {
+  if (line >= document.lineLengths.len) { return 0u64 }
+  document.lineLengths[line]
+}
+
+fun textDocGetLineBytes(document: &TextDocument, line: U64): Bytes {
+  if (line >= document.lineLengths.len) { return Bytes() }
+  val editId =
+    if (line < document.lineEditIds.len) { document.lineEditIds[line] } else { NODE_NONE }
+  if (editId != NODE_NONE && editId.toU64() < document.editedLines.len) {
+    return taCopyBytes(document.editedLines[editId.toU64()])
+  }
+  val baseOffset =
+    if (line < document.lineBaseOffsets.len) { document.lineBaseOffsets[line] } else { 0u64 }
+  val length = document.lineLengths[line]
+  sliceBytes(document.baseText, ByteSpan(baseOffset, length))
+}
+
+fun textDocGetLine(document: &TextDocument, line: U64): String =
+  String.fromUtf8(textDocGetLineBytes(document, line)) ?: ""
+
+/// Returns the UTF-8 byte start offset of `line`. O(1) when cached; lazy prefix walk otherwise.
+fun textDocLineStart(document: &TextDocument, line: U64): U64 {
+  val lineCount = document.lineLengths.len
+  if (lineCount == 0u64) { return 0u64 }
+  val target = if (line < lineCount) { line } else { lineCount -% 1u64 }
+  val valid =
+    if (document.validStarts <= document.lineStarts.len) { document.validStarts } else { document.lineStarts.len }
+  if (target < valid) {
+    return document.lineStarts[target]
+  }
+  var index = if (valid > 0u64) { valid -% 1u64 } else { 0u64 }
+  var accumulated = if (valid > 0u64) { document.lineStarts[index] } else { 0u64 }
+  while (index < target) decreases (target -% index) {
+    accumulated = accumulated +% document.lineLengths[index] +% 1u64
+    index = index +% 1u64
+  }
+  accumulated
+}
+
+internal fun textDocSyncStartsUpTo(document: &mut TextDocument, targetLine: U64) {
+  val lineCount = document.lineLengths.len
+  if (lineCount == 0u64) { return }
+  val limit = if (targetLine < lineCount) { targetLine } else { lineCount -% 1u64 }
+  if (document.validStarts > limit && document.lineStarts.len > limit) { return }
+  var starts = document.lineStarts.share()
+  if (starts.len < lineCount) {
+    while (starts.len < lineCount) decreases (lineCount -% starts.len) {
+      starts.push(0u64)
+    }
+  }
+  var index = if (document.validStarts > 0u64) { document.validStarts -% 1u64 } else { 0u64 }
+  if (document.validStarts == 0u64 && starts.len > 0u64) {
+    starts[0u64] = 0u64
+  }
+  var accumulated = if (index < starts.len) { starts[index] } else { 0u64 }
+  while (index < limit) decreases (limit -% index) {
+    accumulated = accumulated +% document.lineLengths[index] +% 1u64
+    index = index +% 1u64
+    if (index < starts.len) {
+      starts[index] = accumulated
+    }
+  }
+  val newValid = limit +% 1u64
+  val effectiveValid =
+    if (newValid > document.validStarts) { newValid } else { document.validStarts }
+  document = document.copy(lineStarts = starts, validStarts = effectiveValid)
+}
+
+/// Returns the 0-based line index containing UTF-8 byte `offset`.
+/// O(log N) binary search when prefix starts are valid.
+fun textDocLineOf(document: &TextDocument, offset: U64): U64 {
+  val lineCount = document.lineLengths.len
+  if (lineCount <= 1u64) { return 0u64 }
+  val clamped = if (offset <= document.totalLength) { offset } else { document.totalLength }
+  val valid =
+    if (document.validStarts <= document.lineStarts.len) { document.validStarts } else { document.lineStarts.len }
+  if (valid >= lineCount) {
+    var low = 0u64
+    var high = lineCount -% 1u64
+    while (low < high) decreases (high -% low) {
+      val middle = low +% ((high -% low +% 1u64) >> 1u64)
+      if (document.lineStarts[middle] <= clamped) {
+        low = middle
+      } else {
+        high = middle -% 1u64
+      }
+    }
+    return low
+  }
+  // Check cached prefix first via binary search
+  if (valid > 0u64) {
+    val lastValidIndex = valid -% 1u64
+    val lastValidEnd = document.lineStarts[lastValidIndex] +% document.lineLengths[lastValidIndex]
+    if (clamped <= lastValidEnd) {
+      var low = 0u64
+      var high = lastValidIndex
+      while (low < high) decreases (high -% low) {
+        val middle = low +% ((high -% low +% 1u64) >> 1u64)
+        if (document.lineStarts[middle] <= clamped) {
+          low = middle
+        } else {
+          high = middle -% 1u64
+        }
+      }
+      return low
+    }
+    var index = lastValidIndex
+    var accumulated = document.lineStarts[index]
+    while (index < lineCount -% 1u64) decreases ((lineCount -% 1u64) -% index) {
+      val nextStart = accumulated +% document.lineLengths[index] +% 1u64
+      if (clamped < nextStart) { return index }
+      accumulated = nextStart
+      index = index +% 1u64
+    }
+    return lineCount -% 1u64
+  }
+  var index = 0u64
+  var accumulated = 0u64
+  while (index < lineCount -% 1u64) decreases ((lineCount -% 1u64) -% index) {
+    val nextStart = accumulated +% document.lineLengths[index] +% 1u64
+    if (clamped < nextStart) { return index }
+    accumulated = nextStart
+    index = index +% 1u64
+  }
+  lineCount -% 1u64
+}
+
+fun textDocPosOf(document: &TextDocument, offset: U64): TextDocPos {
+  val clamped = if (offset <= document.totalLength) { offset } else { document.totalLength }
+  val line = textDocLineOf(document, clamped)
+  val start = textDocLineStart(document, line)
+  val length = textDocLineLen(document, line)
+  val rawColumn = if (clamped >= start) { clamped -% start } else { 0u64 }
+  val column = if (rawColumn <= length) { rawColumn } else { length }
+  TextDocPos(line, column)
+}
+
+fun textDocOffsetOf(document: &TextDocument, line: U64, column: U64): U64 {
+  val lineCount = document.lineLengths.len
+  if (lineCount == 0u64) { return 0u64 }
+  val clampedLine = if (line < lineCount) { line } else { lineCount -% 1u64 }
+  val start = textDocLineStart(document, clampedLine)
+  val length = textDocLineLen(document, clampedLine)
+  val clampedColumn = if (column <= length) { column } else { length }
+  start +% clampedColumn
+}
+
+fun textDocClampOffset(document: &TextDocument, offset: U64): U64 {
+  val position = textDocPosOf(document, offset)
+  val lineBytes = textDocGetLineBytes(document, position.line)
+  val safeColumn = utf8ClampBoundary(lineBytes, position.column)
+  textDocLineStart(document, position.line) +% safeColumn
+}
+
+fun textDocPrevChar(document: &TextDocument, offset: U64): U64 {
+  if (offset == 0u64) { return 0u64 }
+  val position = textDocPosOf(document, offset)
+  if (position.column > 0u64) {
+    val lineBytes = textDocGetLineBytes(document, position.line)
+    val previousColumn = graphemePrevBoundary(lineBytes, position.column)
+    return textDocLineStart(document, position.line) +% previousColumn
+  }
+  if (position.line == 0u64) { return 0u64 }
+  val previousLine = position.line -% 1u64
+  textDocLineStart(document, previousLine) +% textDocLineLen(document, previousLine)
+}
+
+fun textDocNextChar(document: &TextDocument, offset: U64): U64 {
+  if (offset >= document.totalLength) { return document.totalLength }
+  val position = textDocPosOf(document, offset)
+  val lineLength = textDocLineLen(document, position.line)
+  if (position.column < lineLength) {
+    val lineBytes = textDocGetLineBytes(document, position.line)
+    val nextColumn = graphemeNextBoundary(lineBytes, position.column)
+    return textDocLineStart(document, position.line) +% nextColumn
+  }
+  if (position.line +% 1u64 < textDocLineCount(document)) {
+    return textDocLineStart(document, position.line +% 1u64)
+  }
+  document.totalLength
+}
+
+fun textDocGetRangeBytes(document: &TextDocument, start: U64, end: U64): Bytes {
+  val clampedStart = textDocClampOffset(document, start)
+  val clampedEnd = textDocClampOffset(document, end)
+  val low = if (clampedStart <= clampedEnd) { clampedStart } else { clampedEnd }
+  val high = if (clampedStart >= clampedEnd) { clampedStart } else { clampedEnd }
+  if (high <= low) { return Bytes() }
+  val startPosition = textDocPosOf(document, low)
+  val endPosition = textDocPosOf(document, high)
+  var output = Bytes.withCapacity(high -% low)
+  if (startPosition.line == endPosition.line) {
+    val lineBytes = textDocGetLineBytes(document, startPosition.line)
+    taAppendSlice(
+      output,
+      lineBytes,
+      startPosition.column,
+      endPosition.column -% startPosition.column
+    )
+    return output
+  }
+  val firstBytes = textDocGetLineBytes(document, startPosition.line)
+  taAppendSlice(output, firstBytes, startPosition.column, firstBytes.len -% startPosition.column)
+  var line = startPosition.line +% 1u64
+  while (line < endPosition.line) decreases (endPosition.line -% line) {
+    output.push(10u8)
+    val middleBytes = textDocGetLineBytes(document, line)
+    taAppendSlice(output, middleBytes, 0u64, middleBytes.len)
+    line = line +% 1u64
+  }
+  output.push(10u8)
+  val lastBytes = textDocGetLineBytes(document, endPosition.line)
+  taAppendSlice(output, lastBytes, 0u64, endPosition.column)
+  output
+}
+
+fun textDocGetRange(document: &TextDocument, start: U64, end: U64): String =
+  String.fromUtf8(textDocGetRangeBytes(document, start, end)) ?: ""
+
+fun textDocToBytes(document: &TextDocument): Bytes =
+  textDocGetRangeBytes(document, 0u64, document.totalLength)
+
+fun textDocToString(document: &TextDocument): String =
+  String.fromUtf8(textDocToBytes(document)) ?: ""

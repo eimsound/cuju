@@ -1,0 +1,804 @@
+# Canonical Cuju Cross-Language Wire Protocol & GPU Primitive Schema (SSOT).
+#
+# Verified automatically across:
+#   - CleverLang: `src/core/protocol/*.clvr`, `src/core/render/{text_run,scene/types,scene/order}.clvr`,
+#                 `src/app/effect/{types,codec}.clvr`, `native/*/clever/src/**/*.clvr`
+#   - Rust:       `native/cuju-platform/src/{protocol,scene,effect,types}.rs`
+#   - JavaScript: `web/src/protocol/constants.js`, `web/types/cuju-web.d.ts`,
+#                 `web/src/intl_bridge.js`, `web/src/web_platform/dom_input.js`
+#   - WGSL:       `shaders/wgsl/cuju.wgsl`
+#
+# Parity tests:
+#   - `native/cuju-platform/tests/protocol_parity.rs`
+#   - `web/tests/protocol_parity.test.mjs`
+
+[meta]
+schema_version = 1
+
+[wire]
+protocol_version = 1
+scene_magic = 0x554A5543
+scene_version = 1
+no_next_frame = 0xFFFFFFFFFFFFFFFF
+frame_header_bytes = 64
+scene_header_bytes = 64
+record_header_bytes = 6
+render_mode_gpu_scene = 0
+render_mode_paint_sink = 1
+render_mode_mask = 3
+render_flag_disable_memo = 256
+render_flag_disable_patch = 512
+render_flag_force_full_rebuild = 1024
+frame_flag_has_changes = 1
+frame_flag_full_redraw = 2
+frame_flag_quit_requested = 4
+frame_flag_has_a11y_diff = 8
+
+[effect_wire]
+magic = 0x434A4546
+version = 1
+batch_cmd = 1
+batch_event = 2
+header_bytes = 16
+min_record_bytes = 14
+max_batch_items = 65536
+task_id_invalid = 0
+task_id_first = 1
+
+[host_config_wire]
+magic = 0x434A4843
+version = 2
+header_bytes = 32
+
+[notification_wire]
+magic = 0x434A4E54
+version = 1
+max_actions = 4096
+
+[font_metrics]
+max_advance_milli = 4000
+proportional_advance_count = 101
+bold_advance_extra_codepoints = [0x2013, 0x2014, 0x2022, 0x2026, 0x4E2D, 0x00E9]
+mono_probe_codepoints = [0x30, 0x4E2D, 0x1F600]
+mono_default_narrow_milli = 600
+mono_default_wide_milli = 1200
+mono_default_emoji_milli = 1200
+emoji_advance_milli = 1245
+default_fallback_advance_milli = 550
+wide_cjk_ranges = [
+  [0x1100, 0x115F],
+  [0x2E80, 0x3029],
+  [0x3030, 0x3098],
+  [0x309B, 0x9FFF],
+  [0xAC00, 0xD7A3],
+  [0xF900, 0xFAFF],
+  [0xFE10, 0xFE1F],
+  [0xFE30, 0xFE6F],
+  [0xFF01, 0xFF60],
+  [0xFFE0, 0xFFE6],
+  [0x20000, 0x2FFFF],
+]
+emoji_wide_range = [0x1F300, 0x1FAFF]
+skin_tone_modifier_range = [0x1F3FB, 0x1F3FF]
+zero_width_ranges = [
+  [0x0300, 0x036F],
+  [0x1AB0, 0x1AFF],
+  [0x1DC0, 0x1DFF],
+  [0x200B, 0x200F],
+  [0x202A, 0x202E],
+  [0x2060, 0x206F],
+  [0x20D0, 0x20FF],
+  [0xFE00, 0xFE0F],
+  [0xFE20, 0xFE2F],
+  [0xFEFF, 0xFEFF],
+  [0xE0000, 0xE007F],
+  [0xE0100, 0xE01EF],
+]
+combining_mark_ranges = [
+  [0x0300, 0x036F],
+  [0x0483, 0x0489],
+  [0x0591, 0x05BD],
+  [0x05BF, 0x05BF],
+  [0x05C1, 0x05C1],
+  [0x05C2, 0x05C2],
+  [0x05C4, 0x05C4],
+  [0x05C5, 0x05C5],
+  [0x05C7, 0x05C7],
+  [0x0610, 0x061A],
+  [0x064B, 0x065F],
+  [0x0670, 0x0670],
+  [0x06D6, 0x06DC],
+  [0x06DF, 0x06E4],
+  [0x06E7, 0x06E7],
+  [0x06E8, 0x06E8],
+  [0x06EA, 0x06ED],
+  [0x093C, 0x093C],
+  [0x0941, 0x0948],
+  [0x094D, 0x094D],
+  [0x0E31, 0x0E31],
+  [0x0E34, 0x0E3A],
+  [0x0E47, 0x0E4E],
+  [0x1AB0, 0x1AFF],
+  [0x1DC0, 0x1DFF],
+  [0x20D0, 0x20FF],
+  [0x302A, 0x302F],
+  [0x3099, 0x3099],
+  [0x309A, 0x309A],
+  [0xFE00, 0xFE0F],
+  [0xFE20, 0xFE2F],
+  [0xE0100, 0xE01EF],
+]
+emoji_symbol_bitmap_range = [0x2600, 0x27BF]
+emoji_symbol_bitmap = [
+  0x2132401F, 0x0700C44D, 0x800FFF05, 0xC8000169, 0x1AFC0000, 0x60030C83, 0x801AC130,
+  0x27BF0600, 0x2054BF24, 0x00180102, 0x00B85090, 0x00000018, 0x00E00000, 0x80010002,
+]
+extended_pictographic_low_ranges = [
+  [0x231A, 0x231A],
+  [0x231B, 0x231B],
+  [0x2328, 0x2328],
+  [0x23CF, 0x23CF],
+  [0x23E9, 0x23F3],
+  [0x23F8, 0x23FA],
+  [0x24C2, 0x24C2],
+  [0x25AA, 0x25AA],
+  [0x25AB, 0x25AB],
+  [0x25B6, 0x25B6],
+  [0x25C0, 0x25C0],
+  [0x25FB, 0x25FE],
+  [0x2934, 0x2934],
+  [0x2935, 0x2935],
+  [0x2B05, 0x2B07],
+  [0x2B1B, 0x2B1B],
+  [0x2B1C, 0x2B1C],
+  [0x2B50, 0x2B50],
+  [0x2B55, 0x2B55],
+]
+symbol_advance_ranges = [
+  [0x00A0, 0x00A0, 224],
+  [0x00AD, 0x00AD, 0],
+  [0x1F1E6, 0x1F1FF, 622],
+  [0x2212, 0x2212, 555],
+  [0x2190, 0x22FF, 1000],
+  [0x2460, 0x25FF, 1000],
+  [0x2600, 0x2BFF, 900],
+  [0xFF61, 0xFFDC, 500],
+  [0x1F000, 0x1F2FF, 1000],
+]
+special_advance_milli = [
+  [0x0009, 896],
+  [0x2013, 500],
+  [0x2014, 1000],
+  [0x2022, 420],
+  [0x2026, 834],
+]
+ascii_advance_milli = [
+  224, 323, 474, 555, 555, 921, 680, 278, 338, 338, 467, 555, 278, 347, 278, 392,
+  555, 555, 555, 555, 555, 555, 555, 555, 555, 555, 278, 278, 555, 555, 555, 474,
+  946, 608, 657, 638, 688, 589, 552, 689, 728, 293, 535, 646, 543, 812, 723, 742,
+  633, 742, 635, 596, 599, 721, 575, 878, 573, 531, 603, 338, 392, 338, 555, 559,
+  606, 563, 618, 510, 620, 554, 325, 564, 607, 275, 275, 552, 284, 926, 610, 606,
+  620, 620, 388, 468, 377, 607, 521, 802, 498, 521, 475, 338, 270, 338, 555,
+]
+
+# =============================================================================
+# Canonical RTL Locale Tables (ISO 15924 Scripts & ISO 639 Languages)
+# Mirrors `clever-i18n/runtime/src/locale.clvr` (lines 266-301).
+# =============================================================================
+
+[rtl]
+scripts = [
+  "arab", "hebr", "syrc", "thaa", "nkoo", "adlm",
+  "mand", "samr", "mend", "rohg", "tfng", "yezi",
+]
+languages = [
+  "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "ji",
+  "dv", "ckb", "syr", "nqo", "arc", "azb", "glk", "mzn", "pnb", "prs",
+]
+
+# =============================================================================
+# GPU Virtual Font Texture Sentinels (`0xFFFF_0001..0xFFFF_0004`)
+# =============================================================================
+
+[virtual_font_textures]
+Regular = 0xFFFF_0001
+Bold = 0xFFFF_0002
+MonoRegular = 0xFFFF_0003
+MonoBold = 0xFFFF_0004
+
+# =============================================================================
+# Virtual Keycodes (`KEY_*`) & Host-Emitted Non-Core Keycodes (`VK_*` / `DOM_KEY_*`)
+# =============================================================================
+
+[keys.virtual_codes]
+Backspace = 8
+Tab = 9
+Enter = 13
+Escape = 27
+Space = 32
+PageUp = 33
+PageDown = 34
+End = 35
+Home = 36
+ArrowLeft = 37
+ArrowUp = 38
+ArrowRight = 39
+ArrowDown = 40
+Delete = 46
+A = 65
+C = 67
+V = 86
+X = 88
+Y = 89
+Z = 90
+ContextMenu = 93
+F4 = 115
+F10 = 121
+
+[keys.host_virtual_codes]
+Shift = 16
+Control = 17
+Alt = 18
+Pause = 19
+CapsLock = 20
+PrintScreen = 44
+Insert = 45
+Meta = 91
+F1 = 112
+NumLock = 144
+ScrollLock = 145
+
+# =============================================================================
+# Framed TLV Stream Opcodes (`[op: u8][flags: u8][payload_len: u32 LE][payload]`)
+# =============================================================================
+
+[opcodes.input_event]
+PointerMove = 1
+PointerDown = 2
+PointerUp = 3
+PointerLeave = 4
+PointerCancel = 5
+Scroll = 6
+KeyDown = 7
+KeyUp = 8
+TextInput = 9
+ImePreedit = 10
+Resize = 11
+Focus = 12
+Appearance = 13
+ClipboardData = 14
+NativeTextFieldEvent = 15
+Tick = 16
+A11yAction = 17
+CloseRequested = 18
+FileDialogResult = 19
+ImageDecoded = 20
+FontMetrics = 21
+BoldAdvances = 22
+RegularAdvances = 23
+
+[opcodes.paint_op]
+Reset = 1
+FrameClear = 2
+BeginNode = 3
+EndNode = 4
+RetainNode = 5
+DropNode = 6
+FillQuad = 7
+DrawShadow = 8
+DrawUnderline = 9
+PushClip = 10
+PopClip = 11
+PushLayer = 12
+PopLayer = 13
+PushTransform = 14
+PopTransform = 15
+DrawGlyphSpan = 16
+DefinePath = 17
+DrawPath = 18
+DrawImage = 19
+ReleaseBitmap = 20
+PlaceTextField = 21
+
+[opcodes.platform_cmd]
+SetCursor = 1
+SetTitle = 2
+SetClipboard = 3
+RequestClipboard = 4
+SetImeEnabled = 5
+OpenPopup = 6
+ClosePopup = 7
+WindowAction = 8
+OpenFileDialog = 9
+RequestImageDecode = 10
+SetWindowMaterial = 11
+SetFontConfig = 12
+ReleaseBitmap = 13
+
+[opcodes.a11y_diff]
+SetRoot = 1
+UpsertNode = 2
+RemoveNode = 3
+SetFocus = 4
+
+[opcodes.effect_cmd]
+Delay = 1
+HttpRequest = 2
+ReadFile = 3
+WriteFile = 4
+OpenUrl = 5
+StorageGet = 6
+StorageSet = 7
+StorageRemove = 8
+CancelTask = 9
+OpenWindow = 10
+CloseWindow = 11
+Notification = 12
+
+[opcodes.effect_event]
+TimerFired = 1
+HttpResponse = 2
+FileData = 3
+StorageValue = 4
+TaskOk = 5
+TaskError = 6
+FilesDropped = 7
+UrlNavigated = 8
+Notification = 9
+
+# =============================================================================
+# Shared Wire Enums & Bitmasks
+# =============================================================================
+
+[enums.pointer_button]
+None = 0
+Primary = 1
+Secondary = 2
+Middle = 3
+
+[enums.native_text_event_kind]
+Replace = 1
+Selection = 2
+Focus = 3
+Blur = 4
+
+[enums.cursor_shape]
+Default = 0
+Pointer = 1
+Text = 2
+Crosshair = 3
+Move = 4
+Grab = 5
+Grabbing = 6
+Wait = 7
+Progress = 8
+NotAllowed = 9
+ResizeN = 10
+ResizeS = 11
+ResizeE = 12
+ResizeW = 13
+ResizeNe = 14
+ResizeNw = 15
+ResizeSe = 16
+ResizeSw = 17
+ResizeEw = 18
+ResizeNs = 19
+ResizeNesw = 20
+ResizeNwse = 21
+Hidden = 22
+
+[enums.window_action]
+Close = 0
+Minimize = 1
+Maximize = 2
+Restore = 3
+BeginDrag = 4
+BeginResize = 5
+SetFullscreen = 6
+UnsetFullscreen = 7
+
+[enums.window_material]
+None = 0
+Blur = 1
+Acrylic = 2
+Mica = 3
+MicaAlt = 4
+Vibrancy = 5
+
+[enums.cuju_theme_mode]
+System = 0
+Light = 1
+Dark = 2
+
+[enums.cuju_title_bar_style]
+System = 0
+Custom = 1
+
+[enums.a11y_role]
+Generic = 0
+Window = 1
+Group = 2
+Label = 3
+Button = 4
+TextInput = 5
+MultilineTextInput = 6
+PasswordInput = 7
+CheckBox = 8
+Switch = 9
+RadioButton = 10
+Slider = 11
+ProgressIndicator = 12
+Heading = 13
+Image = 14
+Link = 15
+List = 16
+ListItem = 17
+Menu = 18
+MenuItem = 19
+TabList = 20
+Tab = 21
+TabPanel = 22
+ScrollView = 23
+Dialog = 24
+Tooltip = 25
+Status = 26
+Alert = 27
+
+[enums.a11y_flag]
+Focusable = 1
+Clickable = 2
+Disabled = 4
+ReadOnly = 8
+Hidden = 16
+Checked = 32
+Mixed = 64
+Selected = 128
+Expanded = 256
+Modal = 512
+Required = 1024
+ContextMenu = 2048
+
+[enums.a11y_action]
+Click = 1
+Focus = 2
+Blur = 3
+SetValue = 4
+Increment = 5
+Decrement = 6
+Expand = 7
+Collapse = 8
+ScrollIntoView = 9
+ShowContextMenu = 10
+
+[enums.key_modifier]
+Shift = 1
+Control = 2
+Alt = 4
+Meta = 8
+CapsLock = 16
+NumLock = 32
+
+[enums.prim_rank]
+Shadow = 0
+Quad = 1
+Underline = 2
+MonoSprite = 3
+PolySprite = 4
+Layer = 5
+PathFill = 6
+
+[enums.path_fill_rule]
+NonZero = 0
+EvenOdd = 2
+
+[enums.layer_flag]
+Shape = 1
+Backdrop = 2
+
+[enums.popup_side]
+Below = 0
+Above = 1
+Left = 2
+Right = 3
+
+[enums.popup_alignment]
+Leading = 0
+Center = 1
+Trailing = 2
+
+[enums.popup_flag]
+LightDismiss = 16
+Opaque = 32
+
+[enums.popup_adjustment]
+Flip = 1
+Slide = 2
+Shrink = 4
+
+[popup_placement_bits]
+side_mask = 3
+align_shift = 2
+align_mask = 3
+adjustments_shift = 8
+adjustments_mask = 7
+
+[enums.text_field_flag]
+Multiline = 1
+Password = 2
+ReadOnly = 4
+Disabled = 8
+Focused = 16
+
+[enums.image_decode_kind]
+Auto = 0
+Svg = 1
+Raster = 2
+
+[enums.notification_cmd_kind]
+Post = 1
+Withdraw = 2
+
+[enums.notification_urgency]
+Low = 0
+Normal = 1
+Critical = 2
+
+[enums.notification_event_kind]
+Shown = 0
+Activated = 1
+ActionClicked = 2
+Dismissed = 3
+Withdrawn = 4
+Expired = 5
+Lost = 6
+
+[enums.glyph_span_flag]
+Bold = 1
+Monospace = 2
+Italic = 4
+
+[enums.glyph_font_id]
+Proportional = 0
+Monospace = 1
+
+# =============================================================================
+# Fixed-Size Binary Headers (`FrameHeader`, `SceneHeader`)
+# Field entries: "name:type:offset:size"
+# =============================================================================
+
+[headers.FrameHeader]
+size = 64
+align = 8
+clever_const = "FRAME_HEADER_BYTES"
+clever_type = "FrameHeader"
+fields = [
+  "frame_id:u64:0:8",
+  "next_frame_delay_ms:u64:8:8",
+  "protocol_version:u32:16:4",
+  "render_mode:u32:20:4",
+  "flags:u32:24:4",
+  "clear_color_rgba8:u32:28:4",
+  "clip_count:u32:32:4",
+  "quad_count:u32:36:4",
+  "shadow_count:u32:40:4",
+  "underline_count:u32:44:4",
+  "mono_sprite_count:u32:48:4",
+  "poly_sprite_count:u32:52:4",
+  "layer_count:u32:56:4",
+  "path_fill_count:u32:60:4",
+]
+
+[headers.SceneHeader]
+size = 64
+align = 4
+clever_const = "SCENE_HEADER_BYTES"
+clever_type = "SceneHeader"
+fields = [
+  "magic:u32:0:4",
+  "version:u32:4:4",
+  "clip_count:u32:8:4",
+  "quad_count:u32:12:4",
+  "shadow_count:u32:16:4",
+  "underline_count:u32:20:4",
+  "mono_sprite_count:u32:24:4",
+  "poly_sprite_count:u32:28:4",
+  "layer_count:u32:32:4",
+  "path_fill_count:u32:36:4",
+  "path_vertex_count:u32:40:4",
+  "damage_rect_count:u32:44:4",
+  "reserved:[u32;4]:48:16",
+]
+
+# =============================================================================
+# 8 GPU Primitive POD Layouts (Clever <-> Rust `cuju_platform::scene` <-> WGSL)
+# Field entries: "name:wgsl_type:offset:size"
+# =============================================================================
+
+[gpu_primitives.ClipRect]
+size = 48
+align = 4
+clever_const = "CLIP_CMD_BYTES"
+clever_type = "ClipCmd"
+wgsl_struct = "ClipRect"
+fields = [
+  "bounds:vec4<f32>:0:16",
+  "corner_radii:vec4<f32>:16:16",
+  "transform:vec3<f32>:32:12",
+  "clip_flags:u32:44:4",
+]
+
+[gpu_primitives.Quad]
+size = 96
+align = 4
+clever_const = "QUAD_CMD_BYTES"
+clever_type = "QuadCmd"
+wgsl_struct = "Quad"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "layer:u32:8:4",
+  "reserved1:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "background:vec4<f32>:32:16",
+  "border_color:vec4<f32>:48:16",
+  "corner_radii:vec4<f32>:64:16",
+  "border_widths:vec4<f32>:80:16",
+]
+
+[gpu_primitives.Shadow]
+size = 112
+align = 4
+clever_const = "SHADOW_CMD_BYTES"
+clever_type = "ShadowCmd"
+wgsl_struct = "Shadow"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "layer:u32:8:4",
+  "inset:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "corner_radii:vec4<f32>:32:16",
+  "shape_bounds:vec4<f32>:48:16",
+  "shape_radii:vec4<f32>:64:16",
+  "color:vec4<f32>:80:16",
+  "sigma:f32:96:4",
+  "reserved0:u32:100:4",
+  "reserved1:u32:104:4",
+  "reserved2:u32:108:4",
+]
+
+[gpu_primitives.Underline]
+size = 64
+align = 4
+clever_const = "UNDERLINE_CMD_BYTES"
+clever_type = "UnderlineCmd"
+wgsl_struct = "Underline"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "wavy:u32:8:4",
+  "layer:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "color:vec4<f32>:32:16",
+  "thickness:f32:48:4",
+  "amplitude:f32:52:4",
+  "wavelength:f32:56:4",
+  "reserved0:u32:60:4",
+]
+
+[gpu_primitives.MonoSprite]
+size = 64
+align = 4
+clever_const = "MONO_SPRITE_CMD_BYTES"
+clever_type = "MonoSpriteCmd"
+wgsl_struct = "MonoSprite"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "texture_id:u32:8:4",
+  "layer:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "color:vec4<f32>:32:16",
+  "source:vec4<f32>:48:16",
+]
+
+[gpu_primitives.PolySprite]
+size = 96
+align = 4
+clever_const = "POLY_SPRITE_CMD_BYTES"
+clever_type = "PolySpriteCmd"
+wgsl_struct = "PolySprite"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "texture_id:u32:8:4",
+  "layer:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "source:vec4<f32>:32:16",
+  "corner_radii:vec4<f32>:48:16",
+  "tint:vec4<f32>:64:16",
+  "nearest:u32:80:4",
+  "reserved0:u32:84:4",
+  "reserved1:u32:88:4",
+  "reserved2:u32:92:4",
+]
+
+[gpu_primitives.LayerComposite]
+size = 80
+align = 4
+clever_const = "LAYER_CMD_BYTES"
+clever_type = "LayerCmd"
+wgsl_struct = "LayerComposite"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "layer:u32:8:4",
+  "source:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "corner_radii:vec4<f32>:32:16",
+  "content_bounds:vec4<f32>:48:16",
+  "opacity:f32:64:4",
+  "backdrop_sigma:f32:68:4",
+  "flags:u32:72:4",
+  "reserved0:u32:76:4",
+]
+
+[gpu_primitives.GpuPathFill]
+size = 64
+align = 4
+wgsl_struct = "PathFill"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "piece_count:u32:8:4",
+  "layer:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "color:vec4<f32>:32:16",
+  "is_color:u32:48:4",
+  "coverage_layer:u32:52:4",
+  "coverage_offset:vec2<f32>:56:8",
+]
+
+# =============================================================================
+# Auxiliary & Wire-Only Fixed-Size GPU Scene Stream Records (`PathFill`, `PathVertex`, `DamageRect`)
+# =============================================================================
+
+[scene_records.PathFill]
+size = 56
+align = 4
+clever_const = "PATH_FILL_CMD_BYTES"
+clever_type = "PathFillCmd"
+fields = [
+  "order:u32:0:4",
+  "clip:u32:4:4",
+  "vertex_count:u32:8:4",
+  "layer:u32:12:4",
+  "bounds:vec4<f32>:16:16",
+  "color:vec4<f32>:32:16",
+  "fill_rule:u32:48:4",
+  "vertex_start:u32:52:4",
+]
+
+[scene_records.PathVertex]
+size = 16
+align = 4
+clever_const = "PATH_VERTEX_CMD_BYTES"
+clever_type = "PathVertexCmd"
+fields = [
+  "x:f32:0:4",
+  "y:f32:4:4",
+  "u:f32:8:4",
+  "v:f32:12:4",
+]
+
+[scene_records.DamageRect]
+size = 16
+align = 4
+clever_const = "DAMAGE_RECT_CMD_BYTES"
+clever_type = "DamageRectCmd"
+fields = [
+  "x:i32:0:4",
+  "y:i32:4:4",
+  "width:u32:8:4",
+  "height:u32:12:4",
+]

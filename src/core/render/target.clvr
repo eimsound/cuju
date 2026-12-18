@@ -1,0 +1,1278 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.damage.*
+import self.core.render.paint_sink.*
+import self.core.render.path.*
+import self.core.render.scene.*
+
+// Cohesive presentation backend boundary encapsulating `GpuScene` and `PaintSink` dispatch,
+// clip/transform scopes, primitive span capture/shift/reorder, clear color and frame finalization.
+
+/// Active presentation target for a frame, hiding dual-backend representation from `src/core/ui/`.
+data PresentationTarget(
+  val mode: RenderMode,
+  val scene: GpuScene,
+  val paintSink: PaintSink,
+  val paintSinkBytes: Buf<U8>
+)
+
+/// Backend clip/transform handle opened for a container and closed/patched on container end.
+data PresentationClipHandle(
+  val clipIndex: U32,
+  val parentClipIndex: U32,
+  val paintClipOpened: Bool = false,
+  val paintClipOffset: U64 = 0u64,
+  val paintTransformOpened: Bool = false,
+  val paintTransformOffset: U64 = 0u64
+)
+
+/// Opaque guard returned by `Ui.pushClip` and consumed by `Ui.popClip`.
+data ClipGuard(
+  val sceneClipPushed: Bool,
+  val paintClipPushed: Bool
+)
+
+/// Result of finalizing presentation output at the end of a frame.
+data PresentationFinishResult(
+  val header: FrameHeader,
+  val fullRedraw: Bool,
+  val visualChanged: Bool,
+  val droppedNodes: U32,
+  val tileGrid: SceneTileGrid
+)
+
+private fun takeTargetBytes(field: &mut Buf<U8>): Buf<U8> {
+  val value = field.share()
+  field = Bytes()
+  value
+}
+
+private fun putTargetBytes(field: &mut Buf<U8>, value: Buf<U8>) {
+  field = value
+}
+
+/// Unbounded clip rect used while measuring a Viewbox before its final transform is known.
+fun targetViewboxOpenClip(): Rect = Rect(-1.0e6f32, -1.0e6f32, 2.0e6f32, 2.0e6f32)
+
+/// Whether `mode` uses physical-pixel snapping and recorded primitive span shifting.
+@noabort
+fun targetSupportsSpanShift(mode: RenderMode): Bool = mode == RenderMode.GpuScene
+
+/// Snaps `rectangle` to physical pixels when `mode` renders via `GpuScene`.
+fun targetSnapRect(mode: RenderMode, scale: F32, rectangle: Rect): Rect =
+  if (mode == RenderMode.GpuScene) { snapRect(rectangle, scale) } else { rectangle }
+
+/// Rounds `value` to the nearest device pixel when `mode` renders via `GpuScene`.
+fun targetRoundToPixel(mode: RenderMode, scale: F32, value: F32): F32 =
+  if (mode == RenderMode.GpuScene) { roundToDevicePixel(value, validScale(scale)) } else { value }
+
+/// Effective scale factor used for pixel snapping in `mode`.
+fun targetEffectiveSnapScale(mode: RenderMode, scale: F32): F32 =
+  if (mode == RenderMode.GpuScene) { validScale(scale) } else { 1.0f32 }
+
+/// Constructs a fresh frame `PresentationTarget` from viewport dimensions and previous `PaintSink`.
+fun targetNew(
+  mode: RenderMode,
+  widthPixels: U32,
+  heightPixels: U32,
+  scale: F32,
+  previousPaintSink: PaintSink
+): PresentationTarget = PresentationTarget(
+  mode = mode,
+  scene = sceneNewPhysical(widthPixels, heightPixels, scale),
+  paintSink = previousPaintSink,
+  paintSinkBytes = Bytes()
+)
+
+/// Emits the root frame clear and background quad, opening the root PaintSink node when applicable.
+fun targetBeginFrame(
+  target: &mut PresentationTarget,
+  rootId: U64,
+  viewport: Rect,
+  clearColor: U32,
+  scaleBits: U32,
+  widthPixels: U32,
+  heightPixels: U32,
+  forceFullRebuild: Bool
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    scenePushQuad(
+      target.scene,
+      viewport,
+      rgba8ToF32x4(clearColor),
+      ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+      edgesZero(),
+      cornerRadiiZero()
+    )
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psBeginFrame(target.paintSink)
+    if (forceFullRebuild) {
+      psReset(target.paintSink, output)
+    }
+    psFrameClear(
+      target.paintSink,
+      output,
+      clearColor,
+      scaleBits,
+      widthPixels,
+      heightPixels
+    )
+    psBeginNode(
+      target.paintSink,
+      output,
+      rootId,
+      0.0f32,
+      0.0f32,
+      viewport.width,
+      viewport.height,
+      b"root"
+    )
+    psFillQuad(
+      target.paintSink,
+      output,
+      viewport,
+      rgba8ToF32x4(clearColor),
+      ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+      edgesZero(),
+      cornerRadiiZero()
+    )
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Pushes a filled/bordered quad primitive and returns its scene quad index (or `NODE_NONE`).
+fun targetPushQuad(
+  target: &mut PresentationTarget,
+  bounds: Rect,
+  background: ColorF32,
+  borderColor: ColorF32,
+  borderWidths: Edges,
+  radii: CornerRadii
+): U32 {
+  if (target.mode == RenderMode.GpuScene) {
+    scenePushQuad(target.scene, bounds, background, borderColor, borderWidths, radii)
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psFillQuad(target.paintSink, output, bounds, background, borderColor, borderWidths, radii)
+    putTargetBytes(target.paintSinkBytes, output)
+    NODE_NONE
+  }
+}
+
+/// Pushes a box shadow primitive and returns its scene shadow index (or `NODE_NONE`).
+fun targetPushShadowIndexed(
+  target: &mut PresentationTarget,
+  bounds: Rect,
+  radius: F32,
+  sigma: F32,
+  colorRgba8: U32,
+  offsetX: F32,
+  offsetY: F32,
+  spread: F32
+): U32 {
+  if (!(sigma > 0.0f32) || colorRgba8 == 0u32) { return NODE_NONE }
+  val safeRadius = f32Max(0.0f32, radius)
+  val radii = cornerRadiiUniform(safeRadius)
+  val color = rgba8ToF32x4(colorRgba8)
+  if (target.mode == RenderMode.GpuScene) {
+    val boxBounds = snapRect(bounds, target.scene.scale)
+    val shapeRaw = Rect(
+      bounds.x + offsetX - spread,
+      bounds.y + offsetY - spread,
+      f32Max(0.0f32, bounds.width + spread * 2.0f32),
+      f32Max(0.0f32, bounds.height + spread * 2.0f32)
+    )
+    val shapeBounds = snapRect(shapeRaw, target.scene.scale)
+    val shapeRadii = cornerRadiiUniform(f32Max(0.0f32, safeRadius + spread))
+    scenePushShadow(
+      target.scene,
+      boxBounds,
+      radii,
+      shapeBounds,
+      shapeRadii,
+      color,
+      sigma,
+      0u32
+    )
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psDrawShadow(
+      target.paintSink,
+      output,
+      bounds,
+      radii,
+      offsetX,
+      offsetY,
+      sigma,
+      spread,
+      color,
+      0u32
+    )
+    putTargetBytes(target.paintSinkBytes, output)
+    NODE_NONE
+  }
+}
+
+/// Pushes a box shadow primitive.
+fun targetPushShadow(
+  target: &mut PresentationTarget,
+  bounds: Rect,
+  radius: F32,
+  sigma: F32,
+  colorRgba8: U32,
+  offsetX: F32,
+  offsetY: F32,
+  spread: F32
+) {
+  val _ = targetPushShadowIndexed(
+    target,
+    bounds,
+    radius,
+    sigma,
+    colorRgba8,
+    offsetX,
+    offsetY,
+    spread
+  )
+}
+
+/// Pushes a straight or wavy underline primitive.
+fun targetPushUnderline(
+  target: &mut PresentationTarget,
+  bounds: Rect,
+  colorRgba8: U32,
+  thickness: F32,
+  wavy: U32
+) {
+  val color = rgba8ToF32x4(colorRgba8)
+  if (target.mode == RenderMode.GpuScene) {
+    scenePushUnderline(target.scene, bounds, color, thickness, 1.0f32, 4.0f32, wavy)
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psDrawUnderline(target.paintSink, output, bounds, color, thickness, wavy)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Pushes an image/bitmap primitive.
+fun targetPushImage(
+  target: &mut PresentationTarget,
+  bitmapId: U32,
+  source: Rect,
+  destination: Rect,
+  radius: F32,
+  tintRgba8: U32,
+  nearest: Bool
+) {
+  val radii = cornerRadiiUniform(f32Max(0.0f32, radius))
+  val nearestFlag = if (nearest) { 1u32 } else { 0u32 }
+  if (target.mode == RenderMode.GpuScene) {
+    scenePushPolySprite(
+      target.scene,
+      bitmapId,
+      destination,
+      source.x,
+      source.y,
+      source.width,
+      source.height,
+      radii,
+      rgba8ToF32x4(tintRgba8),
+      nearestFlag
+    )
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psDrawImage(
+      target.paintSink,
+      output,
+      bitmapId,
+      source,
+      destination,
+      radii,
+      tintRgba8,
+      nearestFlag
+    )
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Pushes a vector path fill or stroke primitive.
+fun targetPushVectorPath(
+  target: &mut PresentationTarget,
+  pathId: U32,
+  viewbox: Rect,
+  svgData: &Bytes,
+  bounds: Rect,
+  isStroke: Bool,
+  strokeWidth: F32,
+  colorRgba8: U32,
+  vertices: &Buf<PathVertexCmd>,
+  evenOdd: Bool
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    scenePushPathFill(
+      target.scene,
+      bounds,
+      rgba8ToF32x4(colorRgba8),
+      pathFillRuleFlag(evenOdd),
+      vertices
+    )
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psDefinePath(
+      target.paintSink,
+      output,
+      pathId,
+      if (evenOdd) { 1u32 } else { 0u32 },
+      viewbox,
+      svgData
+    )
+    psDrawPath(
+      target.paintSink,
+      output,
+      pathId,
+      bounds,
+      if (isStroke) { 1u32 } else { 0u32 },
+      strokeWidth,
+      colorRgba8
+    )
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Places a native host text field in `PaintSink` mode (no-op in `GpuScene` mode).
+fun targetPlaceNativeTextField(
+  target: &mut PresentationTarget,
+  fieldId: U64,
+  bounds: Rect,
+  fieldFlags: U32,
+  selectionStart: U32,
+  selectionEnd: U32,
+  scaledFontSize: F32,
+  textColorRgba8: U32,
+  text: &Bytes
+) {
+  if (target.mode != RenderMode.PaintSink) { return }
+  var output = takeTargetBytes(target.paintSinkBytes)
+  psPlaceTextField(
+    target.paintSink,
+    output,
+    fieldId,
+    bounds,
+    fieldFlags,
+    selectionStart,
+    selectionEnd,
+    scaledFontSize,
+    textColorRgba8,
+    text
+  )
+  putTargetBytes(target.paintSinkBytes, output)
+}
+
+/// Emits a shaped backend-agnostic `TextRun` to the active presentation backend.
+fun targetDrawTextRun(target: &mut PresentationTarget, run: &TextRun) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneDrawTextRun(target.scene, run)
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psDrawTextRun(target.paintSink, output, run)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Opens a transform-aware rectangular clip for clipped text painting; returns whether a clip must be popped.
+fun targetPushTextClip(target: &mut PresentationTarget, bounds: Rect): Bool {
+  if (target.mode == RenderMode.GpuScene) {
+    val snapped = snapRect(bounds, target.scene.scale)
+    val parentClipIndex = sceneCurrentClip(target.scene)
+    val parent = sceneClipTransform(target.scene, parentClipIndex)
+    val physicalClip = sceneMapRectToClipSpace(target.scene, parentClipIndex, snapped)
+    val _ = scenePushClip(
+      target.scene,
+      physicalClip,
+      cornerRadiiZero(),
+      parent.scale,
+      parent.translateX,
+      parent.translateY,
+      0u32
+    )
+    true
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    val opened = psPushClip(target.paintSink, output, bounds, cornerRadiiZero())
+    putTargetBytes(target.paintSinkBytes, output)
+    opened
+  }
+}
+
+/// Closes a clip previously opened by `targetPushTextClip`.
+fun targetPopTextClip(target: &mut PresentationTarget, opened: Bool) {
+  if (!opened) { return }
+  if (target.mode == RenderMode.GpuScene) {
+    scenePopClip(target.scene)
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psPopClip(target.paintSink, output)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Pushes a transform-aware rounded-rectangle clip onto the active presentation backend.
+fun targetPushClip(target: &mut PresentationTarget, bounds: Rect, radius: F32): ClipGuard {
+  val safeRadius = sanitizeNonNegF32(radius)
+  val clampedBounds = Rect(
+    bounds.x,
+    bounds.y,
+    f32Max(0.0f32, bounds.width),
+    f32Max(0.0f32, bounds.height)
+  )
+  if (target.mode == RenderMode.GpuScene) {
+    val parentClipIndex = sceneCurrentClip(target.scene)
+    val parent = sceneClipTransform(target.scene, parentClipIndex)
+    val physicalClip = sceneMapRectToClipSpace(target.scene, parentClipIndex, clampedBounds)
+    val clipIndex = scenePushClip(
+      target.scene,
+      physicalClip,
+      cornerRadiiUniform(safeRadius * parent.scale),
+      parent.scale,
+      parent.translateX,
+      parent.translateY,
+      1u32
+    )
+    ClipGuard(clipIndex != SCENE_CLIP_ROOT && clipIndex != NODE_NONE, false)
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    val pushed = psPushClip(target.paintSink, output, clampedBounds, cornerRadiiUniform(safeRadius))
+    putTargetBytes(target.paintSinkBytes, output)
+    ClipGuard(false, pushed)
+  }
+}
+
+/// Pops a clip previously pushed by `targetPushClip`.
+fun targetPopClip(target: &mut PresentationTarget, guard: ClipGuard) {
+  if (guard.sceneClipPushed && target.mode == RenderMode.GpuScene) {
+    val _ = scenePopClip(target.scene)
+  } else if (guard.paintClipPushed && target.mode == RenderMode.PaintSink) {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    val _ = psPopClip(target.paintSink, output)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Begins a top-level overlay presentation scope.
+fun targetBeginOverlay(target: &mut PresentationTarget) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneBeginOverlay(target.scene)
+  }
+}
+
+/// Ends a top-level overlay presentation scope.
+fun targetEndOverlay(target: &mut PresentationTarget) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneEndOverlay(target.scene)
+  }
+}
+
+/// Begins a retained paint node in `PaintSink` mode (returns false in `GpuScene` mode).
+fun targetBeginNode(
+  target: &mut PresentationTarget,
+  nodeId: U64,
+  bounds: Rect,
+  testId: &Bytes
+): Bool {
+  if (target.mode != RenderMode.PaintSink) { return false }
+  var output = takeTargetBytes(target.paintSinkBytes)
+  val opened = psBeginNode(
+    target.paintSink,
+    output,
+    nodeId,
+    bounds.x,
+    bounds.y,
+    bounds.width,
+    bounds.height,
+    testId
+  )
+  putTargetBytes(target.paintSinkBytes, output)
+  opened
+}
+
+/// Ends the active retained paint node in `PaintSink` mode.
+fun targetEndNode(target: &mut PresentationTarget) {
+  if (target.mode != RenderMode.PaintSink) { return }
+  var output = takeTargetBytes(target.paintSinkBytes)
+  psEndNode(target.paintSink, output)
+  putTargetBytes(target.paintSinkBytes, output)
+}
+
+/// Attempts to retain a previous frame's paint node in `PaintSink` mode.
+fun targetTryRetainNode(target: &mut PresentationTarget, nodeId: U64, x: F32, y: F32): Bool {
+  if (target.mode != RenderMode.PaintSink) { return false }
+  var output = takeTargetBytes(target.paintSinkBytes)
+  val retained = psRetainNode(target.paintSink, output, nodeId, x, y)
+  putTargetBytes(target.paintSinkBytes, output)
+  retained
+}
+
+/// Opens a container clip or Viewbox clip/transform scope.
+fun targetOpenContainerClip(
+  target: &mut PresentationTarget,
+  isViewbox: Bool,
+  clip: Bool,
+  sceneClipRectangle: Rect,
+  paintClipRectangle: Rect,
+  bounds: Rect,
+  radius: F32
+): PresentationClipHandle {
+  if (isViewbox) {
+    if (target.mode == RenderMode.GpuScene) {
+      val parentClipIndex = sceneCurrentClip(target.scene)
+      val clipIndex = scenePushClipUnclipped(
+        target.scene,
+        targetViewboxOpenClip(),
+        cornerRadiiUniform(0.0f32),
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        1u32
+      )
+      PresentationClipHandle(clipIndex = clipIndex, parentClipIndex = parentClipIndex)
+    } else {
+      var output = takeTargetBytes(target.paintSinkBytes)
+      var clipOpened = false
+      var clipOffset = 0u64
+      if (clip) {
+        clipOffset = output.len
+        clipOpened =
+          psPushClip(target.paintSink, output, paintClipRectangle, cornerRadiiUniform(0.0f32))
+      }
+      val transformOffset = output.len
+      val transformOpened =
+        psPushTransform(target.paintSink, output, 1.0f32, 0.0f32, 0.0f32, bounds.x, bounds.y)
+      putTargetBytes(target.paintSinkBytes, output)
+      PresentationClipHandle(
+        clipIndex = SCENE_CLIP_ROOT,
+        parentClipIndex = SCENE_CLIP_ROOT,
+        paintClipOpened = clipOpened,
+        paintClipOffset = clipOffset,
+        paintTransformOpened = transformOpened,
+        paintTransformOffset = transformOffset
+      )
+    }
+  } else if (clip) {
+    if (target.mode == RenderMode.GpuScene) {
+      val parentClipIndex = sceneCurrentClip(target.scene)
+      val parent = sceneClipTransform(target.scene, parentClipIndex)
+      val physicalClip =
+        sceneMapRectToClipSpace(target.scene, parentClipIndex, sceneClipRectangle)
+      val clipIndex = scenePushClip(
+        target.scene,
+        physicalClip,
+        cornerRadiiUniform(f32Max(0.0f32, radius) * parent.scale),
+        parent.scale,
+        parent.translateX,
+        parent.translateY,
+        1u32
+      )
+      PresentationClipHandle(clipIndex = clipIndex, parentClipIndex = parentClipIndex)
+    } else {
+      var output = takeTargetBytes(target.paintSinkBytes)
+      val opened =
+        psPushClip(target.paintSink, output, paintClipRectangle, cornerRadiiUniform(radius))
+      putTargetBytes(target.paintSinkBytes, output)
+      PresentationClipHandle(SCENE_CLIP_ROOT, SCENE_CLIP_ROOT, paintClipOpened = opened)
+    }
+  } else {
+    PresentationClipHandle(SCENE_CLIP_ROOT, SCENE_CLIP_ROOT)
+  }
+}
+
+/// Tightens a content-sized container's provisional clip to its resolved bounds.
+fun targetRefitContainerClip(
+  target: &mut PresentationTarget,
+  clipHandle: PresentationClipHandle,
+  bounds: Rect
+) {
+  if (
+    target.mode != RenderMode.GpuScene || clipHandle.clipIndex == SCENE_CLIP_ROOT ||
+      clipHandle.clipIndex == NODE_NONE
+  ) {
+    return
+  }
+  val physicalClip = sceneMapRectToClipSpace(target.scene, clipHandle.parentClipIndex, bounds)
+  val _ = sceneRefitClipWithDescendants(target.scene, clipHandle.clipIndex, physicalClip)
+}
+
+/// Resizes a container's provisional backdrop quad once its final bounds are known.
+fun targetResizeBackdropQuad(
+  target: &mut PresentationTarget,
+  backgroundQuadIndex: U32,
+  bounds: Rect
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneResizeQuadBounds(target.scene, backgroundQuadIndex, bounds)
+  }
+}
+
+/// Resizes a container's provisional backdrop shadow once its final bounds are known.
+fun targetResizeBackdropShadow(
+  target: &mut PresentationTarget,
+  shadowIndex: U32,
+  bounds: Rect,
+  offsetY: F32
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneResizeShadowBounds(target.scene, shadowIndex, bounds, offsetY)
+  }
+}
+
+private fun patchSurfacePrefixOp(
+  output: &mut Buf<U8>,
+  cursor: &mut U64,
+  bodyStart: U64,
+  operation: &PaintOp
+) {
+  if (cursor >= bodyStart) { return }
+  val header = readRecordHeader(output, cursor) ?: return
+  if (header.nextOffset > bodyStart) { return }
+  val _ = psPatchOpInPlace(output, cursor, operation)
+  cursor = header.nextOffset
+}
+
+/// Patches an auto-sized surface's PaintSink prefix (`BeginNode`, optional `DrawShadow`,
+/// optional `FillQuad`, optional `PushClip`) in place at its final bounds with zero child-byte copying.
+fun targetRewriteSurfacePaintPrefix(
+  target: &mut PresentationTarget,
+  prefixStart: U64,
+  bodyStart: U64,
+  nodeId: U64,
+  bounds: Rect,
+  testId: &Bytes,
+  paintOpened: Bool,
+  hasShadow: Bool,
+  shadowSigma: F32,
+  shadowOffsetY: F32,
+  shadowColorRgba8: U32,
+  hasBackground: Bool,
+  backgroundRgba8: U32,
+  borderRgba8: U32,
+  borderWidth: F32,
+  radius: F32,
+  paintClipOpened: Bool
+) {
+  if (
+    target.mode != RenderMode.PaintSink || bodyStart < prefixStart ||
+      bodyStart > target.paintSinkBytes.len
+  ) {
+    return
+  }
+  var output = takeTargetBytes(target.paintSinkBytes)
+  var cursor = prefixStart
+  val safeRadius = sanitizeNonNegF32(radius)
+  val safeBorderWidth = sanitizeNonNegF32(borderWidth)
+  if (paintOpened) {
+    var testIdCopy = Bytes.withCapacity(testId.len)
+    testIdCopy.append(testId)
+    patchSurfacePrefixOp(
+      output,
+      cursor,
+      bodyStart,
+      PaintOp.BeginNode(
+        nodeId,
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        testIdCopy
+      )
+    )
+  }
+  if (hasShadow && shadowSigma > 0.0f32 && shadowColorRgba8 != 0u32) {
+    patchSurfacePrefixOp(
+      output,
+      cursor,
+      bodyStart,
+      PaintOp.DrawShadow(
+        bounds,
+        cornerRadiiUniform(safeRadius),
+        0.0f32,
+        shadowOffsetY,
+        shadowSigma,
+        0.0f32,
+        rgba8ToF32x4(shadowColorRgba8),
+        0u32
+      )
+    )
+  }
+  if (hasBackground) {
+    patchSurfacePrefixOp(
+      output,
+      cursor,
+      bodyStart,
+      PaintOp.FillQuad(
+        bounds,
+        rgba8ToF32x4(backgroundRgba8),
+        rgba8ToF32x4(borderRgba8),
+        edgesUniform(safeBorderWidth),
+        cornerRadiiUniform(safeRadius)
+      )
+    )
+  }
+  if (paintClipOpened) {
+    patchSurfacePrefixOp(
+      output,
+      cursor,
+      bodyStart,
+      PaintOp.PushClip(bounds, cornerRadiiUniform(safeRadius))
+    )
+  }
+  putTargetBytes(target.paintSinkBytes, output)
+}
+
+/// Closes a container's clip scope on the active presentation backend.
+fun targetCloseContainerClip(
+  target: &mut PresentationTarget,
+  clipHandle: PresentationClipHandle
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    if (clipHandle.clipIndex != SCENE_CLIP_ROOT && clipHandle.clipIndex != NODE_NONE) {
+      val _ = scenePopClip(target.scene)
+    }
+  } else if (clipHandle.paintClipOpened) {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    val _ = psPopClip(target.paintSink, output)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Closes any unclosed transform and clip scopes belonging to a stranded child container frame.
+fun targetUnwindContainerClip(
+  target: &mut PresentationTarget,
+  clipHandle: PresentationClipHandle
+) {
+  if (target.mode == RenderMode.PaintSink && clipHandle.paintTransformOpened) {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    val _ = psPopTransform(target.paintSink, output)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+  targetCloseContainerClip(target, clipHandle)
+}
+
+/// Applies a resolved Viewbox transform to recorded scene clips or PaintSink ops.
+fun targetApplyViewboxTransform(
+  target: &mut PresentationTarget,
+  clipHandle: PresentationClipHandle,
+  clip: Bool,
+  bounds: Rect,
+  contentLeft: F32,
+  boxX: F32,
+  viewboxScale: F32,
+  offsetX: F32,
+  offsetY: F32,
+  viewboxTranslateX: F32,
+  viewboxTranslateY: F32
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    if (clipHandle.clipIndex == SCENE_CLIP_ROOT || clipHandle.clipIndex == NODE_NONE) { return }
+    val parent = sceneClipTransform(target.scene, clipHandle.parentClipIndex)
+    val finalScale = parent.scale * viewboxScale
+    val finalTranslateX = viewboxTranslateX * parent.scale + parent.translateX
+    val finalTranslateY = viewboxTranslateY * parent.scale + parent.translateY
+    val clipRectangle = if (!(viewboxScale > 0.0f32)) {
+      rectZero()
+    } else if (clip) {
+      sceneMapRectToClipSpace(target.scene, clipHandle.parentClipIndex, bounds)
+    } else {
+      targetViewboxOpenClip()
+    }
+    val _ = sceneUpdateClipTransform(
+      target.scene,
+      clipHandle.clipIndex,
+      clipRectangle,
+      finalScale,
+      finalTranslateX,
+      finalTranslateY
+    )
+    sceneTransformDescendantClips(
+      target.scene,
+      clipHandle.clipIndex +% 1u32,
+      target.scene.clips.len.truncU32(),
+      finalScale,
+      finalTranslateX,
+      finalTranslateY
+    )
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    if (clipHandle.paintClipOpened) {
+      psPatchOpInPlace(
+        output,
+        clipHandle.paintClipOffset,
+        PaintOp.PushClip(bounds, cornerRadiiUniform(0.0f32))
+      )
+    }
+    if (clipHandle.paintTransformOpened) {
+      psPatchOpInPlace(
+        output,
+        clipHandle.paintTransformOffset,
+        PaintOp.PushTransform(
+          viewboxScale,
+          boxX + offsetX - contentLeft,
+          offsetY,
+          contentLeft,
+          bounds.y
+        )
+      )
+      val _ = psPopTransform(target.paintSink, output)
+    }
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+}
+
+/// Opens a deferred-placement settle scope; returns the PaintSink transform offset when applicable.
+fun targetOpenSettle(target: &mut PresentationTarget): U64? {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneBeginUnplaced(target.scene)
+    return null
+  }
+  var output = takeTargetBytes(target.paintSinkBytes)
+  val offset = output.len
+  val opened = psPushTransform(target.paintSink, output, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  putTargetBytes(target.paintSinkBytes, output)
+  if (opened) { Some(offset) } else { null }
+}
+
+/// Closes a deferred-placement settle scope and translates recorded primitives by `(dx, dy)`.
+fun targetCloseSettle(
+  target: &mut PresentationTarget,
+  settleOffset: U64?,
+  spanStart: PrimitiveSpan,
+  dx: F32,
+  dy: F32
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneEndUnplaced(target.scene)
+  }
+  if (settleOffset != null) {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psPatchOpInPlace(
+      output,
+      settleOffset,
+      PaintOp.PushTransform(1.0f32, dx, dy, 0.0f32, 0.0f32)
+    )
+    psPopTransform(target.paintSink, output)
+    putTargetBytes(target.paintSinkBytes, output)
+  }
+  if (dx.abs() <= 1.0e-4f32 && dy.abs() <= 1.0e-4f32) { return }
+  if (target.mode == RenderMode.GpuScene) {
+    val span = sceneEndSpan(target.scene, spanStart)
+    sceneShiftSpan(target.scene, span, dx, dy)
+  }
+}
+
+/// Translates a recorded child primitive span by `(dx, dy)` when the backend supports span shifts.
+fun targetShiftSpan(target: &mut PresentationTarget, span: PrimitiveSpan, dx: F32, dy: F32) {
+  if (target.mode == RenderMode.GpuScene) {
+    sceneShiftSpan(target.scene, span, dx, dy)
+  }
+}
+
+/// Reorders recorded child draw output according to `zOrderPermutation` on the active presentation backend.
+fun targetReorderChildSpans(
+  target: &mut PresentationTarget,
+  childSpans: &Buf<PrimitiveSpan>,
+  paintStarts: &Buf<U64>,
+  paintEnds: &Buf<U64>,
+  zOrderPermutation: &Buf<U64>
+) {
+  if (target.mode == RenderMode.GpuScene) {
+    val layerId = sceneCurrentLayer(target.scene)
+    sceneReorderChildSpans(target.scene, childSpans, zOrderPermutation, layerId)
+  } else {
+    psReorderSlices(target.paintSinkBytes, paintStarts, paintEnds, zOrderPermutation)
+  }
+}
+
+/// Replays a memoized subtree's recorded paint output; returns null if it must be rebuilt.
+fun targetReplaySubtree(
+  target: &mut PresentationTarget,
+  previousScene: &GpuScene,
+  previousSpan: PrimitiveSpan,
+  nodeId: U64,
+  origin: Point
+): PrimitiveSpan? {
+  if (target.mode == RenderMode.GpuScene) {
+    val currentClip = sceneCurrentClip(target.scene)
+    val currentLayer = sceneCurrentLayer(target.scene)
+    val span = sceneReplaySpan(
+      previousScene,
+      previousSpan,
+      target.scene,
+      0.0f32,
+      0.0f32,
+      currentClip,
+      currentLayer
+    )
+    Some(span)
+  } else if (targetTryRetainNode(target, nodeId, origin.x, origin.y)) {
+    Some(primitiveSpanEmpty())
+  } else {
+    null
+  }
+}
+
+/// Replays a single leaf's GPU primitive span from `previousScene`.
+fun targetReplayLeaf(
+  target: &mut PresentationTarget,
+  previousScene: &GpuScene,
+  previousSpan: PrimitiveSpan
+): PrimitiveSpan? {
+  if (target.mode != RenderMode.GpuScene) { return null }
+  val currentClip = sceneCurrentClip(target.scene)
+  val currentLayer = sceneCurrentLayer(target.scene)
+  Some(
+    sceneReplaySpan(
+      previousScene,
+      previousSpan,
+      target.scene,
+      0.0f32,
+      0.0f32,
+      currentClip,
+      currentLayer
+    )
+  )
+}
+
+/// Patches a replayed leaf's primary quad appearance and mono-sprite text color in place.
+fun targetPatchLeafQuadAndText(
+  target: &mut PresentationTarget,
+  span: PrimitiveSpan,
+  backgroundRgba8: U32,
+  borderRgba8: U32,
+  borderWidth: F32,
+  radius: F32,
+  textRgba8: U32
+): Bool {
+  if (target.mode != RenderMode.GpuScene) { return false }
+  if (sceneSpanLen(span.quadStart, span.quadEnd) == 0u32) { return false }
+  val patched = scenePatchQuadAppearance(
+    target.scene,
+    span.quadStart,
+    rgba8ToF32x4(backgroundRgba8),
+    rgba8ToF32x4(borderRgba8),
+    edgesUniform(f32Max(0.0f32, borderWidth)),
+    cornerRadiiUniform(f32Max(0.0f32, radius))
+  )
+  if (!patched) { return false }
+  val textColor = rgba8ToF32x4(textRgba8)
+  for (i in span.monoStart.toU64() until span.monoEnd.toU64()) {
+    scenePatchMonoSpriteColor(target.scene, i.truncU32(), textColor)
+  }
+  true
+}
+
+// Serializes the GPU scene in draw order and computes conservative tile-hash partial damage.
+// `scene` itself stays in emission order so memo spans remain valid.
+private fun finishGpuScene(
+  scene: &mut GpuScene,
+  previousScene: &GpuScene,
+  widthPixelsU32: U32,
+  heightPixelsU32: U32,
+  previousWidthPixelsU32: U32,
+  previousHeightPixelsU32: U32,
+  previousTileColumns: I32,
+  previousTileRows: I32,
+  previousTileHashes: &Buf<U64>,
+  clearColorRgba8: U32,
+  isBoundary: Bool,
+  memoDrops: U32,
+  header: FrameHeader,
+  outputSceneBytes: &mut Buf<U8>
+): PresentationFinishResult {
+  sceneSetClearColor(scene, clearColorRgba8)
+  var drawn = scene.share()
+  sceneSortByLayerAndOrder(drawn)
+  val widthPixels = widthPixelsU32.truncI32()
+  val heightPixels = heightPixelsU32.truncI32()
+  val tileGrid = sceneComputeTileHashes(drawn, widthPixels, heightPixels)
+
+  var fullRedraw = true
+  var visualChanged = true
+  if (isBoundary) {
+    scene.damageRects.clear()
+    drawn.damageRects.clear()
+  } else {
+    val diff =
+      if (
+        previousTileColumns == tileGrid.columns &&
+          previousTileRows == tileGrid.rows &&
+          previousTileHashes.len == tileGrid.hashes.len
+      ) {
+        sceneDiffTileHashes(
+          previousTileColumns,
+          previousTileRows,
+          previousTileHashes,
+          tileGrid,
+          widthPixels,
+          heightPixels
+        )
+      } else if (
+        previousScene.quads.len > 0u64 &&
+          previousWidthPixelsU32 == widthPixelsU32 &&
+          previousHeightPixelsU32 == heightPixelsU32
+      ) {
+        var previousDrawn = previousScene.share()
+        sceneSortByLayerAndOrder(previousDrawn)
+        val previousGrid = sceneComputeTileHashes(previousDrawn, widthPixels, heightPixels)
+        sceneDiffTileHashes(
+          previousGrid.columns,
+          previousGrid.rows,
+          previousGrid.hashes,
+          tileGrid,
+          widthPixels,
+          heightPixels
+        )
+      } else {
+        sceneDiffTileHashes(
+          previousTileColumns,
+          previousTileRows,
+          previousTileHashes,
+          tileGrid,
+          widthPixels,
+          heightPixels
+        )
+      }
+    if (diff.kind == DamageKind.None) {
+      scene.damageRects.clear()
+      drawn.damageRects.clear()
+      fullRedraw = false
+      visualChanged = false
+    } else if (diff.kind == DamageKind.Partial) {
+      sceneApplyDamageRects(scene, diff)
+      sceneApplyDamageRects(drawn, diff)
+      fullRedraw = false
+      visualChanged = true
+    } else {
+      scene.damageRects.clear()
+      drawn.damageRects.clear()
+      fullRedraw = true
+      visualChanged = true
+    }
+  }
+  val sceneHeader = sceneSerialize(drawn, outputSceneBytes)
+  val nextHeader = header.copy(
+    clipCount = sceneHeader.clipCount,
+    quadCount = sceneHeader.quadCount,
+    shadowCount = sceneHeader.shadowCount,
+    underlineCount = sceneHeader.underlineCount,
+    monoSpriteCount = sceneHeader.monoSpriteCount,
+    polySpriteCount = sceneHeader.polySpriteCount,
+    layerCount = sceneHeader.layerCount,
+    pathFillCount = sceneHeader.pathFillCount
+  )
+  PresentationFinishResult(nextHeader, fullRedraw, visualChanged, memoDrops, tileGrid)
+}
+
+private fun <T: Eq> targetBufSpanEq(
+  firstBuffer: &Buf<T>,
+  firstStart: U32,
+  firstEnd: U32,
+  secondBuffer: &Buf<T>,
+  secondStart: U32,
+  secondEnd: U32
+): Bool where T: Share {
+  if (firstEnd < firstStart || secondEnd < secondStart) { return false }
+  val firstLength = (firstEnd -% firstStart).toU64()
+  val secondLength = (secondEnd -% secondStart).toU64()
+  if (firstLength != secondLength) { return false }
+  val firstOffset = firstStart.toU64()
+  val secondOffset = secondStart.toU64()
+  if (
+    firstOffset +% firstLength > firstBuffer.len || secondOffset +% secondLength > secondBuffer.len
+  ) {
+    return false
+  }
+  for (i in 0u64 until firstLength) {
+    val firstValue = firstBuffer.get(firstOffset +% i) ?: return false
+    val secondValue = secondBuffer.get(secondOffset +% i) ?: return false
+    if (firstValue != secondValue) { return false }
+  }
+  true
+}
+
+/// Returns whether two recorded GPU primitive spans are element-for-element identical across all scene buffers.
+fun targetSceneSpanEquals(
+  firstScene: &GpuScene,
+  firstSpan: PrimitiveSpan,
+  secondScene: &GpuScene,
+  secondSpan: PrimitiveSpan
+): Bool =
+  targetBufSpanEq(
+    firstScene.clips,
+    firstSpan.clipStart,
+    firstSpan.clipEnd,
+    secondScene.clips,
+    secondSpan.clipStart,
+    secondSpan.clipEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.quads,
+    firstSpan.quadStart,
+    firstSpan.quadEnd,
+    secondScene.quads,
+    secondSpan.quadStart,
+    secondSpan.quadEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.shadows,
+    firstSpan.shadowStart,
+    firstSpan.shadowEnd,
+    secondScene.shadows,
+    secondSpan.shadowStart,
+    secondSpan.shadowEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.underlines,
+    firstSpan.underlineStart,
+    firstSpan.underlineEnd,
+    secondScene.underlines,
+    secondSpan.underlineStart,
+    secondSpan.underlineEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.monoSprites,
+    firstSpan.monoStart,
+    firstSpan.monoEnd,
+    secondScene.monoSprites,
+    secondSpan.monoStart,
+    secondSpan.monoEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.polySprites,
+    firstSpan.polyStart,
+    firstSpan.polyEnd,
+    secondScene.polySprites,
+    secondSpan.polyStart,
+    secondSpan.polyEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.layers,
+    firstSpan.layerStart,
+    firstSpan.layerEnd,
+    secondScene.layers,
+    secondSpan.layerStart,
+    secondSpan.layerEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.pathFills,
+    firstSpan.pathFillStart,
+    firstSpan.pathFillEnd,
+    secondScene.pathFills,
+    secondSpan.pathFillStart,
+    secondSpan.pathFillEnd
+  ) &&
+  targetBufSpanEq(
+    firstScene.pathVertices,
+    firstSpan.pathVertStart,
+    firstSpan.pathVertEnd,
+    secondScene.pathVertices,
+    secondSpan.pathVertStart,
+    secondSpan.pathVertEnd
+  )
+
+private fun targetHashBytesRange(seed: U64, bytes: &Bytes, startOffset: U64, endOffset: U64): U64 {
+  if (endOffset <= startOffset || endOffset > bytes.len) { return widgetIdMixU64(seed, 0u64) }
+  val length = endOffset -% startOffset
+  var hash = widgetIdMixU64(seed, length)
+  for (i in startOffset until endOffset) {
+    val byte = bytes.get(i) ?: 0u8
+    hash = (hash ^ byte.toU64()) *% FNV1A_PRIME_64
+  }
+  hash
+}
+
+/// Computes the inline-node properties hash for change detection on `mode` (hashes PaintSink byte
+/// slice `[paintSinkStart, paintSinkBytes.len)` in `PaintSink` mode; returns `basePropertiesHash`
+/// unchanged in `GpuScene` mode).
+fun targetInlineNodePropertiesHash(
+  mode: RenderMode,
+  basePropertiesHash: U64,
+  paintSinkBytes: &Bytes,
+  paintSinkStart: U64
+): U64 =
+  if (mode == RenderMode.PaintSink) {
+    targetHashBytesRange(basePropertiesHash, paintSinkBytes, paintSinkStart, paintSinkBytes.len)
+  } else {
+    basePropertiesHash
+  }
+
+/// Verifies whether an inline node's presentation output matches the previous frame on `mode`.
+fun targetInlineNodeUnchanged(
+  mode: RenderMode,
+  previousScene: &GpuScene,
+  previousSpan: PrimitiveSpan,
+  currentScene: &GpuScene,
+  currentSpan: PrimitiveSpan
+): Bool =
+  if (mode == RenderMode.GpuScene) {
+    targetSceneSpanEquals(previousScene, previousSpan, currentScene, currentSpan)
+  } else {
+    true
+  }
+
+/// Finalizes the active presentation target at frame end, patching clear color, computing partial
+/// damage / node drops, and emitting serialized scene or PaintSink wire bytes.
+fun targetFinishFrame(
+  target: &mut PresentationTarget,
+  previousScene: &GpuScene,
+  widthPixels: U32,
+  heightPixels: U32,
+  previousWidthPixels: U32,
+  previousHeightPixels: U32,
+  previousTileColumns: I32,
+  previousTileRows: I32,
+  previousTileHashes: &Buf<U64>,
+  clearColorRgba8: U32,
+  isBoundary: Bool,
+  fullRebuilds: U32,
+  memoDrops: U32,
+  header: FrameHeader,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  hadAnyEvent: Bool = false
+): PresentationFinishResult {
+  if (target.mode == RenderMode.GpuScene) {
+    finishGpuScene(
+      target.scene,
+      previousScene,
+      widthPixels,
+      heightPixels,
+      previousWidthPixels,
+      previousHeightPixels,
+      previousTileColumns,
+      previousTileRows,
+      previousTileHashes,
+      clearColorRgba8,
+      isBoundary,
+      memoDrops,
+      header,
+      outputSceneBytes
+    )
+  } else {
+    var output = takeTargetBytes(target.paintSinkBytes)
+    psPatchClearColor(output, clearColorRgba8)
+    psEndNode(target.paintSink, output)
+    val drops = psFlushDrops(target.paintSink, output)
+    outputPaintSinkBytes.append(output)
+    putTargetBytes(target.paintSinkBytes, output)
+    val fullRedraw = isBoundary || fullRebuilds > 0u32 || drops > 0u32
+    val visualChanged = hadAnyEvent || isBoundary || fullRebuilds > 0u32 || drops > 0u32
+    PresentationFinishResult(
+      header = header,
+      fullRedraw = fullRedraw,
+      visualChanged = visualChanged,
+      droppedNodes = drops,
+      tileGrid = SceneTileGrid(0i32, 0i32, Buf<U64>())
+    )
+  }
+}

@@ -1,0 +1,128 @@
+package cuju
+
+import self.core.foundation.*
+
+// In-place appearance and transform patches of already recorded primitives.
+
+fun scenePatchQuadAppearance(
+  scene: &mut GpuScene,
+  quadIndex: U32,
+  background: ColorF32,
+  borderColor: ColorF32,
+  borderWidths: Edges,
+  radii: CornerRadii
+): Bool {
+  val index = quadIndex.toU64()
+  if (index >= scene.quads.len) { return false }
+  val quad = scene.quads[index]
+  val bounds = Rect(
+    bitsToF32(quad.boundsX),
+    bitsToF32(quad.boundsY),
+    bitsToF32(quad.boundsWidth),
+    bitsToF32(quad.boundsHeight)
+  )
+  scene.quads[index] = quad.copy(
+    backgroundRed = f32ToBits(background.r),
+    backgroundGreen = f32ToBits(background.g),
+    backgroundBlue = f32ToBits(background.b),
+    backgroundAlpha = f32ToBits(background.a),
+    borderColorRed = f32ToBits(borderColor.r),
+    borderColorGreen = f32ToBits(borderColor.g),
+    borderColorBlue = f32ToBits(borderColor.b),
+    borderColorAlpha = f32ToBits(borderColor.a),
+    radiusTopLeft = f32ToBits(radii.topLeft),
+    radiusTopRight = f32ToBits(radii.topRight),
+    radiusBottomRight = f32ToBits(radii.bottomRight),
+    radiusBottomLeft = f32ToBits(radii.bottomLeft),
+    borderWidthLeft = f32ToBits(borderWidths.left),
+    borderWidthTop = f32ToBits(borderWidths.top),
+    borderWidthRight = f32ToBits(borderWidths.right),
+    borderWidthBottom = f32ToBits(borderWidths.bottom)
+  )
+  sceneAddClippedDamage(scene, quad.clip, bounds)
+  true
+}
+
+fun scenePatchUnderline(
+  scene: &mut GpuScene,
+  underlineIndex: U32,
+  bounds: Rect,
+  color: ColorF32,
+  thickness: F32,
+  wavy: U32
+): Bool {
+  val index = underlineIndex.toU64()
+  if (index >= scene.underlines.len) { return false }
+  val underline = scene.underlines[index]
+  val oldBounds = Rect(
+    bitsToF32(underline.boundsX),
+    bitsToF32(underline.boundsY),
+    bitsToF32(underline.boundsWidth),
+    bitsToF32(underline.boundsHeight)
+  )
+  scene.underlines[index] = underline.copy(
+    wavy = wavy,
+    boundsX = f32ToBits(bounds.x),
+    boundsY = f32ToBits(bounds.y),
+    boundsWidth = f32ToBits(bounds.width),
+    boundsHeight = f32ToBits(bounds.height),
+    colorRed = f32ToBits(color.r),
+    colorGreen = f32ToBits(color.g),
+    colorBlue = f32ToBits(color.b),
+    colorAlpha = f32ToBits(color.a),
+    thickness = f32ToBits(thickness)
+  )
+  val clipIndex = underline.clip.toU64()
+  if (clipIndex < scene.clips.len) {
+    val clip = scene.clips[clipIndex]
+    val clipBounds = clipCmdBounds(clip)
+    if (rectIsFinite(clipBounds)) {
+      val clippedOld = rectIntersect(clipMapRect(clip, oldBounds), clipBounds)
+      val clippedNew = rectIntersect(clipMapRect(clip, bounds), clipBounds)
+      sceneAddDamagePhysicalRect(scene, rectUnion(clippedOld, clippedNew))
+    }
+  } else {
+    sceneAddDamageRect(scene, rectUnion(oldBounds, bounds))
+  }
+  true
+}
+
+fun scenePatchMonoSpriteColor(scene: &mut GpuScene, spriteIndex: U32, color: ColorF32): Bool {
+  val index = spriteIndex.toU64()
+  if (index >= scene.monoSprites.len) { return false }
+  val sprite = scene.monoSprites[index]
+  val bounds = Rect(
+    bitsToF32(sprite.boundsX),
+    bitsToF32(sprite.boundsY),
+    bitsToF32(sprite.boundsWidth),
+    bitsToF32(sprite.boundsHeight)
+  )
+  scene.monoSprites[index] = sprite.copy(
+    colorRed = f32ToBits(color.r),
+    colorGreen = f32ToBits(color.g),
+    colorBlue = f32ToBits(color.b),
+    colorAlpha = f32ToBits(color.a)
+  )
+  sceneAddClippedDamage(scene, sprite.clip, bounds)
+  true
+}
+
+fun scenePatchClipTransform(
+  scene: &mut GpuScene,
+  clipIndex: U32,
+  transformScale: F32,
+  translateX: F32,
+  translateY: F32
+): Bool {
+  val index = clipIndex.toU64()
+  if (index >= scene.clips.len) { return false }
+  val clip = scene.clips[index]
+  val bounds = clipCmdBounds(clip)
+  scene.clips[index] = clip.copy(
+    transformScale = f32ToBits(transformScale),
+    transformTranslateX = f32ToBits(translateX),
+    transformTranslateY = f32ToBits(translateY)
+  )
+  sceneAddDamagePhysicalRect(scene, bounds)
+  true
+}

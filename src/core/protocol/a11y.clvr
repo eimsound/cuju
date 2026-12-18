@@ -1,0 +1,181 @@
+package cuju
+
+import self.core.foundation.*
+
+// Accessibility roles, flags and actions on the wire, and the tree-diff operations.
+
+@derive(Eq, Show)
+enum A11yOp: U8 {
+  SetRoot = 1,
+  UpsertNode = 2,
+  RemoveNode = 3,
+  SetFocus = 4
+}
+
+enum A11yDiffOp {
+  SetRoot(val rootId: U64, val focusId: U64),
+  UpsertNode(
+    val nodeId: U64,
+    val parentId: U64,
+    val role: A11yRole,
+    val nodeFlags: U32,
+    val bounds: Rect,
+    val children: Buf<U64>,
+    val label: Bytes,
+    val value: Bytes
+  ),
+  RemoveNode(val nodeId: U64),
+  SetFocus(val nodeId: U64)
+}
+
+data DecodedA11yDiffOp(val operation: A11yDiffOp, val flags: U8, val nextOffset: U64)
+
+fun encodeA11yDiffOp(output: &mut Buf<U8>, operation: &A11yDiffOp) {
+  var payload = Bytes()
+  var opcode = A11yOp.SetRoot
+  when (operation) {
+    is A11yDiffOp.SetRoot -> {
+      opcode = A11yOp.SetRoot
+      writeU64Le(payload, operation.rootId)
+      writeU64Le(payload, operation.focusId)
+    }
+    is A11yDiffOp.UpsertNode -> {
+      opcode = A11yOp.UpsertNode
+      writeU64Le(payload, operation.nodeId)
+      writeU64Le(payload, operation.parentId)
+      writeU32Le(payload, operation.role.discriminant)
+      writeU32Le(payload, operation.nodeFlags)
+      writeRectBits(payload, operation.bounds)
+      writeU32Le(payload, operation.children.len.truncU32())
+      for (i in 0u64 until operation.children.len) {
+        writeU64Le(payload, operation.children[i])
+      }
+      writeBytesPrefixed(payload, operation.label)
+      writeBytesPrefixed(payload, operation.value)
+    }
+    is A11yDiffOp.RemoveNode -> {
+      opcode = A11yOp.RemoveNode
+      writeU64Le(payload, operation.nodeId)
+    }
+    is A11yDiffOp.SetFocus -> {
+      opcode = A11yOp.SetFocus
+      writeU64Le(payload, operation.nodeId)
+    }
+  }
+  writeRecord(output, opcode.discriminant, 0u8, payload)
+}
+
+fun decodeA11yDiffOp(bytes: &Bytes, offset: U64): DecodedA11yDiffOp? {
+  val header = readRecordHeader(bytes, offset) ?: return null
+  var cursor = header.payloadOffset
+  val end = header.nextOffset
+  val operationKind = A11yOp.fromDiscriminant(header.operation) ?: return null
+  val operation = when (operationKind) {
+    A11yOp.SetRoot -> {
+      val rootId = takeU64(bytes, cursor, end) ?: return null
+      val focusId = takeU64(bytes, cursor, end) ?: return null
+      A11yDiffOp.SetRoot(rootId, focusId)
+    }
+    A11yOp.UpsertNode -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      val parentId = takeU64(bytes, cursor, end) ?: return null
+      val roleRaw = takeU32(bytes, cursor, end) ?: return null
+      val role = A11yRole.fromDiscriminant(roleRaw) ?: return null
+      val nodeFlags = takeU32(bytes, cursor, end) ?: return null
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val childCount = (takeU32(bytes, cursor, end) ?: return null).toU64()
+      if (childCount > (end - cursor) / 8u64) { return null }
+      var children = Buf<U64>.withCapacity(childCount)
+      for (i in 0u64 until childCount) {
+        val childId = takeU64(bytes, cursor, end) ?: return null
+        children.push(childId)
+      }
+      val label = takeBytes(bytes, cursor, end) ?: return null
+      val value = takeBytes(bytes, cursor, end) ?: return null
+      A11yDiffOp.UpsertNode(nodeId, parentId, role, nodeFlags, bounds, children, label, value)
+    }
+    A11yOp.RemoveNode -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      A11yDiffOp.RemoveNode(nodeId)
+    }
+    A11yOp.SetFocus -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      A11yDiffOp.SetFocus(nodeId)
+    }
+  }
+  if (cursor != end) { return null }
+  DecodedA11yDiffOp(operation, header.flags, end)
+}
+
+// Wire role enum matching native/cuju-services/src/accessibility.rs
+@derive(Eq, Show)
+enum A11yRole: U32 {
+  Generic = 0,
+  Window = 1,
+  Group = 2,
+  Label = 3,
+  Button = 4,
+  TextInput = 5,
+  MultilineTextInput = 6,
+  PasswordInput = 7,
+  CheckBox = 8,
+  Switch = 9,
+  RadioButton = 10,
+  Slider = 11,
+  ProgressIndicator = 12,
+  Heading = 13,
+  Image = 14,
+  Link = 15,
+  List = 16,
+  ListItem = 17,
+  Menu = 18,
+  MenuItem = 19,
+  TabList = 20,
+  Tab = 21,
+  TabPanel = 22,
+  ScrollView = 23,
+  Dialog = 24,
+  Tooltip = 25,
+  Status = 26,
+  Alert = 27
+}
+
+// Wire flag bits matching native/cuju-services/src/accessibility.rs
+const A11Y_FLAG_FOCUSABLE: U32 = 1u32
+
+const A11Y_FLAG_CLICKABLE: U32 = 2u32
+
+const A11Y_FLAG_DISABLED: U32 = 4u32
+
+const A11Y_FLAG_READ_ONLY: U32 = 8u32
+
+const A11Y_FLAG_HIDDEN: U32 = 16u32
+
+const A11Y_FLAG_CHECKED: U32 = 32u32
+
+const A11Y_FLAG_MIXED: U32 = 64u32
+
+const A11Y_FLAG_SELECTED: U32 = 128u32
+
+const A11Y_FLAG_EXPANDED: U32 = 256u32
+
+const A11Y_FLAG_MODAL: U32 = 512u32
+
+const A11Y_FLAG_REQUIRED: U32 = 1024u32
+
+const A11Y_FLAG_CONTEXT_MENU: U32 = 2048u32
+
+// Wire action enum matching InputEvent.A11yAction.action and cuju-services
+@derive(Eq, Show)
+enum A11yAction: U32 {
+  Click = 1,
+  Focus = 2,
+  Blur = 3,
+  SetValue = 4,
+  Increment = 5,
+  Decrement = 6,
+  Expand = 7,
+  Collapse = 8,
+  ScrollIntoView = 9,
+  ShowContextMenu = 10
+}

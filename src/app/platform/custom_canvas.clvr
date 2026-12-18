@@ -1,0 +1,442 @@
+package cuju
+
+import self.core.*
+
+// Controlled escape hatches: CustomCanvas draw commands and external textures.
+
+// CustomCanvas 2D draw command kinds
+@derive(Eq, Show)
+enum CanvasCmdKind {
+  FillRect,
+  StrokeRect,
+  DrawLine,
+  FillCircle,
+  DrawPath
+}
+
+data CustomCanvasCmd(
+  val kind: CanvasCmdKind,
+  val x0: F32,
+  val y0: F32,
+  val x1: F32,
+  val y1: F32,
+  val radius: F32,
+  val strokeWidth: F32,
+  val colorRgba8: U32,
+  val pathId: U32,
+  val isStroke: Bool,
+  val svgData: String,
+  val pathScale: F32 = 1.0f32,
+  val evenOdd: Bool = false
+)
+
+data CustomCanvas(val width: F32, val height: F32, val commands: Buf<CustomCanvasCmd>)
+
+@derive(Eq)
+data ExternalTextureHandle(
+  val textureId: U32,
+  val widthPixels: U32,
+  val heightPixels: U32,
+  val yuv: Bool
+)
+
+impl CustomCanvas {
+  fun fillRect(
+    &mut this,
+    x: F32,
+    y: F32,
+    width: F32,
+    height: F32,
+    colorRgba8: U32,
+    radius: F32 = 0.0f32
+  ) {
+    this.commands.push(
+      CustomCanvasCmd(
+        kind = CanvasCmdKind.FillRect,
+        x0 = x,
+        y0 = y,
+        x1 = f32Max(0.0f32, width),
+        y1 = f32Max(0.0f32, height),
+        radius = f32Max(0.0f32, radius),
+        strokeWidth = 0.0f32,
+        colorRgba8 = colorRgba8,
+        pathId = 0u32,
+        isStroke = false,
+        svgData = ""
+      )
+    )
+  }
+
+  fun strokeRect(
+    &mut this,
+    x: F32,
+    y: F32,
+    width: F32,
+    height: F32,
+    colorRgba8: U32,
+    strokeWidth: F32 = 1.0f32,
+    radius: F32 = 0.0f32
+  ) {
+    this.commands.push(
+      CustomCanvasCmd(
+        kind = CanvasCmdKind.StrokeRect,
+        x0 = x,
+        y0 = y,
+        x1 = f32Max(0.0f32, width),
+        y1 = f32Max(0.0f32, height),
+        radius = f32Max(0.0f32, radius),
+        strokeWidth = f32Max(0.5f32, strokeWidth),
+        colorRgba8 = colorRgba8,
+        pathId = 0u32,
+        isStroke = true,
+        svgData = ""
+      )
+    )
+  }
+
+  fun drawLine(
+    &mut this,
+    x0: F32,
+    y0: F32,
+    x1: F32,
+    y1: F32,
+    colorRgba8: U32,
+    strokeWidth: F32 = 1.5f32
+  ) {
+    this.commands.push(
+      CustomCanvasCmd(
+        kind = CanvasCmdKind.DrawLine,
+        x0 = x0,
+        y0 = y0,
+        x1 = x1,
+        y1 = y1,
+        radius = 0.0f32,
+        strokeWidth = f32Max(0.5f32, strokeWidth),
+        colorRgba8 = colorRgba8,
+        pathId = 0u32,
+        isStroke = true,
+        svgData = ""
+      )
+    )
+  }
+
+  fun fillCircle(&mut this, centerX: F32, centerY: F32, radius: F32, colorRgba8: U32) {
+    this.commands.push(
+      CustomCanvasCmd(
+        kind = CanvasCmdKind.FillCircle,
+        x0 = centerX,
+        y0 = centerY,
+        x1 = 0.0f32,
+        y1 = 0.0f32,
+        radius = f32Max(0.0f32, radius),
+        strokeWidth = 0.0f32,
+        colorRgba8 = colorRgba8,
+        pathId = 0u32,
+        isStroke = false,
+        svgData = ""
+      )
+    )
+  }
+
+  /// Draws an SVG path. `scale` enlarges the whole drawing, stroke included; `evenOdd` leaves holes
+  /// where a filled path covers itself an even number of times.
+  fun drawPath(
+    &mut this,
+    pathId: U32,
+    svgData: String,
+    colorRgba8: U32,
+    isStroke: Bool = false,
+    strokeWidth: F32 = 1.5f32,
+    scale: F32 = 1.0f32,
+    evenOdd: Bool = false
+  ) {
+    this.commands.push(
+      CustomCanvasCmd(
+        kind = CanvasCmdKind.DrawPath,
+        x0 = 0.0f32,
+        y0 = 0.0f32,
+        x1 = 0.0f32,
+        y1 = 0.0f32,
+        radius = 0.0f32,
+        strokeWidth = f32Max(0.5f32, strokeWidth),
+        colorRgba8 = colorRgba8,
+        pathId = pathId,
+        isStroke = isStroke,
+        svgData = svgData,
+        pathScale = if (f32IsFinite(scale) && scale > 0.0f32) { scale } else { 1.0f32 },
+        evenOdd = evenOdd && !isStroke
+      )
+    )
+  }
+}
+
+private fun canvasLineContours(x0: F32, y0: F32, x1: F32, y1: F32): PathContours {
+  var points = Buf<Point>()
+  points.push(Point(x0, y0))
+  points.push(Point(x1, y1))
+  var starts = Buf<U64>()
+  starts.push(0u64)
+  var counts = Buf<U64>()
+  counts.push(2u64)
+  var closed = Buf<U8>()
+  closed.push(0u8)
+  PathContours(points, starts, counts, closed)
+}
+
+private fun canvasFormatCoord(value: F32): String {
+  if (!f32IsFinite(value)) { return "0" }
+  val clamped = clampF32(value, -1_000_000.0f32, 1_000_000.0f32)
+  val isNegative = clamped < 0.0f32
+  val magnitude = if (isNegative) { 0.0f32 - clamped } else { clamped }
+  val scaled = f32Round(magnitude * 100.0f32).truncU32()
+  val whole = scaled / 100u32
+  val fraction = scaled % 100u32
+  if (whole == 0u32 && fraction == 0u32) { return "0" }
+  val sign = if (isNegative) { "-" } else { "" }
+  if (fraction == 0u32) {
+    "$sign$whole"
+  } else if (fraction % 10u32 == 0u32) {
+    val tenths = fraction / 10u32
+    "$sign$whole.$tenths"
+  } else if (fraction < 10u32) {
+    "$sign$whole.0$fraction"
+  } else {
+    "$sign$whole.$fraction"
+  }
+}
+
+internal fun canvasLineSvg(x0: F32, y0: F32, x1: F32, y1: F32): String {
+  val startXText = canvasFormatCoord(x0)
+  val startYText = canvasFormatCoord(y0)
+  val endXText = canvasFormatCoord(x1)
+  val endYText = canvasFormatCoord(y1)
+  "M$startXText $startYText L$endXText $endYText"
+}
+
+// Where one canvas is painted; path commands are expressed in `viewbox` coordinates.
+private data CanvasFrame(val origin: Point, val viewbox: Rect, val bounds: Rect)
+
+private fun canvasPaintQuad(ui: &mut Ui, frame: CanvasFrame, command: &CustomCanvasCmd) {
+  val rectangle =
+    Rect(frame.origin.x + command.x0, frame.origin.y + command.y0, command.x1, command.y1)
+  if (command.kind == CanvasCmdKind.StrokeRect) {
+    val _ = ui.paintQuad(rectangle, 0u32, command.colorRgba8, command.strokeWidth, command.radius)
+  } else {
+    val _ = ui.paintQuad(rectangle, command.colorRgba8, 0u32, 0.0f32, command.radius)
+  }
+}
+
+private fun canvasPaintCircle(ui: &mut Ui, frame: CanvasFrame, command: &CustomCanvasCmd) {
+  val radius = command.radius
+  val rectangle = Rect(
+    frame.origin.x + command.x0 - radius,
+    frame.origin.y + command.y0 - radius,
+    radius * 2.0f32,
+    radius * 2.0f32
+  )
+  val _ = ui.paintQuad(rectangle, command.colorRgba8, 0u32, 0.0f32, radius)
+}
+
+// GPU mode draws tessellated vertices; a path that produced none is skipped.
+private fun canvasPaintTriangles(
+  ui: &mut Ui,
+  frame: CanvasFrame,
+  pathId: U32,
+  command: &CustomCanvasCmd,
+  isStroke: Bool,
+  triangulated: &TriangulatedPath
+) {
+  if (triangulated.vertices.len == 0u64) { return }
+  val drawBounds =
+    if (triangulated.bounds.width > 0.0f32 && triangulated.bounds.height > 0.0f32) {
+      triangulated.bounds
+    } else {
+      frame.bounds
+    }
+  ui.paintVectorPath(
+    pathId,
+    frame.viewbox,
+    Bytes(),
+    drawBounds,
+    isStroke,
+    command.strokeWidth,
+    command.colorRgba8,
+    triangulated.vertices,
+    command.evenOdd
+  )
+}
+
+// PaintSink mode hands the SVG path to the host.
+private fun canvasPaintSvg(
+  ui: &mut Ui,
+  frame: CanvasFrame,
+  pathId: U32,
+  command: &CustomCanvasCmd,
+  isStroke: Bool,
+  svg: &String
+) {
+  val viewbox = frame.viewbox
+  ui.paintVectorPath(
+    pathId,
+    Rect(0.0f32, 0.0f32, viewbox.width / command.pathScale, viewbox.height / command.pathScale),
+    svg.utf8,
+    frame.bounds,
+    isStroke,
+    command.strokeWidth,
+    command.colorRgba8,
+    Buf<PathVertexCmd>(),
+    command.evenOdd
+  )
+}
+
+private fun canvasPaintLine(
+  ui: &mut Ui,
+  frame: CanvasFrame,
+  pathId: U32,
+  command: &CustomCanvasCmd
+) {
+  if (ui.isGpuMode()) {
+    val origin = frame.origin
+    val contours = canvasLineContours(
+      origin.x + command.x0,
+      origin.y + command.y0,
+      origin.x + command.x1,
+      origin.y + command.y1
+    )
+    val triangulated =
+      pathStrokeToFill(contours, command.strokeWidth, LineCap.Round, LineJoin.Round, 4.0f32)
+    canvasPaintTriangles(ui, frame, pathId, command, true, triangulated)
+  } else {
+    canvasPaintSvg(
+      ui,
+      frame,
+      pathId,
+      command,
+      true,
+      canvasLineSvg(command.x0, command.y0, command.x1, command.y1)
+    )
+  }
+}
+
+private fun canvasPaintPath(
+  ui: &mut Ui,
+  frame: CanvasFrame,
+  pathId: U32,
+  command: &CustomCanvasCmd
+) {
+  if (ui.isGpuMode()) {
+    val parsed = svgPathParse(command.svgData)
+    val contours = pathFlattenCommands(
+      parsed,
+      frame.origin.x,
+      frame.origin.y,
+      command.pathScale,
+      PATH_FLATTEN_TOLERANCE
+    )
+    val triangulated = if (command.isStroke) {
+      val width = command.strokeWidth * command.pathScale
+      pathStrokeToFill(contours, width, LineCap.Round, LineJoin.Round, 4.0f32)
+    } else {
+      pathTriangulateFill(contours)
+    }
+    canvasPaintTriangles(ui, frame, pathId, command, command.isStroke, triangulated)
+  } else {
+    canvasPaintSvg(ui, frame, pathId, command, command.isStroke, command.svgData)
+  }
+}
+
+private fun canvasEmitCommands(
+  ui: &mut Ui,
+  origin: Point,
+  width: F32,
+  height: F32,
+  commands: &Buf<CustomCanvasCmd>,
+  basePathSeed: U64
+) {
+  val frame = CanvasFrame(
+    origin,
+    viewbox = Rect(0.0f32, 0.0f32, width, height),
+    bounds = Rect(origin.x, origin.y, width, height)
+  )
+  for (i in 0u64 until commands.len) {
+    val command = commands.get(i)
+    if (command != null) {
+      // Lines, and paths without an explicit id, get an id that is stable for their list position
+      val generatedId = widgetIdMixU64(basePathSeed, i).truncU32()
+      when (command.kind) {
+        CanvasCmdKind.FillRect -> canvasPaintQuad(ui, frame, command)
+        CanvasCmdKind.StrokeRect -> canvasPaintQuad(ui, frame, command)
+        CanvasCmdKind.FillCircle -> canvasPaintCircle(ui, frame, command)
+        CanvasCmdKind.DrawLine -> canvasPaintLine(ui, frame, generatedId, command)
+        CanvasCmdKind.DrawPath -> canvasPaintPath(
+          ui,
+          frame,
+          if (command.pathId != 0u32) { command.pathId } else { generatedId },
+          command
+        )
+      }
+    }
+  }
+}
+
+impl Ui {
+  /// Clipped 2D vector/primitive canvas emitting directly into the active GPU `Scene`
+  /// or `PaintSink` stream while respecting parent clips, opacity layers, and Z-order.
+  /// `alternativeText` names the drawing for assistive technology.
+  fun customCanvas(
+    &mut this,
+    id: String,
+    width: F32,
+    height: F32,
+    alternativeText: String = "",
+    draw: once(&mut CustomCanvas).() -> Unit
+  ) {
+    val clampedWidth = f32Max(1.0f32, width)
+    val clampedHeight = f32Max(1.0f32, height)
+    var canvas = CustomCanvas(clampedWidth, clampedHeight, Buf<CustomCanvasCmd>())
+    draw(canvas)
+    val baseSeed = childId(id)
+    val role = if (alternativeText.len > 0u64) { Some(A11yRole.Image) } else { null }
+    namedBox(
+      id,
+      Style(width = clampedWidth, height = clampedHeight, clip = true),
+      role,
+      alternativeText
+    ) {
+      val origin = peekNextOrigin()
+      canvasEmitCommands(this, origin, clampedWidth, clampedHeight, canvas.commands, baseSeed)
+    }
+  }
+
+  /// Clipped external texture slot (e.g. decoded video frame / zero-copy GPU texture)
+  /// emitting a `PolySprite` in GPU mode or `DrawImage` in `PaintSink` mode.
+  fun externalTexture(
+    &mut this,
+    id: String,
+    handle: ExternalTextureHandle,
+    width: F32,
+    height: F32,
+    radius: F32 = 0.0f32
+  ) {
+    val clampedWidth = f32Max(1.0f32, width)
+    val clampedHeight = f32Max(1.0f32, height)
+    val clampedRadius = f32Max(0.0f32, radius)
+    box(
+      id,
+      Style(width = clampedWidth, height = clampedHeight, radius = clampedRadius, clip = true)
+    ) {
+      val origin = peekNextOrigin()
+      val destinationRectangle = Rect(origin.x, origin.y, clampedWidth, clampedHeight)
+      val sourceRectangle =
+        Rect(0.0f32, 0.0f32, handle.widthPixels.toF32(), handle.heightPixels.toF32())
+      paintImage(
+        handle.textureId,
+        sourceRectangle,
+        destinationRectangle,
+        clampedRadius,
+        0xffff_ffffu32,
+        false
+      )
+    }
+  }
+}

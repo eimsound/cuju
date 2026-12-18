@@ -1,0 +1,217 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.text.unicode.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// UiRuntime construction and host-driven locale, direction and scrollbar-mode changes.
+// Scalar host-preference fields are updated in place via cohesive helpers without copying or
+// refcount-churning the six retained heap handles (`slotTable`, `memoTable`, `prevArena`,
+// `prevScene`, `prevPaintSink`, `prevA11y`).
+
+fun frameInputEmpty(): FrameInput = FrameInput(
+  pointerMoved = false,
+  pointerDown = false,
+  pointerUp = false,
+  pointerLeave = false,
+  pointerCancel = false,
+  pointerX = 0.0f32,
+  pointerY = 0.0f32,
+  pointerButton = PointerButton.None,
+  pointerClickCount = 0u32,
+  pointerModifiers = 0u32,
+  hasScroll = false,
+  scrollX = 0.0f32,
+  scrollY = 0.0f32,
+  scrollDeltaX = 0.0f32,
+  scrollDeltaY = 0.0f32,
+  keyDown = false,
+  keyDownCode = 0u32,
+  keyDownModifiers = 0u32,
+  keyRepeat = false,
+  keyUp = false,
+  keyUpCode = 0u32,
+  keyUpModifiers = 0u32,
+  hasTextInput = false,
+  textInput = Bytes(),
+  hasImePreedit = false,
+  imePreedit = Bytes(),
+  imeCursorStart = 0u32,
+  imeCursorEnd = 0u32,
+  hasClipboardData = false,
+  clipboardData = Bytes(),
+  hasNativeTextEvent = false,
+  nativeTextFieldId = 0u64,
+  nativeTextKind = null,
+  nativeTextSelectionStart = 0u32,
+  nativeTextSelectionEnd = 0u32,
+  nativeTextUtf8 = Bytes(),
+  hasA11yAction = false,
+  a11yTargetId = 0u64,
+  a11yAction = null,
+  a11yValue = Bytes(),
+  closeRequested = false,
+  timestampMilliseconds = 0u64,
+  hadAnyEvent = false,
+  fileDialogResults = Buf<FileDialogOutcome>(),
+  imageDecodeResults = Buf<ImageDecodeOutcome>()
+)
+
+fun uiRuntimeNew(
+  widthPixels: U32 = 800u32,
+  heightPixels: U32 = 600u32,
+  scale: F32 = 1.0f32,
+  themeMode: ThemeMode? = null
+): UiRuntime {
+  val safeScale = validScale(scale)
+  val effectiveThemeMode = themeMode ?: ThemeMode.Light
+  val initialPointer = pointerAway()
+  UiRuntime(
+    slotTable = slotTableNew(),
+    memoTable = memoTableNew(),
+    memoSnaps = Buf<UiMemoSnap>(),
+    prevArena = arenaNew(),
+    prevScene = sceneNewPhysical(widthPixels, heightPixels, safeScale),
+    prevPaintSink = paintSinkNew(),
+    prevA11y = a11yTreeNew(),
+    prevEnv = frameEnvZero(),
+    envEpoch = 0u64,
+    prevRenderMode = RenderMode.GpuScene.discriminant,
+    hoveredId = 0u64,
+    activeId = 0u64,
+    focusedId = 0u64,
+    focusVisible = false,
+    lastInputWasKeyboard = false,
+    prevTimestampMs = 0u64,
+    pointerX = initialPointer.x,
+    pointerY = initialPointer.y,
+    pointerButtons = 0u32,
+    prevFocusOrder = Buf<U64>(),
+    themeMode = effectiveThemeMode,
+    themeEpoch = 1u32,
+    accentRgba8 = 0u32,
+    reducedMotion = false,
+    localeVersion = 1u32,
+    prevLocaleVersion = 1u32,
+    isRtl = false,
+    prevRtl = false,
+    prevImeActive = false,
+    prevImeRect = rectZero(),
+    clipboardText = "",
+    openPopupId = 0u64,
+    windowFocused = true,
+    nextFrameId = 1u64,
+    widthPx = widthPixels,
+    heightPx = heightPixels,
+    scaleBits = f32ToBits(safeScale),
+    userScaleBits = f32ToBits(1.0f32),
+    prevUserScaleBits = f32ToBits(1.0f32),
+    scrollBarMode = ScrollBarMode.AutoHide,
+    prevScrollBarMode = ScrollBarMode.AutoHide,
+    fontFamily = "",
+    monoFontFamily = "",
+    fontScaleBits = f32ToBits(1.0f32),
+    fontEpoch = 0u32,
+    prevFontEpoch = 0u32,
+    fontConfigSynced = true,
+    monoAdvances = monoAdvancesDefault(),
+    lastCursorShape = CursorShape.Default
+  )
+}
+
+fun uiRuntimeSetLocale(runtime: &mut UiRuntime, localeVersion: U32) {
+  if (runtime.localeVersion == localeVersion) { return }
+  uiPut(runtime.localeVersion, localeVersion)
+}
+
+fun uiRuntimeSetRtl(runtime: &mut UiRuntime, isRtl: Bool) {
+  if (runtime.isRtl == isRtl) { return }
+  uiPut(runtime.isRtl, isRtl)
+}
+
+fun uiRuntimeSetScrollBarMode(runtime: &mut UiRuntime, mode: ScrollBarMode) {
+  if (runtime.scrollBarMode == mode) { return }
+  uiPut(runtime.scrollBarMode, mode)
+}
+
+impl UiRuntime {
+  /// Effective display scale (`validScale(osScale * userScale)`), matching `Ui.effectiveScale()`.
+  fun effectiveScale(&this): F32 {
+    val operatingSystemScale = validScale(bitsToF32(this.scaleBits))
+    val userScale = validUserScale(bitsToF32(this.userScaleBits))
+    validScale(operatingSystemScale * userScale)
+  }
+
+  /// Whether a slot with `slotId` exists in `SlotTable` with the exact `kindTag`.
+  fun hasSlotOfKind(&this, slotId: U64, kindTag: SlotKind): Bool {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    recordOption != null && recordOption.kindTag == kindTag
+  }
+
+  /// Zero-copy borrowed read access to a slot whose `SlotKind` exactly matches `kindTag`.
+  /// Runs `reader` on the stored payload and returns `true` when present, or `false` otherwise.
+  fun withSlotBytesOfKind(
+    &this,
+    slotId: U64,
+    kindTag: SlotKind,
+    reader: once(&Bytes) -> Unit
+  ): Bool {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == kindTag) {
+        reader(record.payload)
+        return true
+      }
+    }
+    false
+  }
+
+  /// Writes `payload` into `slotId` under `kindTag` stamped with `nextFrameId`, mutating
+  /// `slotTable` in place without churning unrelated `UiRuntime` handles.
+  fun putSlot(&mut this, slotId: U64, kindTag: SlotKind, payload: &Bytes) {
+    val frameId = this.nextFrameId
+    slotTablePut(this.slotTable, slotId, kindTag, frameId, payload)
+  }
+
+  /// Renews `SlotTable` TTL for `slotId` to `nextFrameId` in place.
+  fun touchSlot(&mut this, slotId: U64) {
+    val frameId = this.nextFrameId
+    val _ = slotTableTouch(this.slotTable, slotId, frameId)
+  }
+
+  /// Applies persistent system-environment fields to `UiRuntime` in place while keeping
+  /// previous-frame boundary fields (`prevEnv`, `prevLocaleVersion`, `prevRtl`) and display-scale
+  /// ownership (`scaleBits`, `userScaleBits`) intact so the next frame detects environment
+  /// boundaries cleanly without distorting OS or user display scale.
+  fun applySystemEnvironment(
+    &mut this,
+    mode: ThemeMode,
+    accentRgba8: U32,
+    reducedMotion: Bool,
+    localeVersion: U32,
+    isRtl: Bool,
+    environmentHash: U64,
+    changed: Bool
+  ) {
+    val themeFieldsChanged =
+      this.themeMode != mode || this.accentRgba8 != accentRgba8 ||
+      this.reducedMotion != reducedMotion
+    if (this.themeMode != mode) { uiPut(this.themeMode, mode) }
+    if (this.accentRgba8 != accentRgba8) { uiPut(this.accentRgba8, accentRgba8) }
+    if (this.reducedMotion != reducedMotion) { uiPut(this.reducedMotion, reducedMotion) }
+    if (this.localeVersion != localeVersion) { uiPut(this.localeVersion, localeVersion) }
+    if (this.isRtl != isRtl) { uiPut(this.isRtl, isRtl) }
+    if (themeFieldsChanged) {
+      uiPut(this.themeEpoch, uiNextVersionU32(this.themeEpoch))
+    }
+    if (changed) {
+      uiPut(this.envEpoch, uiMixEnvironmentEpoch(this.envEpoch, environmentHash))
+    }
+  }
+}

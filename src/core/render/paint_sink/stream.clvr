@@ -1,0 +1,117 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Typed in-place patching and z-order slice reordering on an encoded PaintSink op stream.
+
+/// Overwrites the encoded `PaintOp` starting at `startOffset` when `operation` encodes to the exact same
+/// byte length as the existing record. Returns true if patched.
+fun psPatchOpInPlace(output: &mut Buf<U8>, startOffset: U64, operation: &PaintOp): Bool {
+  val header = readRecordHeader(output, startOffset) ?: return false
+  val existingLength = header.nextOffset -% startOffset
+  var temporary = Bytes()
+  encodePaintOp(temporary, operation)
+  if (temporary.len == 0u64 || temporary.len != existingLength) { return false }
+  if (startOffset > output.len || temporary.len > output.len -% startOffset) { return false }
+  for (i in 0u64 until temporary.len) {
+    output[startOffset +% i] = temporary[i]
+  }
+  true
+}
+
+private fun isResetOp(operation: &PaintOp): Bool = when (operation) {
+  PaintOp.Reset -> true
+  else -> false
+}
+
+private fun isBeginNodeOp(operation: &PaintOp): Bool = when (operation) {
+  is PaintOp.BeginNode -> true
+  else -> false
+}
+
+private fun patchedFrameClearOp(operation: &PaintOp, clearRgba8: U32): PaintOp? = when (operation) {
+  is PaintOp.FrameClear -> Some(
+    PaintOp.FrameClear(
+      clearRgba8,
+      operation.scaleBits,
+      operation.widthPixels,
+      operation.heightPixels
+    )
+  )
+  else -> null
+}
+
+private fun patchedRootQuadOp(operation: &PaintOp, clearRgba8: U32): PaintOp? = when (operation) {
+  is PaintOp.FillQuad ->
+    Some(
+      PaintOp.FillQuad(
+        operation.bounds,
+        rgba8ToF32x4(clearRgba8),
+        operation.borderColor,
+        operation.borderWidths,
+        operation.radii
+      )
+    )
+  else -> null
+}
+
+/// Updates the root frame clear color (the leading `FrameClear` and root background `FillQuad`
+/// records) via the typed `PaintOp` codec with zero hardcoded payload offsets.
+fun psPatchClearColor(output: &mut Buf<U8>, clearRgba8: U32): Bool {
+  var offset = 0u64
+  val first = decodePaintOp(output, offset) ?: return false
+  if (isResetOp(first.operation)) {
+    offset = first.nextOffset
+  }
+  val decodedClear = decodePaintOp(output, offset) ?: return false
+  val nextClear = patchedFrameClearOp(decodedClear.operation, clearRgba8) ?: return false
+  if (!psPatchOpInPlace(output, offset, nextClear)) { return false }
+
+  val rootOffset = decodedClear.nextOffset
+  val decodedRoot = decodePaintOp(output, rootOffset) ?: return true
+  if (!isBeginNodeOp(decodedRoot.operation)) { return true }
+
+  val quadOffset = decodedRoot.nextOffset
+  val decodedQuad = decodePaintOp(output, quadOffset) ?: return true
+  val nextQuad = patchedRootQuadOp(decodedQuad.operation, clearRgba8)
+  if (nextQuad != null) {
+    psPatchOpInPlace(output, quadOffset, nextQuad)
+  }
+  true
+}
+
+/// Reorders contiguous child slices `[starts[i], ends[i])` in `output` according to `permutation`.
+fun psReorderSlices(
+  output: &mut Buf<U8>,
+  starts: &Buf<U64>,
+  ends: &Buf<U64>,
+  permutation: &Buf<U64>
+) {
+  val count = permutation.len
+  if (count <= 1u64 || starts.len != count || ends.len != count) { return }
+  val rangeStart = starts[0u64]
+  val rangeEnd = ends[count -% 1u64]
+  if (rangeStart >= rangeEnd || rangeEnd > output.len) { return }
+  // Only reorder when child slices are strictly contiguous and non-overlapping.
+  var cursor = rangeStart
+  for (i in 0u64 until count) {
+    if (starts[i] != cursor || ends[i] < starts[i]) { return }
+    cursor = ends[i]
+  }
+  if (cursor != rangeEnd) { return }
+  var reordered = Bytes.withCapacity(rangeEnd -% rangeStart)
+  for (i in 0u64 until count) {
+    val childIndex = permutation[i]
+    if (childIndex >= count) { return }
+    val sliceStart = starts[childIndex]
+    val sliceEnd = ends[childIndex]
+    for (k in sliceStart until sliceEnd) {
+      reordered.push(output[k])
+    }
+  }
+  if (reordered.len != rangeEnd -% rangeStart) { return }
+  for (i in 0u64 until reordered.len) {
+    output[rangeStart +% i] = reordered[i]
+  }
+}

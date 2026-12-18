@@ -1,0 +1,91 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+
+// Gallery app model, its defaults, and applying the user's theme override to the runtime.
+
+@derive(Eq, Show)
+enum GalleryPage: U32 {
+  Overview = 0,
+  Controls = 1,
+  Text = 2,
+  Vector = 3,
+  List = 4
+}
+
+@derive(Eq, Show)
+enum GalleryThemeOverride: U32 {
+  System = 0,
+  Light = 1,
+  Dark = 2,
+  HighContrast = 3
+}
+
+data GalleryModel(
+  val activePage: GalleryPage,
+  val counter: I32,
+  val clickCount: U32,
+  val toggleOn: Bool,
+  val twoStateChecked: Bool,
+  val threeStateCheck: CheckState,
+  val sliderValue: F32,
+  val themeOverride: GalleryThemeOverride,
+  val systemThemeMode: ThemeMode,
+  val rtlPreview: Bool,
+  val localeVersion: U32,
+  val menuOpen: Bool,
+  val controlsFlyoutOpen: Bool,
+  val menuSelection: U32,
+  val maximized: Bool,
+  val textValue: String,
+  val lastMemoHits: U32,
+  val lastPatchHits: U32,
+  val lastFullRebuilds: U32,
+  val lastDroppedNodes: U32,
+  val lastA11yOperations: U32,
+  val titleEmitted: Bool
+)
+
+data GalleryState(val model: GalleryModel, val runtime: UiRuntime)
+
+fun galleryModelDefault(darkMode: U32): GalleryModel = GalleryModel(
+  activePage = GalleryPage.Overview,
+  counter = 0i32,
+  clickCount = 0u32,
+  toggleOn = false,
+  twoStateChecked = true,
+  threeStateCheck = CheckState.Indeterminate,
+  sliderValue = 45.0f32,
+  themeOverride = GalleryThemeOverride.System,
+  systemThemeMode = if (darkMode != 0u32) { ThemeMode.Dark } else { ThemeMode.Light },
+  rtlPreview = false,
+  localeVersion = 1u32,
+  menuOpen = false,
+  controlsFlyoutOpen = false,
+  menuSelection = 0u32,
+  maximized = false,
+  textValue = "Hello Cuju 你好 🚀",
+  lastMemoHits = 0u32,
+  lastPatchHits = 0u32,
+  lastFullRebuilds = 0u32,
+  lastDroppedNodes = 0u32,
+  lastA11yOperations = 0u32,
+  titleEmitted = false
+)
+
+fun galleryDesiredThemeMode(model: &GalleryModel): ThemeMode =
+  when (model.themeOverride) {
+    GalleryThemeOverride.Light -> ThemeMode.Light
+    GalleryThemeOverride.Dark -> ThemeMode.Dark
+    GalleryThemeOverride.HighContrast -> ThemeMode.HighContrast
+    GalleryThemeOverride.System -> model.systemThemeMode
+  }
+
+fun galleryRuntimeSetThemeMode(runtime: &mut UiRuntime, mode: ThemeMode) {
+  val current = runtime.systemEnv()
+  val wantHighContrast = mode == ThemeMode.HighContrast
+  if (current.themeMode == mode && current.highContrast == wantHighContrast) { return }
+  val updated = current.copy(themeMode = mode, highContrast = wantHighContrast)
+  runtime.setSystemEnv(updated)
+}

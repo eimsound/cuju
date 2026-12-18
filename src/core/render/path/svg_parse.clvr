@@ -1,0 +1,547 @@
+package cuju
+
+import self.core.foundation.*
+
+// SVG path-data parser; elliptical arcs become cubic Beziers.
+
+private fun svgIsSpace(byte: U8): Bool =
+  byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 || byte == 12u8
+
+private fun svgIsDigit(byte: U8): Bool = byte >= 48u8 && byte <= 57u8
+
+private fun svgIsCommand(byte: U8): Bool =
+  byte == 77u8 || byte == 109u8 || // M, m
+  byte == 76u8 || byte == 108u8 || // L, l
+  byte == 72u8 || byte == 104u8 || // H, h
+  byte == 86u8 || byte == 118u8 || // V, v
+  byte == 67u8 || byte == 99u8 ||  // C, c
+  byte == 83u8 || byte == 115u8 || // S, s
+  byte == 81u8 || byte == 113u8 || // Q, q
+  byte == 84u8 || byte == 116u8 || // T, t
+  byte == 65u8 || byte == 97u8 ||  // A, a
+  byte == 90u8 || byte == 122u8    // Z, z
+
+private fun svgIsLower(byte: U8): Bool = byte >= 97u8 && byte <= 122u8
+
+private fun svgToUpper(byte: U8): U8 = if (svgIsLower(byte)) { byte -% 32u8 } else { byte }
+
+private fun svgStartsNumber(bytes: &Bytes, position: U64): Bool {
+  if (position >= bytes.len) { return false }
+  val byte = bytes[position]
+  svgIsDigit(byte) || byte == 43u8 || byte == 45u8 || byte == 46u8 // +, -, .
+}
+
+private fun svgSkipSpace(bytes: &Bytes, position: &mut U64) {
+  while (position < bytes.len && svgIsSpace(bytes[position])) decreases (bytes.len - position) {
+    position = position +% 1u64
+  }
+}
+
+private fun svgSkipCommaSpace(bytes: &Bytes, position: &mut U64) {
+  svgSkipSpace(bytes, position)
+  if (position < bytes.len && bytes[position] == 44u8) {
+    position = position +% 1u64
+    svgSkipSpace(bytes, position)
+  }
+}
+
+private fun svgReadFloat(bytes: &Bytes, position: &mut U64): F32? {
+  svgSkipCommaSpace(bytes, position)
+  if (position >= bytes.len) { return null }
+  val start = position
+  var negative = false
+  val firstByte = bytes[position]
+  if (firstByte == 45u8) {
+    negative = true
+    position = position +% 1u64
+  } else if (firstByte == 43u8) {
+    position = position +% 1u64
+  }
+
+  var mantissa = 0.0f64
+  var fractionScale = 0.1f64
+  var digits = 0u32
+
+  while (position < bytes.len && svgIsDigit(bytes[position])) decreases (bytes.len - position) {
+    val digit = (bytes[position] -% 48u8).toF64()
+    mantissa = mantissa * 10.0f64 + digit
+    digits = digits +% 1u32
+    position = position +% 1u64
+  }
+
+  if (position < bytes.len && bytes[position] == 46u8) {
+    position = position +% 1u64
+    while (position < bytes.len && svgIsDigit(bytes[position])) decreases (bytes.len - position) {
+      val digit = (bytes[position] -% 48u8).toF64()
+      mantissa = mantissa + digit * fractionScale
+      fractionScale = fractionScale * 0.1f64
+      digits = digits +% 1u32
+      position = position +% 1u64
+    }
+  }
+
+  if (digits == 0u32) {
+    position = start
+    return null
+  }
+
+  var exponentValue = 0i32
+  if (position < bytes.len && (bytes[position] == 101u8 || bytes[position] == 69u8)) {
+    val exponentMark = position
+    position = position +% 1u64
+    var exponentNegative = false
+    if (position < bytes.len && (bytes[position] == 45u8 || bytes[position] == 43u8)) {
+      exponentNegative = bytes[position] == 45u8
+      position = position +% 1u64
+    }
+    var exponentDigits = 0u32
+    var rawExponent = 0i32
+    while (position < bytes.len && svgIsDigit(bytes[position])) decreases (bytes.len - position) {
+      if (rawExponent < 1000i32) {
+        rawExponent = rawExponent *% 10i32 +% (bytes[position] -% 48u8).toI32()
+      }
+      exponentDigits = exponentDigits +% 1u32
+      position = position +% 1u64
+    }
+    if (exponentDigits == 0u32) {
+      position = exponentMark
+    } else {
+      exponentValue = if (exponentNegative) { 0i32 -% rawExponent } else { rawExponent }
+    }
+  }
+
+  var value = mantissa
+  if (mantissa != 0.0f64 && exponentValue != 0i32) {
+    value = value * (10.0f64).pow(exponentValue.toF64())
+  }
+  if (negative) { value = -value }
+  val result = value.toF32()
+  if (!f32IsFinite(result)) { return null }
+  result
+}
+
+private fun svgReadArcFlag(bytes: &Bytes, position: &mut U64): U8? {
+  svgSkipCommaSpace(bytes, position)
+  if (position >= bytes.len) { return null }
+  val byte = bytes[position]
+  if (byte == 48u8) {
+    position = position +% 1u64
+    return 0u8
+  }
+  if (byte == 49u8) {
+    position = position +% 1u64
+    return 1u8
+  }
+  null
+}
+
+internal fun f64AngleBetween(firstX: F64, firstY: F64, secondX: F64, secondY: F64): F64 {
+  val cross = firstX * secondY - firstY * secondX
+  val dot = firstX * secondX + firstY * secondY
+  cross.atan2(dot)
+}
+
+// Elliptical arc in center parameterization; angles in radians.
+private data SvgArcCenter(
+  val radiusX: F64,
+  val radiusY: F64,
+  val cosinePhi: F64,
+  val sinePhi: F64,
+  val centerX: F64,
+  val centerY: F64,
+  val theta: F64,
+  val delta: F64
+)
+
+// Endpoint form as written in the path data.
+private data SvgArcArgs(
+  val radiusX: F32,
+  val radiusY: F32,
+  val rotationDegrees: F32,
+  val largeArc: Bool,
+  val sweep: Bool
+)
+
+private fun svgPushLine(output: &mut SvgPathCmds, end: Point) {
+  output.verbs.push(PathVerb.Line)
+  output.coordinates.push(end.x)
+  output.coordinates.push(end.y)
+}
+
+private fun svgPushQuad(output: &mut SvgPathCmds, control: Point, end: Point) {
+  output.verbs.push(PathVerb.Quad)
+  output.coordinates.push(control.x)
+  output.coordinates.push(control.y)
+  output.coordinates.push(end.x)
+  output.coordinates.push(end.y)
+}
+
+private fun svgPushCubic(
+  output: &mut SvgPathCmds,
+  firstControl: Point,
+  secondControl: Point,
+  end: Point
+) {
+  output.verbs.push(PathVerb.Cubic)
+  output.coordinates.push(firstControl.x)
+  output.coordinates.push(firstControl.y)
+  output.coordinates.push(secondControl.x)
+  output.coordinates.push(secondControl.y)
+  output.coordinates.push(end.x)
+  output.coordinates.push(end.y)
+}
+
+// SVG F.6.5 / F.6.6: endpoint to center parameterization, scaling up radii that are too small.
+private fun svgArcCenter(
+  from: Point,
+  to: Point,
+  radiusXAbsolute: F64,
+  radiusYAbsolute: F64,
+  arguments: SvgArcArgs
+): SvgArcCenter {
+  var radiusX = radiusXAbsolute
+  var radiusY = radiusYAbsolute
+  val phi = arguments.rotationDegrees.toF64() * (PATH_PI_F64 / 180.0f64)
+  val cosinePhi = phi.cos()
+  val sinePhi = phi.sin()
+  val dx = (from.x.toF64() - to.x.toF64()) * 0.5f64
+  val dy = (from.y.toF64() - to.y.toF64()) * 0.5f64
+  val rotatedX = cosinePhi * dx + sinePhi * dy
+  val rotatedY = -sinePhi * dx + cosinePhi * dy
+
+  val radiusXSquared = radiusX * radiusX
+  val radiusYSquared = radiusY * radiusY
+  val rotatedXSquared = rotatedX * rotatedX
+  val rotatedYSquared = rotatedY * rotatedY
+
+  val lambda = rotatedXSquared / radiusXSquared + rotatedYSquared / radiusYSquared
+  if (lambda > 1.0f64) {
+    val radiusScale = lambda.sqrt()
+    radiusX = radiusX * radiusScale
+    radiusY = radiusY * radiusScale
+  }
+
+  val scaledRadiusXSquared = radiusX * radiusX
+  val scaledRadiusYSquared = radiusY * radiusY
+  val numerator =
+    scaledRadiusXSquared * scaledRadiusYSquared - scaledRadiusXSquared * rotatedYSquared -
+    scaledRadiusYSquared * rotatedXSquared
+  val denominator =
+    scaledRadiusXSquared * rotatedYSquared + scaledRadiusYSquared * rotatedXSquared
+  var coefficient = if (denominator <= 1.0e-18f64) {
+    0.0f64
+  } else {
+    val ratio = numerator / denominator
+    if (ratio > 0.0f64) { ratio.sqrt() } else { 0.0f64 }
+  }
+  if (arguments.largeArc == arguments.sweep) {
+    coefficient = -coefficient
+  }
+
+  val rotatedCenterX = coefficient * radiusX * rotatedY / radiusY
+  val rotatedCenterY = -coefficient * radiusY * rotatedX / radiusX
+  val centerX =
+    cosinePhi * rotatedCenterX - sinePhi * rotatedCenterY + (from.x.toF64() + to.x.toF64()) * 0.5f64
+  val centerY =
+    sinePhi * rotatedCenterX + cosinePhi * rotatedCenterY + (from.y.toF64() + to.y.toF64()) * 0.5f64
+
+  val startVectorX = (rotatedX - rotatedCenterX) / radiusX
+  val startVectorY = (rotatedY - rotatedCenterY) / radiusY
+  val endVectorX = (-rotatedX - rotatedCenterX) / radiusX
+  val endVectorY = (-rotatedY - rotatedCenterY) / radiusY
+  val theta = f64AngleBetween(1.0f64, 0.0f64, startVectorX, startVectorY)
+  val delta =
+    svgArcSweepDelta(
+      f64AngleBetween(startVectorX, startVectorY, endVectorX, endVectorY),
+      arguments.sweep
+    )
+  SvgArcCenter(radiusX, radiusY, cosinePhi, sinePhi, centerX, centerY, theta, delta)
+}
+
+// The sweep flag picks the sign of the swept angle.
+private fun svgArcSweepDelta(delta: F64, sweep: Bool): F64 {
+  val twoPi = 2.0f64 * PATH_PI_F64
+  if (!sweep && delta > 0.0f64) {
+    delta - twoPi
+  } else if (sweep && delta < 0.0f64) {
+    delta + twoPi
+  } else {
+    delta
+  }
+}
+
+// One cubic per quarter turn at most.
+private fun svgArcCubicCount(delta: F64): U32 {
+  val rawCountFloat = (delta.abs() / (PATH_PI_F64 * 0.5f64) - 1.0e-9f64).ceil()
+  val rawCount = if (rawCountFloat < 1.0f64) {
+    1u32
+  } else if (rawCountFloat > 16.0f64) {
+    16u32
+  } else {
+    rawCountFloat.truncU32()
+  }
+  arcSegmentCount(rawCount, PATH_MAX_ARC_SEGMENTS)
+}
+
+// Unit-circle offset (unitX, unitY), already scaled by the radii, mapped to path space.
+private fun svgArcPoint(arc: SvgArcCenter, unitX: F64, unitY: F64): Point =
+  Point(
+    (arc.cosinePhi * unitX - arc.sinePhi * unitY + arc.centerX).toF32(),
+    (arc.sinePhi * unitX + arc.cosinePhi * unitY + arc.centerY).toF32()
+  )
+
+// Convert an SVG elliptical arc into <= PATH_MAX_ARC_SEGMENTS cubic Beziers
+private fun svgEmitArcCubics(
+  output: &mut SvgPathCmds,
+  from: Point,
+  to: Point,
+  arguments: SvgArcArgs
+) {
+  if (from.x == to.x && from.y == to.y) { return }
+  val radiusX = arguments.radiusX.toF64().abs()
+  val radiusY = arguments.radiusY.toF64().abs()
+  if (radiusX <= 1.0e-9f64 || radiusY <= 1.0e-9f64) {
+    svgPushLine(output, to)
+    return
+  }
+  val arc = svgArcCenter(from, to, radiusX, radiusY, arguments)
+  val segments = svgArcCubicCount(arc.delta)
+  val step = arc.delta / segments.toF64()
+  val tangentScale = (4.0f64 / 3.0f64) * (step * 0.25f64).tan()
+
+  var startAngle = arc.theta
+  for (i in 0u32 until segments) {
+    val endAngle = startAngle + step
+    val cosineStart = startAngle.cos()
+    val sineStart = startAngle.sin()
+    val cosineEnd = endAngle.cos()
+    val sineEnd = endAngle.sin()
+    val firstControl = svgArcPoint(
+      arc,
+      (cosineStart - tangentScale * sineStart) * arc.radiusX,
+      (sineStart + tangentScale * cosineStart) * arc.radiusY
+    )
+    val secondControl = svgArcPoint(
+      arc,
+      (cosineEnd + tangentScale * sineEnd) * arc.radiusX,
+      (sineEnd - tangentScale * cosineEnd) * arc.radiusY
+    )
+    // The last cubic ends exactly on the requested endpoint.
+    val end = if (i +% 1u32 == segments) {
+      to
+    } else {
+      svgArcPoint(arc, cosineEnd * arc.radiusX, sineEnd * arc.radiusY)
+    }
+    svgPushCubic(output, firstControl, secondControl, end)
+    startAngle = endAngle
+  }
+}
+
+// Current point, subpath start, last control point and last command (upper case, 0 before any).
+private data SvgPen(
+  val current: Point,
+  val start: Point,
+  val control: Point,
+  val previousUpper: U8
+)
+
+private fun svgReadPoint(bytes: &Bytes, position: &mut U64, origin: Point): Point? {
+  val x = svgReadFloat(bytes, position) ?: return null
+  val y = svgReadFloat(bytes, position) ?: return null
+  Point(origin.x + x, origin.y + y)
+}
+
+// Control point of the previous curve mirrored through the current point.
+private fun svgReflectedCtrl(pen: SvgPen): Point =
+  Point(2.0f32 * pen.current.x - pen.control.x, 2.0f32 * pen.current.y - pen.control.y)
+
+// The svgXxxTo functions read one command's arguments relative to `origin`, append it to `output` and
+// move `pen`. They return false on malformed arguments, leaving `output` untouched.
+
+// M starts a subpath; Z returns to its start.
+private fun svgMoveTo(
+  bytes: &Bytes,
+  position: &mut U64,
+  origin: Point,
+  pen: &mut SvgPen,
+  output: &mut SvgPathCmds
+): Bool {
+  val to = svgReadPoint(bytes, position, origin) ?: return false
+  pen = pen.copy(current = to, start = to, control = to)
+  output.verbs.push(PathVerb.Move)
+  output.coordinates.push(to.x)
+  output.coordinates.push(to.y)
+  true
+}
+
+private fun svgClosePath(pen: &mut SvgPen, output: &mut SvgPathCmds) {
+  output.verbs.push(PathVerb.Close)
+  pen = pen.copy(current = pen.start, control = pen.start)
+}
+
+// L, H and V
+private fun svgLineTo(
+  bytes: &Bytes,
+  position: &mut U64,
+  upper: U8,
+  origin: Point,
+  pen: &mut SvgPen,
+  output: &mut SvgPathCmds
+): Bool {
+  var to = pen.current
+  if (upper == 72u8) {
+    val x = svgReadFloat(bytes, position) ?: return false
+    to = to.copy(x = origin.x + x)
+  } else if (upper == 86u8) {
+    val y = svgReadFloat(bytes, position) ?: return false
+    to = to.copy(y = origin.y + y)
+  } else {
+    to = svgReadPoint(bytes, position, origin) ?: return false
+  }
+  pen = pen.copy(current = to, control = to)
+  svgPushLine(output, to)
+  true
+}
+
+// Q, and T whose control point mirrors a preceding Q / T
+private fun svgQuadTo(
+  bytes: &Bytes,
+  position: &mut U64,
+  upper: U8,
+  origin: Point,
+  pen: &mut SvgPen,
+  output: &mut SvgPathCmds
+): Bool {
+  val control = if (upper == 81u8) {
+    svgReadPoint(bytes, position, origin) ?: return false
+  } else if (pen.previousUpper == 81u8 || pen.previousUpper == 84u8) {
+    svgReflectedCtrl(pen)
+  } else {
+    pen.current
+  }
+  val to = svgReadPoint(bytes, position, origin) ?: return false
+  pen = pen.copy(current = to, control = control)
+  svgPushQuad(output, control, to)
+  true
+}
+
+// C, and S whose first control point mirrors a preceding C / S
+private fun svgCubicTo(
+  bytes: &Bytes,
+  position: &mut U64,
+  upper: U8,
+  origin: Point,
+  pen: &mut SvgPen,
+  output: &mut SvgPathCmds
+): Bool {
+  val firstControl = if (upper == 67u8) {
+    svgReadPoint(bytes, position, origin) ?: return false
+  } else if (pen.previousUpper == 67u8 || pen.previousUpper == 83u8) {
+    svgReflectedCtrl(pen)
+  } else {
+    pen.current
+  }
+  val secondControl = svgReadPoint(bytes, position, origin) ?: return false
+  val to = svgReadPoint(bytes, position, origin) ?: return false
+  pen = pen.copy(current = to, control = secondControl)
+  svgPushCubic(output, firstControl, secondControl, to)
+  true
+}
+
+private fun svgArcTo(
+  bytes: &Bytes,
+  position: &mut U64,
+  origin: Point,
+  pen: &mut SvgPen,
+  output: &mut SvgPathCmds
+): Bool {
+  val radiusX = svgReadFloat(bytes, position) ?: return false
+  val radiusY = svgReadFloat(bytes, position) ?: return false
+  val rotation = svgReadFloat(bytes, position) ?: return false
+  val large = svgReadArcFlag(bytes, position) ?: return false
+  val sweep = svgReadArcFlag(bytes, position) ?: return false
+  val to = svgReadPoint(bytes, position, origin) ?: return false
+  svgEmitArcCubics(
+    output,
+    pen.current,
+    to,
+    SvgArcArgs(radiusX, radiusY, rotation, large != 0u8, sweep != 0u8)
+  )
+  pen = pen.copy(current = to, control = to)
+  true
+}
+
+private fun svgApplyCommand(
+  bytes: &Bytes,
+  position: &mut U64,
+  command: U8,
+  pen: &mut SvgPen,
+  output: &mut SvgPathCmds
+): Bool {
+  val origin = if (svgIsLower(command)) { pen.current } else { Point(0.0f32, 0.0f32) }
+  val upper = svgToUpper(command)
+  val applied = if (upper == 77u8) {
+    svgMoveTo(bytes, position, origin, pen, output)
+  } else if (upper == 76u8 || upper == 72u8 || upper == 86u8) {
+    svgLineTo(bytes, position, upper, origin, pen, output)
+  } else if (upper == 81u8 || upper == 84u8) {
+    svgQuadTo(bytes, position, upper, origin, pen, output)
+  } else if (upper == 67u8 || upper == 83u8) {
+    svgCubicTo(bytes, position, upper, origin, pen, output)
+  } else if (upper == 65u8) {
+    svgArcTo(bytes, position, origin, pen, output)
+  } else if (upper == 90u8) {
+    svgClosePath(pen, output)
+    true
+  } else {
+    false
+  }
+  pen = pen.copy(previousUpper = upper)
+  applied
+}
+
+// The command at `position`, or the implicit repeat of `previous`; null if neither can start here.
+private fun svgNextCommand(bytes: &Bytes, position: &mut U64, previous: U8): U8? {
+  val character = bytes[position]
+  if (svgIsCommand(character)) {
+    position = position +% 1u64
+    return character
+  }
+  if (
+    previous == 0u8 || previous == 90u8 || previous == 122u8 || !svgStartsNumber(bytes, position)
+  ) {
+    return null
+  }
+  if (previous == 77u8) { return 76u8 } // M -> implicit L
+  if (previous == 109u8) { return 108u8 } // m -> implicit l
+  previous
+}
+
+// On malformed input `valid` is false and the commands parsed so far are kept.
+fun svgPathParseBytes(bytes: &Bytes): SvgPathCmds {
+  var output = SvgPathCmds(Buf<PathVerb>(), Buf<F32>(), true)
+  var position = 0u64
+  var command = 0u8
+  val zero = Point(0.0f32, 0.0f32)
+  var pen = SvgPen(zero, zero, zero, 0u8)
+  var valid = true
+
+  svgSkipSpace(bytes, position)
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val iterationStart = position
+    svgSkipSpace(bytes, position)
+    if (position >= bytes.len) { break }
+    val next = svgNextCommand(bytes, position, command)
+    if (next == null) { valid = false; break }
+    command = next
+    // Path data must begin with M / m.
+    if (pen.previousUpper == 0u8 && command != 77u8 && command != 109u8) { valid = false; break }
+    if (!svgApplyCommand(bytes, position, command, pen, output)) { valid = false; break }
+    svgSkipCommaSpace(bytes, position)
+    if (position <= iterationStart) { valid = false; break }
+  }
+
+  if (valid) { output } else { output.copy(valid = false) }
+}
+
+fun svgPathParse(pathData: &String): SvgPathCmds = svgPathParseBytes(pathData.utf8)

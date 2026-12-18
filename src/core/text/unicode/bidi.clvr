@@ -1,0 +1,589 @@
+package cuju
+
+import self.core.foundation.*
+
+// Bidirectional level resolution, run reordering and RTL mirroring (UAX #9).
+
+@noabort
+fun isRtlLevel(level: U8): Bool = (level & 1u8) == 1u8
+
+@noabort
+fun rtlMirrorIntX(x: I32, width: I32, containerWidth: I32): I32 =
+  containerWidth -% x -% width
+
+fun rtlMirrorRectX(rectangle: Rect, containerWidth: F32): Rect =
+  if (
+    !f32IsFinite(containerWidth) || !f32IsFinite(rectangle.x) || !f32IsFinite(rectangle.y) ||
+      !f32IsFinite(rectangle.width) || !f32IsFinite(rectangle.height)
+  ) {
+    rectZero()
+  } else {
+    val mirroredX = containerWidth - rectangle.x - rectangle.width
+    if (!f32IsFinite(mirroredX)) { rectZero() } else { Rect(
+      mirroredX,
+      rectangle.y,
+      rectangle.width,
+      rectangle.height
+    ) }
+  }
+
+@derive(Eq, Show)
+enum BidiDirection {
+  Ltr,
+  Rtl,
+  Auto
+}
+
+const BIDI_MAX_DEPTH: U8 = 125u8
+
+@derive(Eq)
+data BidiRun(val startByte: U64, val endByte: U64, val level: U8)
+
+fun bidiDetectBaseDir(bytes: &Bytes): BidiDirection {
+  var position = 0u64
+  var isolateDepth = 0u32
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val bidiClass = unicodeBidiClass(decoded.codepoint)
+    if (bidiClass == BidiClass.Lri || bidiClass == BidiClass.Rli || bidiClass == BidiClass.Fsi) {
+      isolateDepth = isolateDepth +% 1u32
+    } else if (bidiClass == BidiClass.Pdi) {
+      if (isolateDepth > 0u32) {
+        isolateDepth = isolateDepth -% 1u32
+      }
+    } else if (isolateDepth == 0u32) {
+      if (bidiClass == BidiClass.L) { return BidiDirection.Ltr }
+      if (bidiClass == BidiClass.R || bidiClass == BidiClass.Al) { return BidiDirection.Rtl }
+    }
+    position = graphemeStepNextClamp(position, decoded.nextPosition, bytes.len)
+  }
+  BidiDirection.Ltr
+}
+
+@noabort
+private fun bidiNextEvenLevel(level: U8): U8 =
+  if ((level & 1u8) == 0u8) { level +% 2u8 } else { level +% 1u8 }
+
+@noabort
+private fun bidiNextOddLevel(level: U8): U8 =
+  if ((level & 1u8) == 1u8) { level +% 2u8 } else { level +% 1u8 }
+
+@noabort
+private fun bidiEmbedDir(level: U8): BidiClass =
+  if (isRtlLevel(level)) { BidiClass.R } else { BidiClass.L }
+
+private fun bidiIsNeutralForN1(bidiClass: BidiClass): Bool =
+  bidiClass == BidiClass.B || bidiClass == BidiClass.S || bidiClass == BidiClass.Ws ||
+  bidiClass == BidiClass.On || bidiClass == BidiClass.Lri || bidiClass == BidiClass.Rli ||
+  bidiClass == BidiClass.Fsi || bidiClass == BidiClass.Pdi
+
+private fun bidiStrongDirForN1(bidiClass: BidiClass): BidiClass =
+  if (bidiClass == BidiClass.L) {
+    BidiClass.L
+  } else if (bidiClass == BidiClass.R || bidiClass == BidiClass.En || bidiClass == BidiClass.An) {
+    BidiClass.R
+  } else {
+    BidiClass.On
+  }
+
+// X1..X8 directional status stack, one entry per open embedding or isolate plus the base entry.
+// overrides: 0 = none, 1 = L, 2 = R; isolates: 0 = no, 1 = yes.
+private data BidiStack(val levels: Buf<U8>, val overrides: Buf<U8>, val isolates: Buf<U8>)
+
+// Isolates and embeddings that did not fit on the stack, and isolates that did.
+private data BidiDepth(val overflowIsolate: U32, val overflowEmbedding: U32, val validIsolate: U32)
+
+private fun bidiStackPush(stack: &mut BidiStack, level: U8, overrideMode: U8, isolate: U8) {
+  stack.levels.push(level)
+  stack.overrides.push(overrideMode)
+  stack.isolates.push(isolate)
+}
+
+private fun bidiStackPop(stack: &mut BidiStack) {
+  val newLength = stack.levels.len -% 1u64
+  stack.levels.truncate(newLength)
+  stack.overrides.truncate(newLength)
+  stack.isolates.truncate(newLength)
+}
+
+private fun bidiStackLevel(stack: &BidiStack, baseLevel: U8): U8 {
+  val topIndex = stack.levels.len -% 1u64
+  if (topIndex < stack.levels.len) { stack.levels[topIndex] } else { baseLevel }
+}
+
+private fun bidiStackOverride(stack: &BidiStack): U8 {
+  val topIndex = stack.levels.len -% 1u64
+  if (topIndex < stack.overrides.len) { stack.overrides[topIndex] } else { 0u8 }
+}
+
+private fun bidiOverriddenType(overrideMode: U8, bidiClass: BidiClass): BidiClass =
+  if (overrideMode == 1u8) { BidiClass.L } else if (overrideMode == 2u8) { BidiClass.R } else { bidiClass }
+
+// X2..X5: RLE, LRE, RLO, LRO
+private fun bidiOpenEmbedding(
+  stack: &mut BidiStack,
+  depth: BidiDepth,
+  bidiClass: BidiClass,
+  currentLevel: U8
+): BidiDepth {
+  val nextLevel = if (bidiClass == BidiClass.Rle || bidiClass == BidiClass.Rlo) {
+    bidiNextOddLevel(currentLevel)
+  } else {
+    bidiNextEvenLevel(currentLevel)
+  }
+  if (nextLevel <= BIDI_MAX_DEPTH && depth.overflowIsolate == 0u32 && depth.overflowEmbedding == 0u32) {
+    val overrideMode =
+      if (bidiClass == BidiClass.Lro) { 1u8 } else if (bidiClass == BidiClass.Rlo) { 2u8 } else { 0u8 }
+    bidiStackPush(stack, nextLevel, overrideMode, 0u8)
+    depth
+  } else if (depth.overflowIsolate == 0u32) {
+    depth.copy(overflowEmbedding = depth.overflowEmbedding +% 1u32)
+  } else {
+    depth
+  }
+}
+
+// X5a..X5c: RLI, LRI, FSI
+private fun bidiOpenIsolate(
+  stack: &mut BidiStack,
+  depth: BidiDepth,
+  bidiClass: BidiClass,
+  currentLevel: U8
+): BidiDepth {
+  val wantRtl = bidiClass == BidiClass.Rli
+  val nextLevel =
+    if (wantRtl) { bidiNextOddLevel(currentLevel) } else { bidiNextEvenLevel(currentLevel) }
+  if (nextLevel <= BIDI_MAX_DEPTH && depth.overflowIsolate == 0u32 && depth.overflowEmbedding == 0u32) {
+    bidiStackPush(stack, nextLevel, 0u8, 1u8)
+    depth.copy(validIsolate = depth.validIsolate +% 1u32)
+  } else {
+    depth.copy(overflowIsolate = depth.overflowIsolate +% 1u32)
+  }
+}
+
+// X6a: PDI closes the innermost isolate together with the embeddings opened inside it.
+private fun bidiCloseIsolate(stack: &mut BidiStack, depth: BidiDepth): BidiDepth {
+  if (depth.overflowIsolate > 0u32) {
+    return depth.copy(overflowIsolate = depth.overflowIsolate -% 1u32)
+  }
+  if (depth.validIsolate == 0u32) { return depth }
+  while (stack.isolates.len > 1u64 && stack.isolates[stack.isolates.len -% 1u64] == 0u8)
+    decreases (stack.isolates.len)
+  {
+    bidiStackPop(stack)
+  }
+  if (stack.levels.len > 1u64) { bidiStackPop(stack) }
+  depth.copy(overflowEmbedding = 0u32, validIsolate = depth.validIsolate -% 1u32)
+}
+
+// X7: PDF closes the innermost embedding, but never an isolate.
+private fun bidiCloseEmbedding(stack: &mut BidiStack, depth: BidiDepth): BidiDepth {
+  if (depth.overflowIsolate != 0u32) { return depth }
+  if (depth.overflowEmbedding > 0u32) {
+    return depth.copy(overflowEmbedding = depth.overflowEmbedding -% 1u32)
+  }
+  if (stack.levels.len > 1u64 && stack.isolates[stack.levels.len -% 1u64] == 0u8) {
+    bidiStackPop(stack)
+  }
+  depth
+}
+
+// X1..X8: explicit embeddings, overrides, and isolates
+private fun bidiResolveExplicit(
+  levels: &mut Buf<U8>,
+  types: &mut Buf<BidiClass>,
+  originalClasses: &Buf<BidiClass>,
+  baseLevel: U8
+) {
+  var stack = BidiStack(Buf<U8>(), Buf<U8>(), Buf<U8>())
+  bidiStackPush(stack, baseLevel, 0u8, 0u8)
+  var depth = BidiDepth(0u32, 0u32, 0u32)
+  for (i in 0u64 until originalClasses.len) {
+    val bidiClass = originalClasses[i]
+    val currentLevel = bidiStackLevel(stack, baseLevel)
+    if (
+      bidiClass == BidiClass.Rle || bidiClass == BidiClass.Lre ||
+        bidiClass == BidiClass.Rlo || bidiClass == BidiClass.Lro
+    ) {
+      levels[i] = currentLevel
+      depth = bidiOpenEmbedding(stack, depth, bidiClass, currentLevel)
+      types[i] = BidiClass.Bn
+    } else if (bidiClass == BidiClass.Rli || bidiClass == BidiClass.Lri || bidiClass == BidiClass.Fsi) {
+      levels[i] = currentLevel
+      types[i] = bidiOverriddenType(bidiStackOverride(stack), bidiClass)
+      depth = bidiOpenIsolate(stack, depth, bidiClass, currentLevel)
+    } else if (bidiClass == BidiClass.Pdi) {
+      depth = bidiCloseIsolate(stack, depth)
+      levels[i] = bidiStackLevel(stack, baseLevel)
+      types[i] = bidiOverriddenType(bidiStackOverride(stack), bidiClass)
+    } else if (bidiClass == BidiClass.Pdf) {
+      levels[i] = currentLevel
+      depth = bidiCloseEmbedding(stack, depth)
+      types[i] = BidiClass.Bn
+    } else if (bidiClass == BidiClass.B) {
+      levels[i] = baseLevel
+    } else {
+      levels[i] = currentLevel
+      types[i] = bidiOverriddenType(bidiStackOverride(stack), bidiClass)
+    }
+  }
+}
+
+// W1: NSM takes previous non-BN type (or sos = base embedding dir)
+private fun bidiResolveNonspacing(types: &mut Buf<BidiClass>, baseLevel: U8) {
+  val count = types.len
+  var previousClass = bidiEmbedDir(baseLevel)
+  for (i in 0u64 until count) {
+    val bidiClass = types[i]
+    if (bidiClass == BidiClass.Nsm) {
+      if (
+        previousClass == BidiClass.Lri || previousClass == BidiClass.Rli ||
+          previousClass == BidiClass.Fsi || previousClass == BidiClass.Pdi
+      ) {
+        types[i] = BidiClass.On
+      } else {
+        types[i] = previousClass
+      }
+    } else if (bidiClass != BidiClass.Bn) {
+      previousClass = bidiClass
+    }
+  }
+}
+
+// W2: EN -> AN when last strong type was AL
+private fun bidiResolveArabicDigits(types: &mut Buf<BidiClass>, baseLevel: U8) {
+  val count = types.len
+  var lastStrongClass = bidiEmbedDir(baseLevel)
+  for (i in 0u64 until count) {
+    val bidiClass = types[i]
+    if (bidiClass == BidiClass.L || bidiClass == BidiClass.R || bidiClass == BidiClass.Al) {
+      lastStrongClass = bidiClass
+    } else if (bidiClass == BidiClass.En && lastStrongClass == BidiClass.Al) {
+      types[i] = BidiClass.An
+    }
+  }
+}
+
+// W4: single ES between EN..EN -> EN; single CS between EN..EN or AN..AN -> EN/AN
+private fun bidiResolveSeparators(types: &mut Buf<BidiClass>) {
+  val count = types.len
+  for (i in 1u64 until count) {
+    if (i +% 1u64 < count) {
+      val bidiClass = types[i]
+      val previousClass = types[i -% 1u64]
+      val nextClass = types[i +% 1u64]
+      if (bidiClass == BidiClass.Es && previousClass == BidiClass.En && nextClass == BidiClass.En) {
+        types[i] = BidiClass.En
+      } else if (bidiClass == BidiClass.Cs && previousClass == BidiClass.En && nextClass == BidiClass.En) {
+        types[i] = BidiClass.En
+      } else if (bidiClass == BidiClass.Cs && previousClass == BidiClass.An && nextClass == BidiClass.An) {
+        types[i] = BidiClass.An
+      }
+    }
+  }
+}
+
+// W5: ET adjacent to EN -> EN
+private fun bidiResolveTerminators(types: &mut Buf<BidiClass>) {
+  val count = types.len
+  var sawEuropeanNumber = false
+  for (i in 0u64 until count) {
+    val bidiClass = types[i]
+    if (bidiClass == BidiClass.En) {
+      sawEuropeanNumber = true
+    } else if (bidiClass == BidiClass.Et && sawEuropeanNumber) {
+      types[i] = BidiClass.En
+    } else if (bidiClass != BidiClass.Bn) {
+      sawEuropeanNumber = false
+    }
+  }
+  var sawEuropeanNumberBackward = false
+  for (k in 0u64 until count) {
+    val index = count -% 1u64 -% k
+    val bidiClass = types[index]
+    if (bidiClass == BidiClass.En) {
+      sawEuropeanNumberBackward = true
+    } else if (bidiClass == BidiClass.Et && sawEuropeanNumberBackward) {
+      types[index] = BidiClass.En
+    } else if (bidiClass != BidiClass.Bn) {
+      sawEuropeanNumberBackward = false
+    }
+  }
+}
+
+// W7: EN -> L when previous strong type (or sos) is L
+private fun bidiResolveLatinDigits(types: &mut Buf<BidiClass>, baseLevel: U8) {
+  val count = types.len
+  var lastStrongClass = bidiEmbedDir(baseLevel)
+  for (i in 0u64 until count) {
+    val bidiClass = types[i]
+    if (bidiClass == BidiClass.L || bidiClass == BidiClass.R) {
+      lastStrongClass = bidiClass
+    } else if (bidiClass == BidiClass.En && lastStrongClass == BidiClass.L) {
+      types[i] = BidiClass.L
+    }
+  }
+}
+
+// W1..W7: weak types
+private fun bidiResolveWeak(types: &mut Buf<BidiClass>, baseLevel: U8) {
+  val count = types.len
+  bidiResolveNonspacing(types, baseLevel)
+  bidiResolveArabicDigits(types, baseLevel)
+
+  // W3: AL -> R
+  for (i in 0u64 until count) {
+    if (types[i] == BidiClass.Al) {
+      types[i] = BidiClass.R
+    }
+  }
+
+  bidiResolveSeparators(types)
+  bidiResolveTerminators(types)
+
+  // W6: remaining ES, ET, CS -> ON
+  for (i in 0u64 until count) {
+    val bidiClass = types[i]
+    if (bidiClass == BidiClass.Es || bidiClass == BidiClass.Et || bidiClass == BidiClass.Cs) {
+      types[i] = BidiClass.On
+    }
+  }
+
+  bidiResolveLatinDigits(types, baseLevel)
+}
+
+// Nearest strong direction before `runStart`, or `fallback` at the start of the text.
+private fun bidiStrongDirBefore(
+  types: &Buf<BidiClass>,
+  runStart: U64,
+  fallback: BidiClass
+): BidiClass {
+  var backwardIndex = runStart
+  while (backwardIndex > 0u64) decreases (backwardIndex) {
+    backwardIndex = backwardIndex -% 1u64
+    val strongDirection = bidiStrongDirForN1(types[backwardIndex])
+    if (strongDirection != BidiClass.On) { return strongDirection }
+  }
+  fallback
+}
+
+// Nearest strong direction from `runEnd` on, or `fallback` at the end of the text.
+private fun bidiStrongDirAfter(
+  types: &Buf<BidiClass>,
+  runEnd: U64,
+  fallback: BidiClass
+): BidiClass {
+  var forwardIndex = runEnd
+  while (forwardIndex < types.len) decreases (types.len - forwardIndex) {
+    val strongDirection = bidiStrongDirForN1(types[forwardIndex])
+    if (strongDirection != BidiClass.On) { return strongDirection }
+    forwardIndex = forwardIndex +% 1u64
+  }
+  fallback
+}
+
+// N1 & N2: resolve neutral runs
+private fun bidiResolveNeutrals(types: &mut Buf<BidiClass>, levels: &Buf<U8>) {
+  val count = types.len
+  var index = 0u64
+  while (index < count) decreases (count - index) {
+    if (!bidiIsNeutralForN1(types[index])) {
+      index = index +% 1u64
+    } else {
+      val runStart = index
+      while (index < count && (bidiIsNeutralForN1(types[index]) || types[index] == BidiClass.Bn))
+        decreases (count - index)
+      {
+        index = index +% 1u64
+      }
+      val runEnd = index
+      val embeddingDirection = bidiEmbedDir(levels[runStart])
+      val beforeDirection = bidiStrongDirBefore(types, runStart, embeddingDirection)
+      val afterDirection = bidiStrongDirAfter(types, runEnd, embeddingDirection)
+      val resolved =
+        if (beforeDirection == afterDirection) { beforeDirection } else { embeddingDirection }
+      for (j in runStart until runEnd) {
+        if (types[j] != BidiClass.Bn) {
+          types[j] = resolved
+        }
+      }
+    }
+  }
+}
+
+// I1 & I2: implicit levels
+private fun bidiApplyImplicitLevels(levels: &mut Buf<U8>, types: &Buf<BidiClass>) {
+  val count = types.len
+  for (i in 0u64 until count) {
+    val level = levels[i]
+    val bidiClass = types[i]
+    if (!isRtlLevel(level)) {
+      if (bidiClass == BidiClass.R) {
+        levels[i] = level +% 1u8
+      } else if (bidiClass == BidiClass.An || bidiClass == BidiClass.En) {
+        levels[i] = level +% 2u8
+      }
+    } else {
+      if (bidiClass == BidiClass.L || bidiClass == BidiClass.En || bidiClass == BidiClass.An) {
+        levels[i] = level +% 1u8
+      }
+    }
+  }
+}
+
+// L1: reset trailing whitespace/separators to baseLevel
+private fun bidiResetTrailingLevels(
+  levels: &mut Buf<U8>,
+  originalClasses: &Buf<BidiClass>,
+  baseLevel: U8
+) {
+  val count = originalClasses.len
+  var resetTrailing = true
+  for (k in 0u64 until count) {
+    val index = count -% 1u64 -% k
+    val originalClass = originalClasses[index]
+    if (originalClass == BidiClass.B || originalClass == BidiClass.S) {
+      levels[index] = baseLevel
+      resetTrailing = true
+    } else if (
+      resetTrailing &&
+        (
+          originalClass == BidiClass.Ws || originalClass == BidiClass.Fsi ||
+            originalClass == BidiClass.Lri ||
+            originalClass == BidiClass.Rli || originalClass == BidiClass.Pdi ||
+            originalClass == BidiClass.Bn
+        )
+    ) {
+      levels[index] = baseLevel
+    } else {
+      resetTrailing = false
+    }
+  }
+}
+
+private fun bidiResolveLevelsFromClasses(
+  originalClasses: &Buf<BidiClass>,
+  baseLevel: U8
+): Buf<U8> {
+  val count = originalClasses.len
+  var levels = Buf<U8>()
+  var types = Buf<BidiClass>()
+  for (i in 0u64 until count) {
+    levels.push(baseLevel)
+    types.push(originalClasses[i])
+  }
+  if (count == 0u64) { return levels }
+  bidiResolveExplicit(levels, types, originalClasses, baseLevel)
+  bidiResolveWeak(types, baseLevel)
+  bidiResolveNeutrals(types, levels)
+  bidiApplyImplicitLevels(levels, types)
+  bidiResetTrailingLevels(levels, originalClasses, baseLevel)
+  levels
+}
+
+fun bidiResolveLevels(bytes: &Bytes, baseDirection: BidiDirection): Buf<U8> {
+  val effectiveDirection =
+    if (baseDirection == BidiDirection.Auto) { bidiDetectBaseDir(bytes) } else { baseDirection }
+  val baseLevel = if (effectiveDirection == BidiDirection.Rtl) { 1u8 } else { 0u8 }
+  var classes = Buf<BidiClass>()
+  var position = 0u64
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    classes.push(unicodeBidiClass(decoded.codepoint))
+    position = graphemeStepNextClamp(position, decoded.nextPosition, bytes.len)
+  }
+  bidiResolveLevelsFromClasses(classes, baseLevel)
+}
+
+private fun reverseRunSlice(runs: &mut Buf<BidiRun>, low: U64, high: U64) {
+  if (high <= low || high > runs.len) { return }
+  var left = low
+  var right = high -% 1u64
+  while (left < right) decreases (right - left) {
+    val temporary = runs[left]
+    runs[left] = runs[right]
+    runs[right] = temporary
+    left = left +% 1u64
+    right = right -% 1u64
+  }
+}
+
+fun bidiReorderRuns(bytes: &Bytes, baseDirection: BidiDirection): Buf<BidiRun> {
+  var runs = Buf<BidiRun>()
+  if (bytes.len == 0u64) { return runs }
+
+  val effectiveDirection =
+    if (baseDirection == BidiDirection.Auto) { bidiDetectBaseDir(bytes) } else { baseDirection }
+  val baseLevel = if (effectiveDirection == BidiDirection.Rtl) { 1u8 } else { 0u8 }
+
+  var classes = Buf<BidiClass>()
+  var starts = Buf<U64>()
+  var ends = Buf<U64>()
+  var position = 0u64
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val nextPosition = graphemeStepNextClamp(position, decoded.nextPosition, bytes.len)
+    classes.push(unicodeBidiClass(decoded.codepoint))
+    starts.push(position)
+    ends.push(nextPosition)
+    position = nextPosition
+  }
+
+  val levels = bidiResolveLevelsFromClasses(classes, baseLevel)
+  val count = levels.len
+  if (count == 0u64) { return runs }
+
+  // Group consecutive codepoints with the same level into logical runs
+  var currentStart = starts[0u64]
+  var currentEnd = ends[0u64]
+  var currentLevel = levels[0u64]
+  var maxLevel = currentLevel
+  var minOddLevel = if (isRtlLevel(currentLevel)) { currentLevel } else { 255u8 }
+
+  for (i in 1u64 until count) {
+    val level = levels[i]
+    if (level > maxLevel) { maxLevel = level }
+    if (isRtlLevel(level) && level < minOddLevel) { minOddLevel = level }
+    if (level == currentLevel) {
+      currentEnd = ends[i]
+    } else {
+      runs.push(BidiRun(currentStart, currentEnd, currentLevel))
+      currentStart = starts[i]
+      currentEnd = ends[i]
+      currentLevel = level
+    }
+  }
+  runs.push(BidiRun(currentStart, currentEnd, currentLevel))
+
+  // UAX #9 Rule L2: reverse contiguous runs with level >= level from maxLevel down to minOddLevel
+  if (minOddLevel <= maxLevel && maxLevel > 0u8) {
+    var level = maxLevel
+    while (level >= minOddLevel) decreases (level) {
+      var i = 0u64
+      while (i < runs.len) decreases (runs.len - i) {
+        if (runs[i].level >= level) {
+          val sliceStart = i
+          while (i < runs.len && runs[i].level >= level) decreases (runs.len - i) {
+            i = i +% 1u64
+          }
+          reverseRunSlice(runs, sliceStart, i)
+        } else {
+          i = i +% 1u64
+        }
+      }
+      if (level == 0u8) { break }
+      level = level -% 1u8
+    }
+  }
+
+  runs
+}
+
+law isRtlLevel_parity(level: U8):
+  isRtlLevel(level) == ((level % 2u8) == 1u8) &&
+  isRtlLevel(level +% 1u8) != isRtlLevel(level)
+  proof by bv
+
+law rtlMirrorIntX_involution(x: I32, width: I32, containerWidth: I32):
+  rtlMirrorIntX(rtlMirrorIntX(x, width, containerWidth), width, containerWidth) == x
+  proof by simp

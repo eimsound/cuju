@@ -1,0 +1,455 @@
+package cuju.cli.clever
+
+// Pure HTTP/1.1 dev-server helpers: MIME type classification, header framing, request-line
+// parsing, URL percent-decoding & path traversal guard, and HTTP response header formatting.
+// Exact parity with `native/cuju-cli/src/web_build/dev_server/{http.rs, static_files.rs}`.
+
+const MIME_OCTET_STREAM: U8 = 0u8
+const MIME_HTML: U8 = 1u8
+const MIME_JS: U8 = 2u8
+const MIME_WASM: U8 = 3u8
+const MIME_CSS: U8 = 4u8
+const MIME_JSON: U8 = 5u8
+const MIME_PNG: U8 = 6u8
+const MIME_JPEG: U8 = 7u8
+const MIME_GIF: U8 = 8u8
+const MIME_WEBP: U8 = 9u8
+const MIME_SVG: U8 = 10u8
+const MIME_ICO: U8 = 11u8
+const MIME_WOFF2: U8 = 12u8
+const MIME_WOFF: U8 = 13u8
+const MIME_TTF: U8 = 14u8
+const MIME_OTF: U8 = 15u8
+const MIME_TXT: U8 = 16u8
+
+const HTTP_PATH_OK: U8 = 0u8
+const HTTP_PATH_BAD_REQUEST: U8 = 1u8
+const HTTP_PATH_FORBIDDEN: U8 = 2u8
+
+internal fun mimeTypeTag(path: &Slice<U8>): U8 {
+  // Strip trailing '/' matching `Path::extension()`.
+  var trimEnd = path.len
+  for (_ in 0u64 until path.len) {
+    if (trimEnd > 0u64 && sliceByteAt(path, trimEnd -% 1u64) == 0x2Fu8) {
+      trimEnd = trimEnd -% 1u64
+    } else {
+      break
+    }
+  }
+  var filenameStart = 0u64
+  for (i in 0u64 until trimEnd) {
+    if (sliceByteAt(path, i) == 0x2Fu8) {
+      filenameStart = i +% 1u64
+    }
+  }
+  if (filenameStart >= trimEnd) {
+    return MIME_OCTET_STREAM
+  }
+  if (
+    sliceEqBytes(path, filenameStart, trimEnd, b".") ||
+      sliceEqBytes(path, filenameStart, trimEnd, b"..")
+  ) {
+    return MIME_OCTET_STREAM
+  }
+  var lastDot: U64? = null
+  for (i in filenameStart until trimEnd) {
+    if (sliceByteAt(path, i) == 0x2Eu8) {
+      lastDot = Some(i)
+    }
+  }
+  val dotIndex = lastDot ?: return MIME_OCTET_STREAM
+  if (dotIndex <= filenameStart) {
+    return MIME_OCTET_STREAM
+  }
+  val extensionStart = dotIndex +% 1u64
+  if (
+    sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"html") ||
+      sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"htm")
+  ) {
+    MIME_HTML
+  } else if (
+    sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"js") ||
+      sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"mjs")
+  ) {
+    MIME_JS
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"wasm")) {
+    MIME_WASM
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"css")) {
+    MIME_CSS
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"json")) {
+    MIME_JSON
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"png")) {
+    MIME_PNG
+  } else if (
+    sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"jpg") ||
+      sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"jpeg")
+  ) {
+    MIME_JPEG
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"gif")) {
+    MIME_GIF
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"webp")) {
+    MIME_WEBP
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"svg")) {
+    MIME_SVG
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"ico")) {
+    MIME_ICO
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"woff2")) {
+    MIME_WOFF2
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"woff")) {
+    MIME_WOFF
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"ttf")) {
+    MIME_TTF
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"otf")) {
+    MIME_OTF
+  } else if (sliceEqIgnoreAsciiCaseBytes(path, extensionStart, trimEnd, b"txt")) {
+    MIME_TXT
+  } else {
+    MIME_OCTET_STREAM
+  }
+}
+
+// Returns byte offset past `\r\n\r\n` or `\n\n`, or `0u64` if incomplete.
+internal fun findHttpHeaderEndU64(buffer: &Slice<U8>): U64 {
+  val bufferLength = buffer.len
+  for (i in 0u64 until bufferLength) {
+    val remaining = bufferLength -% i
+    if (
+      remaining >= 4u64 &&
+        sliceByteAt(buffer, i) == 0x0Du8 &&
+        sliceByteAt(buffer, i +% 1u64) == 0x0Au8 &&
+        sliceByteAt(buffer, i +% 2u64) == 0x0Du8 &&
+        sliceByteAt(buffer, i +% 3u64) == 0x0Au8
+    ) {
+      return i +% 4u64
+    }
+    if (
+      remaining >= 2u64 &&
+        sliceByteAt(buffer, i) == 0x0Au8 &&
+        sliceByteAt(buffer, i +% 1u64) == 0x0Au8
+    ) {
+      return i +% 2u64
+    }
+  }
+  0u64
+}
+
+internal fun requestLineExceedsLimitU8(buffer: &Slice<U8>, maxLength: U64): U8 {
+  val newlineOption = findByteInSlice(buffer, 0u64, buffer.len, 0x0Au8)
+  val lineLength = if (newlineOption != null) {
+    val newlineIndex = newlineOption
+    if (newlineIndex > 0u64 && sliceByteAt(buffer, newlineIndex -% 1u64) == 0x0Du8) {
+      newlineIndex -% 1u64
+    } else {
+      newlineIndex
+    }
+  } else {
+    buffer.len
+  }
+  if (lineLength > maxLength) {
+    1u8
+  } else {
+    0u8
+  }
+}
+
+// Parses `METHOD TARGET HTTP/1.x` from the first line of `headerBytes`.
+// Wire output: `[0u8]` on invalid, or `[1u8, methodStart:u32, methodEnd:u32, targetStart:u32, targetEnd:u32]`.
+internal fun parseHttpRequestLineWire(headerBytes: &Slice<U8>): Bytes {
+  var output = Bytes()
+  val newlineOption = findByteInSlice(headerBytes, 0u64, headerBytes.len, 0x0Au8)
+  val lineEnd = if (newlineOption != null) {
+    val newlineIndex = newlineOption
+    if (newlineIndex > 0u64 && sliceByteAt(headerBytes, newlineIndex -% 1u64) == 0x0Du8) {
+      newlineIndex -% 1u64
+    } else {
+      newlineIndex
+    }
+  } else {
+    headerBytes.len
+  }
+  if (lineEnd > 0xFFFF_FFFFu64) {
+    output.push(0u8)
+    return output
+  }
+  if (!isValidUtf8Slice(headerBytes, 0u64, lineEnd)) {
+    output.push(0u8)
+    return output
+  }
+  if (sliceHasControlChar(headerBytes, 0u64, lineEnd)) {
+    output.push(0u8)
+    return output
+  }
+
+  val firstSpaceOption = findByteInSlice(headerBytes, 0u64, lineEnd, 0x20u8)
+  if (firstSpaceOption == null) {
+    output.push(0u8)
+    return output
+  }
+  val firstSpace = firstSpaceOption
+  val secondSpaceOption = findByteInSlice(headerBytes, firstSpace +% 1u64, lineEnd, 0x20u8)
+  if (secondSpaceOption == null) {
+    output.push(0u8)
+    return output
+  }
+  val secondSpace = secondSpaceOption
+  val thirdSpaceOption = findByteInSlice(headerBytes, secondSpace +% 1u64, lineEnd, 0x20u8)
+  if (thirdSpaceOption != null) {
+    output.push(0u8)
+    return output
+  }
+
+  val methodStart = 0u64
+  val methodEnd = firstSpace
+  val targetStart = firstSpace +% 1u64
+  val targetEnd = secondSpace
+  val versionStart = secondSpace +% 1u64
+  val versionEnd = lineEnd
+
+  if (methodStart >= methodEnd || targetStart >= targetEnd) {
+    output.push(0u8)
+    return output
+  }
+  val versionValid =
+    sliceEqBytes(headerBytes, versionStart, versionEnd, b"HTTP/1.0") ||
+    sliceEqBytes(headerBytes, versionStart, versionEnd, b"HTTP/1.1")
+  if (!versionValid) {
+    output.push(0u8)
+    return output
+  }
+
+  output.push(1u8)
+  pushLe32(output, methodStart.truncU32())
+  pushLe32(output, methodEnd.truncU32())
+  pushLe32(output, targetStart.truncU32())
+  pushLe32(output, targetEnd.truncU32())
+  output
+}
+
+private fun sanitizeDecodedHttpPath(decodedSlice: &Slice<U8>): Bytes {
+  var output = Bytes()
+  if (
+    sliceContainsByte(decodedSlice, 0u64, decodedSlice.len, 0x00u8) ||
+      sliceContainsByte(decodedSlice, 0u64, decodedSlice.len, 0x5Cu8) ||
+      sliceHasControlChar(decodedSlice, 0u64, decodedSlice.len)
+  ) {
+    output.push(HTTP_PATH_FORBIDDEN)
+    return output
+  }
+
+  // Trim leading '/'.
+  var start = 0u64
+  for (_ in 0u64 until decodedSlice.len) {
+    if (start < decodedSlice.len && sliceByteAt(decodedSlice, start) == 0x2Fu8) {
+      start = start +% 1u64
+    } else {
+      break
+    }
+  }
+  if (start >= decodedSlice.len) {
+    output.push(HTTP_PATH_OK)
+    output.push(1u8)
+    output.push(1u8)
+    pushLpBytes(output, b"index.html")
+    return output
+  }
+
+  var relativePath = Bytes()
+  var lastSegmentStart = 0u64
+  var lastSegmentEnd = 0u64
+  var segmentStart = start
+  for (j in start until decodedSlice.len +% 1u64) {
+    val isSeparator = j == decodedSlice.len || sliceByteAt(decodedSlice, j) == 0x2Fu8
+    if (isSeparator) {
+      val segmentLength = j -% segmentStart
+      if (segmentLength > 0u64) {
+        if (
+          sliceEqBytes(decodedSlice, segmentStart, j, b".") ||
+            sliceEqBytes(decodedSlice, segmentStart, j, b"..")
+        ) {
+          output.push(HTTP_PATH_FORBIDDEN)
+          return output
+        }
+        if (relativePath.len > 0u64) {
+          relativePath.push(0x2Fu8)
+        }
+        lastSegmentStart = relativePath.len
+        pushSliceRange(relativePath, decodedSlice, segmentStart, j)
+        lastSegmentEnd = relativePath.len
+      }
+      segmentStart = j +% 1u64
+    }
+  }
+
+  if (relativePath.len == 0u64) {
+    output.push(HTTP_PATH_OK)
+    output.push(1u8)
+    output.push(1u8)
+    pushLpBytes(output, b"index.html")
+    return output
+  }
+
+  // Match Rust `Path::extension().is_some()` on the final segment: '.' at index > 0.
+  var hasExtension = false
+  if (lastSegmentEnd > lastSegmentStart +% 1u64) {
+    for (k in lastSegmentStart +% 1u64 until lastSegmentEnd) {
+      if (bytesByteAt(relativePath, k) == 0x2Eu8) {
+        hasExtension = true
+        break
+      }
+    }
+  }
+
+  output.push(HTTP_PATH_OK)
+  output.push(0u8)
+  output.push(if (hasExtension) { 1u8 } else { 0u8 })
+  pushLpBytes(output, relativePath)
+  output
+}
+
+// Validates, strips query/fragment, percent-decodes, and checks traversal safety of an HTTP target.
+// Wire output:
+//   `[0u8, isIndex:u8, hasExtension:u8, lp(rel_path)]`  (OK)
+//   `[1u8]`                                             (BadRequest)
+//   `[2u8]`                                             (Forbidden)
+internal fun sanitizeHttpRequestPathWire(rawTarget: &Slice<U8>): Bytes {
+  var output = Bytes()
+  if (rawTarget.len == 0u64 || sliceByteAt(rawTarget, 0u64) != 0x2Fu8) {
+    output.push(HTTP_PATH_BAD_REQUEST)
+    return output
+  }
+
+  // Strip `?query` and `#fragment`.
+  var pathEnd = rawTarget.len
+  for (i in 0u64 until rawTarget.len) {
+    val byte = sliceByteAt(rawTarget, i)
+    if (byte == 0x3Fu8 || byte == 0x23u8) {
+      pathEnd = i
+      break
+    }
+  }
+
+  if (
+    sliceContainsByte(rawTarget, 0u64, pathEnd, 0x00u8) ||
+      sliceContainsByte(rawTarget, 0u64, pathEnd, 0x5Cu8)
+  ) {
+    output.push(HTTP_PATH_FORBIDDEN)
+    return output
+  }
+
+  // Percent-decode into `decoded`.
+  var decoded = Bytes()
+  var i = 0u64
+  for (_ in 0u64 until pathEnd) {
+    if (i >= pathEnd) {
+      break
+    }
+    val byte = sliceByteAt(rawTarget, i)
+    if (byte == 0x25u8) {
+      if (pathEnd -% i < 3u64) {
+        output.push(HTTP_PATH_BAD_REQUEST)
+        return output
+      }
+      val highOption = hexDigitVal(sliceByteAt(rawTarget, i +% 1u64))
+      val lowOption = hexDigitVal(sliceByteAt(rawTarget, i +% 2u64))
+      if (highOption == null || lowOption == null) {
+        output.push(HTTP_PATH_BAD_REQUEST)
+        return output
+      }
+      val high = highOption
+      val low = lowOption
+      decoded.push(((high << 4u32) | low).truncU8())
+      i = i +% 3u64
+    } else {
+      decoded.push(byte)
+      i = i +% 1u64
+    }
+  }
+
+  if (!isValidUtf8Bytes(decoded)) {
+    output.push(HTTP_PATH_BAD_REQUEST)
+    return output
+  }
+  sanitizeDecodedHttpPath(decoded.sub(0u64, decoded.len))
+}
+
+internal fun formatHttpResponseHeaderBytes(
+  status: U16,
+  reason: &Slice<U8>,
+  contentType: &Slice<U8>,
+  contentLength: U64
+): Bytes {
+  var output = Bytes()
+  pushBytes(output, b"HTTP/1.1 ")
+  pushDecimalU64(output, status.toU64())
+  output.push(0x20u8)
+  pushSliceRange(output, reason, 0u64, reason.len)
+  pushBytes(output, b"\r\nContent-Type: ")
+  pushSliceRange(output, contentType, 0u64, contentType.len)
+  pushBytes(output, b"\r\nContent-Length: ")
+  pushDecimalU64(output, contentLength)
+  pushBytes(
+    output,
+    b"\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+  )
+  output
+}
+
+test "web http MIME types, header framing, request line parsing, path guard, response headers" {
+  val wasmPath = b"app.1234abcd.wasm"
+  checkEq(mimeTypeTag(wasmPath.sub(0u64, wasmPath.len)), MIME_WASM)
+  val hidden = b".wasm"
+  checkEq(mimeTypeTag(hidden.sub(0u64, hidden.len)), MIME_OCTET_STREAM)
+  val svg = b"icons/Logo.SVG"
+  checkEq(mimeTypeTag(svg.sub(0u64, svg.len)), MIME_SVG)
+
+  val header = b"GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n"
+  checkEq(findHttpHeaderEndU64(header.sub(0u64, header.len)), header.len)
+  val parsed = parseHttpRequestLineWire(header.sub(0u64, header.len))
+  checkEq(bytesByteAt(parsed, 0u64), 1u8)
+
+  val badVersion = b"GET / HTTP/2.0\r\n\r\n"
+  checkEq(
+    bytesByteAt(parseHttpRequestLineWire(badVersion.sub(0u64, badVersion.len)), 0u64),
+    0u8
+  )
+
+  val traversalTarget = b"/%2e%2e%2fsecret"
+  checkEq(
+    bytesByteAt(
+      sanitizeHttpRequestPathWire(traversalTarget.sub(0u64, traversalTarget.len)),
+      0u64
+    ),
+    HTTP_PATH_FORBIDDEN
+  )
+
+  val relativeTarget = b"no-slash"
+  checkEq(
+    bytesByteAt(
+      sanitizeHttpRequestPathWire(relativeTarget.sub(0u64, relativeTarget.len)),
+      0u64
+    ),
+    HTTP_PATH_BAD_REQUEST
+  )
+
+  val routeTarget = b"/settings/profile?tab=1"
+  val routeWire = sanitizeHttpRequestPathWire(routeTarget.sub(0u64, routeTarget.len))
+  checkEq(bytesByteAt(routeWire, 0u64), HTTP_PATH_OK)
+  checkEq(bytesByteAt(routeWire, 1u64), 0u8)
+  checkEq(bytesByteAt(routeWire, 2u64), 0u8)
+
+  val reason = b"OK"
+  val contentType = b"text/html; charset=utf-8"
+  val responseHeader = formatHttpResponseHeaderBytes(
+    200u16,
+    reason.sub(0u64, reason.len),
+    contentType.sub(0u64, contentType.len),
+    26u64
+  )
+  checkEq(
+    bytesEq(
+      responseHeader,
+      b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 26\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    ),
+    true
+  )
+}

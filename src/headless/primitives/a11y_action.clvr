@@ -1,0 +1,16 @@
+package cuju
+
+import self.core.*
+
+// What assistive technology asks of one control this frame. Hosts offer Click on every node with
+// `A11Y_FLAG_CLICKABLE`, Increment / Decrement / SetValue on sliders and SetValue on text inputs, so a
+// control that publishes such a node has to carry the action out.
+
+internal fun hlHasA11yAction(ui: &Ui, nodeId: U64, action: A11yAction): Bool =
+  ui.hasA11yAction(nodeId, action)
+
+/// `1` for Increment, `-1` for Decrement, else `0`.
+internal fun hlA11yStep(ui: &Ui, nodeId: U64): I32 = ui.a11yStepDirection(nodeId) ?: 0i32
+
+/// Number carried by a SetValue, if there is one.
+internal fun hlA11yNumber(ui: &Ui, nodeId: U64): F32? = ui.a11yNumericValue(nodeId)

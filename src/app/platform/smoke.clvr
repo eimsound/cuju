@@ -1,0 +1,355 @@
+package cuju
+
+import self.app.effect.*
+import self.core.*
+
+// End-to-end smoke for the platform extensions.
+
+// Assets manifest & deterministic AssetId
+private fun platformCheckAssets(): U32 {
+  var manifest = assetManifestNew()
+  val firstLogoId = assetIdFromPath("images/logo.svg")
+  val secondLogoId = assetIdFromPath("images/logo.svg")
+  val fontId =
+    assetManifestRegister(manifest, AssetKind.Font, "fonts/inter.ttf", 0x1234u64, 4096u32)
+  val registeredLogoId =
+    assetManifestRegister(manifest, AssetKind.Svg, "images/logo.svg", 0x5678u64, 512u32)
+  if (
+    firstLogoId.id == ASSET_ID_INVALID || firstLogoId != secondLogoId ||
+      registeredLogoId != firstLogoId || assetManifestLen(manifest) != 2u32 ||
+      fontId == firstLogoId
+  ) {
+    return 10u32
+  }
+  val foundFont = assetManifestFindByPath(manifest, "fonts/inter.ttf") ?: return 11u32
+  if (foundFont.kind != AssetKind.Font || foundFont.byteLength != 4096u32) { return 12u32 }
+  0u32
+}
+
+// Cross-platform shortcut matching (Primary = Meta on macOS, Ctrl on Linux/Win/Web)
+private fun platformCheckShortcuts(): U32 {
+  val copyChord = KeyChord(KEY_C, SHORTCUT_PRIMARY)
+  if (
+    !keyChordMatches(copyChord, KEY_C, MOD_META, HostPlatform.MacOS) ||
+      keyChordMatches(copyChord, KEY_C, MOD_CONTROL, HostPlatform.MacOS) ||
+      !keyChordMatches(copyChord, KEY_C, MOD_CONTROL | MOD_CAPS_LOCK, HostPlatform.Linux) ||
+      keyChordMatches(copyChord, KEY_C, MOD_META, HostPlatform.Linux) ||
+      !shortcutMatches(
+        KEY_V,
+        SHORTCUT_PRIMARY | SHORTCUT_SHIFT,
+        KEY_V,
+        MOD_CONTROL | MOD_SHIFT,
+        HostPlatform.Windows
+      )
+  ) {
+    return 20u32
+  }
+  0u32
+}
+
+// Multi-window registry; leaves two opens and a close in `effects`
+private fun platformCheckWindows(effects: &mut EffectQueue): U32 {
+  var windowRegistry = windowRegistryNew()
+  val mainWindow =
+    windowRegistryOpenWithEffect(windowRegistry, effects, "Main", 1024u32, 768u32, false, 0u64)
+  val modalWindow = windowRegistryOpenWithEffect(
+    windowRegistry,
+    effects,
+    "Confirm",
+    400u32,
+    240u32,
+    true,
+    mainWindow.windowId
+  )
+  if (
+    windowRegistryCount(windowRegistry) != 2u32 ||
+      !windowRegistryHasModalFor(windowRegistry, mainWindow.windowId) ||
+      windowRegistryFind(windowRegistry, modalWindow.windowId) == null
+  ) {
+    return 30u32
+  }
+  if (!windowRegistryCloseWithEffect(
+    windowRegistry,
+    effects,
+    modalWindow.windowId
+  )) { return 31u32 }
+  if (
+    windowRegistryCount(windowRegistry) != 1u32 ||
+      windowRegistryHasModalFor(windowRegistry, mainWindow.windowId)
+  ) {
+    return 32u32
+  }
+  0u32
+}
+
+// DragDrop list reorder index mapping
+private fun platformCheckListReorder(): U32 {
+  var reorder = listReorderBegin(1u32, 5u32)
+  reorder = listReorderUpdateTarget(reorder, 3u32)
+  if (
+    !reorder.active || reorder.sourceIndex != 1u32 || reorder.targetIndex != 3u32 ||
+      reorderComputeNewIndex(1u32, 1u32, 3u32, 5u32) != 3u32 ||
+      reorderComputeNewIndex(2u32, 1u32, 3u32, 5u32) != 1u32 ||
+      reorderComputeNewIndex(3u32, 1u32, 3u32, 5u32) != 2u32 ||
+      reorderComputeNewIndex(0u32, 1u32, 3u32, 5u32) != 0u32
+  ) {
+    return 40u32
+  }
+  val cancelled = listReorderCancel(reorder)
+  if (cancelled.active) { return 41u32 }
+  0u32
+}
+
+private fun platformSmokeTexture(): ExternalTextureHandle =
+  ExternalTextureHandle(42u32, 320u32, 180u32, true)
+
+// `runAppStep` with receiver-lambda `view`, `customCanvas` and `externalTexture`; the frame drains
+// the window effects
+private fun platformCheckGpuFrame(effects: &mut EffectQueue): U32 {
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Dark)
+  val viewport = appViewportFromRuntime(runtime)
+  if (viewport.widthPixels != 640u32 || viewport.heightPixels != 480u32 || !viewport.darkMode) {
+    return 50u32
+  }
+  val metadata = appMetaDefault("org.cuju.smoke", "PlatformExt Smoke")
+  if (metadata.minWidthPixels != 320u32) { return 51u32 }
+
+  val noInput = Bytes()
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputPlatform = Bytes()
+  var outputA11y = Bytes()
+  var outputEffects = Bytes()
+
+  val textureHandle = platformSmokeTexture()
+  val summaryGpu = runAppStep(
+    runtime,
+    effects,
+    noInput.sub(0u64, 0u64),
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputPlatform,
+    outputA11y,
+    outputEffects
+  ) {
+    column(Style(id = "root", pad = 8.0f32, gap = 8.0f32)) {
+      customCanvas("chart", 200.0f32, 120.0f32) {
+        fillRect(4.0f32, 4.0f32, 80.0f32, 40.0f32, 0x3366_ccffu32, 4.0f32)
+        strokeRect(10.0f32, 10.0f32, 60.0f32, 30.0f32, 0xffff_ffffu32, 2.0f32, 2.0f32)
+        fillCircle(140.0f32, 60.0f32, 20.0f32, 0x22cc_66ffu32)
+        drawLine(10.0f32, 100.0f32, 180.0f32, 80.0f32, 0xffaa_00ffu32, 2.0f32)
+        drawPath(7u32, "M10 10 L50 10 L30 40 Z", 0xee33_55ffu32, false, 1.5f32)
+        // Empty/invalid path must NOT emit an empty PathFillCmd in GPU mode
+        drawPath(8u32, "", 0xee33_55ffu32, false, 1.5f32)
+      }
+      externalTexture("video", textureHandle, 160.0f32, 90.0f32, 6.0f32)
+    }
+  }
+  if (
+    summaryGpu.frameId != 1u64 || summaryGpu.effectCount != 3u32 || outputScene.len == 0u64 ||
+      runtime.prevScene.quads.len < 3u64 || runtime.prevScene.pathFills.len != 2u64 ||
+      runtime.prevScene.polySprites.len < 1u64 || runtime.prevScene.clips.len < 3u64
+  ) {
+    return 52u32
+  }
+  if (bitsToF32(runtime.prevScene.polySprites[0u64].sourceWidth) != 320.0f32) { return 55u32 }
+  val decodedEffects = decodeEffectBatch(outputEffects, 0u64) ?: return 53u32
+  if (decodedEffects.len != 3u64 || effectQueueLen(effects) != 0u32) { return 54u32 }
+  0u32
+}
+
+// Scopes stay balanced in `PaintSink` mode and `canvasLineSvg` keeps fractional coordinates
+private fun platformCheckPaintSinkFrame(effects: &mut EffectQueue): U32 {
+  if (canvasLineSvg(-0.5f32, 0.0f32, 12.05f32, -0.001f32) != "M-0.5 0 L12.05 0") { return 59u32 }
+  val noInput = Bytes()
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputPlatform = Bytes()
+  var outputA11y = Bytes()
+  var outputEffects = Bytes()
+
+  val textureHandle = platformSmokeTexture()
+  var paintSinkRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  val paintSinkSummary = runAppStep(
+    paintSinkRuntime,
+    effects,
+    noInput.sub(0u64, 0u64),
+    RenderMode.PaintSink.discriminant,
+    outputScene,
+    outputPaint,
+    outputPlatform,
+    outputA11y,
+    outputEffects
+  ) {
+    column(Style(id = "root_ps", pad = 8.0f32, gap = 8.0f32)) {
+      customCanvas("chart_ps", 200.0f32, 120.0f32) {
+        fillRect(0.0f32, 0.0f32, 50.0f32, 30.0f32, 0x1122_33ffu32)
+        drawLine(0.5f32, 1.25f32, 50.0f32, 30.75f32, 0x4455_66ffu32)
+        drawPath(11u32, "M10 10 L50 10 L30 40 Z", 0xee33_55ffu32, false, 1.5f32)
+      }
+      externalTexture("video_ps", textureHandle, 160.0f32, 90.0f32, 4.0f32)
+    }
+  }
+  if (
+    paintSinkSummary.frameId != 1u64 || paintSinkSummary.effectCount != 0u32 ||
+      outputPaint.len == 0u64 || !psIsBalanced(paintSinkRuntime.prevPaintSink)
+  ) {
+    return 60u32
+  }
+  platformCheckCanvasPaths(outputPaint)
+}
+
+// Both canvas paths use the canvas-local viewbox and are drawn into the canvas bounds
+private fun platformCheckCanvasPaths(outputPaint: &Bytes): U32 {
+  var offset = 0u64
+  var drawPathCount = 0u32
+  var sawLineSvg = false
+  while (offset < outputPaint.len)
+    decreases (outputPaint.len -% offset)
+  {
+    val decoded = decodePaintOp(outputPaint, offset) ?: return 61u32
+    if (decoded.nextOffset <= offset) { return 62u32 }
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.DefinePath -> {
+        val viewbox = operation.viewbox
+        if (
+          viewbox.x != 0.0f32 || viewbox.y != 0.0f32 || viewbox.width != 200.0f32 ||
+            viewbox.height != 120.0f32
+        ) {
+          return 63u32
+        }
+        if (operation.pathId != 11u32) {
+          val svgText = String.fromUtf8(operation.svg.share()) ?: return 64u32
+          if (svgText != "M0.5 1.25 L50 30.75") { return 65u32 }
+          sawLineSvg = true
+        }
+      }
+      is PaintOp.DrawPath -> {
+        val bounds = operation.bounds
+        if (
+          bounds.x != 8.0f32 || bounds.y != 8.0f32 || bounds.width != 200.0f32 ||
+            bounds.height != 120.0f32
+        ) {
+          return 66u32
+        }
+        drawPathCount = drawPathCount +% 1u32
+      }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  if (drawPathCount != 2u32 || !sawLineSvg) { return 67u32 }
+  0u32
+}
+
+private fun canvasRingPath(): String = "M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z"
+
+// A path drawn at scale 2 with the even-odd rule, inside a canvas that has a name.
+private fun platformCheckCanvasScaledPath(): U32 {
+  var scene = Bytes()
+  var paint = Bytes()
+  var platform = Bytes()
+  var a11y = Bytes()
+  var gpuRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = uiStepFast(
+      gpuRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      platform,
+      a11y
+    ) {
+      customCanvas("ring", 80.0f32, 80.0f32, alternativeText = "A ring") {
+        drawPath(0u32, canvasRingPath(), 0xee33_55ffu32, false, 1.5f32, 2.0f32, true)
+      }
+    }
+  }
+  if (gpuRuntime.prevScene.pathFills.len != 1u64) { return 70u32 }
+  val fill = gpuRuntime.prevScene.pathFills[0u64]
+  if (bitsToF32(fill.boundsWidth) != 80.0f32 || fill.fillRule != pathFillRuleFlag(true)) {
+    return 71u32
+  }
+  var named = false
+  val nodes = gpuRuntime.prevA11y.nodes.share()
+  for (node in nodes) {
+    if (node.role == A11yRole.Image && node.label == "A ring") { named = true }
+  }
+  if (!named) { return 72u32 }
+
+  {
+    val _ = uiStepFast(
+      gpuRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      platform,
+      a11y
+    ) {
+      customCanvas("outline", 80.0f32, 80.0f32) {
+        drawPath(0u32, canvasRingPath(), 0xee33_55ffu32, true, 1.5f32, 2.0f32, true)
+      }
+    }
+  }
+  if (gpuRuntime.prevScene.pathFills.len != 1u64) { return 77u32 }
+  if (gpuRuntime.prevScene.pathFills[0u64].fillRule != pathFillRuleFlag(false)) { return 78u32 }
+
+  var paintSinkRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = uiStepFast(
+      paintSinkRuntime,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      scene,
+      paint,
+      platform,
+      a11y
+    ) {
+      customCanvas("ring", 80.0f32, 80.0f32, alternativeText = "A ring") {
+        drawPath(0u32, canvasRingPath(), 0xee33_55ffu32, false, 1.5f32, 2.0f32, true)
+      }
+    }
+  }
+  var offset = 0u64
+  while (offset < paint.len) decreases (paint.len -% offset) {
+    val decoded = decodePaintOp(paint, offset) ?: return 73u32
+    if (decoded.nextOffset <= offset) { return 74u32 }
+    offset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.DefinePath -> {
+        return if (operation.fillRule == 1u32 && operation.viewbox.width == 40.0f32) {
+          0u32
+        } else {
+          75u32
+        }
+      }
+      else -> {}
+    }
+  }
+  76u32
+}
+
+export fun platformExtSmoke(): U32 {
+  val assets = platformCheckAssets()
+  if (assets != 0u32) { return assets }
+  val shortcuts = platformCheckShortcuts()
+  if (shortcuts != 0u32) { return shortcuts }
+  var effects = effectQueueNew()
+  val windows = platformCheckWindows(effects)
+  if (windows != 0u32) { return windows }
+  val reorder = platformCheckListReorder()
+  if (reorder != 0u32) { return reorder }
+  val gpu = platformCheckGpuFrame(effects)
+  if (gpu != 0u32) { return gpu }
+  val paintSink = platformCheckPaintSinkFrame(effects)
+  if (paintSink != 0u32) { return paintSink }
+  val scaledPath = platformCheckCanvasScaledPath()
+  if (scaledPath != 0u32) { return scaledPath }
+
+  1u32
+}

@@ -1,0 +1,238 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Gallery window shell: title bar, navigation and the active page.
+
+private fun fmtCompactStats(memoHits: U32, patchHits: U32, rebuildCount: U32): String =
+  "M:$memoHits P:$patchHits R:$rebuildCount"
+
+private const SHELL_PAD: F32 = 8.0f32
+private const TITLE_BAR_H: F32 = 34.0f32
+private const COMPACT_TITLE_BAR_H: F32 = 22.0f32
+private const TITLE_BUTTON_H: F32 = 24.0f32
+private const NAV_BUTTON_H: F32 = 26.0f32
+
+private fun titleBarStyle(palette: &ThemePalette, width: F32, height: F32): Style =
+  Style(
+    bg = palette.surfaceSecondary,
+    border = palette.border,
+    borderWidth = palette.borderWidth,
+    radius = palette.radiusControl,
+    pad = 4.0f32,
+    gap = 4.0f32,
+    width = width,
+    height = height,
+    clip = true
+  )
+
+private fun titleText(ui: &mut Ui, palette: &ThemePalette) {
+  ui.label("gallery.title.text", "Cuju Gallery", fontSize = palette.fontSizeCaption, bold = true)
+}
+
+private fun sendWindowAction(ui: &mut Ui, action: WindowActionKind) {
+  ui.emitPlatformCmd(PlatformCmd.WindowAction(action.discriminant, 0u8))
+}
+
+// Starts a window move on press rather than on click.
+private fun titleDragButton(ui: &mut Ui, contentWidth: F32) {
+  val width = if (contentWidth < 480.0f32) { 44.0f32 } else { 58.0f32 }
+  val origin = ui.peekNextOriginForWidth(width)
+  val bounds = Rect(origin.x, origin.y, width, TITLE_BUTTON_H)
+  val pressed =
+    ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary &&
+    rectContains(bounds, ui.input.pointerX, ui.input.pointerY)
+  val _ = ui.button("gallery.title.drag", "Move", width = width, height = TITLE_BUTTON_H) {}
+  if (pressed) { sendWindowAction(ui, WindowActionKind.BeginDrag) }
+}
+
+private fun titleStatsBadge(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  model: &GalleryModel,
+  showLiveStatistics: Bool
+) {
+  val memoHits = if (showLiveStatistics) { model.lastMemoHits } else { 0u32 }
+  val patchHits = if (showLiveStatistics) { model.lastPatchHits } else { 0u32 }
+  val rebuildCount = if (showLiveStatistics) { model.lastFullRebuilds } else { 0u32 }
+  ui.box(
+    "gallery.stats.badge",
+    Style(
+      bg = palette.card,
+      border = palette.border,
+      borderWidth = palette.borderWidth,
+      radius = palette.radiusControl,
+      pad = 4.0f32,
+      width = 190.0f32,
+      height = TITLE_BUTTON_H,
+      clip = true
+    )
+  ) {
+    // Keep visual titlebar text mode-invariant so `stepFast == stepNaive` (ADR-007)
+    // holds at tolerance=0 while still publishing live M/P/R stats via A11y telemetry.
+    titleText(this, palette)
+    pushA11yNode(
+      childId("gallery.stats.text"),
+      A11yRole.Label,
+      0u32,
+      rectZero(),
+      fmtCompactStats(memoHits, patchHits, rebuildCount),
+      ""
+    )
+  }
+}
+
+private fun titleWindowButtons(ui: &mut Ui, model: &mut GalleryModel) {
+  val width = 28.0f32
+  if (ui.button("gallery.title.min", "_", width = width, height = TITLE_BUTTON_H) {}) {
+    sendWindowAction(ui, WindowActionKind.Minimize)
+  }
+  val maximizeLabel = if (model.maximized) { "R" } else { "[]" }
+  if (ui.button("gallery.title.max", maximizeLabel, width = width, height = TITLE_BUTTON_H) {}) {
+    val nextMaximized = !model.maximized
+    model = model.copy(maximized = nextMaximized)
+    val action =
+      if (nextMaximized) { WindowActionKind.Maximize } else { WindowActionKind.Restore }
+    sendWindowAction(ui, action)
+  }
+  if (ui.button("gallery.title.close", "X", width = width, height = TITLE_BUTTON_H) {}) {
+    sendWindowAction(ui, WindowActionKind.Close)
+  }
+}
+
+// Full custom title bar: drag-move, live retained stats badge, min/max/close
+private fun galleryTitleBar(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  model: &mut GalleryModel,
+  contentWidth: F32,
+  showLiveStatistics: Bool
+) {
+  ui.box("gallery.titlebar", titleBarStyle(palette, contentWidth, TITLE_BAR_H)) {
+    row(Style(gap = 4.0f32, align = Align.Center)) {
+      titleDragButton(this, contentWidth)
+      if (contentWidth >= 460.0f32) { titleStatsBadge(this, palette, model, showLiveStatistics) }
+      titleWindowButtons(this, model)
+    }
+  }
+}
+
+private fun galleryNavButton(
+  ui: &mut Ui,
+  model: &mut GalleryModel,
+  id: String,
+  text: String,
+  page: GalleryPage,
+  width: F32
+) {
+  val active = model.activePage == page
+  if (ui.button(id, text, primary = active, width = width, height = NAV_BUTTON_H) {}) {
+    ui.switchPage(model, page)
+  }
+}
+
+// 5-page navigation bar
+private fun galleryNavBar(ui: &mut Ui, model: &mut GalleryModel, contentWidth: F32) {
+  val gap = 4.0f32
+  val buttonWidth = f32Max(48.0f32, f32Min(110.0f32, (contentWidth - gap * 4.0f32) / 5.0f32))
+  ui.row(Style(gap = gap, align = Align.Center)) {
+    galleryNavButton(
+      this,
+      model,
+      "gallery.nav.overview",
+      "Overview",
+      GalleryPage.Overview,
+      buttonWidth
+    )
+    galleryNavButton(
+      this,
+      model,
+      "gallery.nav.controls",
+      "Controls",
+      GalleryPage.Controls,
+      buttonWidth
+    )
+    galleryNavButton(this, model, "gallery.nav.text", "Text", GalleryPage.Text, buttonWidth)
+    galleryNavButton(this, model, "gallery.nav.vector", "Vector", GalleryPage.Vector, buttonWidth)
+    galleryNavButton(this, model, "gallery.nav.list", "List", GalleryPage.List, buttonWidth)
+  }
+}
+
+// Hero content card (`testId = "gallery.card"`) holding the active page
+private fun galleryPageCard(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  model: &mut GalleryModel,
+  contentWidth: F32,
+  cardHeight: F32,
+  compact: Bool
+) {
+  ui.box(
+    "gallery.card",
+    Style(
+      bg = if (palette.isHighContrast) { palette.surfaceSecondary } else { palette.card },
+      border = palette.border,
+      borderWidth = palette.borderWidth,
+      radius = palette.radiusCard,
+      pad = if (compact) { 6.0f32 } else { 12.0f32 },
+      gap = if (compact) { 4.0f32 } else { 8.0f32 },
+      width = contentWidth,
+      height = cardHeight,
+      shadowSigma = 4.0f32
+    )
+  ) {
+    if (model.activePage == GalleryPage.Controls) {
+      pageControls(model, contentWidth)
+    } else if (model.activePage == GalleryPage.Text) {
+      pageTextAndRtl(model, contentWidth)
+    } else if (model.activePage == GalleryPage.Vector) {
+      pageGraphics(contentWidth)
+    } else if (model.activePage == GalleryPage.List) {
+      pageVirtualList(contentWidth, cardHeight)
+    } else {
+      pageOverview(model, contentWidth, compact)
+    }
+  }
+}
+
+impl Ui {
+  // Top-Level Gallery UI Composition
+  fun galleryRoot(&mut this, model: &mut GalleryModel, showLiveStatistics: Bool) {
+    val palette = theme()
+    val viewportWidth = availableWidth()
+    val viewportHeight = availableHeight()
+    val compact = viewportHeight < 200.0f32 || viewportWidth < 260.0f32
+    val rootGap = if (compact) { 4.0f32 } else { 6.0f32 }
+    val contentWidth = f32Max(120.0f32, viewportWidth - SHELL_PAD * 2.0f32)
+    // The card spans the viewport height left below the bars
+    val topUsed = if (compact) {
+      SHELL_PAD * 2.0f32 + COMPACT_TITLE_BAR_H + rootGap
+    } else {
+      SHELL_PAD * 2.0f32 + TITLE_BAR_H + rootGap + NAV_BUTTON_H + rootGap
+    }
+    val cardHeight = f32Max(68.0f32, viewportHeight - topUsed)
+
+    column(
+      Style(
+        id = "gallery.root",
+        gap = rootGap,
+        pad = SHELL_PAD,
+        width = viewportWidth,
+        height = viewportHeight
+      )
+    ) {
+      if (compact) {
+        // Compact top bar for tiny headless test viewports (e.g. 160x120) so gallery.card covers (w/2, h/2)
+        box("gallery.titlebar", titleBarStyle(palette, contentWidth, COMPACT_TITLE_BAR_H)) {
+          titleText(this, palette)
+        }
+      } else {
+        galleryTitleBar(this, palette, model, contentWidth, showLiveStatistics)
+        galleryNavBar(this, model, contentWidth)
+      }
+      galleryPageCard(this, palette, model, contentWidth, cardHeight, compact)
+    }
+  }
+}

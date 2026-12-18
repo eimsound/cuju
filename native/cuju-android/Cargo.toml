@@ -1,0 +1,26 @@
+[package]
+name = "cuju-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Not the workspace's "MIT": `src/fonts_xml.rs` contains code ported from Fuju's
+# `src/Fuju.Android/Typography/AndroidFontsXml.cs` (Apache-2.0). Cuju's own code in this crate
+# stays MIT; see THIRD-PARTY-NOTICES.md, section 1.5.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+
+[dependencies]
+cuju-platform.workspace = true
+cuju-vulkan.workspace = true
+ash.workspace = true
+libc.workspace = true
+harfrust.workspace = true
+skrifa.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true
+zune-core.workspace = true
+image-webp.workspace = true
+gif.workspace = true
+accesskit.workspace = true

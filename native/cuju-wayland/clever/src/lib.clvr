@@ -1,0 +1,190 @@
+package cuju.wayland.clever
+
+// Zero-padding FFI records declared in the entry file so `clever rust --trap=return`
+// emits plain Rust struct names directly (without module-path qualifiers).
+
+@derive(Eq)
+data AnchorGravity(val anchor: U32, val gravity: U32)
+
+@derive(Eq)
+data PositionerInput(
+  val anchorXBits: U32,
+  val anchorYBits: U32,
+  val anchorWidthBits: U32,
+  val anchorHeightBits: U32,
+  val sizeWidthBits: U32,
+  val sizeHeightBits: U32,
+  val side: U32,
+  val alignment: U32,
+  val gapBits: U32,
+  val offsetXBits: U32,
+  val offsetYBits: U32,
+  val marginBits: U32,
+  val adjustments: U32,
+  val originXBits: U32,
+  val originYBits: U32
+)
+
+@derive(Eq)
+data PositionerSpecOut(
+  val contentWidth: I32,
+  val contentHeight: I32,
+  val margin: I32,
+  val anchorX: I32,
+  val anchorY: I32,
+  val anchorWidth: I32,
+  val anchorHeight: I32,
+  val anchor: U32,
+  val gravity: U32,
+  val offsetX: I32,
+  val offsetY: I32,
+  val constraintAdjustment: U32
+)
+
+@derive(Eq)
+data ProvisionalInput(
+  val anchorXBits: U32,
+  val anchorYBits: U32,
+  val anchorWidthBits: U32,
+  val anchorHeightBits: U32,
+  val sizeWidthBits: U32,
+  val sizeHeightBits: U32,
+  val side: U32,
+  val alignment: U32,
+  val gapBits: U32,
+  val offsetXBits: U32,
+  val offsetYBits: U32
+)
+
+@derive(Eq)
+data ProvisionalPlacementOut(
+  val xBits: U32,
+  val yBits: U32,
+  val widthBits: U32,
+  val heightBits: U32,
+  val side: U32
+)
+
+@derive(Eq)
+data InferSideInput(
+  val requestedSide: U32,
+  val anchorXBits: U32,
+  val anchorYBits: U32,
+  val anchorWidthBits: U32,
+  val anchorHeightBits: U32,
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32
+)
+
+@derive(Eq)
+data CsdMoveDecision(val updateCursor: U32, val hasCursor: U32, val cursorShape: U32)
+
+@derive(Eq)
+data CsdDownDecision(
+  val consumed: U32,
+  val pressed: U32,
+  val actionKind: U32,
+  val actionArgument: U32
+)
+
+@derive(Eq)
+data CsdUpDecision(val pressed: U32, val postAction: U32)
+
+@derive(Eq)
+data ImeCursorRectInput(
+  val rectangleXBits: U32,
+  val rectangleYBits: U32,
+  val rectangleWidthBits: U32,
+  val rectangleHeightBits: U32,
+  val offsetXBits: U32,
+  val offsetYBits: U32
+)
+
+@derive(Eq)
+data ImeCursorRectOut(val x: I32, val y: I32, val width: I32, val height: I32)
+
+@derive(Eq)
+data ImeDoneInput(
+  val hasWindow: U32,
+  val imeActive: U32,
+  val hadPreedit: U32,
+  val deleteBefore: U32,
+  val deleteAfter: U32,
+  val hasCommit: U32,
+  val hasPreedit: U32,
+  val preeditByteLength: U32,
+  val cursorBegin: I32,
+  val cursorEnd: I32
+)
+
+@derive(Eq)
+data ImeDonePlan(
+  val clearBeforeDelete: U32,
+  val backspaceCount: U32,
+  val deleteCount: U32,
+  val clearBeforeCommit: U32,
+  val emitCommit: U32,
+  val emitPreedit: U32,
+  val cursorStart: U32,
+  val cursorEnd: U32,
+  val clearAfter: U32,
+  val nextHadPreedit: U32
+)
+
+// Keyboard FFI entry points.
+export fun wayland_keysym_to_keycode(keysym: U32): U32 = keysym_to_keycode(keysym)
+
+export fun wayland_evdev_to_fallback_keycode(linuxCode: U32): U32 =
+  evdev_to_fallback_keycode(linuxCode)
+
+// Popup positioner & placement FFI entry points (all floats passed/returned as U32 bits).
+export fun wayland_anchor_and_gravity(side: U32, alignment: U32): AnchorGravity =
+  anchor_and_gravity(side, alignment)
+
+export fun wayland_constraint_adjustment(side: U32, adjustments: U32): U32 =
+  constraint_adjustment(side, adjustments)
+
+export fun wayland_compute_positioner_spec(input: PositionerInput): PositionerSpecOut =
+  compute_positioner_spec(input)
+
+export fun wayland_provisional_placement(input: ProvisionalInput): ProvisionalPlacementOut =
+  provisional_placement(input)
+
+export fun wayland_infer_popup_side(input: InferSideInput): U32 = infer_popup_side(input)
+
+// CSD hit-testing & frame routing FFI entry points.
+export fun wayland_csd_frame_hit_to_cursor_shape(hit: U32): U32 = csd_frame_hit_to_cursor_shape(hit)
+
+export fun wayland_csd_frame_hit_to_resize_edge(hit: U32): U32 = csd_frame_hit_to_resize_edge(hit)
+
+export fun wayland_csd_validate_resize_edge(edgeFlags: U32): U32 =
+  csd_validate_resize_edge(edgeFlags)
+
+export fun wayland_csd_route_pointer_move(
+  hit: U32,
+  hasPreviousCursor: U32,
+  previousCursor: U32
+): CsdMoveDecision = csd_route_pointer_move(hit, hasPreviousCursor, previousCursor)
+
+export fun wayland_csd_route_pointer_down(
+  hit: U32,
+  button: U32,
+  clickCount: U32,
+  windowState: U32,
+  previousPressed: U32
+): CsdDownDecision = csd_route_pointer_down(hit, button, clickCount, windowState, previousPressed)
+
+export fun wayland_csd_route_pointer_up(
+  hit: U32,
+  button: U32,
+  windowState: U32,
+  previousPressed: U32
+): CsdUpDecision = csd_route_pointer_up(hit, button, windowState, previousPressed)
+
+// IME geometry & done-sequence planning FFI entry points.
+export fun wayland_ime_cursor_rect(input: ImeCursorRectInput): ImeCursorRectOut =
+  ime_cursor_rect(input)
+
+export fun wayland_ime_plan_done(input: ImeDoneInput): ImeDonePlan = ime_plan_done(input)

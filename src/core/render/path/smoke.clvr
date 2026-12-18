@@ -1,0 +1,316 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.scene.*
+
+// Smoke test for SVG parsing, flattening, stroking and scene integration.
+
+private fun checkTriangulatedInBounds(triangulated: &TriangulatedPath): Bool {
+  if (triangulated.vertices.len == 0u64 || (triangulated.vertices.len % 3u64) != 0u64) {
+    return false
+  }
+  val epsilon = 1.0e-3f32
+  for (i in 0u64 until triangulated.vertices.len) {
+    val vertex = triangulated.vertices[i]
+    val localX = bitsToF32(vertex.x)
+    val localY = bitsToF32(vertex.y)
+    if (!f32IsFinite(localX) || !f32IsFinite(localY)) { return false }
+    if (
+      localX < -epsilon || localY < -epsilon ||
+        localX > triangulated.bounds.width + epsilon ||
+        localY > triangulated.bounds.height + epsilon
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+// Parse, flatten and triangulate fills; malformed input is rejected.
+private fun pathParseFillSmoke(): U32 {
+  // 1. Parse all commands: M, L, H, V, Q, T, C, S, A (compact flags), Z + scientific notation & adjacent decimals
+  val complexPathData =
+    "M1e1,10 L30 10 h10 v10 Q45 25 40 35 T30 45 C25 50 15 50 10 45 S0 35 5 25 a5,5 0 0110,0 z"
+  val commands = svgPathParse(complexPathData)
+  if (!commands.valid || commands.verbs.len < 8u64) { return 10u32 }
+  val contours = pathFlattenCommands(commands, 0.0f32, 0.0f32, 1.0f32, PATH_FLATTEN_TOLERANCE)
+  if (contours.contourStarts.len != 1u64 || contours.points.len < 10u64) { return 11u32 }
+  val triangulated = pathTriangulateFill(contours)
+  if (!checkTriangulatedInBounds(triangulated)) { return 12u32 }
+
+  // 2. Adjacent decimals & negative shorthand: "M-.5.5l1.5.5v1h-2z"
+  val compactPathData = "M-.5.5l1.5.5v1h-2z"
+  val compactCommands = svgPathParse(compactPathData)
+  if (!compactCommands.valid || compactCommands.verbs.len != 5u64) { return 13u32 }
+  val compactTriangulated = pathTriangulateFill(
+    pathFlattenCommands(compactCommands, 0.0f32, 0.0f32, 10.0f32, PATH_FLATTEN_TOLERANCE)
+  )
+  if (!checkTriangulatedInBounds(compactTriangulated)) { return 14u32 }
+  if (
+    (compactTriangulated.bounds.x - (-10.0f32)).abs() > 0.01f32 ||
+      (compactTriangulated.bounds.width - 20.0f32).abs() > 0.01f32
+  ) {
+    return 15u32
+  }
+
+  // 3. Concave 5-point star
+  val starPathData = "M50 0 L61 35 L98 35 L68 57 L79 91 L50 70 L21 91 L32 57 L2 35 L39 35 Z"
+  val starCommands = svgPathParse(starPathData)
+  if (!starCommands.valid) { return 20u32 }
+  val starTriangulated = pathTriangulateFill(
+    pathFlattenCommands(starCommands, 0.0f32, 0.0f32, 1.0f32, PATH_FLATTEN_TOLERANCE)
+  )
+  if (!checkTriangulatedInBounds(starTriangulated)) { return 21u32 }
+  // 10 vertices -> (10 - 2) * 3 = 24 fan vertices
+  if (starTriangulated.vertices.len != 24u64) { return 22u32 }
+
+  // 4. Multi-subpath donut with hole (outer square + inner square)
+  val donutPathData = "M0 0 H100 V100 H0 Z M25 25 V75 H75 V25 Z"
+  val donutCommands = svgPathParse(donutPathData)
+  if (!donutCommands.valid) { return 25u32 }
+  val donutContours =
+    pathFlattenCommands(donutCommands, 0.0f32, 0.0f32, 1.0f32, PATH_FLATTEN_TOLERANCE)
+  if (donutContours.contourStarts.len != 2u64) { return 26u32 }
+  val donutTriangulated = pathTriangulateFill(donutContours)
+  if (!checkTriangulatedInBounds(donutTriangulated)) { return 27u32 }
+  if (
+    (donutTriangulated.bounds.width - 100.0f32).abs() > 0.01f32 ||
+      (donutTriangulated.bounds.height - 100.0f32).abs() > 0.01f32
+  ) {
+    return 28u32
+  }
+
+  // 5. Malformed & truncated inputs must not panic
+  val invalidFirst = svgPathParse("L10 20")
+  if (invalidFirst.valid) { return 30u32 }
+  val invalidSecond = svgPathParse("M10 20 C1 2 3")
+  if (invalidSecond.valid) { return 31u32 }
+  val invalidThird = svgPathParse("M0 0 A10 10 0 2 1 20 20")
+  if (invalidThird.valid) { return 32u32 }
+  1u32
+}
+
+// Stroke expansion for Butt/Round/Square caps + Miter/Bevel/Round joins
+private fun pathStrokeStyleSmoke(): U32 {
+  val elbowPathData = "M10 10 L50 10 L50 50"
+  val elbowContours = pathFlattenCommands(
+    svgPathParse(elbowPathData),
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    PATH_FLATTEN_TOLERANCE
+  )
+  val strokeButtMiter =
+    pathStrokeToFill(elbowContours, 6.0f32, LineCap.Butt, LineJoin.Miter, 4.0f32)
+  val strokeSquareBevel =
+    pathStrokeToFill(elbowContours, 6.0f32, LineCap.Square, LineJoin.Bevel, 4.0f32)
+  val strokeRoundRound =
+    pathStrokeToFill(elbowContours, 6.0f32, LineCap.Round, LineJoin.Round, 4.0f32)
+  if (
+    !checkTriangulatedInBounds(strokeButtMiter) || !checkTriangulatedInBounds(strokeSquareBevel) ||
+      !checkTriangulatedInBounds(strokeRoundRound)
+  ) {
+    return 40u32
+  }
+  // Square cap extends 3px past x=10 -> bounds.x == 7.0; Butt cap starts at x=10 -> bounds.x == 10.0
+  if ((strokeButtMiter.bounds.x - 10.0f32).abs() > 0.05f32) { return 41u32 }
+  if ((strokeSquareBevel.bounds.x - 7.0f32).abs() > 0.05f32) { return 42u32 }
+  if ((strokeRoundRound.bounds.x - 7.0f32).abs() > 0.1f32) { return 43u32 }
+  // Sharp hairpin turn with low miterLimit=1.5 must bevel instead of spiking far out
+  val sharpPathData = "M0 0 L50 2 L0 4"
+  val sharpContours = pathFlattenCommands(
+    svgPathParse(sharpPathData),
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    PATH_FLATTEN_TOLERANCE
+  )
+  val strokeSharp = pathStrokeToFill(sharpContours, 6.0f32, LineCap.Butt, LineJoin.Miter, 1.5f32)
+  if (
+    !checkTriangulatedInBounds(strokeSharp) ||
+      strokeSharp.bounds.x + strokeSharp.bounds.width > 56.0f32
+  ) {
+    return 44u32
+  }
+  1u32
+}
+
+// Edge-case parser regression checks
+private fun pathParserEdgeCaseSmoke(): U32 {
+  // 7a. Z followed by relative m uses subpath initial point (10, 20) + (5, 5) = (15, 25)
+  val closeMoveCommands = svgPathParse("M10 20 L30 20 L30 40 Z m5 5 l10 0 l0 10 z")
+  if (!closeMoveCommands.valid) { return 45u32 }
+  val closeMoveContours =
+    pathFlattenCommands(closeMoveCommands, 0.0f32, 0.0f32, 1.0f32, PATH_FLATTEN_TOLERANCE)
+  if (closeMoveContours.contourStarts.len != 2u64) { return 46u32 }
+  val secondStart = closeMoveContours.contourStarts[1u64]
+  if (secondStart >= closeMoveContours.points.len) { return 461u32 }
+  val closeMovePoint = closeMoveContours.points[secondStart]
+  if ((closeMovePoint.x - 15.0f32).abs() > 0.01f32 || (closeMovePoint.y - 25.0f32).abs() > 0.01f32) {
+    return 462u32
+  }
+
+  // 7b. S and T after non-curve command (L) use current point as implicit control point
+  val smoothCubicAfterLine = svgPathParse("M10 10 L20 10 S30 20 40 10")
+  if (
+    !smoothCubicAfterLine.valid || smoothCubicAfterLine.coordinates.len != 10u64 ||
+      (smoothCubicAfterLine.coordinates[4u64] - 20.0f32).abs() > 0.01f32 ||
+      (smoothCubicAfterLine.coordinates[5u64] - 10.0f32).abs() > 0.01f32
+  ) {
+    return 47u32
+  }
+  val smoothQuadAfterLine = svgPathParse("M10 10 L20 10 T40 20")
+  if (
+    !smoothQuadAfterLine.valid || smoothQuadAfterLine.coordinates.len != 8u64 ||
+      (smoothQuadAfterLine.coordinates[4u64] - 20.0f32).abs() > 0.01f32 ||
+      (smoothQuadAfterLine.coordinates[5u64] - 10.0f32).abs() > 0.01f32
+  ) {
+    return 471u32
+  }
+
+  // 7c. 0e400 parses as 0.0 instead of 0.0 * Inf = NaN
+  val zeroExponent = svgPathParse("M0e400 0 L10 0 L10 10 Z")
+  if (
+    !zeroExponent.valid || zeroExponent.coordinates.len < 2u64 ||
+      zeroExponent.coordinates[0u64] != 0.0f32
+  ) {
+    return 48u32
+  }
+  1u32
+}
+
+// Zero-length open subpath (M10 10 L10 10): Butt -> empty, Round -> disc, Square -> square cap
+private fun pathZeroLengthStrokeSmoke(): U32 {
+  val dotContours = pathFlattenCommands(
+    svgPathParse("M10 10 L10 10"),
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    PATH_FLATTEN_TOLERANCE
+  )
+  val dotButt = pathStrokeToFill(dotContours, 6.0f32, LineCap.Butt, LineJoin.Miter, 4.0f32)
+  if (dotButt.vertices.len != 0u64) { return 481u32 }
+  val dotRound = pathStrokeToFill(dotContours, 6.0f32, LineCap.Round, LineJoin.Miter, 4.0f32)
+  if (
+    !checkTriangulatedInBounds(dotRound) ||
+      (dotRound.bounds.x - 7.0f32).abs() > 0.1f32 ||
+      (dotRound.bounds.width - 6.0f32).abs() > 0.2f32
+  ) {
+    return 482u32
+  }
+  val dotSquare = pathStrokeToFill(dotContours, 6.0f32, LineCap.Square, LineJoin.Miter, 4.0f32)
+  if (
+    !checkTriangulatedInBounds(dotSquare) ||
+      (dotSquare.bounds.x - 7.0f32).abs() > 0.01f32 ||
+      (dotSquare.bounds.y - 7.0f32).abs() > 0.01f32 ||
+      (dotSquare.bounds.width - 6.0f32).abs() > 0.01f32 ||
+      (dotSquare.bounds.height - 6.0f32).abs() > 0.01f32
+  ) {
+    return 483u32
+  }
+  // Isolated M 10 10 without L/Z must emit no cap; closed zero-length M 10 10 Z still emits Round/Square cap
+  val loneMoveContours = pathFlattenCommands(
+    svgPathParse("M10 10"),
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    PATH_FLATTEN_TOLERANCE
+  )
+  val loneMoveRound =
+    pathStrokeToFill(loneMoveContours, 6.0f32, LineCap.Round, LineJoin.Miter, 4.0f32)
+  val loneMoveSquare =
+    pathStrokeToFill(loneMoveContours, 6.0f32, LineCap.Square, LineJoin.Miter, 4.0f32)
+  if (loneMoveRound.vertices.len != 0u64 || loneMoveSquare.vertices.len != 0u64) { return 484u32 }
+  val closedDotContours = pathFlattenCommands(
+    svgPathParse("M10 10 Z"),
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    PATH_FLATTEN_TOLERANCE
+  )
+  val closedDotRound =
+    pathStrokeToFill(closedDotContours, 6.0f32, LineCap.Round, LineJoin.Miter, 4.0f32)
+  val closedDotSquare =
+    pathStrokeToFill(closedDotContours, 6.0f32, LineCap.Square, LineJoin.Miter, 4.0f32)
+  if (!checkTriangulatedInBounds(closedDotRound) || !checkTriangulatedInBounds(closedDotSquare)) {
+    return 485u32
+  }
+  1u32
+}
+
+// Closed subpath stroke emits zero end caps (Square vs Butt produces identical contour count)
+private fun pathClosedStrokeSmoke(): U32 {
+  val closedSquareContours = pathFlattenCommands(
+    svgPathParse("M10 10 L50 10 L50 50 L10 50 Z"),
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    PATH_FLATTEN_TOLERANCE
+  )
+  val closedStrokeButt =
+    pathStrokeToContours(closedSquareContours, 6.0f32, LineCap.Butt, LineJoin.Miter, 4.0f32)
+  val closedStrokeSquare =
+    pathStrokeToContours(closedSquareContours, 6.0f32, LineCap.Square, LineJoin.Miter, 4.0f32)
+  if (
+    closedStrokeButt.contourStarts.len != 8u64 ||
+      closedStrokeSquare.contourStarts.len != closedStrokeButt.contourStarts.len
+  ) {
+    return 49u32
+  }
+  1u32
+}
+
+// GpuScene integration: scenePushSvgPathFill + scenePushSvgPathStroke
+private fun pathSceneSmoke(): U32 {
+  val donutPathData = "M0 0 H100 V100 H0 Z M25 25 V75 H75 V25 Z"
+  val donutTriangulated = pathTriangulateFill(
+    pathFlattenCommands(
+      svgPathParse(donutPathData),
+      0.0f32,
+      0.0f32,
+      1.0f32,
+      PATH_FLATTEN_TOLERANCE
+    )
+  )
+  val elbowPathData = "M10 10 L50 10 L50 50"
+  var scene = sceneNewPhysical(400u32, 400u32, 1.0f32)
+  val red = ColorF32(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+  val blue = ColorF32(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+  val fillIndex = scenePushSvgPathFill(scene, donutPathData, 20.0f32, 30.0f32, 1.0f32, red, true)
+  if (fillIndex != 0u32 || scene.pathFills.len != 1u64) { return 50u32 }
+  if (scene.pathFills[0u64].fillRule != PathFillRule.EvenOdd.discriminant) { return 51u32 }
+  if (scene.pathFills[0u64].vertexCount != donutTriangulated.vertices.len.truncU32()) {
+    return 52u32
+  }
+
+  val strokeIndex = scenePushSvgPathStroke(
+    scene,
+    elbowPathData,
+    0.0f32,
+    0.0f32,
+    1.0f32,
+    blue,
+    4.0f32,
+    LineCap.Round,
+    LineJoin.Round,
+    4.0f32
+  )
+  if (strokeIndex != 1u32 || scene.pathFills.len != 2u64) { return 53u32 }
+  if (scene.pathFills[1u64].fillRule != PathFillRule.NonZero.discriminant) { return 54u32 }
+  if ((scene.pathVertices.len % 3u64) != 0u64) { return 55u32 }
+  1u32
+}
+
+fun pathSmoke(): U32 {
+  val parseFill = pathParseFillSmoke()
+  if (parseFill != 1u32) { return parseFill }
+  val strokeStyle = pathStrokeStyleSmoke()
+  if (strokeStyle != 1u32) { return strokeStyle }
+  val parserEdgeCase = pathParserEdgeCaseSmoke()
+  if (parserEdgeCase != 1u32) { return parserEdgeCase }
+  val zeroLengthStroke = pathZeroLengthStrokeSmoke()
+  if (zeroLengthStroke != 1u32) { return zeroLengthStroke }
+  val closedStroke = pathClosedStrokeSmoke()
+  if (closedStroke != 1u32) { return closedStroke }
+  pathSceneSmoke()
+}

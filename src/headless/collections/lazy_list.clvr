@@ -1,0 +1,203 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// LazyList: the virtualized, anchor-stable variable-height list widget.
+
+data LazyListResult(
+  val visibleRange: VisibleRange,
+  val firstVisibleIndex: U32,
+  val lastVisibleIndex: U32,
+  val anchorIndex: U32,
+  val anchorOffset: F32,
+  val scrollY: F32,
+  val contentHeight: F32,
+  val realizedCount: U32
+)
+
+// Drops measured heights of items that no longer exist.
+private fun lazyListPruneHeights(state: &mut LazyListState, itemCount: U32) {
+  var kept = Buf<LazyHeightEntry>()
+  var count = 0u32
+  var sum = 0.0f32
+  for (i in 0u64 until state.measuredHeights.len) {
+    val entry = state.measuredHeights.get(i)
+    if (entry != null && entry.index < itemCount) {
+      kept.push(entry)
+      count = count +% 1u32
+      val height = bitsToF32(entry.heightBits)
+      if (f32IsFinite(height) && height > 0.0f32) {
+        sum = sum + height
+      }
+    }
+  }
+  state = state.copy(measuredHeights = kept, measuredCount = count, measuredSum = sum)
+}
+
+private fun lazyListClampScroll(state: &mut LazyListState, maxScroll: F32) {
+  if (state.scrollY > maxScroll) {
+    state = state.copy(scrollY = maxScroll, measuredHeights = state.measuredHeights.share())
+  }
+}
+
+// Adopts this frame's gap and item count, clamping the anchor and scroll offset when items went away.
+private fun lazyListSyncItems(
+  state: &mut LazyListState,
+  itemCount: U32,
+  gap: F32,
+  viewportHeight: F32
+) {
+  val lastEntryIndex = if (state.measuredHeights.len > 0u64) {
+    val last = state.measuredHeights.get(state.measuredHeights.len -% 1u64)
+    if (last != null) { last.index } else { 0u32 }
+  } else {
+    0u32
+  }
+  val needsPrune =
+    itemCount < state.lastItemCount ||
+    (state.measuredHeights.len > 0u64 && lastEntryIndex >= itemCount)
+  if (!((state.gap - gap).abs() > 0.001f32 || state.lastItemCount != itemCount || needsPrune)) {
+    return
+  }
+  val anchor = lazyListClampAnchorIndex(state.anchorIndex, itemCount)
+  val offset =
+    if (itemCount == 0u32 || anchor != state.anchorIndex) { 0.0f32 } else { state.anchorOffset }
+  if (needsPrune) { lazyListPruneHeights(state, itemCount) }
+  state = state.copy(
+    anchorIndex = anchor,
+    anchorOffset = offset,
+    gap = gap,
+    measuredHeights = state.measuredHeights.share(),
+    lastItemCount = itemCount
+  )
+  lazyListClampScroll(state, f32Max(0.0f32, lazyListTotalHeight(state, itemCount) - viewportHeight))
+}
+
+private fun lazyListFollowScrollbar(
+  state: &mut LazyListState,
+  scrollbar: &InteractiveScrollBarStep,
+  itemCount: U32,
+  viewportHeight: F32
+) {
+  val delta = scrollbar.nextOffset - state.scrollY
+  if (delta.abs() > 0.01f32) {
+    lazyListScrollBy(state, delta, itemCount, viewportHeight)
+  }
+}
+
+// Reads the height of the item just closed from the enclosing container's child sizes.
+private fun lazyListMeasureLastItem(ui: &mut Ui, state: &mut LazyListState, index: U32) {
+  val measuredSize = ui.lastMeasuredChildSize() ?: return
+  val measuredHeight = measuredSize.height
+  if (f32IsFinite(measuredHeight) && measuredHeight > 0.0f32) {
+    if (lazyListRecordHeight(state, index, measuredHeight)) {
+      ui.markChanged()
+      ui.requestNextFrame(0u64)
+    }
+  }
+}
+
+impl Ui {
+  /// Variable-height anchored `LazyList` supporting 100,000+ items:
+  /// - Only materializes items in the visible viewport + `overscanPixels` above/below
+  /// - Anchored scroll position: measuring newly realized items above/at the anchor keeps visible content rock-steady
+  /// - Supports `lazyListScrollToIndex` (`Start` / `Center` / `End` / `Nearest`)
+  /// - Integrated two-phase `interactiveScrollBarStep` / `interactiveScrollBarPaint`
+  fun lazyList(
+    &mut this,
+    id: String,
+    itemCount: U32,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    state: &mut LazyListState,
+    style: LazyListStyle? = null,
+    itemBuilder: (&mut Ui).(U32) -> Unit
+  ): LazyListResult {
+    val resolvedStyle = style ?: LazyListStyle()
+    val disabled = resolvedStyle.disabled
+    val viewport = collectionViewport(this, id, viewportWidth, viewportHeight)
+    val gap = gridViewSanitizeSpacing(resolvedStyle.gap)
+    lazyListSyncItems(state, itemCount, gap, viewport.height)
+    { val _ = lazyListApplyPendingScrollTo(state, itemCount, viewport.height) }
+    if (collectionTakesWheel(this, viewport, disabled)) {
+      val before = state.scrollY
+      lazyListScrollBy(state, wheelDelta().y, itemCount, viewport.height)
+      if (state.scrollY != before) { markScrollConsumed() }
+    }
+
+    var contentHeight = lazyListTotalHeight(state, itemCount)
+    val scrollbarStyle = resolvedStyle.scrollbar ?: ScrollbarStyle()
+    var scrollbar =
+      collectionScrollbarStep(
+        this,
+        id,
+        viewport,
+        state.scrollY,
+        contentHeight,
+        scrollbarStyle,
+        disabled
+      )
+    lazyListFollowScrollbar(state, scrollbar, itemCount, viewport.height)
+
+    // Visible + overscan window, grown outward from the anchor
+    val window =
+      lazyListComputeVisibleWindow(state, itemCount, viewport.height, resolvedStyle.overscanPixels)
+    var realized = 0u32
+    scrollContainer(
+      id.share(),
+      viewport.width,
+      viewport.height,
+      gap,
+      0.0f32,
+      window.aboveAnchorHeight + state.anchorOffset,
+      A11yRole.List,
+      "",
+      Style(
+        bg = resolvedStyle.containerBackground,
+        border = resolvedStyle.containerBorder,
+        borderWidth = resolvedStyle.containerBorderWidth,
+        radius = resolvedStyle.containerRadius
+      )
+    ) {
+      for (index in window.startIndex until window.endIndex) {
+        key(index.toU64()) {
+          box("ll_item_$index", Style(width = viewport.width)) {
+            itemBuilder(this, index)
+          }
+          lazyListMeasureLastItem(this, state, index)
+          realized = realized +% 1u32
+        }
+      }
+
+      // Measuring items above may have changed the total height
+      contentHeight = lazyListTotalHeight(state, itemCount)
+      lazyListClampScroll(state, f32Max(0.0f32, contentHeight - viewport.height))
+      if (!scrollbar.active && contentHeight > viewport.height) {
+        scrollbar =
+          collectionLateScrollbarStep(
+            this,
+            viewport,
+            state.scrollY,
+            contentHeight,
+            scrollbarStyle,
+            disabled
+          )
+        lazyListFollowScrollbar(state, scrollbar, itemCount, viewport.height)
+      }
+      // Phase 2: paint the scrollbar on top of the items, right before the container closes
+      interactiveScrollBarPaint(scrollbar, viewport.bounds, state.scrollY, contentHeight)
+    }
+
+    LazyListResult(
+      visibleRange = VisibleRange(window.startIndex, window.endIndex),
+      firstVisibleIndex = if (window.hasVisible) { window.firstVisible } else { 0u32 },
+      lastVisibleIndex = if (window.hasVisible) { window.lastVisible } else { INDEX_NONE },
+      anchorIndex = state.anchorIndex,
+      anchorOffset = state.anchorOffset,
+      scrollY = state.scrollY,
+      contentHeight = contentHeight,
+      realizedCount = realized
+    )
+  }
+}

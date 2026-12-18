@@ -1,0 +1,452 @@
+package cuju
+
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Keyed identity scopes and the remembered slot state they address.
+
+private const UI_NATIVE_TEXT_COMPOSING_SALT: U64 = 0x4355_4a55_494d_4531u64
+private const UI_IME_PREEDIT_SALT: U64 = 0x4355_4a55_494d_4532u64
+
+/// Stored slot kind tag and copied payload bytes captured from a `SlotTable` entry.
+data SlotSnapshot(val kindTag: SlotKind, val payload: Bytes)
+
+/// Captured snapshot of a slot entry before a temporary override, restored via `restoreSlotSnapshot`.
+data SavedSlot(val previous: SlotSnapshot?)
+
+internal fun uiCopyBytes(source: &Bytes): Bytes {
+  var destination = Bytes.withCapacity(source.len)
+  destination.append(source)
+  destination
+}
+
+internal fun uiPushTag(ui: &mut Ui, tag: &String): U64 {
+  var ids = ui.idStack.share()
+  val nodeId = idStackPushTag(ids, tag)
+  uiSetIdStack(ui, ids)
+  nodeId
+}
+
+internal fun uiPopId(ui: &mut Ui) {
+  var ids = ui.idStack.share()
+  val _ = idStackPop(ids)
+  uiSetIdStack(ui, ids)
+}
+
+impl Ui {
+  fun key(&mut this, itemId: U64, body: once(&mut Ui).() -> Unit) {
+    var ids = this.idStack.share()
+    val _ = idStackPushKey(ids, itemId)
+    uiSetIdStack(this, ids)
+    body(this)
+    uiPopId(this)
+  }
+
+  fun withId(&mut this, tag: &String, body: once(&mut Ui).() -> Unit) {
+    val _ = uiPushTag(this, tag)
+    body(this)
+    uiPopId(this)
+  }
+
+  /// Pushes a string tag onto the widget identity stack and returns the resulting node id.
+  /// Must be paired with `popId`.
+  fun pushIdTag(&mut this, tag: &String): U64 = uiPushTag(this, tag)
+
+  /// Pops the innermost scope previously pushed onto the widget identity stack.
+  fun popId(&mut this) {
+    uiPopId(this)
+  }
+
+  fun withTheme(&mut this, mode: ThemeMode, body: once(&mut Ui).() -> Unit) {
+    val savedMode = this.st.themeMode
+    uiSetState(this, this.st.copy(themeMode = mode))
+    body(this)
+    uiSetState(this, this.st.copy(themeMode = savedMode))
+  }
+
+  fun withDirection(&mut this, rtl: Bool, body: once(&mut Ui).() -> Unit) {
+    val savedRtl = this.st.isRtl
+    uiSetState(this, this.st.copy(isRtl = rtl))
+    body(this)
+    uiSetState(this, this.st.copy(isRtl = savedRtl))
+  }
+
+  fun repeat(&mut this, count: U32, body: (&mut Ui).(U32) -> Unit) {
+    for (i in 0u32 until count) {
+      body(this, i)
+    }
+  }
+
+  // --- Typed `remember` / `save` helpers backed by SlotTable ---
+
+  fun recordTouchedSlot(&mut this, slotId: U64) {
+    if (this.memoSlotFrameStarts.len == 0u64) { return }
+    val start = this.memoSlotFrameStarts[this.memoSlotFrameStarts.len - 1u64]
+    for (i in start until this.memoSlotIds.len) {
+      if (this.memoSlotIds[i] == slotId) { return }
+    }
+    this.memoSlotIds.push(slotId)
+  }
+
+  fun touchSlot(&mut this, slotId: U64) {
+    val frameId = this.st.environment.frameId
+    val _ = slotTableTouch(this.slotTable, slotId, frameId)
+    recordTouchedSlot(slotId)
+  }
+
+  /// Whether a slot with `slotId` is currently stored in `SlotTable`.
+  fun hasSlot(&this, slotId: U64): Bool = slotTableGet(this.slotTable, slotId) != null
+
+  /// Whether a slot with `slotId` exists in `SlotTable` with the exact `kindTag`.
+  fun hasSlotOfKind(&this, slotId: U64, kindTag: SlotKind): Bool {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    recordOption != null && recordOption.kindTag == kindTag
+  }
+
+  /// Frame id on which `slotId` was last touched or written, or `null` if absent.
+  fun slotLastSeenFrame(&this, slotId: U64): U64? {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) { Some(recordOption.lastSeenFrame) } else { null }
+  }
+
+  /// Non-mutating read of a byte-bearing slot (`SlotKind.Bytes` or `SlotKind.DesignToken`)
+  /// without exposing `SlotTable` internals.
+  fun peekSlotBytes(&this, slotId: U64): Bytes? {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.Bytes || record.kindTag == SlotKind.DesignToken) {
+        return Some(uiCopyBytes(record.payload))
+      }
+    }
+    null
+  }
+
+  /// Non-mutating read of a slot payload whose `SlotKind` exactly matches `kindTag`.
+  fun peekSlotBytesOfKind(&this, slotId: U64, kindTag: SlotKind): Bytes? {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == kindTag) {
+        return Some(uiCopyBytes(record.payload))
+      }
+    }
+    null
+  }
+
+  /// Renews `SlotTable` TTL for `slotId` if present without mutating `clearColor` or `environmentEpoch`.
+  fun touchSlotIfPresent(&mut this, slotId: U64): Bool {
+    if (slotTableGet(this.slotTable, slotId) == null) { return false }
+    touchSlot(slotId)
+    true
+  }
+
+  fun putSlot(&mut this, slotId: U64, kindTag: SlotKind, payload: &Bytes) {
+    val frameId = this.st.environment.frameId
+    slotTablePut(this.slotTable, slotId, kindTag, frameId, payload)
+    recordTouchedSlot(slotId)
+  }
+
+  /// Writes a derived cache byte slot without recording it in the enclosing memo's touched-slot set,
+  /// preserving outer memo stability when inputs are already hashed.
+  fun putUntrackedSlotBytes(&mut this, slotId: U64, payload: &Bytes) {
+    val frameId = this.st.environment.frameId
+    slotTablePut(this.slotTable, slotId, SlotKind.Bytes, frameId, payload)
+  }
+
+  /// Renews `SlotTable` TTL for `slotId` without recording it in the enclosing memo's touched-slot
+  /// set. Returns whether the slot existed.
+  fun touchUntrackedSlot(&mut this, slotId: U64): Bool {
+    val frameId = this.st.environment.frameId
+    slotTableTouch(this.slotTable, slotId, frameId)
+  }
+
+  /// Removes `slotId` from `SlotTable` if present.
+  fun removeSlot(&mut this, slotId: U64) {
+    val _ = slotTableRemove(this.slotTable, slotId)
+  }
+
+  /// Zero-copy borrowed read access to a byte-bearing slot (`SlotKind.Bytes` or
+  /// `SlotKind.DesignToken`). Runs `reader` on the stored payload and returns `true` when present,
+  /// or `false` if the slot is absent or of another kind.
+  fun withSlotBytes(&this, slotId: U64, reader: once(&Bytes) -> Unit): Bool {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.Bytes || record.kindTag == SlotKind.DesignToken) {
+        reader(record.payload)
+        return true
+      }
+    }
+    false
+  }
+
+  /// Zero-copy borrowed read access to a slot whose `SlotKind` exactly matches `kindTag`.
+  /// Runs `reader` on the stored payload and returns `true` when present, or `false` otherwise.
+  fun withSlotBytesOfKind(
+    &this,
+    slotId: U64,
+    kindTag: SlotKind,
+    reader: once(&Bytes) -> Unit
+  ): Bool {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == kindTag) {
+        reader(record.payload)
+        return true
+      }
+    }
+    false
+  }
+
+  /// Captures the current record at `slotId` (if any) without mutating `SlotTable`.
+  fun saveSlotSnapshot(&this, slotId: U64): SavedSlot {
+    val previousOption = slotTableGet(this.slotTable, slotId)
+    if (previousOption != null) {
+      val previous = previousOption
+      SavedSlot(Some(SlotSnapshot(previous.kindTag, uiCopyBytes(previous.payload))))
+    } else {
+      SavedSlot(null)
+    }
+  }
+
+  /// Restores a slot previously captured with `saveSlotSnapshot` (removing it if it was absent).
+  fun restoreSlotSnapshot(&mut this, slotId: U64, saved: &SavedSlot) {
+    val previousOption = saved.previous.share()
+    if (previousOption != null) {
+      val previous = previousOption
+      putSlot(slotId, previous.kindTag, previous.payload)
+    } else {
+      removeSlot(slotId)
+    }
+  }
+
+  /// Temporarily replaces `slotId` with `(kindTag, payload)` for the duration of `body`, then
+  /// restores the prior slot record (or removes `slotId` if it did not exist beforehand).
+  fun withTemporarySlot(
+    &mut this,
+    slotId: U64,
+    kindTag: SlotKind,
+    payload: &Bytes,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val saved = saveSlotSnapshot(slotId)
+    putSlot(slotId, kindTag, payload)
+    body(this)
+    restoreSlotSnapshot(slotId, saved)
+  }
+
+  /// Whether the current frame's input carries a non-empty IME preedit composition string.
+  fun hasActiveImePreedit(&this): Bool =
+    this.input.hasImePreedit && this.input.imePreedit.len > 0u64
+
+  /// Pure read of whether `nodeId` is currently tracked as having active cross-frame native IME
+  /// composition. Does not mutate slot state or TTL.
+  fun isNativeTextComposing(&this, nodeId: U64): Bool {
+    val slotId = widgetIdMixU64(nodeId, UI_NATIVE_TEXT_COMPOSING_SALT)
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.Bool) {
+        val byteOption = readU8(record.payload, 0u64)
+        if (byteOption != null) {
+          return byteOption != 0u8
+        }
+      }
+    }
+    false
+  }
+
+  /// Explicit frame update for cross-frame native IME composition tracking on `nodeId`.
+  /// Hosts only report IME preedit when it changes; call this each frame for a native text input
+  /// to reconcile `focused` and incoming preedit events, persisting the updated state. Ignores
+  /// stale same-frame preedit events when focus arrives from another IME-active editor.
+  fun syncNativeTextComposing(&mut this, nodeId: U64, focused: Bool): Bool {
+    val slotId = widgetIdMixU64(nodeId, UI_NATIVE_TEXT_COMPOSING_SALT)
+    val wasComposing = rememberBoolById(slotId, false)
+    // On the frame focus arrives from another IME-active editor, any preedit event still belongs
+    // to the previous editor (emitImeChange resets the host IME this frame), so never adopt it.
+    val inheritsForeignComposition =
+      this.st.previousImeActive && this.st.previousFocusedId != nodeId
+    val nowComposing =
+      focused && !inheritsForeignComposition &&
+      (if (this.input.hasImePreedit) { this.input.imePreedit.len > 0u64 } else { wasComposing })
+    if (nowComposing != wasComposing) {
+      saveBoolById(slotId, nowComposing)
+    }
+    nowComposing
+  }
+
+  /// Pure read of the cross-frame IME preedit string persisted for `nodeId`.
+  /// Returns `""` when no preedit is stored. Does not mutate slot state or TTL.
+  fun imePreedit(&this, nodeId: U64): String {
+    val slotId = widgetIdMixU64(nodeId, UI_IME_PREEDIT_SALT)
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.Bytes && record.payload.len > 0u64) {
+        return String.fromUtf8(uiCopyBytes(record.payload)) ?: ""
+      }
+    }
+    ""
+  }
+
+  /// Explicit frame update for cross-frame IME preedit persistence on `nodeId`.
+  /// Hosts report IME preedit only when it changes; call this each frame with `active` (typically
+  /// `focused && !readOnly && !password`) to reconcile incoming `ImePreedit` and `TextInput`
+  /// events. Clears when `!active`, unfocused, empty/invalid preedit, or committed text input
+  /// without a replacement preedit in the same frame; preserves the last non-empty preedit across
+  /// intermediate frames and renews its `SlotTable` TTL.
+  fun syncImePreedit(&mut this, nodeId: U64, active: Bool): String {
+    val slotId = widgetIdMixU64(nodeId, UI_IME_PREEDIT_SALT)
+    val previousOption = peekSlotBytesOfKind(slotId, SlotKind.Bytes)
+    val hadPrevious = previousOption != null
+    val previousBytes = previousOption ?: Bytes()
+    val canCompose = active && isFocused(nodeId)
+    // On the frame focus arrives from another IME-active editor, any preedit event still belongs
+    // to the previous editor (emitImeChange resets the host IME this frame), so never adopt it.
+    val inheritsForeignComposition =
+      this.st.previousImeActive && this.st.previousFocusedId != nodeId
+    val candidateBytes = if (!canCompose || inheritsForeignComposition) {
+      Bytes()
+    } else if (this.input.hasImePreedit) {
+      uiCopyBytes(this.input.imePreedit)
+    } else if (this.input.hasTextInput) {
+      Bytes()
+    } else {
+      previousBytes.share()
+    }
+    val preeditText = String.fromUtf8(candidateBytes.share()) ?: ""
+    if (preeditText.len == 0u64) {
+      if (hadPrevious) {
+        removeSlot(slotId)
+        recordTouchedSlot(slotId)
+      }
+      return ""
+    }
+    if (!hadPrevious || candidateBytes != previousBytes) {
+      putSlot(slotId, SlotKind.Bytes, candidateBytes)
+    } else {
+      touchSlot(slotId)
+    }
+    preeditText
+  }
+
+  fun rememberI32ById(&mut this, slotId: U64, initialValue: I32): I32 {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.I32) {
+        val valueOption = readI32Le(record.payload, 0u64)
+        if (valueOption != null) {
+          touchSlot(slotId)
+          return valueOption
+        }
+      }
+    }
+    var payload = Bytes()
+    writeI32Le(payload, initialValue)
+    putSlot(slotId, SlotKind.I32, payload)
+    initialValue
+  }
+
+  fun saveI32ById(&mut this, slotId: U64, value: I32) {
+    var payload = Bytes()
+    writeI32Le(payload, value)
+    putSlot(slotId, SlotKind.I32, payload)
+  }
+
+  fun rememberI32(&mut this, id: &String, initialValue: I32): I32 =
+    rememberI32ById(childId(id), initialValue)
+
+  fun saveI32(&mut this, id: &String, value: I32) {
+    saveI32ById(childId(id), value)
+  }
+
+  fun rememberBoolById(&mut this, slotId: U64, initialValue: Bool): Bool {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.Bool) {
+        val byteOption = readU8(record.payload, 0u64)
+        if (byteOption != null) {
+          touchSlot(slotId)
+          return byteOption != 0u8
+        }
+      }
+    }
+    var payload = Bytes()
+    writeU8(payload, if (initialValue) { 1u8 } else { 0u8 })
+    putSlot(slotId, SlotKind.Bool, payload)
+    initialValue
+  }
+
+  fun saveBoolById(&mut this, slotId: U64, value: Bool) {
+    var payload = Bytes()
+    writeU8(payload, if (value) { 1u8 } else { 0u8 })
+    putSlot(slotId, SlotKind.Bool, payload)
+  }
+
+  fun rememberBool(&mut this, id: &String, initialValue: Bool): Bool =
+    rememberBoolById(childId(id), initialValue)
+
+  fun saveBool(&mut this, id: &String, value: Bool) {
+    saveBoolById(childId(id), value)
+  }
+
+  fun rememberF32ById(&mut this, slotId: U64, initialValue: F32): F32 {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.F32) {
+        val floatOption = readF32Bits(record.payload, 0u64)
+        if (floatOption != null) {
+          touchSlot(slotId)
+          return floatOption
+        }
+      }
+    }
+    var payload = Bytes()
+    writeF32Bits(payload, initialValue)
+    putSlot(slotId, SlotKind.F32, payload)
+    initialValue
+  }
+
+  fun saveF32ById(&mut this, slotId: U64, value: F32) {
+    var payload = Bytes()
+    writeF32Bits(payload, value)
+    putSlot(slotId, SlotKind.F32, payload)
+  }
+
+  fun rememberF32(&mut this, id: &String, initialValue: F32): F32 =
+    rememberF32ById(childId(id), initialValue)
+
+  fun saveF32(&mut this, id: &String, value: F32) {
+    saveF32ById(childId(id), value)
+  }
+
+  fun rememberBytesById(&mut this, slotId: U64, initialValue: &Bytes): Bytes {
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val record = recordOption
+      if (record.kindTag == SlotKind.Bytes) {
+        touchSlot(slotId)
+        return uiCopyBytes(record.payload)
+      }
+    }
+    putSlot(slotId, SlotKind.Bytes, initialValue)
+    uiCopyBytes(initialValue)
+  }
+
+  fun saveBytesById(&mut this, slotId: U64, value: &Bytes) {
+    putSlot(slotId, SlotKind.Bytes, value)
+  }
+
+  fun rememberBytes(&mut this, id: &String, initialValue: &Bytes): Bytes =
+    rememberBytesById(childId(id), initialValue)
+
+  fun saveBytes(&mut this, id: &String, value: &Bytes) {
+    saveBytesById(childId(id), value)
+  }
+}

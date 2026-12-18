@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `map_underline` and the per-pixel work of `underline_fragment`, including the wavy line's
+// distance. That WGSL file is derived from Fuju's `shaders/wgsl/Fuju.wgsl`
+// (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks") and is
+// under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). The translated portions are
+// modified (translated from WGSL to Clever and adapted to a CPU renderer by the Cuju
+// contributors) and remain under Apache-2.0. Other code in this file is offered under the MIT
+// License. See `NOTICE` and section 1.1 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Straight and wavy sine underline rasterization.
+
+const UNDERLINE_STRIDE: U64 = 16u64
+
+data UnderlineData(
+  val clip: U32,
+  val wavy: U32,
+  val boundsX: F32,
+  val boundsY: F32,
+  val boundsWidth: F32,
+  val boundsHeight: F32,
+  val colorRed: F32,
+  val colorGreen: F32,
+  val colorBlue: F32,
+  val colorAlpha: F32,
+  val thickness: F32,
+  val amplitude: F32,
+  val wavelength: F32
+)
+
+@noabort
+internal fun loadUnderline(underlines: &Slice<U32>, index: U64): UnderlineData {
+  val base = index *% UNDERLINE_STRIDE
+  UnderlineData(
+    sliceU32(underlines, base +% 1u64),
+    sliceU32(underlines, base +% 2u64),
+    sliceF32(underlines, base +% 4u64),
+    sliceF32(underlines, base +% 5u64),
+    sliceF32(underlines, base +% 6u64),
+    sliceF32(underlines, base +% 7u64),
+    sliceF32(underlines, base +% 8u64),
+    sliceF32(underlines, base +% 9u64),
+    sliceF32(underlines, base +% 10u64),
+    sliceF32(underlines, base +% 11u64),
+    sliceF32(underlines, base +% 12u64),
+    sliceF32(underlines, base +% 13u64),
+    sliceF32(underlines, base +% 14u64)
+  )
+}
+
+@noabort
+internal fun mapUnderline(
+  underline: UnderlineData,
+  scale: F32,
+  offsetX: F32,
+  offsetY: F32
+): UnderlineData {
+  if (isIdentityTransform(scale, offsetX, offsetY)) { return underline }
+  underline.copy(
+    boundsX = underline.boundsX * scale + offsetX,
+    boundsY = underline.boundsY * scale + offsetY,
+    boundsWidth = underline.boundsWidth * scale,
+    boundsHeight = underline.boundsHeight * scale,
+    thickness = underline.thickness * scale,
+    amplitude = underline.amplitude * scale,
+    wavelength = underline.wavelength * scale
+  )
+}
+
+@noabort
+internal fun drawSingleUnderline(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  source: UnderlineData,
+  clips: &Slice<U32>,
+  totalClips: U64
+) {
+  val clipIndex = checkedClipIdx(source.clip, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip) ||
+      !allFinite4(source.boundsX, source.boundsY, source.boundsWidth, source.boundsHeight)) {
+    return
+  }
+  val underline =
+    mapUnderline(source, clip.transformScale, clip.transformOffsetX, clip.transformOffsetY)
+  if (!allFinite4(
+    underline.boundsX,
+    underline.boundsY,
+    underline.boundsWidth,
+    underline.boundsHeight
+  ) ||
+      underline.boundsWidth <= 0.0f32 ||
+      underline.boundsHeight <= 0.0f32) {
+    return
+  }
+
+  val span = coverSpan(
+    pass,
+    underline.boundsX,
+    underline.boundsY,
+    underline.boundsX + underline.boundsWidth,
+    underline.boundsY + underline.boundsHeight,
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  val frequency = F32_TAU / f32Max(underline.wavelength, 1.0e-4f32)
+  val centre = underline.boundsY + underline.boundsHeight * 0.5f32
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    for (x in span.startX until span.endX) {
+      val pointX = pass.originX + x.toF32() + 0.5f32
+      var alpha = underline.colorAlpha
+      if (underline.wavy != 0u32) {
+        val phase = (pointX - underline.boundsX) * frequency
+        val (sineValue, cosineValue) = f32SinCos(phase)
+        val curve = centre + underline.amplitude * sineValue
+        val slope = underline.amplitude * frequency * cosineValue
+        val distance = (pointY - curve).abs() / (1.0f32 + slope * slope).sqrt()
+        alpha = alpha * saturateF32(underline.thickness * 0.5f32 + ANTIALIAS_THRESHOLD - distance)
+      }
+      if (roundedClip) {
+        alpha = alpha * clipCoverage(pointX, pointY, clip)
+      }
+      targetBlendPixel(
+        destination,
+        pass.width,
+        x,
+        y,
+        Rgba(
+          underline.colorRed * alpha,
+          underline.colorGreen * alpha,
+          underline.colorBlue * alpha,
+          alpha
+        )
+      )
+    }
+  }
+}
+
+@noabort
+fun drawUnderlineBatchImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  underlines: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>
+) {
+  val underlineCount = underlines.len / UNDERLINE_STRIDE
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val start = first.toU64()
+  val end = minU64(start +% count.toU64(), underlineCount)
+  for (i in start until end) {
+    drawSingleUnderline(destination, pass, loadUnderline(underlines, i), clips, totalClips)
+  }
+}
+
+test "drawUnderlineBatchImpl paints straight and wavy underlines" {
+  var framebuffer = Bytes.zeros(64u64) // 4x4 RGBA8
+  var clips = Buf<U32>()
+  clips.push((-1.0e7f32).toBits())
+  clips.push((-1.0e7f32).toBits())
+  clips.push((2.0e7f32).toBits())
+  clips.push((2.0e7f32).toBits())
+  for (_index in 0u64 until 4u64) { clips.push(0u32) }
+  clips.push((1.0f32).toBits())
+  clips.push(0u32)
+  clips.push(0u32)
+  clips.push(0u32)
+
+  var underlines = Buf<U32>()
+  // order=0, clip=0, wavy=0, layer=0
+  underlines.push(0u32)
+  underlines.push(0u32)
+  underlines.push(0u32)
+  underlines.push(0u32)
+  // bounds [0, 2, 4, 1]
+  underlines.push(0u32)
+  underlines.push((2.0f32).toBits())
+  underlines.push((4.0f32).toBits())
+  underlines.push((1.0f32).toBits())
+  // color green [0, 1, 0, 1]
+  underlines.push(0u32)
+  underlines.push((1.0f32).toBits())
+  underlines.push(0u32)
+  underlines.push((1.0f32).toBits())
+  // thickness=1, amplitude=0, wavelength=4, reserved=0
+  underlines.push((1.0f32).toBits())
+  underlines.push(0u32)
+  underlines.push((4.0f32).toBits())
+  underlines.push(0u32)
+
+  val pass = PassInfo(
+    0.0f32,
+    0.0f32,
+    4u32,
+    4u32,
+    PxRect(0i32, 0i32, 4i32, 4i32),
+    PxRect(0i32, 0i32, 4i32, 4i32)
+  )
+  drawUnderlineBatchImpl(
+    framebuffer.sub(0u64, framebuffer.len),
+    pass,
+    underlines.sub(0u64, underlines.len),
+    0u32,
+    1u32,
+    clips.sub(0u64, clips.len)
+  )
+  val pixelOffset = (2u64 *% 4u64) *% 4u64
+  check(framebuffer[pixelOffset +% 1u64] == 255u8 && framebuffer[pixelOffset +% 3u64] == 255u8)
+  check(framebuffer[0u64] == 0u8 && framebuffer[3u64] == 0u8)
+}

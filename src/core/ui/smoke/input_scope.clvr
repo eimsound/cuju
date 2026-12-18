@@ -1,0 +1,362 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.memo.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Input scope smoke: what a modal and a clipping container keep from the controls behind and outside them.
+
+// The window: a 200x100 scroll view holding `tall`, 100x300, the top of which is all that shows; `under`
+// below that view, where the rest of `tall` would be; a window button; and what is in front.
+private data IsSetup(
+  val modal: Bool = false,
+  val nested: Bool = false,
+  val toast: Bool = false,
+  val popupInView: Bool = false,
+  val wideModal: Bool = false
+)
+
+// What a control saw: the pointer over it, a press on it, a key and a click by assistive technology.
+private data IsSaw(
+  val over: Bool = false,
+  val pressed: Bool = false,
+  val key: Bool = false,
+  val asked: Bool = false
+)
+
+private data IsFrame(
+  val tall: IsSaw,
+  val under: IsSaw,
+  val caption: IsSaw,
+  val confirm: IsSaw,
+  val inner: IsSaw,
+  val toast: IsSaw,
+  val item: IsSaw
+)
+
+private data IsRun(val runtime: UiRuntime, val setup: IsSetup, val saw: IsFrame)
+
+private fun isControl(ui: &mut Ui, id: String, rectangle: Rect): IsSaw {
+  val nodeId = ui.childId(id.share())
+  ui.registerFocusable(nodeId, false)
+  val _ = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+    nodeId,
+    0u64,
+    rectangle,
+    NODE_NONE
+  )
+  ui.pushA11yNode(
+    nodeId,
+    A11yRole.Button,
+    A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE,
+    rectangle,
+    id,
+    ""
+  )
+  val over = rectContains(rectangle, ui.st.pointerX, ui.st.pointerY)
+  IsSaw(
+    over,
+    ui.input.pointerDown && rectContains(rectangle, ui.input.pointerX, ui.input.pointerY),
+    ui.input.keyDown,
+    ui.input.hasA11yAction && ui.input.a11yTargetId == nodeId
+  )
+}
+
+private fun isModal(ui: &mut Ui, id: U64, rectangle: Rect, control: String): IsSaw {
+  ui.beginOverlay()
+  val _ = ui.pushArenaNode(
+    id,
+    NodeKind.Popup,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_MODAL,
+    id,
+    0u64,
+    rectangle,
+    NODE_NONE
+  )
+  val saw = isControl(
+    ui,
+    control,
+    Rect(rectangle.x + 10.0f32, rectangle.y + 10.0f32, 40.0f32, 20.0f32)
+  )
+  ui.endOverlay()
+  saw
+}
+
+private fun isBuild(ui: &mut Ui, setup: IsSetup): IsFrame {
+  var tall = IsSaw()
+  var item = IsSaw()
+  val _ = ui.scrollView("view", 200.0f32, 100.0f32) {
+    val rectangle = allocRect(100.0f32, 300.0f32)
+    tall = isControl(this, "tall", rectangle)
+    if (setup.popupInView) {
+      val at = Rect(0.0f32, 80.0f32, 100.0f32, 10.0f32)
+      val _ = popup("popup", true, at, 100.0f32, 100.0f32) {
+        item = isControl(this, "item", Rect(0.0f32, 150.0f32, 100.0f32, 30.0f32))
+      }
+    }
+  }
+  val under = isControl(ui, "under", Rect(0.0f32, 110.0f32, 100.0f32, 80.0f32))
+  ui.beginWindowChrome()
+  val caption = isControl(ui, "caption", Rect(350.0f32, 0.0f32, 40.0f32, 30.0f32))
+  ui.endWindowChrome()
+  var confirm = IsSaw()
+  var inner = IsSaw()
+  if (setup.modal) {
+    val card = if (setup.wideModal) {
+      Rect(0.0f32, 0.0f32, 400.0f32, 300.0f32)
+    } else {
+      Rect(150.0f32, 120.0f32, 100.0f32, 80.0f32)
+    }
+    confirm = isModal(ui, 90u64, card, "ok")
+  }
+  if (setup.nested) {
+    inner = isModal(ui, 91u64, Rect(220.0f32, 180.0f32, 100.0f32, 80.0f32), "inner")
+  }
+  var toast = IsSaw()
+  if (setup.toast) {
+    ui.beginOverlay()
+    toast = isControl(ui, "toast", Rect(300.0f32, 260.0f32, 80.0f32, 30.0f32))
+    ui.endOverlay()
+  }
+  IsFrame(tall, under, caption, confirm, inner, toast, item)
+}
+
+private fun isStep(run: &mut IsRun, input: &Bytes) {
+  var runtime = run.runtime.share()
+  val setup = run.setup
+  var saw = run.saw
+  val _ = uiSmokeFrame(runtime, input) { saw = isBuild(this, setup) }
+  run = IsRun(runtime, setup, saw)
+}
+
+private fun isStart(setup: IsSetup): IsRun {
+  val none = IsSaw()
+  var run = IsRun(
+    uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light),
+    setup,
+    IsFrame(none, none, none, none, none, none, none)
+  )
+  isStep(run, Bytes())
+  isStep(run, Bytes())
+  run
+}
+
+private fun isEvent(event: InputEvent): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, event)
+  output
+}
+
+private fun isPress(run: &mut IsRun, x: F32, y: F32) {
+  isStep(run, isEvent(InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32)))
+  var events = isEvent(InputEvent.PointerMove(x, y, 0u32))
+  events.append(isEvent(InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32)))
+  isStep(run, events)
+}
+
+private fun isNode(run: &IsRun, label: String): U64 {
+  for (i in 0u64 until run.runtime.prevA11y.nodes.len) {
+    if (run.runtime.prevA11y.nodes[i].label == label) {
+      return run.runtime.prevA11y.nodes[i].nodeId
+    }
+  }
+  0u64
+}
+
+private fun isAsk(run: &mut IsRun, label: String, action: A11yAction) {
+  isStep(run, isEvent(InputEvent.A11yAction(isNode(run, label), action, Bytes())))
+}
+
+private fun isKey(run: &mut IsRun, key: U32) {
+  isStep(run, isEvent(InputEvent.KeyDown(key, 0u32, 0u32)))
+}
+
+private fun isNothing(saw: IsSaw): Bool = !(saw.over || saw.pressed || saw.key || saw.asked)
+
+// The part of `tall` outside the scroll view takes no pointer, but a drag from inside goes on there.
+private fun isCheckClip(): U32 {
+  var run = isStart(IsSetup())
+  isPress(run, 50.0f32, 150.0f32)
+  if (run.saw.tall.over || run.saw.tall.pressed || !run.saw.under.pressed) { return 1u32 }
+  if (run.runtime.focusedId != isNode(run, "under")) { return 2u32 }
+  isPress(run, 50.0f32, 50.0f32)
+  if (!run.saw.tall.pressed || run.saw.under.over) { return 3u32 }
+  isStep(run, isEvent(InputEvent.PointerMove(50.0f32, 150.0f32, 1u32)))
+  if (!run.saw.tall.over) { return 4u32 }
+  isPress(run, 300.0f32, 50.0f32)
+  isStep(run, isEvent(InputEvent.PointerMove(50.0f32, 150.0f32, 1u32)))
+  if (run.saw.tall.over) { return 6u32 }
+
+  var popup = isStart(IsSetup(popupInView = true))
+  isPress(popup, 50.0f32, 160.0f32)
+  if (!popup.saw.item.pressed) { return 5u32 }
+  0u32
+}
+
+// Behind a modal nothing takes input but the window's buttons; what opens over it does.
+private fun isCheckModal(): U32 {
+  var run = isStart(IsSetup(modal = true, toast = true))
+  isPress(run, 50.0f32, 50.0f32)
+  if (
+    !isNothing(run.saw.tall) || run.runtime.hoveredId != 0u64 || run.runtime.activeId != 0u64
+  ) {
+    return 1u32
+  }
+  isPress(run, 50.0f32, 150.0f32)
+  if (!isNothing(run.saw.under)) { return 2u32 }
+  isPress(run, 170.0f32, 140.0f32)
+  if (!run.saw.confirm.pressed || run.runtime.focusedId != isNode(run, "ok")) { return 3u32 }
+  isPress(run, 310.0f32, 270.0f32)
+  if (!run.saw.toast.pressed) { return 4u32 }
+  isPress(run, 360.0f32, 10.0f32)
+  if (!run.saw.caption.pressed) { return 5u32 }
+  isKey(run, KEY_A)
+  if (run.saw.tall.key || run.saw.under.key || run.saw.caption.key) { return 6u32 }
+  if (!run.saw.confirm.key || !run.saw.toast.key) { return 7u32 }
+  isAsk(run, "tall", A11yAction.Click)
+  if (run.saw.tall.asked) { return 8u32 }
+  isAsk(run, "ok", A11yAction.Click)
+  if (!run.saw.confirm.asked) { return 9u32 }
+  isAsk(run, "caption", A11yAction.Click)
+  if (!run.saw.caption.asked) { return 10u32 }
+  // Focus stays in front.
+  isAsk(run, "ok", A11yAction.Focus)
+  isAsk(run, "tall", A11yAction.Focus)
+  if (run.runtime.focusedId != isNode(run, "ok")) { return 11u32 }
+  isKey(run, KEY_TAB)
+  if (run.runtime.focusedId != isNode(run, "toast")) { return 12u32 }
+  isKey(run, KEY_TAB)
+  if (run.runtime.focusedId != isNode(run, "ok")) { return 13u32 }
+
+  // The page works again once it closed.
+  run = IsRun(run.runtime.share(), IsSetup(), run.saw)
+  isStep(run, Bytes())
+  isPress(run, 50.0f32, 50.0f32)
+  isKey(run, KEY_A)
+  if (!run.saw.tall.over || !run.saw.tall.key) { return 14u32 }
+  0u32
+}
+
+private fun isCheckModalLayers(): U32 {
+  var run = isStart(IsSetup(modal = true, nested = true, toast = true))
+  isPress(run, 170.0f32, 140.0f32)
+  if (!isNothing(run.saw.confirm)) { return 1u32 }
+  isPress(run, 240.0f32, 200.0f32)
+  if (!run.saw.inner.pressed) { return 2u32 }
+  isKey(run, KEY_A)
+  if (run.saw.confirm.key || !run.saw.inner.key || !run.saw.toast.key) { return 3u32 }
+
+  var wide = isStart(IsSetup(modal = true, wideModal = true))
+  isPress(wide, 360.0f32, 10.0f32)
+  if (!isNothing(wide.saw.caption)) { return 4u32 }
+  0u32
+}
+
+// Content of a modal that a scroll view in it clips away is not under the pointer.
+private fun isCheckOverlayClip(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  for (frame in 0u32 until 3u32) {
+    val events = if (frame == 0u32) {
+      Bytes()
+    } else {
+      isEvent(
+        InputEvent.PointerMove(50.0f32, if (frame == 1u32) { 50.0f32 } else { 150.0f32 }, 0u32)
+      )
+    }
+    val _ = uiSmokeFrame(runtime, events) {
+      beginOverlay()
+      val _ = scrollView("view", 200.0f32, 100.0f32) {
+        val rectangle = allocRect(100.0f32, 300.0f32)
+        val _ = isControl(this, "tall", rectangle)
+      }
+      endOverlay()
+    }
+    val tall = arenaFindByNodeId(runtime.prevArena, runtime.hoveredId)
+    val isOver = tall != NODE_NONE && runtime.prevArena.nodes[tall.toU64()].kind == NodeKind.Button
+    if (isOver != (frame == 1u32)) { return 1u32 +% frame }
+  }
+  0u32
+}
+
+// A window button and a scroll view, each in a memo that nothing but input rebuilds, and maybe a modal.
+private fun isMemoBuild(ui: &mut Ui, modal: Bool): IsSaw {
+  var caption = IsSaw()
+  ui.memo("bar", true, 1u64) {
+    val rectangle = Rect(350.0f32, 0.0f32, 40.0f32, 30.0f32)
+    beginWindowChrome()
+    caption = isControl(this, "caption", rectangle)
+    val color = if (caption.over) { 0xff0000ffu32 } else { 0x0000ffffu32 }
+    val _ = paintQuad(rectangle, color, 0u32, 0.0f32, 0.0f32)
+    endWindowChrome()
+  }
+  ui.memo("page", true, 1u64) {
+    val _ = scrollView("view", 200.0f32, 100.0f32) {
+      val _ = allocRect(100.0f32, 300.0f32)
+    }
+  }
+  if (modal) {
+    val _ = isModal(ui, 90u64, Rect(150.0f32, 120.0f32, 100.0f32, 80.0f32), "ok")
+  }
+  caption
+}
+
+// Memos show the same as code that always runs when a modal opens over them.
+private fun isCheckMemo(): U32 {
+  var fast = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naive = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var time = 0u64
+  for (frame in 0u32 until 24u32) {
+    var events = isEvent(InputEvent.Tick(time))
+    time = time + 100u64
+    if (frame == 3u32) {
+      events.append(isEvent(InputEvent.PointerMove(194.0f32, 20.0f32, 0u32)))
+    } else if (frame == 16u32) {
+      events.append(isEvent(InputEvent.PointerMove(370.0f32, 10.0f32, 0u32)))
+    } else if (frame == 20u32) {
+      val press = InputEvent.PointerDown(370.0f32, 10.0f32, PointerButton.Primary, 1u32, 0u32)
+      events.append(isEvent(press))
+    }
+    val modal = frame >= 8u32 && frame < 22u32
+    var saw = IsSaw()
+    var want = IsSaw()
+    { val _ = uiSmokeFrame(fast, events) { saw = isMemoBuild(this, modal) } }
+    var sceneBytes = Bytes()
+    var paintSinkBytes = Bytes()
+    var platformCommands = Bytes()
+    var a11yBytes = Bytes()
+    val _ = uiStepNaive(
+      naive,
+      events,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintSinkBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      want = isMemoBuild(this, modal)
+    }
+    if (!scenesPrimitivesEq(fast.prevScene, naive.prevScene)) { return 1u32 + frame }
+    if (frame == 20u32 && (!want.pressed || !saw.pressed)) { return 25u32 }
+  }
+  0u32
+}
+
+internal fun uiSmokeInputScope(): U32 {
+  val clip = isCheckClip()
+  if (clip != 0u32) { return 2700u32 + clip }
+  val modal = isCheckModal()
+  if (modal != 0u32) { return 2710u32 + modal }
+  val layers = isCheckModalLayers()
+  if (layers != 0u32) { return 2730u32 + layers }
+  val overlay = isCheckOverlayClip()
+  if (overlay != 0u32) { return 2740u32 + overlay }
+  val memo = isCheckMemo()
+  if (memo != 0u32) { return 2750u32 + memo }
+  1u32
+}

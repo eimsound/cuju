@@ -1,0 +1,142 @@
+import cuju.*
+
+// A screen reader activates an item by focusing and then clicking it, both in one frame. The keyboard focus
+// has to end up on the collection, as after a mouse press, or the arrow keys stop working.
+
+private data Lists(
+  val tiles: SelectionModel,
+  val rows: HierarchyListState,
+  val nodes: Buf<TreeNodeSpec>,
+  val amount: I32
+)
+
+private fun listsNew(): Lists {
+  var nodes = Buf<TreeNodeSpec>()
+  for (id in 1u64 until 5u64) {
+    nodes.push(TreeNodeSpec(id, INDEX_NONE, 0u32, id == 2u64, false))
+  }
+  Lists(selectionModelNew(SelectionMode.Single, 4u32), hierarchyListStateNew(), nodes, 50i32)
+}
+
+private fun step(runtime: &mut UiRuntime, lists: &mut Lists, input: &Bytes) {
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var tiles = lists.tiles.share()
+  var rows = lists.rows
+  var nodes = lists.nodes.share()
+  var amount = lists.amount
+  val mode = RenderMode.GpuScene.discriminant
+  val _ = uiStepNaive(runtime, input, mode, scene, paint, commands, a11y) {
+    column(Style(id = "page", pad = 8.0f32, gap = 4.0f32)) {
+      { val _ = gridView("grid", 4u32, 400.0f32, 260.0f32, tiles) { index, bounds, selected -> } }
+      { val _ = hierarchyList("tree", nodes, 240.0f32, 160.0f32, rows) { entry, bounds -> } }
+      val adjustable = headlessAdjustable(
+        "amount",
+        allocRect(200.0f32, 24.0f32),
+        amount,
+        0i32,
+        100i32,
+        a11yLabel = "Amount"
+      )
+      amount = adjustable.value
+    }
+  }
+  lists = Lists(tiles, rows, nodes, amount)
+}
+
+private fun actions(nodeId: U64, list: &Buf<A11yAction>): Bytes {
+  var bytes = Bytes()
+  for (action in list) { encodeInputEvent(bytes, InputEvent.A11yAction(nodeId, action, Bytes())) }
+  bytes
+}
+
+private fun focusThen(action: A11yAction): Buf<A11yAction> {
+  var output = Buf<A11yAction>()
+  output.push(A11yAction.Focus)
+  output.push(action)
+  output
+}
+
+private fun keyInput(code: U32): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.KeyDown(code, 0u32, 0u32))
+  bytes
+}
+
+// Items in registration order: four tiles, then four rows.
+private fun itemNode(runtime: &UiRuntime, index: U32): U64 {
+  var left = index
+  val nodes = runtime.prevA11y.nodes.share()
+  for (node in nodes) {
+    if (node.role == A11yRole.ListItem) {
+      if (left == 0u32) { return node.nodeId }
+      left = left -% 1u32
+    }
+  }
+  0u64
+}
+
+private fun sliderNode(runtime: &UiRuntime): U64 {
+  val nodes = runtime.prevA11y.nodes.share()
+  for (node in nodes) { if (node.role == A11yRole.Slider) { return node.nodeId } }
+  0u64
+}
+
+private fun warm(lists: &mut Lists): UiRuntime {
+  var runtime = uiRuntimeNew(800u32, 700u32, 1.0f32, ThemeMode.Light)
+  for (_ in 0u32 until 3u32) { step(runtime, lists, Bytes()) }
+  runtime
+}
+
+private fun gridKeepsFocus(): U32 {
+  var lists = listsNew()
+  var runtime = warm(lists)
+  val tile = itemNode(runtime, 1u32)
+  if (tile == 0u64) { return 11u32 }
+  step(runtime, lists, actions(tile, focusThen(A11yAction.Click)))
+  if (!selectionModelIsSelected(lists.tiles, 1u32)) { return 12u32 }
+  step(runtime, lists, Bytes())
+  step(runtime, lists, keyInput(KEY_ARROW_RIGHT))
+  if (lists.tiles.activeIndex != 2u32) { return 13u32 }
+  1u32
+}
+
+private fun treeKeepsFocus(action: A11yAction, code: U32): U32 {
+  var lists = listsNew()
+  var runtime = warm(lists)
+  val row = itemNode(runtime, 5u32)
+  if (row == 0u64) { return code }
+  step(runtime, lists, actions(row, focusThen(action)))
+  if (lists.rows.activeRow != 1u32 || !lists.nodes[1u64].expanded) { return code +% 1u32 }
+  step(runtime, lists, Bytes())
+  step(runtime, lists, keyInput(KEY_ARROW_DOWN))
+  if (lists.rows.activeRow != 2u32) { return code +% 2u32 }
+  1u32
+}
+
+// Numbers that do not fit an I32 are limited like any other.
+private fun setAmount(value: Bytes, expected: I32): Bool {
+  var lists = listsNew()
+  var runtime = warm(lists)
+  var bytes = Bytes()
+  val node = sliderNode(runtime)
+  encodeInputEvent(bytes, InputEvent.A11yAction(node, A11yAction.SetValue, value))
+  step(runtime, lists, bytes)
+  lists.amount == expected
+}
+
+fun a11yFocusSmoke(): U32 {
+  val grid = gridKeepsFocus()
+  if (grid != 1u32) { return grid }
+  val click = treeKeepsFocus(A11yAction.Click, 21u32)
+  if (click != 1u32) { return click }
+  val expand = treeKeepsFocus(A11yAction.Expand, 31u32)
+  if (expand != 1u32) { return expand }
+  if (!setAmount(b"73", 73i32)) { return 41u32 }
+  if (!setAmount(b"3000000000", 100i32)) { return 42u32 }
+  if (!setAmount(b"-1e30", 0i32)) { return 43u32 }
+  if (!setAmount(b"many", 50i32)) { return 44u32 }
+  1u32
+}

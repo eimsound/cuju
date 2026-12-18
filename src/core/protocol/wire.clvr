@@ -1,0 +1,371 @@
+package cuju
+
+import self.core.foundation.*
+
+// Little-endian readers and writers, length-prefixed byte spans and the framed record header.
+
+const RECORD_HEADER_BYTES: U64 = 6u64
+
+@derive(Eq)
+data ByteSpan(val offset: U64, val length: U64)
+
+@derive(Eq)
+data RecordHeader(
+  val operation: U8,
+  val flags: U8,
+  val payloadLength: U32,
+  val payloadOffset: U64,
+  val nextOffset: U64
+)
+
+fun writeU8(output: &mut Buf<U8>, value: U8) {
+  output.push(value)
+}
+
+fun writeU32Le(output: &mut Buf<U8>, value: U32) {
+  output.pushLe32(value)
+}
+
+fun writeU64Le(output: &mut Buf<U8>, value: U64) {
+  output.pushLe64(value)
+}
+
+fun writeI32Le(output: &mut Buf<U8>, value: I32) {
+  writeU32Le(output, i32ToBits(value))
+}
+
+fun writeF32Bits(output: &mut Buf<U8>, value: F32) {
+  writeU32Le(output, f32ToBits(value))
+}
+
+fun writeBytesPrefixed(output: &mut Buf<U8>, bytes: &Bytes) {
+  writeU32Le(output, bytes.len.truncU32())
+  output.append(bytes)
+}
+
+fun readU8(bytes: &Bytes, offset: U64): U8? = bytes.get(offset)
+
+fun readU32Le(bytes: &Bytes, offset: U64): U32? = bytes.getLe32(offset)
+
+fun readU64Le(bytes: &Bytes, offset: U64): U64? = bytes.getLe64(offset)
+
+fun readI32Le(bytes: &Bytes, offset: U64): I32? {
+  val bits = readU32Le(bytes, offset) ?: return null
+  bitsToI32(bits)
+}
+
+fun readF32Bits(bytes: &Bytes, offset: U64): F32? {
+  val bits = readU32Le(bytes, offset) ?: return null
+  bitsToF32(bits)
+}
+
+fun readBytesPrefixed(bytes: &Bytes, offset: U64): ByteSpan? {
+  val length32 = readU32Le(bytes, offset) ?: return null
+  val length = length32.toU64()
+  val dataOffset = offset + 4u64
+  if (length > bytes.len - dataOffset) { return null }
+  ByteSpan(dataOffset, length)
+}
+
+fun sliceBytes(bytes: &Bytes, span: ByteSpan): Bytes {
+  if (span.offset > bytes.len || span.length > bytes.len - span.offset) { return Bytes() }
+  bytes.sub(span.offset, span.length).toBuf()
+}
+
+fun writeRecordHeader(output: &mut Buf<U8>, operation: U8, flags: U8, payloadLength: U32) {
+  writeU8(output, operation)
+  writeU8(output, flags)
+  writeU32Le(output, payloadLength)
+}
+
+fun writeRecord(output: &mut Buf<U8>, operation: U8, flags: U8, payload: &Bytes) {
+  writeRecordHeader(output, operation, flags, payload.len.truncU32())
+  output.append(payload)
+}
+
+fun readRecordHeader(bytes: &Bytes, offset: U64): RecordHeader? =
+  if (offset > bytes.len || RECORD_HEADER_BYTES > bytes.len - offset) {
+    null
+  } else {
+    val operation = bytes[offset]
+    val flags = bytes[offset + 1u64]
+    val payloadLength = bytes.loadLe32(offset + 2u64)
+    val payloadOffset = offset + RECORD_HEADER_BYTES
+    val payloadLength64 = payloadLength.toU64()
+    if (payloadLength64 > bytes.len - payloadOffset) {
+      null
+    } else {
+      Some(
+        RecordHeader(
+          operation,
+          flags,
+          payloadLength,
+          payloadOffset,
+          payloadOffset + payloadLength64
+        )
+      )
+    }
+  }
+
+internal fun writeRectBits(output: &mut Buf<U8>, rectangle: Rect) {
+  writeF32Bits(output, rectangle.x)
+  writeF32Bits(output, rectangle.y)
+  writeF32Bits(output, rectangle.width)
+  writeF32Bits(output, rectangle.height)
+}
+
+internal fun writeColorF32Bits(output: &mut Buf<U8>, color: ColorF32) {
+  writeF32Bits(output, color.r)
+  writeF32Bits(output, color.g)
+  writeF32Bits(output, color.b)
+  writeF32Bits(output, color.a)
+}
+
+internal fun writeEdgesBits(output: &mut Buf<U8>, edges: Edges) {
+  writeF32Bits(output, edges.left)
+  writeF32Bits(output, edges.top)
+  writeF32Bits(output, edges.right)
+  writeF32Bits(output, edges.bottom)
+}
+
+internal fun writeRadiiBits(output: &mut Buf<U8>, radii: CornerRadii) {
+  writeF32Bits(output, radii.topLeft)
+  writeF32Bits(output, radii.topRight)
+  writeF32Bits(output, radii.bottomRight)
+  writeF32Bits(output, radii.bottomLeft)
+}
+
+internal fun takeU8(bytes: &Bytes, cursor: &mut U64, end: U64): U8? {
+  if (cursor > end || 1u64 > end - cursor) { return null }
+  val value = readU8(bytes, cursor) ?: return null
+  cursor = cursor + 1u64
+  value
+}
+
+internal fun takeU32(bytes: &Bytes, cursor: &mut U64, end: U64): U32? {
+  if (cursor > end || 4u64 > end - cursor) { return null }
+  val value = readU32Le(bytes, cursor) ?: return null
+  cursor = cursor + 4u64
+  value
+}
+
+internal fun takeU64(bytes: &Bytes, cursor: &mut U64, end: U64): U64? {
+  if (cursor > end || 8u64 > end - cursor) { return null }
+  val value = readU64Le(bytes, cursor) ?: return null
+  cursor = cursor + 8u64
+  value
+}
+
+internal fun takeF32(bytes: &Bytes, cursor: &mut U64, end: U64): F32? {
+  val bits = takeU32(bytes, cursor, end) ?: return null
+  bitsToF32(bits)
+}
+
+internal fun takeBytes(bytes: &Bytes, cursor: &mut U64, end: U64): Bytes? {
+  val length32 = takeU32(bytes, cursor, end) ?: return null
+  val length = length32.toU64()
+  if (cursor > end || length > end - cursor) { return null }
+  val sliced = bytes.sub(cursor, length).toBuf()
+  cursor = cursor + length
+  sliced
+}
+
+internal fun takeRect(bytes: &Bytes, cursor: &mut U64, end: U64): Rect? {
+  val x = takeF32(bytes, cursor, end) ?: return null
+  val y = takeF32(bytes, cursor, end) ?: return null
+  val width = takeF32(bytes, cursor, end) ?: return null
+  val height = takeF32(bytes, cursor, end) ?: return null
+  Rect(x, y, width, height)
+}
+
+internal fun takeColorF32(bytes: &Bytes, cursor: &mut U64, end: U64): ColorF32? {
+  val r = takeF32(bytes, cursor, end) ?: return null
+  val g = takeF32(bytes, cursor, end) ?: return null
+  val b = takeF32(bytes, cursor, end) ?: return null
+  val a = takeF32(bytes, cursor, end) ?: return null
+  ColorF32(r, g, b, a)
+}
+
+internal fun takeEdges(bytes: &Bytes, cursor: &mut U64, end: U64): Edges? {
+  val left = takeF32(bytes, cursor, end) ?: return null
+  val top = takeF32(bytes, cursor, end) ?: return null
+  val right = takeF32(bytes, cursor, end) ?: return null
+  val bottom = takeF32(bytes, cursor, end) ?: return null
+  Edges(left, top, right, bottom)
+}
+
+internal fun takeRadii(bytes: &Bytes, cursor: &mut U64, end: U64): CornerRadii? {
+  val topLeft = takeF32(bytes, cursor, end) ?: return null
+  val topRight = takeF32(bytes, cursor, end) ?: return null
+  val bottomRight = takeF32(bytes, cursor, end) ?: return null
+  val bottomLeft = takeF32(bytes, cursor, end) ?: return null
+  CornerRadii(topLeft, topRight, bottomRight, bottomLeft)
+}
+
+law u32Le_roundtrip(value: U32):
+  {
+    var buffer = Bytes()
+    writeU32Le(buffer, value)
+    buffer.len == 4u64 && readU32Le(buffer, 0u64) == Some(value)
+  }
+  proof by simp
+
+law u64Le_roundtrip(value: U64):
+  {
+    var buffer = Bytes()
+    writeU64Le(buffer, value)
+    buffer.len == 8u64 && readU64Le(buffer, 0u64) == Some(value)
+  }
+  proof by lean:
+    intro v
+    have hpack64 : ∀ a : UInt64,
+        ((UInt8.ofNat (a.toNat >>> 0)).toUInt64 <<< 0 |||
+         (UInt8.ofNat (a.toNat >>> 8)).toUInt64 <<< 8 |||
+         (UInt8.ofNat (a.toNat >>> 16)).toUInt64 <<< 16 |||
+         (UInt8.ofNat (a.toNat >>> 24)).toUInt64 <<< 24 |||
+         (UInt8.ofNat (a.toNat >>> 32)).toUInt64 <<< 32 |||
+         (UInt8.ofNat (a.toNat >>> 40)).toUInt64 <<< 40 |||
+         (UInt8.ofNat (a.toNat >>> 48)).toUInt64 <<< 48 |||
+         (UInt8.ofNat (a.toNat >>> 56)).toUInt64 <<< 56) = a := by
+      intro a
+      apply UInt64.toNat_inj.1
+      apply Nat.eq_of_testBit_eq
+      intro i
+      have h8 : ∀ n : Nat, (UInt8.ofNat n).toUInt64.toNat = n % 2 ^ 8 := fun _ => rfl
+      have hb : ∀ (k : Nat) (hk : k < 8),
+          (((UInt8.ofNat (a.toNat >>> (8 * k))).toUInt64 <<< UInt64.ofNat (8 * k)).toNat).testBit i =
+          (decide (8 * k ≤ i ∧ i < 8 * k + 8) && a.toNat.testBit i) := by
+        intro k hk
+        have hsh : (UInt64.ofNat (8 * k)).toNat % 64 = 8 * k := by
+          have : (UInt64.ofNat (8 * k)).toNat = (8 * k) % 2 ^ 64 := rfl
+          omega
+        rw [UInt64.toNat_shiftLeft, hsh, h8, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft,
+          Nat.testBit_mod_two_pow, Nat.testBit_shiftRight]
+        by_cases h1 : 8 * k ≤ i
+        · by_cases h2 : i < 8 * k + 8
+          · simp only [h1, h2, and_self, decide_true, show i < 64 by omega,
+              show i - 8 * k < 8 by omega, show 8 * k + (i - 8 * k) = i by omega, Bool.true_and]
+          · simp only [h1, h2, and_false, decide_false, decide_true,
+              show ¬(i - 8 * k < 8) by omega, Bool.false_and, Bool.and_false]
+        · simp only [h1, false_and, decide_false, Bool.false_and, Bool.and_false]
+      have hd : ∀ p q r : Bool, ((p && r) || (q && r)) = ((p || q) && r) := by decide
+      have h0 := hb 0 (by decide); have h1 := hb 1 (by decide)
+      have h2 := hb 2 (by decide); have h3 := hb 3 (by decide)
+      have h4 := hb 4 (by decide); have h5 := hb 5 (by decide)
+      have h6 := hb 6 (by decide); have h7 := hb 7 (by decide)
+      simp only [UInt64.toNat_or, Nat.testBit_or]
+      rw [show ((UInt8.ofNat (a.toNat >>> 0)).toUInt64 <<< 0).toNat.testBit i = (decide (0 ≤ i ∧ i < 8) && a.toNat.testBit i) from h0,
+          show ((UInt8.ofNat (a.toNat >>> 8)).toUInt64 <<< 8).toNat.testBit i = (decide (8 ≤ i ∧ i < 16) && a.toNat.testBit i) from h1,
+          show ((UInt8.ofNat (a.toNat >>> 16)).toUInt64 <<< 16).toNat.testBit i = (decide (16 ≤ i ∧ i < 24) && a.toNat.testBit i) from h2,
+          show ((UInt8.ofNat (a.toNat >>> 24)).toUInt64 <<< 24).toNat.testBit i = (decide (24 ≤ i ∧ i < 32) && a.toNat.testBit i) from h3,
+          show ((UInt8.ofNat (a.toNat >>> 32)).toUInt64 <<< 32).toNat.testBit i = (decide (32 ≤ i ∧ i < 40) && a.toNat.testBit i) from h4,
+          show ((UInt8.ofNat (a.toNat >>> 40)).toUInt64 <<< 40).toNat.testBit i = (decide (40 ≤ i ∧ i < 48) && a.toNat.testBit i) from h5,
+          show ((UInt8.ofNat (a.toNat >>> 48)).toUInt64 <<< 48).toNat.testBit i = (decide (48 ≤ i ∧ i < 56) && a.toNat.testBit i) from h6,
+          show ((UInt8.ofNat (a.toNat >>> 56)).toUInt64 <<< 56).toNat.testBit i = (decide (56 ≤ i ∧ i < 64) && a.toNat.testBit i) from h7]
+      rw [hd, hd, hd, hd, hd, hd, hd]
+      by_cases hlt : i < 64
+      · have hor : (decide (0 ≤ i ∧ i < 8) || decide (8 ≤ i ∧ i < 16) || decide (16 ≤ i ∧ i < 24) ||
+          decide (24 ≤ i ∧ i < 32) || decide (32 ≤ i ∧ i < 40) || decide (40 ≤ i ∧ i < 48) ||
+          decide (48 ≤ i ∧ i < 56) || decide (56 ≤ i ∧ i < 64)) = true := by
+          simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+        rw [hor, Bool.true_and]
+      · have ha : a.toNat.testBit i = false :=
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le a.toNat_lt (Nat.pow_le_pow_right (by decide) (by omega)))
+        rw [ha, Bool.and_false]
+    have hstep : writeU64Le #[] v =
+        #[UInt8.ofNat (v.toNat >>> 0), UInt8.ofNat (v.toNat >>> 8),
+          UInt8.ofNat (v.toNat >>> 16), UInt8.ofNat (v.toNat >>> 24),
+          UInt8.ofNat (v.toNat >>> 32), UInt8.ofNat (v.toNat >>> 40),
+          UInt8.ofNat (v.toNat >>> 48), UInt8.ofNat (v.toNat >>> 56)] := rfl
+    have hread : ∀ (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8),
+        readU64Le #[b0, b1, b2, b3, b4, b5, b6, b7] 0 =
+          Except.ok (Option.some (b0.toUInt64 <<< 0 ||| b1.toUInt64 <<< 8 ||| b2.toUInt64 <<< 16 |||
+            b3.toUInt64 <<< 24 ||| b4.toUInt64 <<< 32 ||| b5.toUInt64 <<< 40 |||
+            b6.toUInt64 <<< 48 ||| b7.toUInt64 <<< 56)) := by
+      intro b0 b1 b2 b3 b4 b5 b6 b7
+      delta readU64Le loadLe64 U64.subC
+      have hs : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).size = 8 := rfl
+      have hg0 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 0 0 = b0 := rfl
+      have hg1 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 1 0 = b1 := rfl
+      have hg2 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 2 0 = b2 := rfl
+      have hg3 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 3 0 = b3 := rfl
+      have hg4 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 4 0 = b4 := rfl
+      have hg5 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 5 0 = b5 := rfl
+      have hg6 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 6 0 = b6 := rfl
+      have hg7 : (#[b0, b1, b2, b3, b4, b5, b6, b7] : Array UInt8).getD 7 0 = b7 := rfl
+      simp only [hs, chkRange, except_ok_bind, except_pure_ok, hg0, hg1, hg2, hg3, hg4, hg5, hg6, hg7]
+      rfl
+    dsimp only
+    rw [hstep]
+    change (Except.bind (readU64Le #[UInt8.ofNat (v.toNat >>> 0), UInt8.ofNat (v.toNat >>> 8),
+          UInt8.ofNat (v.toNat >>> 16), UInt8.ofNat (v.toNat >>> 24),
+          UInt8.ofNat (v.toNat >>> 32), UInt8.ofNat (v.toNat >>> 40),
+          UInt8.ofNat (v.toNat >>> 48), UInt8.ofNat (v.toNat >>> 56)] 0)
+        fun _t1 => Except.ok (match _t1 with | none => false | some x => x == v)) = Except.ok true
+    rw [hread, hpack64 v]
+    change Except.ok (v == v) = Except.ok true
+    simp only [beq_self_eq_true]
+
+law recordHeader_roundtrip(operation: U8, flags: U8, firstByte: U8, secondByte: U8):
+  {
+    var payload = Bytes()
+    payload.push(firstByte)
+    payload.push(secondByte)
+    var buffer = Bytes()
+    writeRecord(buffer, operation, flags, payload)
+    val header = readRecordHeader(buffer, 0u64)
+    buffer.len == 8u64 && header == Some(RecordHeader(operation, flags, 2u32, 6u64, 8u64))
+  }
+  proof by lean:
+    intro op flags b0 b1
+    have hstep : writeRecord #[] op flags ((#[].push b0).push b1) =
+        #[op, flags, 2, 0, 0, 0, b0, b1] := by
+      delta writeRecord writeRecordHeader writeU8 writeU32Le bufPushLe
+      have hs2 : (#[b0, b1] : Array UInt8).size = 2 := rfl
+      have happ : (#[op, flags, 2, 0, 0, 0] : Array UInt8) ++ #[b0, b1] = #[op, flags, 2, 0, 0, 0, b0, b1] := by
+        apply Array.ext_getElem?; intro i; rcases i with _ | _ | _ | _ | _ | _ | _ | _ | i <;> rfl
+      have hp : ((#[].push b0).push b1) = #[b0, b1] := rfl
+      change ((((((#[]).push op).push flags).push (UInt8.ofNat (UInt64.ofNat ((#[].push b0).push b1).size).toUInt32.toNat)).push
+        (UInt8.ofNat ((UInt64.ofNat ((#[].push b0).push b1).size).toUInt32.toNat >>> 8))).push
+        (UInt8.ofNat ((UInt64.ofNat ((#[].push b0).push b1).size).toUInt32.toNat >>> 16))).push
+        (UInt8.ofNat ((UInt64.ofNat ((#[].push b0).push b1).size).toUInt32.toNat >>> 24)) ++ ((#[].push b0).push b1) =
+        #[op, flags, 2, 0, 0, 0, b0, b1]
+      rw [hp, hs2]
+      exact happ
+    have hread : readRecordHeader #[op, flags, 2, 0, 0, 0, b0, b1] 0 =
+        Except.ok (Option.some (RecordHeader.mk op flags 2 6 8)) := by
+      delta readRecordHeader RECORD_HEADER_BYTES loadLe32 U64.subC U64.addC
+      have hs : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).size = 8 := rfl
+      have hg0 : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).getD 0 default = op := rfl
+      have hg1 : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).getD 1 default = flags := rfl
+      have hg2 : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).getD 2 0 = 2 := rfl
+      have hg3 : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).getD 3 0 = 0 := rfl
+      have hg4 : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).getD 4 0 = 0 := rfl
+      have hg5 : (#[op, flags, 2, 0, 0, 0, b0, b1] : Array UInt8).getD 5 0 = 0 := rfl
+      have hof : (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 1) = false ∧
+          (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 2) = false ∧
+          (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 6) = false ∧
+          (UInt64.toBitVec (0 + 6)).uaddOverflow (UInt64.toBitVec (2 : UInt32).toUInt64) = false := by decide
+      have hc0 : decide ((0 : UInt64) > UInt64.ofNat 8) = false := by decide
+      have hc1 : ((UInt64.ofNat 8) < 0) = false := by decide
+      have hc2 : decide ((6 : UInt64) > (UInt64.ofNat 8 - 0)) = false := by decide
+      have hc3 : ((UInt64.ofNat 8) < (0 + 6)) = false := by decide
+      have hc4 : decide ((2 : UInt32).toUInt64 > (UInt64.ofNat 8 - (0 + 6))) = false := by decide
+      have h2 : ((2 : UInt8).toUInt32 <<< 0 ||| (0 : UInt8).toUInt32 <<< 8 ||| (0 : UInt8).toUInt32 <<< 16 ||| (0 : UInt8).toUInt32 <<< 24) = 2 := rfl
+      have hz0 : (0 : UInt64).toNat = 0 := rfl
+      have hz1 : ((0 : UInt64) + 1).toNat = 1 := rfl
+      have hz2 : ((0 : UInt64) + 2).toNat = 2 := rfl
+      simp only [hs, chkRange, chkIdx, aidxU, except_ok_bind, except_pure_ok, hof, hc0, hc1, hc2, hc3, hc4,
+        hz0, hz1, hz2, Nat.reduceAdd, Nat.reduceSub, show 0 < 8 by decide, show 1 < 8 by decide, Nat.reduceLeDiff, and_self,
+        decide_false, Bool.false_eq_true, ite_true, ite_false, hg0, hg1, hg2, hg3, hg4, hg5, h2]
+      rfl
+    dsimp only
+    rw [hstep]
+    change (Except.bind (readRecordHeader #[op, flags, 2, 0, 0, 0, b0, b1] 0)
+        fun _t1 => Except.ok (match _t1 with
+          | none => false
+          | some r => if (if (if (if r.operation == op then r.flags == flags else false) then r.payloadLength == 2 else false) then r.payloadOffset == 6 else false) then r.nextOffset == 8 else false)) = Except.ok true
+    rw [hread]
+    change Except.ok (if (if (if (if op == op then flags == flags else false) then (2 : UInt32) == 2 else false)
+      then (6 : UInt64) == 6 else false) then (8 : UInt64) == 8 else false) = Except.ok true
+    simp only [beq_self_eq_true, ite_true]

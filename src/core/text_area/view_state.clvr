@@ -1,0 +1,217 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Slot codecs for TextArea scroll/selection state and undo history.
+
+const TA_HISTORY_MAGIC: U32 = 0x5441_5548u32
+
+internal data TaViewState(
+  val cursor: U64,
+  val anchor: U64,
+  val scrollX: F32,
+  val scrollY: F32,
+  val maxLineWidth: F32,
+  val preferredX: F32,
+  val dragging: Bool,
+  val dragGranularity: DragGranularity,
+  val dragAnchorLow: U64,
+  val dragAnchorHigh: U64
+)
+
+private data TaUndoHistorySlot(
+  val lastTextHash: U64,
+  val lastTextLength: U64,
+  val documentVersion: U64,
+  val coalesce: Bool,
+  val undoStack: Buf<TextDocUndoEntry>,
+  val redoStack: Buf<TextDocUndoEntry>
+)
+
+private fun taLoadViewState(ui: &mut Ui, slotId: U64, defaultEnd: U64): TaViewState {
+  var loaded: TaViewState? = null
+  val _ = ui.withSlotBytesOfKind(slotId, SlotKind.TextEdit) { payload ->
+      if (payload.len >= 52u64) {
+        val cursor = readU64Le(payload, 0u64) ?: defaultEnd
+        val anchor = readU64Le(payload, 8u64) ?: defaultEnd
+        val scrollX = readF32Bits(payload, 16u64) ?: 0.0f32
+        val scrollY = readF32Bits(payload, 20u64) ?: 0.0f32
+        val maxLineWidth = readF32Bits(payload, 24u64) ?: 0.0f32
+        val preferredX = readF32Bits(payload, 28u64) ?: -1.0f32
+        val flags = readU32Le(payload, 32u64) ?: 0u32
+        val dragAnchorLow = readU64Le(payload, 36u64) ?: 0u64
+        val dragAnchorHigh = readU64Le(payload, 44u64) ?: 0u64
+        loaded = Some(
+          TaViewState(
+            cursor = cursor,
+            anchor = anchor,
+            scrollX = if (f32IsFinite(scrollX) && scrollX > 0.0f32) { scrollX } else { 0.0f32 },
+            scrollY = if (f32IsFinite(scrollY) && scrollY > 0.0f32) { scrollY } else { 0.0f32 },
+            maxLineWidth =
+              if (f32IsFinite(maxLineWidth) && maxLineWidth > 0.0f32) { maxLineWidth } else { 0.0f32 },
+            preferredX = preferredX,
+            dragging = (flags & 1u32) != 0u32,
+            dragGranularity =
+              DragGranularity.fromDiscriminant(((flags >> 1u32) & 3u32).truncU8()) ?:
+              DragGranularity.Char,
+            dragAnchorLow = dragAnchorLow,
+            dragAnchorHigh = dragAnchorHigh
+          )
+        )
+      }
+  }
+  val resolved = loaded
+  if (resolved != null) {
+    ui.touchSlot(slotId)
+    return resolved
+  }
+  TaViewState(
+    defaultEnd,
+    defaultEnd,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    -1.0f32,
+    false,
+    DragGranularity.Char,
+    0u64,
+    0u64
+  )
+}
+
+/// Loads the view state with every document offset clamped to the current text.
+internal fun taLoadClampedViewState(
+  ui: &mut Ui,
+  slotId: U64,
+  document: &TextDocument
+): TaViewState {
+  val viewState = taLoadViewState(ui, slotId, document.totalLength)
+  viewState.copy(
+    cursor = textDocClampOffset(document, viewState.cursor),
+    anchor = textDocClampOffset(document, viewState.anchor),
+    dragAnchorLow = textDocClampOffset(document, viewState.dragAnchorLow),
+    dragAnchorHigh = textDocClampOffset(document, viewState.dragAnchorHigh)
+  )
+}
+
+internal fun taSaveViewState(ui: &mut Ui, slotId: U64, viewState: &TaViewState) {
+  var buffer = Bytes.withCapacity(52u64)
+  writeU64Le(buffer, viewState.cursor)
+  writeU64Le(buffer, viewState.anchor)
+  writeF32Bits(buffer, viewState.scrollX)
+  writeF32Bits(buffer, viewState.scrollY)
+  writeF32Bits(buffer, viewState.maxLineWidth)
+  writeF32Bits(buffer, viewState.preferredX)
+  val flags =
+    (if (viewState.dragging) { 1u32 } else { 0u32 }) |
+    ((viewState.dragGranularity.discriminant.toU32() & 3u32) << 1u32)
+  writeU32Le(buffer, flags)
+  writeU64Le(buffer, viewState.dragAnchorLow)
+  writeU64Le(buffer, viewState.dragAnchorHigh)
+  ui.putSlot(slotId, SlotKind.TextEdit, buffer)
+}
+
+private fun taEncodeUndoStack(output: &mut Buf<U8>, stack: &Buf<TextDocUndoEntry>) {
+  writeU32Le(output, stack.len.truncU32())
+  for (i in 0u64 until stack.len) {
+    val entry = stack[i].share()
+    writeU8(output, entry.kind.discriminant)
+    writeU64Le(output, entry.start)
+    writeU64Le(output, entry.beforeAnchor)
+    writeU64Le(output, entry.beforeCursor)
+    writeU64Le(output, entry.afterAnchor)
+    writeU64Le(output, entry.afterCursor)
+    writeBytesPrefixed(output, entry.removed)
+    writeBytesPrefixed(output, entry.inserted)
+  }
+}
+
+private fun taDecodeUndoStack(
+  bytes: &Bytes,
+  offset: &mut U64
+): Buf<TextDocUndoEntry>? {
+  val rawCount = readU32Le(bytes, offset) ?: return null
+  offset = offset +% 4u64
+  val count = rawCount.toU64()
+  if (count > TEXT_DOC_DEFAULT_UNDO_LIMIT) { return null }
+  var stack = Buf<TextDocUndoEntry>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val kindByte = readU8(bytes, offset) ?: return null
+    offset = offset +% 1u64
+    val kind = TextDocEditKind.fromDiscriminant(kindByte) ?: TextDocEditKind.Other
+    val start = readU64Le(bytes, offset) ?: return null
+    offset = offset +% 8u64
+    val beforeAnchor = readU64Le(bytes, offset) ?: return null
+    offset = offset +% 8u64
+    val beforeCursor = readU64Le(bytes, offset) ?: return null
+    offset = offset +% 8u64
+    val afterAnchor = readU64Le(bytes, offset) ?: return null
+    offset = offset +% 8u64
+    val afterCursor = readU64Le(bytes, offset) ?: return null
+    offset = offset +% 8u64
+    val removedSpan = readBytesPrefixed(bytes, offset) ?: return null
+    offset = removedSpan.offset +% removedSpan.length
+    val insertedSpan = readBytesPrefixed(bytes, offset) ?: return null
+    offset = insertedSpan.offset +% insertedSpan.length
+    val removed = sliceBytes(bytes, removedSpan)
+    val inserted = sliceBytes(bytes, insertedSpan)
+    stack.push(
+      TextDocUndoEntry(
+        kind = kind,
+        start = start,
+        removed = removed,
+        inserted = inserted,
+        beforeAnchor = beforeAnchor,
+        beforeCursor = beforeCursor,
+        afterAnchor = afterAnchor,
+        afterCursor = afterCursor
+      )
+    )
+  }
+  stack
+}
+
+internal fun taLoadUndoHistory(ui: &mut Ui, slotId: U64): TaUndoHistorySlot? {
+  val bytes = ui.peekSlotBytesOfKind(slotId, SlotKind.Bytes) ?: return null
+  if (bytes.len < 37u64) { return null }
+  val magic = readU32Le(bytes, 0u64) ?: return null
+  if (magic != TA_HISTORY_MAGIC) { return null }
+  val lastHash = readU64Le(bytes, 4u64) ?: return null
+  val lastLength = readU64Le(bytes, 12u64) ?: return null
+  val documentVersion = readU64Le(bytes, 20u64) ?: return null
+  val coalesceByte = readU8(bytes, 28u64) ?: return null
+  var offset = 29u64
+  val undoStack = taDecodeUndoStack(bytes, offset) ?: return null
+  val redoStack = taDecodeUndoStack(bytes, offset) ?: return null
+  ui.touchSlot(slotId)
+  TaUndoHistorySlot(
+    lastTextHash = lastHash,
+    lastTextLength = lastLength,
+    documentVersion = documentVersion,
+    coalesce = coalesceByte != 0u8,
+    undoStack = undoStack,
+    redoStack = redoStack
+  )
+}
+
+internal fun taSaveUndoHistory(
+  ui: &mut Ui,
+  slotId: U64,
+  textHash: U64,
+  textLength: U64,
+  document: &TextDocument
+) {
+  var buffer = Bytes.withCapacity(64u64)
+  writeU32Le(buffer, TA_HISTORY_MAGIC)
+  writeU64Le(buffer, textHash)
+  writeU64Le(buffer, textLength)
+  writeU64Le(buffer, document.version)
+  writeU8(buffer, if (document.coalesce) { 1u8 } else { 0u8 })
+  taEncodeUndoStack(buffer, document.undoStack)
+  taEncodeUndoStack(buffer, document.redoStack)
+  ui.putSlot(slotId, SlotKind.Bytes, buffer)
+}

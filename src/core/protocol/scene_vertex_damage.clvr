@@ -1,0 +1,316 @@
+package cuju
+
+import self.core.foundation.*
+
+// Path-vertex and damage-rect records with their codecs and round-trip proofs.
+// The proofs name these declarations unqualified, so they stay in one file.
+
+const PATH_VERTEX_CMD_BYTES: U64 = 16u64
+
+const DAMAGE_RECT_CMD_BYTES: U64 = 16u64
+
+@derive(Eq)
+data PathVertexCmd(val x: U32, val y: U32, val u: U32, val v: U32)
+
+@derive(Eq)
+data DamageRectCmd(val xBits: U32, val yBits: U32, val width: U32, val height: U32)
+
+fun writePathVertexCmd(output: &mut Buf<U8>, vertex: &PathVertexCmd) {
+  writeU32Le(output, vertex.x)
+  writeU32Le(output, vertex.y)
+  writeU32Le(output, vertex.u)
+  writeU32Le(output, vertex.v)
+}
+
+fun readPathVertexCmd(bytes: &Bytes, offset: U64): PathVertexCmd? =
+  if (offset > bytes.len || PATH_VERTEX_CMD_BYTES > bytes.len - offset) {
+    null
+  } else {
+    Some(
+      PathVertexCmd(
+        bytes.loadLe32(offset),
+        bytes.loadLe32(offset + 4u64),
+        bytes.loadLe32(offset + 8u64),
+        bytes.loadLe32(offset + 12u64)
+      )
+    )
+  }
+
+fun writeDamageRectCmd(output: &mut Buf<U8>, damage: &DamageRectCmd) {
+  writeU32Le(output, damage.xBits)
+  writeU32Le(output, damage.yBits)
+  writeU32Le(output, damage.width)
+  writeU32Le(output, damage.height)
+}
+
+fun readDamageRectCmd(bytes: &Bytes, offset: U64): DamageRectCmd? =
+  if (offset > bytes.len || DAMAGE_RECT_CMD_BYTES > bytes.len - offset) {
+    null
+  } else {
+    Some(
+      DamageRectCmd(
+        bytes.loadLe32(offset),
+        bytes.loadLe32(offset + 4u64),
+        bytes.loadLe32(offset + 8u64),
+        bytes.loadLe32(offset + 12u64)
+      )
+    )
+  }
+
+law damageRect_roundtrip(x: I32, y: I32, width: U32, height: U32):
+  {
+    val command = DamageRectCmd(i32ToBits(x), i32ToBits(y), width, height)
+    var buffer = Bytes()
+    writeDamageRectCmd(buffer, command)
+    buffer.len == DAMAGE_RECT_CMD_BYTES && readDamageRectCmd(buffer, 0u64) == Some(command)
+  }
+  proof by lean:
+    intro x y w h
+    have hpack32 : ∀ a : UInt32,
+        ((UInt8.ofNat (a.toNat >>> 0)).toUInt32 <<< 0 |||
+         (UInt8.ofNat (a.toNat >>> 8)).toUInt32 <<< 8 |||
+         (UInt8.ofNat (a.toNat >>> 16)).toUInt32 <<< 16 |||
+         (UInt8.ofNat (a.toNat >>> 24)).toUInt32 <<< 24) = a := by
+      intro a
+      apply UInt32.toNat_inj.1
+      apply Nat.eq_of_testBit_eq
+      intro i
+      have h8 : ∀ n : Nat, (UInt8.ofNat n).toUInt32.toNat = n % 2 ^ 8 := fun _ => rfl
+      have hb : ∀ (k : Nat) (hk : k < 4),
+          (((UInt8.ofNat (a.toNat >>> (8 * k))).toUInt32 <<< UInt32.ofNat (8 * k)).toNat).testBit i =
+          (decide (8 * k ≤ i ∧ i < 8 * k + 8) && a.toNat.testBit i) := by
+        intro k hk
+        have hsh : (UInt32.ofNat (8 * k)).toNat % 32 = 8 * k := by
+          have : (UInt32.ofNat (8 * k)).toNat = (8 * k) % 2 ^ 32 := rfl
+          omega
+        rw [UInt32.toNat_shiftLeft, hsh, h8, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft,
+          Nat.testBit_mod_two_pow, Nat.testBit_shiftRight]
+        by_cases h1 : 8 * k ≤ i
+        · by_cases h2 : i < 8 * k + 8
+          · simp only [h1, h2, and_self, decide_true, show i < 32 by omega,
+              show i - 8 * k < 8 by omega, show 8 * k + (i - 8 * k) = i by omega, Bool.true_and]
+          · simp only [h1, h2, and_false, decide_false, decide_true,
+              show ¬(i - 8 * k < 8) by omega, Bool.false_and, Bool.and_false]
+        · simp only [h1, false_and, decide_false, Bool.false_and, Bool.and_false]
+      have hd : ∀ p q r : Bool, ((p && r) || (q && r)) = ((p || q) && r) := by decide
+      have h0 := hb 0 (by decide); have h1 := hb 1 (by decide)
+      have h2 := hb 2 (by decide); have h3 := hb 3 (by decide)
+      simp only [UInt32.toNat_or, Nat.testBit_or]
+      rw [show ((UInt8.ofNat (a.toNat >>> 0)).toUInt32 <<< 0).toNat.testBit i = (decide (0 ≤ i ∧ i < 8) && a.toNat.testBit i) from h0,
+          show ((UInt8.ofNat (a.toNat >>> 8)).toUInt32 <<< 8).toNat.testBit i = (decide (8 ≤ i ∧ i < 16) && a.toNat.testBit i) from h1,
+          show ((UInt8.ofNat (a.toNat >>> 16)).toUInt32 <<< 16).toNat.testBit i = (decide (16 ≤ i ∧ i < 24) && a.toNat.testBit i) from h2,
+          show ((UInt8.ofNat (a.toNat >>> 24)).toUInt32 <<< 24).toNat.testBit i = (decide (24 ≤ i ∧ i < 32) && a.toNat.testBit i) from h3]
+      rw [hd, hd, hd]
+      by_cases hlt : i < 32
+      · have hor : (decide (0 ≤ i ∧ i < 8) || decide (8 ≤ i ∧ i < 16) || decide (16 ≤ i ∧ i < 24) ||
+          decide (24 ≤ i ∧ i < 32)) = true := by
+          simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+        rw [hor, Bool.true_and]
+      · have ha : a.toNat.testBit i = false :=
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le a.toNat_lt (Nat.pow_le_pow_right (by decide) (by omega)))
+        rw [ha, Bool.and_false]
+    let xb := «cuju::/core/foundation::i32ToBits» x
+    let yb := «cuju::/core/foundation::i32ToBits» y
+    let cmd := DamageRectCmd.mk xb yb w h
+    have hstep : writeDamageRectCmd #[] cmd =
+        #[UInt8.ofNat (xb.toNat >>> 0), UInt8.ofNat (xb.toNat >>> 8),
+          UInt8.ofNat (xb.toNat >>> 16), UInt8.ofNat (xb.toNat >>> 24),
+          UInt8.ofNat (yb.toNat >>> 0), UInt8.ofNat (yb.toNat >>> 8),
+          UInt8.ofNat (yb.toNat >>> 16), UInt8.ofNat (yb.toNat >>> 24),
+          UInt8.ofNat (w.toNat >>> 0), UInt8.ofNat (w.toNat >>> 8),
+          UInt8.ofNat (w.toNat >>> 16), UInt8.ofNat (w.toNat >>> 24),
+          UInt8.ofNat (h.toNat >>> 0), UInt8.ofNat (h.toNat >>> 8),
+          UInt8.ofNat (h.toNat >>> 16), UInt8.ofNat (h.toNat >>> 24)] := rfl
+    have hread : ∀ (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 : UInt8),
+        readDamageRectCmd #[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] 0 =
+          Except.ok (Option.some (DamageRectCmd.mk
+            (b0.toUInt32 <<< 0 ||| b1.toUInt32 <<< 8 ||| b2.toUInt32 <<< 16 ||| b3.toUInt32 <<< 24)
+            (b4.toUInt32 <<< 0 ||| b5.toUInt32 <<< 8 ||| b6.toUInt32 <<< 16 ||| b7.toUInt32 <<< 24)
+            (b8.toUInt32 <<< 0 ||| b9.toUInt32 <<< 8 ||| b10.toUInt32 <<< 16 ||| b11.toUInt32 <<< 24)
+            (b12.toUInt32 <<< 0 ||| b13.toUInt32 <<< 8 ||| b14.toUInt32 <<< 16 ||| b15.toUInt32 <<< 24))) :=
+      by
+        intro b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+        delta readDamageRectCmd DAMAGE_RECT_CMD_BYTES loadLe32 U64.subC U64.addC
+        have hs : (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).size = 16 := rfl
+        have hof : (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 4) = false ∧
+          (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 8) = false ∧
+          (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 12) = false := by decide
+        have hc0 : decide ((0 : UInt64) > UInt64.ofNat 16) = false := by decide
+        have hc1 : ((UInt64.ofNat 16) < 0) = false := by decide
+        have hc2 : decide ((16 : UInt64) > (UInt64.ofNat 16 - 0)) = false := by decide
+        have hg : (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 0 0 = b0 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 1 0 = b1 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 2 0 = b2 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 3 0 = b3 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 4 0 = b4 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 5 0 = b5 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 6 0 = b6 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 7 0 = b7 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 8 0 = b8 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 9 0 = b9 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 10 0 = b10 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 11 0 = b11 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 12 0 = b12 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 13 0 = b13 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 14 0 = b14 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 15 0 = b15 :=
+          ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        simp only [hs, chkRange, except_ok_bind, except_pure_ok, hof, hc0, hc1, hc2, Bool.false_eq_true, ite_false]
+        have hz0 : (0 : UInt64).toNat = 0 := rfl
+        have hz4 : ((0 : UInt64) + 4).toNat = 4 := rfl
+        have hz8 : ((0 : UInt64) + 8).toNat = 8 := rfl
+        have hz12 : ((0 : UInt64) + 12).toNat = 12 := rfl
+        simp only [hz0, hz4, hz8, hz12, Nat.reduceAdd, Nat.reduceSub, Nat.reduceLeDiff, and_self,
+          decide_false, Bool.false_eq_true, ite_true, ite_false, except_ok_bind, except_pure_ok, hg]
+    dsimp only
+    change (let buf := writeDamageRectCmd #[] cmd
+      if (UInt64.ofNat buf.size == DAMAGE_RECT_CMD_BYTES) then
+        Except.bind (readDamageRectCmd buf 0) fun _t1 =>
+          Except.ok (match _t1 with
+            | none => false
+            | some r => if (if (if r.xBits == xb then r.yBits == yb else false) then r.width == w else false) then r.height == h else false)
+      else Except.ok false) = Except.ok true
+    rw [hstep]
+    change (Except.bind (readDamageRectCmd
+          #[UInt8.ofNat (xb.toNat >>> 0), UInt8.ofNat (xb.toNat >>> 8),
+            UInt8.ofNat (xb.toNat >>> 16), UInt8.ofNat (xb.toNat >>> 24),
+            UInt8.ofNat (yb.toNat >>> 0), UInt8.ofNat (yb.toNat >>> 8),
+            UInt8.ofNat (yb.toNat >>> 16), UInt8.ofNat (yb.toNat >>> 24),
+            UInt8.ofNat (w.toNat >>> 0), UInt8.ofNat (w.toNat >>> 8),
+            UInt8.ofNat (w.toNat >>> 16), UInt8.ofNat (w.toNat >>> 24),
+            UInt8.ofNat (h.toNat >>> 0), UInt8.ofNat (h.toNat >>> 8),
+            UInt8.ofNat (h.toNat >>> 16), UInt8.ofNat (h.toNat >>> 24)] 0)
+        fun _t1 => Except.ok (match _t1 with
+          | none => false
+          | some r => if (if (if r.xBits == xb then r.yBits == yb else false) then r.width == w else false) then r.height == h else false)) = Except.ok true
+    rw [hread, hpack32 xb, hpack32 yb, hpack32 w, hpack32 h]
+    change Except.ok (if (if (if xb == xb then yb == yb else false) then w == w else false) then h == h else false) = Except.ok true
+    simp only [beq_self_eq_true, ite_true]
+
+law pathVertex_roundtrip(x: U32, y: U32, u: U32, v: U32):
+  {
+    val command = PathVertexCmd(x, y, u, v)
+    var buffer = Bytes()
+    writePathVertexCmd(buffer, command)
+    buffer.len == PATH_VERTEX_CMD_BYTES && readPathVertexCmd(buffer, 0u64) == Some(command)
+  }
+  proof by lean:
+    intro x y u v
+    have hpack32 : ∀ a : UInt32,
+        ((UInt8.ofNat (a.toNat >>> 0)).toUInt32 <<< 0 |||
+         (UInt8.ofNat (a.toNat >>> 8)).toUInt32 <<< 8 |||
+         (UInt8.ofNat (a.toNat >>> 16)).toUInt32 <<< 16 |||
+         (UInt8.ofNat (a.toNat >>> 24)).toUInt32 <<< 24) = a := by
+      intro a
+      apply UInt32.toNat_inj.1
+      apply Nat.eq_of_testBit_eq
+      intro i
+      have h8 : ∀ n : Nat, (UInt8.ofNat n).toUInt32.toNat = n % 2 ^ 8 := fun _ => rfl
+      have hb : ∀ (k : Nat) (hk : k < 4),
+          (((UInt8.ofNat (a.toNat >>> (8 * k))).toUInt32 <<< UInt32.ofNat (8 * k)).toNat).testBit i =
+          (decide (8 * k ≤ i ∧ i < 8 * k + 8) && a.toNat.testBit i) := by
+        intro k hk
+        have hsh : (UInt32.ofNat (8 * k)).toNat % 32 = 8 * k := by
+          have : (UInt32.ofNat (8 * k)).toNat = (8 * k) % 2 ^ 32 := rfl
+          omega
+        rw [UInt32.toNat_shiftLeft, hsh, h8, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft,
+          Nat.testBit_mod_two_pow, Nat.testBit_shiftRight]
+        by_cases h1 : 8 * k ≤ i
+        · by_cases h2 : i < 8 * k + 8
+          · simp only [h1, h2, and_self, decide_true, show i < 32 by omega,
+              show i - 8 * k < 8 by omega, show 8 * k + (i - 8 * k) = i by omega, Bool.true_and]
+          · simp only [h1, h2, and_false, decide_false, decide_true,
+              show ¬(i - 8 * k < 8) by omega, Bool.false_and, Bool.and_false]
+        · simp only [h1, false_and, decide_false, Bool.false_and, Bool.and_false]
+      have hd : ∀ p q r : Bool, ((p && r) || (q && r)) = ((p || q) && r) := by decide
+      have h0 := hb 0 (by decide); have h1 := hb 1 (by decide)
+      have h2 := hb 2 (by decide); have h3 := hb 3 (by decide)
+      simp only [UInt32.toNat_or, Nat.testBit_or]
+      rw [show ((UInt8.ofNat (a.toNat >>> 0)).toUInt32 <<< 0).toNat.testBit i = (decide (0 ≤ i ∧ i < 8) && a.toNat.testBit i) from h0,
+          show ((UInt8.ofNat (a.toNat >>> 8)).toUInt32 <<< 8).toNat.testBit i = (decide (8 ≤ i ∧ i < 16) && a.toNat.testBit i) from h1,
+          show ((UInt8.ofNat (a.toNat >>> 16)).toUInt32 <<< 16).toNat.testBit i = (decide (16 ≤ i ∧ i < 24) && a.toNat.testBit i) from h2,
+          show ((UInt8.ofNat (a.toNat >>> 24)).toUInt32 <<< 24).toNat.testBit i = (decide (24 ≤ i ∧ i < 32) && a.toNat.testBit i) from h3]
+      rw [hd, hd, hd]
+      by_cases hlt : i < 32
+      · have hor : (decide (0 ≤ i ∧ i < 8) || decide (8 ≤ i ∧ i < 16) || decide (16 ≤ i ∧ i < 24) ||
+          decide (24 ≤ i ∧ i < 32)) = true := by
+          simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+        rw [hor, Bool.true_and]
+      · have ha : a.toNat.testBit i = false :=
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le a.toNat_lt (Nat.pow_le_pow_right (by decide) (by omega)))
+        rw [ha, Bool.and_false]
+    let cmd := PathVertexCmd.mk x y u v
+    have hstep : writePathVertexCmd #[] cmd =
+        #[UInt8.ofNat (x.toNat >>> 0), UInt8.ofNat (x.toNat >>> 8),
+          UInt8.ofNat (x.toNat >>> 16), UInt8.ofNat (x.toNat >>> 24),
+          UInt8.ofNat (y.toNat >>> 0), UInt8.ofNat (y.toNat >>> 8),
+          UInt8.ofNat (y.toNat >>> 16), UInt8.ofNat (y.toNat >>> 24),
+          UInt8.ofNat (u.toNat >>> 0), UInt8.ofNat (u.toNat >>> 8),
+          UInt8.ofNat (u.toNat >>> 16), UInt8.ofNat (u.toNat >>> 24),
+          UInt8.ofNat (v.toNat >>> 0), UInt8.ofNat (v.toNat >>> 8),
+          UInt8.ofNat (v.toNat >>> 16), UInt8.ofNat (v.toNat >>> 24)] := rfl
+    have hread : ∀ (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 : UInt8),
+        readPathVertexCmd #[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] 0 =
+          Except.ok (Option.some (PathVertexCmd.mk
+            (b0.toUInt32 <<< 0 ||| b1.toUInt32 <<< 8 ||| b2.toUInt32 <<< 16 ||| b3.toUInt32 <<< 24)
+            (b4.toUInt32 <<< 0 ||| b5.toUInt32 <<< 8 ||| b6.toUInt32 <<< 16 ||| b7.toUInt32 <<< 24)
+            (b8.toUInt32 <<< 0 ||| b9.toUInt32 <<< 8 ||| b10.toUInt32 <<< 16 ||| b11.toUInt32 <<< 24)
+            (b12.toUInt32 <<< 0 ||| b13.toUInt32 <<< 8 ||| b14.toUInt32 <<< 16 ||| b15.toUInt32 <<< 24))) :=
+      by
+        intro b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+        delta readPathVertexCmd PATH_VERTEX_CMD_BYTES loadLe32 U64.subC U64.addC
+        have hs : (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).size = 16 := rfl
+        have hof : (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 4) = false ∧
+          (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 8) = false ∧
+          (UInt64.toBitVec 0).uaddOverflow (UInt64.toBitVec 12) = false := by decide
+        have hc0 : decide ((0 : UInt64) > UInt64.ofNat 16) = false := by decide
+        have hc1 : ((UInt64.ofNat 16) < 0) = false := by decide
+        have hc2 : decide ((16 : UInt64) > (UInt64.ofNat 16 - 0)) = false := by decide
+        have hg : (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 0 0 = b0 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 1 0 = b1 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 2 0 = b2 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 3 0 = b3 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 4 0 = b4 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 5 0 = b5 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 6 0 = b6 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 7 0 = b7 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 8 0 = b8 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 9 0 = b9 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 10 0 = b10 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 11 0 = b11 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 12 0 = b12 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 13 0 = b13 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 14 0 = b14 ∧
+          (#[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] : Array UInt8).getD 15 0 = b15 :=
+          ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        simp only [hs, chkRange, except_ok_bind, except_pure_ok, hof, hc0, hc1, hc2, Bool.false_eq_true, ite_false]
+        have hz0 : (0 : UInt64).toNat = 0 := rfl
+        have hz4 : ((0 : UInt64) + 4).toNat = 4 := rfl
+        have hz8 : ((0 : UInt64) + 8).toNat = 8 := rfl
+        have hz12 : ((0 : UInt64) + 12).toNat = 12 := rfl
+        simp only [hz0, hz4, hz8, hz12, Nat.reduceAdd, Nat.reduceSub, Nat.reduceLeDiff, and_self,
+          decide_false, Bool.false_eq_true, ite_true, ite_false, except_ok_bind, except_pure_ok, hg]
+    dsimp only
+    change (let buf := writePathVertexCmd #[] cmd
+      if (UInt64.ofNat buf.size == PATH_VERTEX_CMD_BYTES) then
+        Except.bind (readPathVertexCmd buf 0) fun _t1 =>
+          Except.ok (match _t1 with
+            | none => false
+            | some r => if (if (if r.x == x then r.y == y else false) then r.u == u else false) then r.v == v else false)
+      else Except.ok false) = Except.ok true
+    rw [hstep]
+    change (Except.bind (readPathVertexCmd
+          #[UInt8.ofNat (x.toNat >>> 0), UInt8.ofNat (x.toNat >>> 8),
+            UInt8.ofNat (x.toNat >>> 16), UInt8.ofNat (x.toNat >>> 24),
+            UInt8.ofNat (y.toNat >>> 0), UInt8.ofNat (y.toNat >>> 8),
+            UInt8.ofNat (y.toNat >>> 16), UInt8.ofNat (y.toNat >>> 24),
+            UInt8.ofNat (u.toNat >>> 0), UInt8.ofNat (u.toNat >>> 8),
+            UInt8.ofNat (u.toNat >>> 16), UInt8.ofNat (u.toNat >>> 24),
+            UInt8.ofNat (v.toNat >>> 0), UInt8.ofNat (v.toNat >>> 8),
+            UInt8.ofNat (v.toNat >>> 16), UInt8.ofNat (v.toNat >>> 24)] 0)
+        fun _t1 => Except.ok (match _t1 with
+          | none => false
+          | some r => if (if (if r.x == x then r.y == y else false) then r.u == u else false) then r.v == v else false)) = Except.ok true
+    rw [hread, hpack32 x, hpack32 y, hpack32 u, hpack32 v]
+    change Except.ok (if (if (if x == x then y == y else false) then u == u else false) then v == v else false) = Except.ok true
+    simp only [beq_self_eq_true, ite_true]

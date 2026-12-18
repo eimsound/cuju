@@ -1,0 +1,316 @@
+import cuju.*
+
+// LazyList: 100k variable-height virtualization, anchor stability and scrollToIndex.
+
+private fun smokeBytesEq(first: &Bytes, second: &Bytes): Bool {
+  if (first.len != second.len) { return false }
+  for (i in 0u64 until first.len) {
+    val firstByte = first.get(i) ?: return false
+    val secondByte = second.get(i) ?: return false
+    if (firstByte != secondByte) { return false }
+  }
+  true
+}
+
+private fun evTick(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evScroll(x: F32, y: F32, dy: F32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Scroll(x, y, 0.0f32, dy, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+// What one frame of the 100k-item "ll_100k" list reported.
+private data LazyStep(
+  val result: LazyListResult,
+  val paintSinkLength: U64,
+  val nextFrameDelayMilliseconds: U64
+)
+
+// One frame of "ll_100k" (heights 32, 48, 64, 80 cycling by index % 4); `runtime` and `state` carry the session
+// across frames. Every step clears its output buffers, so fresh ones are equivalent.
+private fun lazyHugeFrame(
+  runtime: &mut UiRuntime,
+  state: &mut LazyListState,
+  input: &Bytes,
+  renderMode: U32
+): LazyStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var result =
+    LazyListResult(VisibleRange(0u32, 0u32), 0u32, INDEX_NONE, 0u32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+  val frame = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    result = lazyList(
+      "ll_100k",
+      100_000u32,
+      480.0f32,
+      320.0f32,
+      state,
+      LazyListStyle(gap = 2.0f32)
+    ) { index ->
+        val itemHeight = 32.0f32 + (index % 4u32).toF32() * 16.0f32
+      val bounds = allocRect(460.0f32, itemHeight)
+      val _ = paintQuad(bounds, 0xf5f5f5ffu32, 0u32, 0.0f32, 0.0f32)
+    }
+  }
+  LazyStep(result, paintSinkBytes.len, frame.header.nextFrameDelayMs)
+}
+
+private fun testLazyVirtualizedWindow(runtime: &mut UiRuntime, state: &mut LazyListState): I32 {
+  // Frame 0: initial top view of 100k items with variable heights (32, 48, 64, 80 cycling by index % 4)
+  val initialFrame =
+    lazyHugeFrame(runtime, state, evTick(4000u64), RenderMode.GpuScene.discriminant)
+  // Recording newly measured heights requests immediate follow-up frame for event-driven settle
+  if (initialFrame.nextFrameDelayMilliseconds != 0u64) { return 211i32 }
+  // Only a tiny virtualized window is realized out of 100,000 items
+  if (initialFrame.result.realizedCount == 0u32 || initialFrame.result.realizedCount > 30u32) {
+    return 201i32
+  }
+  if (initialFrame.result.firstVisibleIndex != 0u32) { return 202i32 }
+  // Measured heights should be recorded cleanly
+  if ((lazyListItemHeight(state, 0u32) - 32.0f32).abs() > 0.5f32) { return 203i32 }
+  if ((lazyListItemHeight(state, 3u32) - 80.0f32).abs() > 0.5f32) { return 204i32 }
+
+  // Frame 1: scrollToIndex(50_000, Start)
+  lazyListScrollToIndex(state, 50_000u32, Some(ScrollAlignment.Start))
+  val scrolledFrame =
+    lazyHugeFrame(runtime, state, evTick(4016u64), RenderMode.GpuScene.discriminant)
+  if (
+    scrolledFrame.result.anchorIndex != 50_000u32 ||
+      scrolledFrame.result.firstVisibleIndex != 50_000u32
+  ) {
+    return 205i32
+  }
+  if (scrolledFrame.result.realizedCount == 0u32 || scrolledFrame.result.realizedCount > 30u32) {
+    return 206i32
+  }
+  0i32
+}
+
+private fun testLazyAnchorStability(state: &mut LazyListState): I32 {
+  // Frame 2: Anchor stability when an item ABOVE anchor (49_998) changes height dramatically
+  val scrollBefore = state.scrollY
+  val anchorBefore = state.anchorIndex
+  val offsetBefore = state.anchorOffset
+  val previousHeight = lazyListItemHeight(state, 49_998u32)
+  val _ = lazyListRecordHeight(state, 49_998u32, previousHeight + 120.0f32)
+  if (state.anchorIndex != anchorBefore || (state.anchorOffset - offsetBefore).abs() > 0.01f32) {
+    return 207i32
+  }
+  if ((state.scrollY - (scrollBefore + 120.0f32)).abs() > 0.5f32) { return 208i32 }
+
+  // Splice 5 new items at index 0 -> anchor shifts from 50_000 to 50_005 so visible content stays pinned
+  lazyListSplice(state, 0u32, 0u32, 5u32)
+  if (state.anchorIndex != 50_005u32) { return 209i32 }
+  0i32
+}
+
+private fun testLazyScrollToEnd(runtime: &mut UiRuntime, state: &mut LazyListState): I32 {
+  // Frame 3: scrollToIndex(99_999, End) -> reaches very end of 100k list
+  lazyListScrollToIndex(state, 99_999u32, Some(ScrollAlignment.End))
+  val endFrame = lazyHugeFrame(runtime, state, evTick(4032u64), RenderMode.PaintSink.discriminant)
+  if (endFrame.result.lastVisibleIndex != 99_999u32 || endFrame.paintSinkLength == 0u64) {
+    return 210i32
+  }
+  0i32
+}
+
+private fun lazyShrinkFrame(
+  runtime: &mut UiRuntime,
+  state: &mut LazyListState,
+  input: &Bytes,
+  itemCount: U32
+) {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    val _ = lazyList(
+      "ll_shrink",
+      itemCount,
+      400.0f32,
+      200.0f32,
+      state,
+      LazyListStyle(gap = 0.0f32)
+    ) { _ ->
+        val _ = allocRect(380.0f32, 50.0f32)
+    }
+  }
+}
+
+// Reuses the runtime of the 100k-item scenarios, with its own list state.
+private fun testLazyShrinkPrunesHeights(runtime: &mut UiRuntime): I32 {
+  // 2b. Shrinking itemCount prunes stale measuredHeights so totalHeight never stays inflated
+  var shrinkState = lazyListStateNew(40.0f32, 0.0f32)
+  { val _ = lazyListRecordHeight(shrinkState, 0u32, 50.0f32) }
+  { val _ = lazyListRecordHeight(shrinkState, 1u32, 50.0f32) }
+  { val _ = lazyListRecordHeight(shrinkState, 8u32, 200.0f32) }
+  { val _ = lazyListRecordHeight(shrinkState, 9u32, 200.0f32) }
+  lazyShrinkFrame(runtime, shrinkState, evTick(4048u64), 10u32)
+  lazyShrinkFrame(runtime, shrinkState, evTick(4064u64), 2u32)
+  if (
+    shrinkState.measuredCount != 2u32 ||
+      (lazyListTotalHeight(shrinkState, 2u32) - 100.0f32).abs() > 1.0f32
+  ) {
+    return 212i32
+  }
+  0i32
+}
+
+private fun testLazySpliceWraparound(): I32 {
+  // 2c. Splice U64 wraparound safety & anchorOffset reset when anchor item itself is removed
+  var spliceState = lazyListStateNew(40.0f32, 0.0f32)
+  lazyListScrollToIndex(spliceState, 5u32, Some(ScrollAlignment.Start))
+  val _ = lazyListApplyPendingScrollTo(spliceState, 20u32, 160.0f32)
+  spliceState = spliceState.copy(
+    anchorOffset = 18.0f32,
+    measuredHeights = spliceState.measuredHeights.share()
+  )
+  lazyListSplice(spliceState, 3u32, 0xffff_fffeu32, 0u32)
+  if (spliceState.anchorIndex != 3u32 || spliceState.anchorOffset != 0.0f32) { return 213i32 }
+  0i32
+}
+
+private data LazyBytes(val scene: Bytes, val paintSink: Bytes)
+
+private fun lazyParityPage(ui: &mut Ui, state: &mut LazyListState) {
+  val _ = ui.lazyList(
+    "ll_par",
+    1000u32,
+    460.0f32,
+    280.0f32,
+    state,
+    LazyListStyle(gap = 2.0f32)
+  ) { index ->
+      val itemHeight = 36.0f32 + (index % 3u32).toF32() * 14.0f32
+    val bounds = allocRect(440.0f32, itemHeight)
+    val _ = paintQuad(bounds, 0x262626ffu32, 0u32, 0.0f32, 2.0f32)
+  }
+}
+
+private fun lazyParityFast(
+  runtime: &mut UiRuntime,
+  state: &mut LazyListState,
+  input: &Bytes,
+  renderMode: U32
+): LazyBytes {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    lazyParityPage(this, state)
+  }
+  LazyBytes(sceneBytes, paintSinkBytes)
+}
+
+private fun lazyParityNaive(
+  runtime: &mut UiRuntime,
+  state: &mut LazyListState,
+  input: &Bytes,
+  renderMode: U32
+): LazyBytes {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepNaive(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    lazyParityPage(this, state)
+  }
+  LazyBytes(sceneBytes, paintSinkBytes)
+}
+
+private fun testLazyPaintParity(): I32 {
+  // 2d. LazyList uiStepFast == uiStepNaive byte-for-byte parity (GpuScene & PaintSink)
+  var fastRuntime = uiRuntimeNew(520u32, 360u32, 1.0f32, ThemeMode.Dark)
+  var naiveRuntime = uiRuntimeNew(520u32, 360u32, 1.0f32, ThemeMode.Dark)
+  uiRuntimeSetScrollBarMode(fastRuntime, ScrollBarMode.AlwaysShown)
+  uiRuntimeSetScrollBarMode(naiveRuntime, ScrollBarMode.AlwaysShown)
+  var fastState = lazyListStateNew(40.0f32, 2.0f32)
+  var naiveState = lazyListStateNew(40.0f32, 2.0f32)
+  val tickEvent = evTick(4100u64)
+  val initialFast =
+    lazyParityFast(fastRuntime, fastState, tickEvent, RenderMode.GpuScene.discriminant)
+  val initialNaive =
+    lazyParityNaive(naiveRuntime, naiveState, tickEvent, RenderMode.GpuScene.discriminant)
+  if (initialFast.scene.len == 0u64 || !smokeBytesEq(initialFast.scene, initialNaive.scene)) {
+    return 214i32
+  }
+  val scrollEvent = evScroll(120.0f32, 120.0f32, 96.0f32, 4116u64)
+  val scrolledFast =
+    lazyParityFast(fastRuntime, fastState, scrollEvent, RenderMode.PaintSink.discriminant)
+  val scrolledNaive =
+    lazyParityNaive(naiveRuntime, naiveState, scrollEvent, RenderMode.PaintSink.discriminant)
+  if (
+    scrolledFast.paintSink.len == 0u64 ||
+      !smokeBytesEq(scrolledFast.paintSink, scrolledNaive.paintSink)
+  ) {
+    return 215i32
+  }
+  0i32
+}
+
+private fun testLazyList(): I32 {
+  // The 100k-item scenarios run in order on one runtime and list state.
+  var runtime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetScrollBarMode(runtime, ScrollBarMode.AlwaysShown)
+  var state = lazyListStateNew(40.0f32, 2.0f32)
+  val window = testLazyVirtualizedWindow(runtime, state)
+  if (window != 0i32) { return window }
+  val anchor = testLazyAnchorStability(state)
+  if (anchor != 0i32) { return anchor }
+  val end = testLazyScrollToEnd(runtime, state)
+  if (end != 0i32) { return end }
+
+  val shrink = testLazyShrinkPrunesHeights(runtime)
+  if (shrink != 0i32) { return shrink }
+  val splice = testLazySpliceWraparound()
+  if (splice != 0i32) { return splice }
+  testLazyPaintParity()
+}
+
+export fun lazyListSmoke(): I32 {
+  val lazyListResult = testLazyList()
+  if (lazyListResult != 0i32) { return lazyListResult }
+  1i32
+}

@@ -1,0 +1,175 @@
+package cuju
+
+// UTF-8 validation, decoding and character-boundary stepping.
+
+const UNICODE_REPLACEMENT_CHAR: U32 = 0xfffdu32
+
+@derive(Eq)
+data Utf8Decoded(val codepoint: U32, val nextPosition: U64)
+
+fun unicodeDecodeUtf8At(bytes: &Bytes, position: U64): Utf8Decoded {
+  if (position >= bytes.len) {
+    return Utf8Decoded(UNICODE_REPLACEMENT_CHAR, bytes.len)
+  }
+  val remaining = bytes.len - position
+  val byte0 = bytes[position]
+  if (byte0 < 0x80u8) {
+    return Utf8Decoded(byte0.toU32(), position +% 1u64)
+  }
+  if (byte0 >= 0xc2u8 && byte0 <= 0xdfu8) {
+    if (remaining >= 2u64) {
+      val byte1 = bytes[position +% 1u64]
+      if (isUtf8Cont(byte1)) {
+        val codepoint = ((byte0 & 0x1fu8).toU32() << 6u32) | (byte1 & 0x3fu8).toU32()
+        return Utf8Decoded(codepoint, position +% 2u64)
+      }
+    }
+    return Utf8Decoded(UNICODE_REPLACEMENT_CHAR, position +% 1u64)
+  }
+  if (byte0 >= 0xe0u8 && byte0 <= 0xefu8) {
+    if (remaining >= 3u64) {
+      val byte1 = bytes[position +% 1u64]
+      val byte2 = bytes[position +% 2u64]
+      val minSecondByte = if (byte0 == 0xe0u8) { 0xa0u8 } else { 0x80u8 }
+      val maxSecondByte = if (byte0 == 0xedu8) { 0x9fu8 } else { 0xbfu8 }
+      if (byte1 >= minSecondByte && byte1 <= maxSecondByte && isUtf8Cont(byte2)) {
+        val codepoint =
+          ((byte0 & 0x0fu8).toU32() << 12u32) |
+          ((byte1 & 0x3fu8).toU32() << 6u32) |
+          (byte2 & 0x3fu8).toU32()
+        return Utf8Decoded(codepoint, position +% 3u64)
+      }
+    }
+    return Utf8Decoded(UNICODE_REPLACEMENT_CHAR, position +% 1u64)
+  }
+  if (byte0 >= 0xf0u8 && byte0 <= 0xf4u8) {
+    if (remaining >= 4u64) {
+      val byte1 = bytes[position +% 1u64]
+      val byte2 = bytes[position +% 2u64]
+      val byte3 = bytes[position +% 3u64]
+      val minSecondByte = if (byte0 == 0xf0u8) { 0x90u8 } else { 0x80u8 }
+      val maxSecondByte = if (byte0 == 0xf4u8) { 0x8fu8 } else { 0xbfu8 }
+      if (byte1 >= minSecondByte && byte1 <= maxSecondByte && isUtf8Cont(byte2) && isUtf8Cont(byte3)) {
+        val codepoint =
+          ((byte0 & 0x07u8).toU32() << 18u32) |
+          ((byte1 & 0x3fu8).toU32() << 12u32) |
+          ((byte2 & 0x3fu8).toU32() << 6u32) |
+          (byte3 & 0x3fu8).toU32()
+        return Utf8Decoded(codepoint, position +% 4u64)
+      }
+    }
+    return Utf8Decoded(UNICODE_REPLACEMENT_CHAR, position +% 1u64)
+  }
+  Utf8Decoded(UNICODE_REPLACEMENT_CHAR, position +% 1u64)
+}
+
+fun isUtf8Cont(byte: U8): Bool = (byte & 0xc0u8) == 0x80u8
+
+fun utf8CharLen(lead: U8): U64 =
+  if (lead < 0x80u8) { 1u64 }
+else if (lead < 0xc2u8) { 0u64 }
+else if (lead < 0xe0u8) { 2u64 }
+else if (lead < 0xf0u8) { 3u64 }
+else if (lead <= 0xf4u8) { 4u64 }
+else { 0u64 }
+
+fun isUtf8Boundary(bytes: &Bytes, position: U64): Bool {
+  if (position > bytes.len) { return false }
+  if (position == 0u64 || position == bytes.len) { return true }
+  (bytes[position] & 0xc0u8) != 0x80u8
+}
+
+fun utf8PrevChar(bytes: &Bytes, position: U64): U64 {
+  if (position == 0u64 || bytes.len == 0u64) { return 0u64 }
+  val start = if (position > bytes.len) { bytes.len } else { position }
+  var i = start - 1u64
+  while (i > 0u64 && (bytes[i] & 0xc0u8) == 0x80u8)
+    invariant (i < start && start <= bytes.len)
+    decreases (i)
+  {
+    i = i - 1u64
+  }
+  i
+}
+
+fun utf8NextChar(bytes: &Bytes, position: U64): U64 {
+  if (position >= bytes.len) { return bytes.len }
+  var i = position + 1u64
+  while (i < bytes.len && (bytes[i] & 0xc0u8) == 0x80u8)
+    invariant (position < i && i <= bytes.len)
+    decreases (bytes.len -% i)
+  {
+    i = i + 1u64
+  }
+  i
+}
+
+fun utf8ClampBoundary(bytes: &Bytes, position: U64): U64 {
+  if (position >= bytes.len) { return bytes.len }
+  var i = position
+  while (i > 0u64 && (bytes[i] & 0xc0u8) == 0x80u8)
+    invariant (i <= position && position < bytes.len)
+    decreases (i)
+  {
+    i = i - 1u64
+  }
+  i
+}
+
+fun isValidUtf8(bytes: &Bytes): Bool {
+  var i = 0u64
+  while (i < bytes.len) decreases (bytes.len - i) {
+    val leadByte = bytes[i]
+    if (leadByte < 0x80u8) {
+      i = i + 1u64
+    } else {
+      val sequenceLength = utf8CharLen(leadByte)
+      if (sequenceLength < 2u64 || sequenceLength > bytes.len - i) { return false }
+      val minSecondByte =
+        if (leadByte == 0xe0u8) { 0xa0u8 } else if (leadByte == 0xf0u8) { 0x90u8 } else { 0x80u8 }
+      val maxSecondByte =
+        if (leadByte == 0xedu8) { 0x9fu8 } else if (leadByte == 0xf4u8) { 0x8fu8 } else { 0xbfu8 }
+      val secondByte = bytes[i + 1u64]
+      if (secondByte < minSecondByte || secondByte > maxSecondByte) { return false }
+      for (j in 2u64 until sequenceLength) {
+        if (!isUtf8Cont(bytes[i + j])) { return false }
+      }
+      i = i + sequenceLength
+    }
+  }
+  true
+}
+
+law utf8CharLen_range(lead: U8): utf8CharLen(lead) <= 4u64
+  proof by bv
+
+law utf8Cont_disjoint_lead(byte: U8): !isUtf8Cont(byte) || utf8CharLen(byte) == 0u64
+  proof by bv
+
+law utf8PrevChar_bounds(bytes: Bytes, position: U64):
+  utf8PrevChar(bytes, position) <= bytes.len && utf8PrevChar(bytes, position) <= position &&
+  ((position == 0u64 || bytes.len == 0u64) || utf8PrevChar(bytes, position) < position)
+  proof by simp
+
+law utf8PrevChar_boundary(bytes: Bytes, position: U64): isUtf8Boundary(
+  bytes,
+  utf8PrevChar(bytes, position)
+)
+  proof by simp
+
+law utf8NextChar_bounds(bytes: Bytes, position: U64):
+  utf8NextChar(bytes, position) <= bytes.len &&
+  (position >= bytes.len || utf8NextChar(bytes, position) > position)
+  proof by simp
+
+law utf8NextChar_boundary(bytes: Bytes, position: U64): isUtf8Boundary(
+  bytes,
+  utf8NextChar(bytes, position)
+)
+  proof by simp
+
+law utf8ClampBoundary_bounds(bytes: Bytes, position: U64):
+  utf8ClampBoundary(bytes, position) <= bytes.len &&
+  utf8ClampBoundary(bytes, position) <= position &&
+  isUtf8Boundary(bytes, utf8ClampBoundary(bytes, position))
+  proof by simp

@@ -1,0 +1,105 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Toggle switch.
+
+private const SWITCH_TRACK_W: F32 = 40.0f32
+private const SWITCH_TRACK_H: F32 = 20.0f32
+private const SWITCH_THUMB_SIZE: F32 = 14.0f32
+
+private data SwitchColors(val track: U32, val border: U32, val thumb: U32)
+
+private fun switchColors(
+  palette: &ThemePalette,
+  enabled: Bool,
+  hovered: Bool,
+  disabled: Bool
+): SwitchColors {
+  val track = if (disabled) {
+    palette.controlDisabled
+  } else if (enabled) {
+    if (hovered) { palette.accentHover } else { palette.accent }
+  } else if (hovered) {
+    palette.controlHover
+  } else {
+    palette.controlNormal
+  }
+  SwitchColors(
+    track,
+    if (enabled) { track } else { palette.borderStrong },
+    if (enabled) { palette.textOnAccent } else { palette.textSecondary }
+  )
+}
+
+// The thumb rests at the end edge when checked, so its side flips under RTL.
+private fun switchThumbRect(track: Rect, checked: Bool, isRtl: Bool): Rect {
+  val onRight = if (isRtl) { !checked } else { checked }
+  val x =
+    if (onRight) { track.x + track.width - SWITCH_THUMB_SIZE - 3.0f32 } else { track.x + 3.0f32 }
+  Rect(x, track.y + 3.0f32, SWITCH_THUMB_SIZE, SWITCH_THUMB_SIZE)
+}
+
+impl Ui {
+  // toggleSwitch
+  fun toggleSwitch(
+    &mut this,
+    id: String,
+    checked: Bool,
+    label: String = "",
+    enabled: Bool = true,
+    onToggle: once(Bool) -> Unit
+  ): Bool {
+    val disabled = !enabled
+    val nodeId = childId(id)
+    val palette = theme()
+    val bounds = ctrlAllocLabeled(this, label, palette.fontSizeBody, SWITCH_TRACK_W, 24.0f32)
+    val press = ctrlPress(this, nodeId, true, disabled)
+    val currentState = if (checked) { CheckState.Checked } else { CheckState.Unchecked }
+    val nextState = checkStateNext(currentState, false, press.clicked, disabled)
+    val nextChecked = nextState == CheckState.Checked
+    if (nextChecked != checked) { markChanged() }
+
+    val track = ctrlGlyphRect(this, bounds, label, SWITCH_TRACK_W, SWITCH_TRACK_H)
+    val colors = switchColors(palette, nextChecked, press.hovered, disabled)
+    val topologyFlags =
+      (if (nextChecked) { 1u64 } else { 0u64 }) | (if (press.focusVisible) { 2u64 } else { 0u64 }) |
+      (if (disabled) { 4u64 } else { 0u64 })
+    val leaf = CtrlLeaf(
+      nodeId,
+      NodeKind.Button,
+      bounds,
+      propertiesHash = ctrlHashStr(ctrlHash2(nodeId, topologyFlags), label),
+      appearanceHash = ctrlHashU32x3(FNV1A_OFFSET_64, colors.track, colors.border, colors.thumb)
+    )
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    { val _ = paintQuad(track, colors.track, colors.border, palette.borderWidth, 10.0f32) }
+    val thumb = switchThumbRect(track, nextChecked, this.st.isRtl)
+    { val _ = paintQuad(thumb, colors.thumb, 0u32, 0.0f32, 7.0f32) }
+    if (press.focusVisible) { paintFocusRing(track, 10.0f32, palette.focusRingOuter) }
+    ctrlPaintLabel(this, palette, label, bounds, track, disabled)
+    if (opened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    markFullRebuild()
+    ctrlCommitLeaf(this, leaf, span, disabled)
+
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    if (nextChecked) { a11yFlags = a11yFlags | A11Y_FLAG_CHECKED }
+    pushA11yNode(
+      nodeId,
+      A11yRole.Switch,
+      a11yFlags,
+      bounds,
+      label,
+      if (nextChecked) { "on" } else { "off" }
+    )
+    if (nextChecked != checked) {
+      onToggle(nextChecked)
+    }
+    nextChecked
+  }
+}

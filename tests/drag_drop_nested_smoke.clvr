@@ -1,0 +1,199 @@
+import cuju.*
+
+// Nested drop targets: the deepest target claims the drag; an open popup blocks the page below.
+
+private fun evTick(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrMove(x: F32, y: F32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrDown(
+  x: F32,
+  y: F32,
+  modifiers: U32,
+  clicks: U32,
+  timestampMilliseconds: U64
+): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrUp(x: F32, y: F32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+// What the two nested targets reported in one frame.
+private data NestedStep(val outer: DropTargetResult, val inner: DropTargetResult)
+
+private fun idleDropResult(): DropTargetResult =
+  DropTargetResult(DropTargetEventKind.None, false, false, DRAG_EFFECT_NONE, 0.0f32, 0.0f32, null)
+
+private fun nestedDragSource(ui: &mut Ui, dragDrop: &mut DragDropState, label: &String) {
+  val _ = ui.dragSource(
+    "nsrc",
+    dragDrop,
+    DRAG_EFFECT_COPY,
+    { DragDropPayload.Text(label.share()) },
+    200.0f32,
+    40.0f32
+  ) { innerUi, _ -> val _ = innerUi.allocRect(180.0f32, 32.0f32) }
+}
+
+// Layout:
+//   [0..40]  dragSource "nsrc" (200x40)
+//   [48..248] outer dropTarget "outer_dst" (260x200, pad 12)
+//     [60..140] inner dropTarget "inner_dst" (140x80)
+private fun nestedTargetsFrame(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState,
+  input: &Bytes
+): NestedStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var outer = idleDropResult()
+  var inner = idleDropResult()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    dragDropBeginFrame(dragDrop, this)
+    column(Style(id = "ncol", gap = 8.0f32)) {
+      nestedDragSource(this, dragDrop, "Nested Item")
+      outer = dropTargetScope(
+        "outer_dst",
+        dragDrop,
+        DRAG_EFFECT_COPY,
+        DRAG_KIND_TEXT,
+        "",
+        DropTargetStyle(padding = 12.0f32, width = 260.0f32, height = 200.0f32)
+      ) { innerUi, state, _ ->
+          inner = innerUi.dropTarget(
+            "inner_dst",
+            state,
+            DRAG_EFFECT_COPY,
+            DRAG_KIND_TEXT,
+            "",
+            DropTargetStyle(padding = 8.0f32, width = 140.0f32, height = 80.0f32)
+          ) { nestedUi, dragOver -> }
+      }
+    }
+    dragDropEndFrame(dragDrop, this, true)
+  }
+  NestedStep(outer, inner)
+}
+
+// The same drag source with a popup open over the base page.
+private fun popupBlockedFrame(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState,
+  input: &Bytes
+) {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    dragDropBeginFrame(dragDrop, this)
+    column(Style(id = "ncol", gap = 8.0f32)) {
+      nestedDragSource(this, dragDrop, "Blocked")
+    }
+    val _ = popup(
+      "dd_pop",
+      true,
+      Rect(10.0f32, 0.0f32, 180.0f32, 10.0f32),
+      180.0f32,
+      80.0f32,
+      PopupPlacement.Below
+    ) {
+      val _ = allocRect(160.0f32, 60.0f32)
+    }
+    dragDropEndFrame(dragDrop, this, true)
+  }
+}
+
+private fun testDeepestTargetClaims(runtime: &mut UiRuntime, dragDrop: &mut DragDropState): I32 {
+  { val _ = nestedTargetsFrame(runtime, dragDrop, evTick(8000u64)) }
+
+  // Start drag from nsrc (50, 20)
+  {
+    val _ =
+      nestedTargetsFrame(runtime, dragDrop, evPtrDown(50.0f32, 20.0f32, 0u32, 1u32, 8016u64))
+  }
+
+  // Drag over inner_dst (60, 100): deepest child (inner) claims Enter/isDragOver, outer does NOT!
+  val dragOverStep =
+    nestedTargetsFrame(runtime, dragDrop, evPtrMove(60.0f32, 100.0f32, 0u32, 8032u64))
+  if (
+    !dragOverStep.inner.isDragOver || dragOverStep.inner.event != DropTargetEventKind.Enter ||
+      dragOverStep.outer.isDragOver
+  ) {
+    return 432i32
+  }
+
+  // Drop on inner_dst (60, 100): inner gets Drop, outer does NOT!
+  val dropStep = nestedTargetsFrame(runtime, dragDrop, evPtrUp(60.0f32, 100.0f32, 0u32, 8048u64))
+  if (
+    dropStep.inner.event != DropTargetEventKind.Drop ||
+      dropStep.outer.event == DropTargetEventKind.Drop
+  ) {
+    return 433i32
+  }
+  0i32
+}
+
+private fun testPopupOccludesDragSource(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState
+): I32 {
+  // Overlay popup occlusion: when a popup is open, base-page dragSource ignores pointerDown
+  popupBlockedFrame(runtime, dragDrop, evTick(8064u64))
+  popupBlockedFrame(runtime, dragDrop, evPtrDown(50.0f32, 20.0f32, 0u32, 1u32, 8080u64))
+  if (dragDrop.phase != DragPhase.Idle) { return 434i32 }
+  0i32
+}
+
+private fun testNestedDropTargets(): I32 {
+  // Nested DropTargets (deepest child claims hover & drop before outer parent) + Popup occlusion.
+  // Both scenarios share one runtime and drag state.
+  var nestedRuntime = uiRuntimeNew(520u32, 360u32, 1.0f32, ThemeMode.Light)
+  var nestedDragDrop = dragDropStateNew()
+  val deepest = testDeepestTargetClaims(nestedRuntime, nestedDragDrop)
+  if (deepest != 0i32) { return deepest }
+  testPopupOccludesDragSource(nestedRuntime, nestedDragDrop)
+}
+
+export fun dragDropNestedSmoke(): I32 {
+  val nestedResult = testNestedDropTargets()
+  if (nestedResult != 0i32) { return nestedResult }
+  1i32
+}

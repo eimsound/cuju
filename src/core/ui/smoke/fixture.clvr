@@ -1,0 +1,100 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Shared fixture of the Ui smokes.
+
+// One retained GPU frame whose output bytes the caller does not inspect.
+internal fun uiSmokeFrame(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes,
+    build
+  )
+}
+
+// The last frame's scene in draw order.
+internal fun uiSmokeDrawnScene(runtime: &UiRuntime): GpuScene {
+  var scene = runtime.prevScene.share()
+  sceneSortByLayerAndOrder(scene)
+  scene
+}
+
+// Bounds the last frame recorded for `nodeId`.
+internal fun uiSmokeNodeRect(runtime: &UiRuntime, nodeId: U64): Rect? {
+  val index = arenaFindByNodeId(runtime.prevArena, nodeId)
+  if (index == NODE_NONE || index.toU64() >= runtime.prevArena.nodes.len) { return null }
+  Some(rectFromBits(runtime.prevArena.nodes[index.toU64()].boundsBits))
+}
+
+// A leaf that replays last frame's quad, cut by `clipWidth` when that is positive.
+internal fun uiSmokeLeaf(
+  ui: &mut Ui,
+  id: String,
+  width: F32,
+  height: F32,
+  color: U32,
+  clipWidth: F32 = 0.0f32
+) {
+  val nodeId = ui.childId(id)
+  val rectangle = ui.allocRect(width, height)
+  var span = primitiveSpanEmpty()
+  var replayed: PrimitiveSpan? = null
+  if (ui.decideLeafUpdate(nodeId, nodeId, 0u64, rectangle) == RetainedDecision.ReuseMemo) {
+    replayed = ui.tryReplayLeafGpu(nodeId)
+  }
+  val hit = replayed
+  if (hit != null) {
+    span = hit
+    ui.markMemoHit()
+  } else {
+    val start = sceneBeginSpan(ui.scene)
+    if (clipWidth > 0.0f32) {
+      val clipIndex = sceneCurrentClip(ui.scene)
+      val cut = sceneMapRectToClipSpace(
+        ui.scene,
+        clipIndex,
+        Rect(rectangle.x, rectangle.y, clipWidth, height)
+      )
+      val transform = sceneClipTransform(ui.scene, clipIndex)
+      val _ = scenePushClip(
+        ui.scene,
+        cut,
+        cornerRadiiZero(),
+        transform.scale,
+        transform.translateX,
+        transform.translateY,
+        0u32
+      )
+    }
+    val _ = ui.paintQuad(rectangle, color, 0u32, 0.0f32, 0.0f32)
+    if (clipWidth > 0.0f32) {
+      val _ = scenePopClip(ui.scene)
+    }
+    span = sceneEndSpan(ui.scene, start)
+    ui.markFullRebuild()
+  }
+  ui.recordMemoEntry(nodeId, nodeId, 0u64, rectangle, span)
+  val index =
+    ui.pushArenaNode(nodeId, NodeKind.Box, NODE_FLAG_VISIBLE, nodeId, 0u64, rectangle, NODE_NONE)
+  ui.recordChildMeta(index, span)
+}

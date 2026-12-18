@@ -1,0 +1,159 @@
+package cuju
+
+import self.core.*
+
+// Overlay smoke: siblings inside another overlay replace one another, at every level.
+
+// Which are open: `first`, with `firstChild` and `secondChild` in it, and `second`, all in an outer one.
+@derive(Eq)
+private data HlFamily(
+  val outer: Bool = true,
+  val first: Bool = false,
+  val second: Bool = false,
+  val firstChild: Bool = false,
+  val secondChild: Bool = false
+)
+
+private data HlFamilyRun(val runtime: UiRuntime, val open: HlFamily, val backwards: Bool)
+
+private fun hlMember(
+  ui: &mut Ui,
+  id: String,
+  open: &mut Bool,
+  anchorY: F32,
+  body: once(&mut Ui).() -> Unit
+) {
+  val anchor = Rect(100.0f32, anchorY, 10.0f32, 10.0f32)
+  if (ui.headlessOverlayScope(id, open, anchor, 80.0f32, 40.0f32, body = body).dismissed) {
+    open = false
+  }
+}
+
+private fun hlFirst(ui: &mut Ui, open: &mut HlFamily, backwards: Bool) {
+  var first = open.first
+  var firstChild = open.firstChild
+  var secondChild = open.secondChild
+  hlMember(ui, "first", first, 150.0f32) {
+    if (backwards) {
+      hlMember(this, "b", secondChild, 200.0f32) {}
+      hlMember(this, "a", firstChild, 250.0f32) {}
+    } else {
+      hlMember(this, "a", firstChild, 250.0f32) {}
+      hlMember(this, "b", secondChild, 200.0f32) {}
+    }
+  }
+  open = open.copy(first = first, firstChild = firstChild, secondChild = secondChild)
+}
+
+private fun hlSecond(ui: &mut Ui, open: &mut HlFamily) {
+  var second = open.second
+  hlMember(ui, "second", second, 300.0f32) {}
+  open = open.copy(second = second)
+}
+
+private fun hlFamilyFrame(run: &mut HlFamilyRun, input: &Bytes) {
+  var runtime = run.runtime.share()
+  var open = run.open
+  val backwards = run.backwards
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    var outer = open.outer
+    hlMember(this, "outer", outer, 50.0f32) {
+      if (backwards) { hlSecond(this, open) }
+      hlFirst(this, open, backwards)
+      if (!backwards) { hlSecond(this, open) }
+    }
+    open = open.copy(outer = outer)
+  }
+  run = HlFamilyRun(runtime, open, backwards)
+}
+
+// The app asks for `open`; whether `want` is open a few frames later.
+private fun hlFamilyTurns(run: &mut HlFamilyRun, open: HlFamily, want: HlFamily): Bool {
+  run = run.copy(runtime = run.runtime.share(), open = open)
+  for (_ in 0u32 until 4u32) {
+    hlFamilyFrame(run, Bytes())
+  }
+  run.open == want
+}
+
+private fun hlFamilyEscape(run: &mut HlFamilyRun) {
+  var key = Bytes()
+  encodeInputEvent(key, InputEvent.KeyDown(KEY_ESCAPE, 0u32, 0u32))
+  hlFamilyFrame(run, key)
+  hlFamilyFrame(run, Bytes())
+}
+
+private fun hlSmokeFamily(backwards: Bool): U32 {
+  var run =
+    HlFamilyRun(uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light), HlFamily(), backwards)
+  val first = HlFamily(first = true)
+  val second = HlFamily(second = true)
+  if (!hlFamilyTurns(run, first, first)) { return 1u32 }
+  if (!hlFamilyTurns(run, run.open.copy(second = true), second)) { return 2u32 }
+  if (!hlFamilyTurns(run, run.open.copy(first = true), first)) { return 3u32 }
+  // One level further in, and back out.
+  val withFirstChild = HlFamily(first = true, firstChild = true)
+  val withSecondChild = HlFamily(first = true, secondChild = true)
+  if (!hlFamilyTurns(run, withFirstChild, withFirstChild)) { return 4u32 }
+  if (!hlFamilyTurns(run, run.open.copy(secondChild = true), withSecondChild)) { return 5u32 }
+  if (!hlFamilyTurns(run, run.open.copy(firstChild = true), withFirstChild)) { return 6u32 }
+  if (!hlFamilyTurns(run, run.open.copy(second = true), second)) { return 7u32 }
+  // What was open inside the one that gave way is not back when that opens again.
+  if (!hlFamilyTurns(run, run.open.copy(first = true), first)) { return 8u32 }
+  hlFamilyEscape(run)
+  if (run.open != HlFamily()) { return 9u32 }
+  hlFamilyEscape(run)
+  if (run.open.outer || run.runtime.openPopupId != 0u64) { return 10u32 }
+  0u32
+}
+
+// A menu in a `popup` that closes it leaves no popup behind.
+private fun hlSmokePopupMenu(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  for (frame in 0u32 until 8u32) {
+    val menuOpen = frame >= 2u32 && frame < 5u32
+    val popupOpen = frame < 5u32
+    var sceneBytes = Bytes()
+    var paintBytes = Bytes()
+    var commandBytes = Bytes()
+    var a11yBytes = Bytes()
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      commandBytes,
+      a11yBytes
+    ) {
+      val _ = popup("popup", popupOpen, Rect(10.0f32, 10.0f32, 10.0f32, 10.0f32)) {
+        var open = menuOpen
+        hlMember(this, "menu", open, 100.0f32) {}
+      }
+    }
+    if ((runtime.openPopupId != 0u64) != popupOpen) { return 1u32 +% frame }
+  }
+  0u32
+}
+
+internal fun hlSmokeSiblingOverlays(): U32 {
+  val forwards = hlSmokeFamily(false)
+  if (forwards != 0u32) { return 300u32 + forwards }
+  val backwards = hlSmokeFamily(true)
+  if (backwards != 0u32) { return 320u32 + backwards }
+  val menu = hlSmokePopupMenu()
+  if (menu != 0u32) { return 340u32 + menu }
+  1u32
+}

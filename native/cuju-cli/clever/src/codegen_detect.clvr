@@ -1,0 +1,381 @@
+package cuju.cli.clever
+
+// Pure Clever source scanning for top-level `fun main(` and `[app].entry` module derivation.
+// Exact parity with `native/cuju-cli/src/codegen/main_detect.rs` and `project.rs`.
+
+const MAIN_LEX_CODE: U8 = 0u8
+const MAIN_LEX_LINE_COMMENT: U8 = 1u8
+const MAIN_LEX_BLOCK_COMMENT: U8 = 2u8
+const MAIN_LEX_TRIPLE_STRING: U8 = 3u8
+const MAIN_LEX_QUOTED: U8 = 4u8
+
+const IDENT_FUN: U8 = 1u8
+const IDENT_MAIN: U8 = 2u8
+const IDENT_OTHER: U8 = 3u8
+
+private fun isIdentChar(byte: U8): Bool =
+  isAsciiAlnum(byte) || byte == 0x5Fu8
+
+private fun feedMainTokenIdent(
+  identifierKind: U8,
+  braceDepth: U64,
+  matchState: &mut U8
+) {
+  if (braceDepth == 0u64) {
+    if (identifierKind == IDENT_FUN) {
+      matchState = 1u8
+    } else if (identifierKind == IDENT_MAIN && matchState == 1u8) {
+      matchState = 2u8
+    } else {
+      matchState = 0u8
+    }
+  } else {
+    matchState = 0u8
+  }
+}
+
+// Single-pass O(1)-memory scanner matching `strip_clever_comments_and_strings` +
+// `tokenize_clever_stream` + brace-depth `fun main(` detection in `main_detect.rs`.
+internal fun projectHasCleverMainBool(source: &Slice<U8>): Bool {
+  var state = MAIN_LEX_CODE
+  var blockDepth = 0u64
+  var quoteByte = 0u8
+
+  var braceDepth = 0u64
+  var matchState = 0u8
+
+  // Current identifier matching state: tracks whether the in-progress identifier equals "fun" or "main".
+  var inIdentifier = false
+  var identifierLength = 0u64
+  var identifierIsFun = true
+  var identifierIsMain = true
+
+  var i = 0u64
+  val sourceLength = source.len
+  for (_ in 0u64 until sourceLength) {
+    if (i >= sourceLength) {
+      break
+    }
+    val currentByte = sliceByteAt(source, i)
+    if (state == MAIN_LEX_CODE) {
+      val remaining = sourceLength -% i
+      val isLineComment =
+        remaining >= 2u64 && currentByte == 0x2Fu8 && sliceByteAt(source, i +% 1u64) == 0x2Fu8
+      val isBlockComment =
+        remaining >= 2u64 && currentByte == 0x2Fu8 && sliceByteAt(source, i +% 1u64) == 0x2Au8
+      val isTripleString =
+        remaining >= 3u64 &&
+        currentByte == 0x22u8 &&
+        sliceByteAt(source, i +% 1u64) == 0x22u8 &&
+        sliceByteAt(source, i +% 2u64) == 0x22u8
+      val isQuoted = currentByte == 0x22u8 || currentByte == 0x27u8
+
+      if (isLineComment || isBlockComment || isTripleString || isQuoted) {
+        // Opening a comment or literal emits a space separator, flushing any active identifier.
+        if (inIdentifier) {
+          val kind = if (identifierIsFun && identifierLength == 3u64) {
+            IDENT_FUN
+          } else if (identifierIsMain && identifierLength == 4u64) {
+            IDENT_MAIN
+          } else {
+            IDENT_OTHER
+          }
+          feedMainTokenIdent(kind, braceDepth, matchState)
+          inIdentifier = false
+          identifierLength = 0u64
+          identifierIsFun = true
+          identifierIsMain = true
+        }
+        if (isLineComment) {
+          state = MAIN_LEX_LINE_COMMENT
+          i = i +% 2u64
+        } else if (isBlockComment) {
+          state = MAIN_LEX_BLOCK_COMMENT
+          blockDepth = 1u64
+          i = i +% 2u64
+        } else if (isTripleString) {
+          state = MAIN_LEX_TRIPLE_STRING
+          i = i +% 3u64
+        } else {
+          state = MAIN_LEX_QUOTED
+          quoteByte = currentByte
+          i = i +% 1u64
+        }
+      } else if (isIdentChar(currentByte)) {
+        if (!inIdentifier) {
+          inIdentifier = true
+          identifierLength = 0u64
+          identifierIsFun = true
+          identifierIsMain = true
+        }
+        if (identifierLength == 0u64) {
+          if (currentByte != 0x66u8) {
+            identifierIsFun = false
+          }
+          if (currentByte != 0x6Du8) {
+            identifierIsMain = false
+          }
+        } else if (identifierLength == 1u64) {
+          if (currentByte != 0x75u8) {
+            identifierIsFun = false
+          }
+          if (currentByte != 0x61u8) {
+            identifierIsMain = false
+          }
+        } else if (identifierLength == 2u64) {
+          if (currentByte != 0x6Eu8) {
+            identifierIsFun = false
+          }
+          if (currentByte != 0x69u8) {
+            identifierIsMain = false
+          }
+        } else if (identifierLength == 3u64) {
+          identifierIsFun = false
+          if (currentByte != 0x6Eu8) {
+            identifierIsMain = false
+          }
+        } else {
+          identifierIsFun = false
+          identifierIsMain = false
+        }
+        identifierLength = identifierLength +% 1u64
+        i = i +% 1u64
+      } else {
+        if (inIdentifier) {
+          val kind = if (identifierIsFun && identifierLength == 3u64) {
+            IDENT_FUN
+          } else if (identifierIsMain && identifierLength == 4u64) {
+            IDENT_MAIN
+          } else {
+            IDENT_OTHER
+          }
+          feedMainTokenIdent(kind, braceDepth, matchState)
+          inIdentifier = false
+          identifierLength = 0u64
+          identifierIsFun = true
+          identifierIsMain = true
+        }
+        val whitespaceLength = sliceWsLenAt(source, i, sourceLength)
+        if (whitespaceLength > 0u64) {
+          i = i +% whitespaceLength
+        } else if (currentByte == 0x7Bu8) {
+          // '{'
+          if (braceDepth < 0xFFFF_FFFF_FFFF_FFFFu64) {
+            braceDepth = braceDepth +% 1u64
+          }
+          matchState = 0u8
+          i = i +% 1u64
+        } else if (currentByte == 0x7Du8) {
+          // '}'
+          if (braceDepth > 0u64) {
+            braceDepth = braceDepth -% 1u64
+          }
+          matchState = 0u8
+          i = i +% 1u64
+        } else if (currentByte == 0x28u8) {
+          // '('
+          if (braceDepth == 0u64 && matchState == 2u8) {
+            return true
+          }
+          matchState = 0u8
+          i = i +% 1u64
+        } else {
+          matchState = 0u8
+          val step = utf8LeadLen(currentByte)
+          i = i +% step
+        }
+      }
+    } else if (state == MAIN_LEX_LINE_COMMENT) {
+      if (currentByte == 0x0Au8) {
+        state = MAIN_LEX_CODE
+      }
+      i = i +% 1u64
+    } else if (state == MAIN_LEX_BLOCK_COMMENT) {
+      val remaining = sourceLength -% i
+      if (
+        remaining >= 2u64 && currentByte == 0x2Fu8 && sliceByteAt(source, i +% 1u64) == 0x2Au8
+      ) {
+        if (blockDepth < 0xFFFF_FFFF_FFFF_FFFFu64) {
+          blockDepth = blockDepth +% 1u64
+        }
+        i = i +% 2u64
+      } else if (
+        remaining >= 2u64 && currentByte == 0x2Au8 && sliceByteAt(source, i +% 1u64) == 0x2Fu8
+      ) {
+        if (blockDepth <= 1u64) {
+          blockDepth = 0u64
+          state = MAIN_LEX_CODE
+        } else {
+          blockDepth = blockDepth -% 1u64
+        }
+        i = i +% 2u64
+      } else {
+        i = i +% 1u64
+      }
+    } else if (state == MAIN_LEX_TRIPLE_STRING) {
+      val remaining = sourceLength -% i
+      if (
+        remaining >= 3u64 &&
+          currentByte == 0x22u8 &&
+          sliceByteAt(source, i +% 1u64) == 0x22u8 &&
+          sliceByteAt(source, i +% 2u64) == 0x22u8
+      ) {
+        state = MAIN_LEX_CODE
+        i = i +% 3u64
+      } else {
+        i = i +% 1u64
+      }
+    } else {
+      // MAIN_LEX_QUOTED
+      val remaining = sourceLength -% i
+      if (currentByte == 0x5Cu8 && remaining > 1u64) {
+        i = i +% 2u64
+      } else if (currentByte == quoteByte || currentByte == 0x0Au8) {
+        state = MAIN_LEX_CODE
+        i = i +% 1u64
+      } else {
+        i = i +% 1u64
+      }
+    }
+  }
+  false
+}
+
+internal fun projectHasCleverMainU8(source: &Slice<U8>): U8 =
+  if (projectHasCleverMainBool(source)) {
+    1u8
+  } else {
+    0u8
+  }
+
+// Derives the Clever module import path from `appPackage` and `[app].entry` relative path.
+// Wire output: tag 0 + lp_bytes(module_path), or tag 1 + lp_bytes(error_msg).
+internal fun deriveAppImportModuleWire(
+  appPackage: &Slice<U8>,
+  entryRelativePath: &Slice<U8>
+): Bytes {
+  // Find parent directory (everything before the last `/`).
+  // Strip trailing `/` first so `a/b/` behaves like Path::parent.
+  var trimEnd = entryRelativePath.len
+  for (_ in 0u64 until entryRelativePath.len) {
+    if (trimEnd <= 1u64) {
+      break
+    }
+    if (sliceByteAt(entryRelativePath, trimEnd -% 1u64) == 0x2Fu8) {
+      trimEnd = trimEnd -% 1u64
+    } else {
+      break
+    }
+  }
+  var lastSlash: U64? = null
+  for (i in 0u64 until trimEnd) {
+    if (sliceByteAt(entryRelativePath, i) == 0x2Fu8) {
+      lastSlash = Some(i)
+    }
+  }
+
+  var output = Bytes()
+  val parentEnd = lastSlash ?: 0u64
+  if (lastSlash == null || parentEnd == 0u64) {
+    output.push(0u8)
+    pushLe32(output, appPackage.len.truncU32())
+    pushSliceRange(output, appPackage, 0u64, appPackage.len)
+    return output
+  }
+
+  // Extract normal segments (ignoring empty, `.`, and `..` matching Path::components filter_map).
+  var modulePath = Bytes()
+  pushSliceRange(modulePath, appPackage, 0u64, appPackage.len)
+
+  var firstNormalSeen = false
+  var segmentStart = 0u64
+  for (i in 0u64 until parentEnd +% 1u64) {
+    val isSeparator = i == parentEnd || sliceByteAt(entryRelativePath, i) == 0x2Fu8
+    if (isSeparator) {
+      val segmentEnd = i
+      val segmentLength = segmentEnd -% segmentStart
+      val isDot = segmentLength == 1u64 && sliceByteAt(entryRelativePath, segmentStart) == 0x2Eu8
+      val isDotDot =
+        segmentLength == 2u64 &&
+        sliceByteAt(entryRelativePath, segmentStart) == 0x2Eu8 &&
+        sliceByteAt(entryRelativePath, segmentStart +% 1u64) == 0x2Eu8
+      if (segmentLength > 0u64 && !isDot && !isDotDot) {
+        val skipSourceDirectory =
+          !firstNormalSeen && sliceEqBytes(entryRelativePath, segmentStart, segmentEnd, b"src")
+        firstNormalSeen = true
+        if (!skipSourceDirectory) {
+          val firstByte = sliceByteAt(entryRelativePath, segmentStart)
+          var valid = isAsciiAlpha(firstByte) || firstByte == 0x5Fu8
+          if (valid) {
+            for (k in segmentStart until segmentEnd) {
+              val segmentByte = sliceByteAt(entryRelativePath, k)
+              if (!(isAsciiAlnum(segmentByte) || segmentByte == 0x5Fu8)) {
+                valid = false
+                break
+              }
+            }
+          }
+          if (!valid) {
+            var errorMessage = Bytes()
+            pushBytes(errorMessage, b"cannot derive Clever module import from [app].entry `")
+            pushSliceRange(errorMessage, entryRelativePath, 0u64, entryRelativePath.len)
+            pushBytes(errorMessage, b"`: invalid module segment `")
+            pushSliceRange(errorMessage, entryRelativePath, segmentStart, segmentEnd)
+            pushBytes(errorMessage, b"`")
+            output.push(1u8)
+            pushLpBytes(output, errorMessage)
+            return output
+          }
+          modulePath.push(0x2Eu8)
+          pushSliceRange(modulePath, entryRelativePath, segmentStart, segmentEnd)
+        }
+      }
+      segmentStart = i +% 1u64
+    }
+  }
+
+  output.push(0u8)
+  pushLpBytes(output, modulePath)
+  output
+}
+
+test "projectHasCleverMainBool detects top-level fun main and ignores comments, strings, nested" {
+  val source1 = b"package demo\nfun main(io: Io, host: &mut CujuHost): U8 = 0u8\n"
+  checkEq(projectHasCleverMainBool(source1.sub(0u64, source1.len)), true)
+
+  val source2 = b"package demo\npartial fun main (io: Io): U8 = 0u8\n"
+  checkEq(projectHasCleverMainBool(source2.sub(0u64, source2.len)), true)
+
+  val source3 =
+    b"package demo\n// fun main(io: Io)\n/* /* nested */ fun main(io: Io) */\nconst S = \"fun main(\"\n"
+  checkEq(projectHasCleverMainBool(source3.sub(0u64, source3.len)), false)
+
+  val source4 = b"package demo\nconst DOC = \"\"\"\nfun main(io: Io)\n\"\"\"\n"
+  checkEq(projectHasCleverMainBool(source4.sub(0u64, source4.len)), false)
+
+  val source5 = b"package demo\nimpl Foo {\n  fun main(&mut this) {}\n}\n"
+  checkEq(projectHasCleverMainBool(source5.sub(0u64, source5.len)), false)
+
+  val source6 =
+    b"package demo\nimpl Foo {\n  fun main(&mut this) {}\n}\nfun main(io: Io): U8 = 0u8\n"
+  checkEq(projectHasCleverMainBool(source6.sub(0u64, source6.len)), true)
+
+  val source7 = b"fun fun main("
+  checkEq(projectHasCleverMainBool(source7.sub(0u64, source7.len)), true)
+
+  val packageName = b"demo_app"
+  val entry1 = b"src/main.clvr"
+  val wire1 =
+    deriveAppImportModuleWire(packageName.sub(0u64, packageName.len), entry1.sub(0u64, entry1.len))
+  checkEq(bytesByteAt(wire1, 0u64), 0u8)
+
+  val entry2 = b"src/ui/home/main.clvr"
+  val wire2 =
+    deriveAppImportModuleWire(packageName.sub(0u64, packageName.len), entry2.sub(0u64, entry2.len))
+  checkEq(bytesByteAt(wire2, 0u64), 0u8)
+
+  val entry3 = b"src/bad-seg/main.clvr"
+  val wire3 =
+    deriveAppImportModuleWire(packageName.sub(0u64, packageName.len), entry3.sub(0u64, entry3.len))
+  checkEq(bytesByteAt(wire3, 0u64), 1u8)
+}

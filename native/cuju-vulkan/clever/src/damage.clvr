@@ -1,0 +1,688 @@
+package cuju.vulkan.clever
+
+// Multi-buffered damage-rectangle history ring buffer and partial redraw planner.
+// Zero heap allocation, zero input-dependent trap sites; operates directly on caller-provided slices.
+
+const DAMAGE_HISTORY_LEN: U64 = 16u64
+const MAX_DAMAGE_RECTS: U64 = 16u64
+const MAX_DAMAGE_PERCENT: U64 = 85u64
+const DAMAGE_PLAN_FULL: U32 = 0u32
+const DAMAGE_PLAN_PARTIAL: U32 = 1u32
+const U64_MAX_U128: U128 = 18446744073709551615u128
+
+fun satAddU64(first: U64, second: U64): U64 {
+  val sum = first.toU128() +% second.toU128()
+  if (sum > U64_MAX_U128) { 18446744073709551615u64 } else { sum.truncU64() }
+}
+
+fun satMulU64(first: U64, second: U64): U64 {
+  val product = first.toU128() *% second.toU128()
+  if (product > U64_MAX_U128) { 18446744073709551615u64 } else { product.truncU64() }
+}
+
+fun satSubU64(first: U64, second: U64): U64 = if (first > second) { first -% second } else { 0u64 }
+
+fun damageHeaderDefault(): DamageHistoryHeader =
+  DamageHistoryHeader(0u64, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+
+fun damageSlotDefault(): DamageSlotMeta = DamageSlotMeta(0u64, 0u32, 0u32)
+
+/// Clears history entries and last clear color while preserving `currentFrameId` and `lastSize`.
+fun damageReset(header: &mut DamageHistoryHeader, slots: &mut Slice<DamageSlotMeta>): U32 {
+  header = header.copy(
+    hasLastClear = 0u32,
+    lastClear0 = 0u32,
+    lastClear1 = 0u32,
+    lastClear2 = 0u32,
+    lastClear3 = 0u32
+  )
+  val limit = minU64(DAMAGE_HISTORY_LEN, slots.len)
+  for (i in 0u64 until limit) {
+    if (i < slots.len) {
+      slots[i] = DamageSlotMeta(0u64, 1u32, 0u32)
+    }
+  }
+  0u32
+}
+
+private fun f32ClearEq(
+  header: &DamageHistoryHeader,
+  clear0: U32,
+  clear1: U32,
+  clear2: U32,
+  clear3: U32
+): Bool =
+  header.hasLastClear != 0u32 &&
+  F32.fromBits(header.lastClear0) == F32.fromBits(clear0) &&
+  F32.fromBits(header.lastClear1) == F32.fromBits(clear1) &&
+  F32.fromBits(header.lastClear2) == F32.fromBits(clear2) &&
+  F32.fromBits(header.lastClear3) == F32.fromBits(clear3)
+
+/// Records an incoming frame's damage list, clamps rectangles into `outputClampedRectangles`,
+/// updates `header` and `slots[slot]`, and returns `(frameId, slot, fullRedraw, rectangleCount)`.
+fun damageRecordFrame(
+  header: &mut DamageHistoryHeader,
+  slots: &mut Slice<DamageSlotMeta>,
+  width: U32,
+  height: U32,
+  clear0: U32,
+  clear1: U32,
+  clear2: U32,
+  clear3: U32,
+  damageRectangles: &Slice<DamageRectFfi>,
+  outputClampedRectangles: &mut Slice<FfiPxRect>
+): DamageRecordOut {
+  val frameId = header.currentFrameId +% 1u64
+  val slot = frameId & 15u64
+  val sizeChanged = header.lastWidth != width || header.lastHeight != height
+  val clearChanged = !f32ClearEq(header, clear0, clear1, clear2, clear3)
+
+  header = DamageHistoryHeader(
+    frameId,
+    width,
+    height,
+    1u32,
+    clear0,
+    clear1,
+    clear2,
+    clear3,
+    0u32
+  )
+
+  if (sizeChanged || clearChanged || damageRectangles.len == 0u64) {
+    if (slot < slots.len) {
+      slots[slot] = DamageSlotMeta(frameId, 1u32, 0u32)
+    }
+    return DamageRecordOut(frameId, slot.truncU32(), 1u32, 0u32, 0u32)
+  }
+
+  val viewport = pxRectFromSurface(width, height)
+  var outputCount = 0u64
+  for (i in 0u64 until damageRectangles.len) {
+    val damage = damageRectangles[i]
+    val clamped = pxRectClampDamage(
+      damage.xBits.truncI32(),
+      damage.yBits.truncI32(),
+      damage.width,
+      damage.height,
+      viewport
+    )
+    if (!pxRectIsEmpty(clamped) && outputCount < outputClampedRectangles.len) {
+      outputClampedRectangles[outputCount] = pxRectToFfi(clamped)
+      outputCount = outputCount +% 1u64
+    }
+  }
+
+  if (slot < slots.len) {
+    slots[slot] = DamageSlotMeta(frameId, 0u32, outputCount.truncU32())
+  }
+  DamageRecordOut(frameId, slot.truncU32(), 0u32, outputCount.truncU32(), 0u32)
+}
+
+private fun swapRemoveWorkRect(buffer: &mut Slice<FfiPxRect>, length: &mut U64, index: U64) {
+  if (length == 0u64 || index >= length) {
+    return
+  }
+  val lastIndex = length -% 1u64
+  if (index < lastIndex && index < buffer.len && lastIndex < buffer.len) {
+    buffer[index] = buffer[lastIndex]
+  }
+  length = lastIndex
+}
+
+fun mergeOverlappingWork(buffer: &mut Slice<FfiPxRect>, length: &mut U64) {
+  var merged = true
+  var budget = length
+  while (merged && budget > 0u64) decreases (budget) {
+    merged = false
+    budget = budget - 1u64
+    val count = minU64(length, buffer.len)
+    for (i in 0u64 until count) {
+      if (merged) {
+        break
+      }
+      for (j in (i +% 1u64) until count) {
+        if (merged) {
+          break
+        }
+        if (i < buffer.len && j < buffer.len) {
+          val firstRectangle = pxRectFromFfi(buffer[i])
+          val secondRectangle = pxRectFromFfi(buffer[j])
+          if (pxRectOverlapsOrTouches(firstRectangle, secondRectangle)) {
+            buffer[i] = pxRectToFfi(pxRectUnion(firstRectangle, secondRectangle))
+            swapRemoveWorkRect(buffer, length, j)
+            merged = true
+          }
+        }
+      }
+    }
+  }
+}
+
+fun expandForBackdropBlursWork(
+  buffer: &mut Slice<FfiPxRect>,
+  length: &mut U64,
+  composites: &Slice<BackdropBlurFfi>,
+  viewport: PxRect
+) {
+  var changed = true
+  var budget = composites.len +% 1u64
+  while (changed && budget > 0u64) decreases (budget) {
+    changed = false
+    budget = budget - 1u64
+    for (compositeIndex in 0u64 until composites.len) {
+      val composite = composites[compositeIndex]
+      if (composite.layer == 0u32 && (composite.flags & LAYER_BACKDROP_FLAG) != 0u32) {
+        val rawSigma = F32.fromBits(composite.sigmaBits)
+        val sigma = if (rawSigma > 0.0f32) { rawSigma } else { 0.0f32 }
+        val factor = if (sigma <= 8.0f32) {
+          1i32
+        } else if (sigma <= 16.0f32) {
+          2i32
+        } else if (sigma <= 32.0f32) {
+          4i32
+        } else {
+          8i32
+        }
+        val margin = f32CeilClampedToI32(3.0f32 * sigma, 0i32, COORD_CLAMP_MAX) +% factor +% 1i32
+        val compositeBounds = pxRectCover(
+          F32.fromBits(composite.boundsXBits),
+          F32.fromBits(composite.boundsYBits),
+          F32.fromBits(composite.boundsWidthBits),
+          F32.fromBits(composite.boundsHeightBits)
+        )
+        val blurReach = pxRectIntersect(pxRectInflate(compositeBounds, margin), viewport)
+        if (!pxRectIsEmpty(blurReach)) {
+          var touches = false
+          var alreadyCovers = false
+          val blurLeft = blurReach.x.toI64()
+          val blurTop = blurReach.y.toI64()
+          val blurRight = blurLeft +% blurReach.width.toI64()
+          val blurBottom = blurTop +% blurReach.height.toI64()
+          val count = minU64(length, buffer.len)
+          for (rectangleIndex in 0u64 until count) {
+            if (rectangleIndex < buffer.len) {
+              val rectangle = pxRectFromFfi(buffer[rectangleIndex])
+              if (!pxRectIsEmpty(pxRectIntersect(rectangle, blurReach))) {
+                touches = true
+                val rectangleLeft = rectangle.x.toI64()
+                val rectangleTop = rectangle.y.toI64()
+                if (
+                  rectangleLeft <= blurLeft &&
+                    rectangleTop <= blurTop &&
+                    (rectangleLeft +% rectangle.width.toI64()) >= blurRight &&
+                    (rectangleTop +% rectangle.height.toI64()) >= blurBottom
+                ) {
+                  alreadyCovers = true
+                }
+              }
+            }
+          }
+          val currentLength = length
+          if (touches && !alreadyCovers && currentLength < buffer.len) {
+            buffer[currentLength] = pxRectToFfi(blurReach)
+            length = currentLength +% 1u64
+            mergeOverlappingWork(buffer, length)
+            changed = true
+          }
+        }
+      }
+    }
+  }
+}
+
+fun mergeDamageRectsWork(buffer: &mut Slice<FfiPxRect>, length: &mut U64, viewport: PxRect) {
+  val count = minU64(length, buffer.len)
+  var writeIndex = 0u64
+  for (i in 0u64 until count) {
+    if (i < buffer.len) {
+      val clipped = pxRectIntersect(pxRectFromFfi(buffer[i]), viewport)
+      if (!pxRectIsEmpty(clipped) && writeIndex < buffer.len) {
+        buffer[writeIndex] = pxRectToFfi(clipped)
+        writeIndex = writeIndex +% 1u64
+      }
+    }
+  }
+  length = writeIndex
+  mergeOverlappingWork(buffer, length)
+
+  var reduceBudget = length
+  while (length > MAX_DAMAGE_RECTS && reduceBudget > 0u64) decreases (reduceBudget) {
+    reduceBudget = reduceBudget - 1u64
+    val currentCount = minU64(length, buffer.len)
+    if (currentCount <= MAX_DAMAGE_RECTS) {
+      break
+    }
+    var bestFirst = 0u64
+    var bestSecond = 1u64
+    var bestOverhead = 18446744073709551615u64
+    for (i in 0u64 until currentCount) {
+      for (j in (i +% 1u64) until currentCount) {
+        if (i < buffer.len && j < buffer.len) {
+          val firstRectangle = pxRectFromFfi(buffer[i])
+          val secondRectangle = pxRectFromFfi(buffer[j])
+          val unionRectangle = pxRectUnion(firstRectangle, secondRectangle)
+          val pairArea = satAddU64(pxRectArea(firstRectangle), pxRectArea(secondRectangle))
+          val overhead = satSubU64(pxRectArea(unionRectangle), pairArea)
+          if (overhead < bestOverhead) {
+            bestOverhead = overhead
+            bestFirst = i
+            bestSecond = j
+          }
+        }
+      }
+    }
+    if (bestFirst < buffer.len && bestSecond < buffer.len) {
+      buffer[bestFirst] = pxRectToFfi(
+        pxRectUnion(pxRectFromFfi(buffer[bestFirst]), pxRectFromFfi(buffer[bestSecond]))
+      )
+      swapRemoveWorkRect(buffer, length, bestSecond)
+      mergeOverlappingWork(buffer, length)
+    } else {
+      break
+    }
+  }
+}
+
+/// Computes whether a target currently displaying `targetFrameId` can perform a partial redraw.
+fun damagePlanForTarget(
+  header: &DamageHistoryHeader,
+  slots: &Slice<DamageSlotMeta>,
+  targetFrameId: U64,
+  width: U32,
+  height: U32,
+  slotRectangleOffsets: &Slice<U32>,
+  allSlotRectangles: &Slice<FfiPxRect>,
+  composites: &Slice<BackdropBlurFfi>,
+  workBuffer: &mut Slice<FfiPxRect>,
+  outputRectangles: &mut Slice<FfiPxRect>
+): DamagePlanOutput {
+  val viewport = pxRectFromSurface(width, height)
+  if (pxRectIsEmpty(viewport)) {
+    return DamagePlanOutput(DAMAGE_PLAN_FULL, 0u32)
+  }
+  if (targetFrameId == 0u64 || targetFrameId >= header.currentFrameId) {
+    return DamagePlanOutput(DAMAGE_PLAN_FULL, 0u32)
+  }
+  val span = header.currentFrameId -% targetFrameId
+  if (span >= DAMAGE_HISTORY_LEN) {
+    return DamagePlanOutput(DAMAGE_PLAN_FULL, 0u32)
+  }
+
+  var workLength = 0u64
+  for (step in 1u64 until (span +% 1u64)) {
+    val frameId = targetFrameId +% step
+    val slot = frameId & 15u64
+    if (slot >= slots.len || slot >= slotRectangleOffsets.len) {
+      return DamagePlanOutput(DAMAGE_PLAN_FULL, 0u32)
+    }
+    val metadata = slots[slot]
+    if (metadata.frameId != frameId || metadata.fullRedraw != 0u32) {
+      return DamagePlanOutput(DAMAGE_PLAN_FULL, 0u32)
+    }
+    val baseOffset = slotRectangleOffsets[slot].toU64()
+    val rectangleCount = metadata.rectangleCount.toU64()
+    for (rectangleIndex in 0u64 until rectangleCount) {
+      val sourceIndex = baseOffset +% rectangleIndex
+      if (sourceIndex < allSlotRectangles.len && workLength < workBuffer.len) {
+        workBuffer[workLength] = allSlotRectangles[sourceIndex]
+        workLength = workLength +% 1u64
+      }
+    }
+  }
+
+  if (workLength == 0u64) {
+    return DamagePlanOutput(DAMAGE_PLAN_PARTIAL, 0u32)
+  }
+
+  expandForBackdropBlursWork(workBuffer, workLength, composites, viewport)
+  mergeDamageRectsWork(workBuffer, workLength, viewport)
+
+  val viewportArea = satMulU64(width.toU64(), height.toU64())
+  var damagedArea = 0u64
+  val finalCount = minU64(workLength, workBuffer.len)
+  for (i in 0u64 until finalCount) {
+    if (i < workBuffer.len) {
+      damagedArea = satAddU64(damagedArea, pxRectArea(pxRectFromFfi(workBuffer[i])))
+    }
+  }
+
+  if (
+    viewportArea == 0u64 ||
+      satMulU64(damagedArea, 100u64) > satMulU64(viewportArea, MAX_DAMAGE_PERCENT)
+  ) {
+    return DamagePlanOutput(DAMAGE_PLAN_FULL, 0u32)
+  }
+
+  val outputCount = minU64(finalCount, outputRectangles.len)
+  for (i in 0u64 until outputCount) {
+    if (i < workBuffer.len && i < outputRectangles.len) {
+      outputRectangles[i] = workBuffer[i]
+    }
+  }
+  DamagePlanOutput(DAMAGE_PLAN_PARTIAL, outputCount.truncU32())
+}
+
+test "damage history merges across frames, handles backdrop blur, caps at 16, and falls back at 85%" {
+  var header = damageHeaderDefault()
+  var slots = Buf<DamageSlotMeta>()
+  slots.resize(DAMAGE_HISTORY_LEN, damageSlotDefault())
+  var slotOffsets = Buf<U32>()
+  slotOffsets.resize(DAMAGE_HISTORY_LEN, 0u32)
+  var allRectangles = Buf<FfiPxRect>()
+  var clampBuffer = Buf<FfiPxRect>()
+  clampBuffer.resize(32u64, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var workBuffer = Buf<FfiPxRect>()
+  workBuffer.resize(64u64, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var outputRectangles = Buf<FfiPxRect>()
+  outputRectangles.resize(MAX_DAMAGE_RECTS, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var emptyDamage = Buf<DamageRectFfi>()
+  var emptyComposites = Buf<BackdropBlurFfi>()
+
+  val clearRed = 0.1f32.toBits()
+  val clearGreen = 0.1f32.toBits()
+  val clearBlue = 0.1f32.toBits()
+  val clearAlpha = 1.0f32.toBits()
+
+  // Frame 1: empty damage -> full redraw
+  val firstRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    200u32,
+    200u32,
+    clearRed,
+    clearGreen,
+    clearBlue,
+    clearAlpha,
+    emptyDamage.sub(0u64, 0u64),
+    clampBuffer.sub(0u64, 32u64)
+  )
+  checkEq(firstRecord.fullRedraw, 1u32)
+  val initialPlan = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    0u64,
+    200u32,
+    200u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 64u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(initialPlan.plan, DAMAGE_PLAN_FULL)
+
+  // Frame 2: small damage at (10, 10, 20, 20)
+  var secondDamage = Buf<DamageRectFfi>()
+  secondDamage.push(DamageRectFfi(10i32.truncU32(), 10i32.truncU32(), 20u32, 20u32))
+  val secondRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    200u32,
+    200u32,
+    clearRed,
+    clearGreen,
+    clearBlue,
+    clearAlpha,
+    secondDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 32u64)
+  )
+  checkEq(secondRecord.fullRedraw, 0u32)
+  checkEq(secondRecord.rectangleCount, 1u32)
+  slotOffsets[secondRecord.slot.toU64()] = allRectangles.len.truncU32()
+  allRectangles.push(clampBuffer[0u64])
+
+  val secondPlan = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    firstRecord.frameId,
+    200u32,
+    200u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 64u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(secondPlan.plan, DAMAGE_PLAN_PARTIAL)
+  checkEq(secondPlan.rectangleCount, 1u32)
+  checkEq(pxRectFromFfi(outputRectangles[0u64]), PxRect(10i32, 10i32, 20i32, 20i32))
+
+  // Frame 3: disjoint damage at (100, 100, 20, 20)
+  var thirdDamage = Buf<DamageRectFfi>()
+  thirdDamage.push(DamageRectFfi(100i32.truncU32(), 100i32.truncU32(), 20u32, 20u32))
+  val thirdRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    200u32,
+    200u32,
+    clearRed,
+    clearGreen,
+    clearBlue,
+    clearAlpha,
+    thirdDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 32u64)
+  )
+  slotOffsets[thirdRecord.slot.toU64()] = allRectangles.len.truncU32()
+  allRectangles.push(clampBuffer[0u64])
+
+  val thirdPlanFromFirst = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    firstRecord.frameId,
+    200u32,
+    200u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 64u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(thirdPlanFromFirst.plan, DAMAGE_PLAN_PARTIAL)
+  checkEq(thirdPlanFromFirst.rectangleCount, 2u32)
+
+  // Backdrop blur touching (100, 100, 20, 20) expands damage reach
+  var composites = Buf<BackdropBlurFfi>()
+  composites.push(
+    BackdropBlurFfi(
+      0u32,
+      LAYER_BACKDROP_FLAG,
+      4.0f32.toBits(),
+      0u32,
+      95.0f32.toBits(),
+      95.0f32.toBits(),
+      30.0f32.toBits(),
+      30.0f32.toBits()
+    )
+  )
+  val blurPlan = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    secondRecord.frameId,
+    200u32,
+    200u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    composites.sub(0u64, 1u64),
+    workBuffer.sub(0u64, 64u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(blurPlan.plan, DAMAGE_PLAN_PARTIAL)
+  checkEq(blurPlan.rectangleCount, 1u32)
+  val expanded = pxRectFromFfi(outputRectangles[0u64])
+  check(expanded.x < 95i32 && expanded.width > 30i32)
+
+  // Frame 4: > 85% viewport -> Full
+  var fourthDamage = Buf<DamageRectFfi>()
+  fourthDamage.push(DamageRectFfi(0u32, 0u32, 190u32, 190u32))
+  val fourthRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    200u32,
+    200u32,
+    clearRed,
+    clearGreen,
+    clearBlue,
+    clearAlpha,
+    fourthDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 32u64)
+  )
+  slotOffsets[fourthRecord.slot.toU64()] = allRectangles.len.truncU32()
+  allRectangles.push(clampBuffer[0u64])
+  val fourthPlan = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    secondRecord.frameId,
+    200u32,
+    200u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 64u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(fourthPlan.plan, DAMAGE_PLAN_FULL)
+
+  // Reset clears history while keeping frameId monotonic
+  val _resetStatus = damageReset(header, slots.sub(0u64, DAMAGE_HISTORY_LEN))
+  checkEq(header.currentFrameId, 4u64)
+  checkEq(header.hasLastClear, 0u32)
+
+  // More than 16 disjoint rectangles cap to <= 16
+  var many = Buf<FfiPxRect>()
+  for (k in 0u64 until 24u64) {
+    val x = (k *% 10u64).truncI32()
+    many.push(pxRectToFfi(PxRect(x, 0i32, 4i32, 4i32)))
+  }
+  var manyLength = 24u64
+  mergeDamageRectsWork(many.sub(0u64, 24u64), manyLength, pxRectFromSurface(400u32, 400u32))
+  check(manyLength <= MAX_DAMAGE_RECTS)
+}
+
+test "damage history invalidates on resize, clear color change, and ring buffer overflow" {
+  var header = damageHeaderDefault()
+  var slots = Buf<DamageSlotMeta>()
+  slots.resize(DAMAGE_HISTORY_LEN, damageSlotDefault())
+  var slotOffsets = Buf<U32>()
+  slotOffsets.resize(DAMAGE_HISTORY_LEN, 0u32)
+  var allRectangles = Buf<FfiPxRect>()
+  var clampBuffer = Buf<FfiPxRect>()
+  clampBuffer.resize(4u64, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var workBuffer = Buf<FfiPxRect>()
+  workBuffer.resize(32u64, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var outputRectangles = Buf<FfiPxRect>()
+  outputRectangles.resize(MAX_DAMAGE_RECTS, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var emptyComposites = Buf<BackdropBlurFfi>()
+
+  var smallDamage = Buf<DamageRectFfi>()
+  smallDamage.push(DamageRectFfi(0u32, 0u32, 10u32, 10u32))
+
+  val zeroBits = 0.0f32.toBits()
+  val oneBits = 1.0f32.toBits()
+
+  // Initial frame
+  val firstRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    100u32,
+    100u32,
+    zeroBits,
+    zeroBits,
+    zeroBits,
+    oneBits,
+    smallDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 4u64)
+  )
+  checkEq(firstRecord.fullRedraw, 1u32)
+
+  // Resize forces full redraw even with non-empty damage
+  val resizeRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    120u32,
+    100u32,
+    zeroBits,
+    zeroBits,
+    zeroBits,
+    oneBits,
+    smallDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 4u64)
+  )
+  checkEq(resizeRecord.fullRedraw, 1u32)
+
+  // Clear color change forces full redraw
+  val clearChangeRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    120u32,
+    100u32,
+    oneBits,
+    zeroBits,
+    zeroBits,
+    oneBits,
+    smallDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 4u64)
+  )
+  checkEq(clearChangeRecord.fullRedraw, 1u32)
+
+  // Completely off-viewport damage yields Partial with 0 rectangles
+  var offscreenDamage = Buf<DamageRectFfi>()
+  offscreenDamage.push(DamageRectFfi(500u32, 500u32, 10u32, 10u32))
+  val offscreenRecord = damageRecordFrame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    120u32,
+    100u32,
+    oneBits,
+    zeroBits,
+    zeroBits,
+    oneBits,
+    offscreenDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 4u64)
+  )
+  checkEq(offscreenRecord.fullRedraw, 0u32)
+  checkEq(offscreenRecord.rectangleCount, 0u32)
+  val offscreenPlan = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    clearChangeRecord.frameId,
+    120u32,
+    100u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 32u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(offscreenPlan.plan, DAMAGE_PLAN_PARTIAL)
+  checkEq(offscreenPlan.rectangleCount, 0u32)
+
+  // Advance 16 more partial frames -> span >= HISTORY_LEN falls back to Full
+  for (_ in 0u64 until DAMAGE_HISTORY_LEN) {
+    val _ignoredRecord = damageRecordFrame(
+      header,
+      slots.sub(0u64, DAMAGE_HISTORY_LEN),
+      120u32,
+      100u32,
+      oneBits,
+      zeroBits,
+      zeroBits,
+      oneBits,
+      offscreenDamage.sub(0u64, 1u64),
+      clampBuffer.sub(0u64, 4u64)
+    )
+  }
+  val stalePlan = damagePlanForTarget(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    offscreenRecord.frameId,
+    120u32,
+    100u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 32u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(stalePlan.plan, DAMAGE_PLAN_FULL)
+}

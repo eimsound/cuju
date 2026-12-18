@@ -1,0 +1,406 @@
+package cuju.testing.clever
+
+// Pure deterministic popup placement solver (side, alignment, gap, offset, flip, slide, shrink)
+// and popup surface size calculation for `HeadlessPopup`. All functions are `@noabort` (0 trap sites).
+
+const POPUP_SIDE_BELOW: U32 = 0u32
+const POPUP_SIDE_ABOVE: U32 = 1u32
+const POPUP_SIDE_LEFT: U32 = 2u32
+const POPUP_SIDE_RIGHT: U32 = 3u32
+
+const POPUP_ALIGN_LEADING: U32 = 0u32
+const POPUP_ALIGN_CENTER: U32 = 1u32
+const POPUP_ALIGN_TRAILING: U32 = 2u32
+
+const POPUP_ADJ_FLIP: U32 = 1u32
+const POPUP_ADJ_SLIDE: U32 = 2u32
+const POPUP_ADJ_SHRINK: U32 = 4u32
+
+@derive(Eq)
+data PopupReq(
+  val anchorXBits: U32,
+  val anchorYBits: U32,
+  val anchorWidthBits: U32,
+  val anchorHeightBits: U32,
+  val sizeWidthBits: U32,
+  val sizeHeightBits: U32,
+  val side: U32,
+  val alignment: U32,
+  val gapBits: U32,
+  val offsetXBits: U32,
+  val offsetYBits: U32,
+  val adjustments: U32,
+  val workXBits: U32,
+  val workYBits: U32,
+  val workWidthBits: U32,
+  val workHeightBits: U32
+)
+
+@derive(Eq)
+data PopupPlacementRes(
+  val xBits: U32,
+  val yBits: U32,
+  val widthBits: U32,
+  val heightBits: U32,
+  val side: U32
+)
+
+@derive(Eq)
+data PopupSurfaceSizeRes(val width: U32, val height: U32)
+
+@noabort
+private fun ppF32Max(left: F32, right: F32): F32 {
+  if (left != left) { return right }
+  if (right != right) { return left }
+  if (left > right) { left } else { right }
+}
+
+@noabort
+private fun ppF32Abs(value: F32): F32 = F32.fromBits(value.toBits() & 0x7FFF_FFFFu32)
+
+/// Exact IEEE-754 binary32 round-half-away-from-zero matching Rust `f32::round`.
+@noabort
+private fun ppF32Round(value: F32): F32 {
+  val bits = value.toBits()
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent >= 150u32) { return value }
+  val signBits = bits & 0x8000_0000u32
+  if (exponent < 126u32) { return F32.fromBits(signBits) }
+  if (exponent == 126u32) { return F32.fromBits(signBits | 0x3F80_0000u32) }
+  val fractionBits = 150u32 -% exponent
+  val halfShift = fractionBits -% 1u32
+  if (fractionBits < 32u32 && halfShift < 32u32) {
+    val half = 1u32 << halfShift
+    val mask = (1u32 << fractionBits) -% 1u32
+    F32.fromBits((bits +% half) & (~mask))
+  } else {
+    value
+  }
+}
+
+@noabort
+internal fun ppF32NonNegToU32(value: F32): U32 {
+  val bits = value.toBits()
+  if ((bits & 0x8000_0000u32) != 0u32) { return 0u32 }
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent < 127u32) { return 0u32 }
+  if (exponent >= 159u32) { return 0xFFFF_FFFFu32 }
+  val mantissa = (0x0080_0000u32 | (bits & 0x007F_FFFFu32)).toU64()
+  if (exponent <= 150u32) {
+    val shift = (150u32 -% exponent).toU64()
+    if (shift < 64u64) { (mantissa >> shift).truncU32() } else { 0u32 }
+  } else {
+    val shift = (exponent -% 150u32).toU64()
+    if (shift < 64u64) {
+      val shifted = mantissa << shift
+      if (shifted > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { shifted.truncU32() }
+    } else {
+      0xFFFF_FFFFu32
+    }
+  }
+}
+
+/// Unadjusted position of a `width x height` popup on `side` of the anchor.
+@noabort
+private fun placeForSide(
+  anchorX: F32,
+  anchorY: F32,
+  anchorWidth: F32,
+  anchorHeight: F32,
+  alignment: U32,
+  gap: F32,
+  offsetX: F32,
+  offsetY: F32,
+  side: U32,
+  width: F32,
+  height: F32
+): (F32, F32) {
+  val (x, y) = if (side == POPUP_SIDE_BELOW) {
+    val popupX = if (alignment == POPUP_ALIGN_CENTER) {
+      anchorX + (anchorWidth - width) * 0.5f32
+    } else if (alignment == POPUP_ALIGN_TRAILING) {
+      anchorX + anchorWidth - width
+    } else {
+      anchorX
+    }
+    (popupX, anchorY + anchorHeight + gap)
+  } else if (side == POPUP_SIDE_ABOVE) {
+    val popupX = if (alignment == POPUP_ALIGN_CENTER) {
+      anchorX + (anchorWidth - width) * 0.5f32
+    } else if (alignment == POPUP_ALIGN_TRAILING) {
+      anchorX + anchorWidth - width
+    } else {
+      anchorX
+    }
+    (popupX, anchorY - gap - height)
+  } else if (side == POPUP_SIDE_RIGHT) {
+    val popupY = if (alignment == POPUP_ALIGN_CENTER) {
+      anchorY + (anchorHeight - height) * 0.5f32
+    } else if (alignment == POPUP_ALIGN_TRAILING) {
+      anchorY + anchorHeight - height
+    } else {
+      anchorY
+    }
+    (anchorX + anchorWidth + gap, popupY)
+  } else {
+    // POPUP_SIDE_LEFT
+    val popupY = if (alignment == POPUP_ALIGN_CENTER) {
+      anchorY + (anchorHeight - height) * 0.5f32
+    } else if (alignment == POPUP_ALIGN_TRAILING) {
+      anchorY + anchorHeight - height
+    } else {
+      anchorY
+    }
+    (anchorX - gap - width, popupY)
+  }
+  (x + offsetX, y + offsetY)
+}
+
+/// Moves the popup inside the work area without resizing it.
+@noabort
+private fun slideInto(
+  initialX: F32,
+  initialY: F32,
+  width: F32,
+  height: F32,
+  workX: F32,
+  workY: F32,
+  workWidth: F32,
+  workHeight: F32
+): (F32, F32) {
+  val workRight = workX + workWidth
+  val workBottom = workY + workHeight
+  var x = initialX
+  var y = initialY
+  if (x + width > workRight) {
+    x = workRight - width
+  }
+  if (x < workX) {
+    x = workX
+  }
+  if (y + height > workBottom) {
+    y = workBottom - height
+  }
+  if (y < workY) {
+    y = workY
+  }
+  (x, y)
+}
+
+/// Clips the popup to the work area, keeping at least one logical pixel per axis.
+@noabort
+private fun shrinkInto(
+  initialX: F32,
+  initialY: F32,
+  initialWidth: F32,
+  initialHeight: F32,
+  workX: F32,
+  workY: F32,
+  workWidth: F32,
+  workHeight: F32
+): (F32, F32, F32, F32) {
+  val workRight = workX + workWidth
+  val workBottom = workY + workHeight
+  var x = initialX
+  var y = initialY
+  var width = initialWidth
+  var height = initialHeight
+  if (x < workX) {
+    width = ppF32Max(width - (workX - x), 1.0f32)
+    x = workX
+  }
+  if (y < workY) {
+    height = ppF32Max(height - (workY - y), 1.0f32)
+    y = workY
+  }
+  if (x + width > workRight) {
+    width = ppF32Max(workRight - x, 1.0f32)
+  }
+  if (y + height > workBottom) {
+    height = ppF32Max(workBottom - y, 1.0f32)
+  }
+  (x, y, width, height)
+}
+
+@noabort
+internal fun resolvePopupPlacementImpl(request: PopupReq): PopupPlacementRes {
+  val anchorX = F32.fromBits(request.anchorXBits)
+  val anchorY = F32.fromBits(request.anchorYBits)
+  val anchorWidth = F32.fromBits(request.anchorWidthBits)
+  val anchorHeight = F32.fromBits(request.anchorHeightBits)
+  var width = ppF32Max(F32.fromBits(request.sizeWidthBits), 1.0f32)
+  var height = ppF32Max(F32.fromBits(request.sizeHeightBits), 1.0f32)
+  val gap = F32.fromBits(request.gapBits)
+  val offsetX = F32.fromBits(request.offsetXBits)
+  val offsetY = F32.fromBits(request.offsetYBits)
+  val workX = F32.fromBits(request.workXBits)
+  val workY = F32.fromBits(request.workYBits)
+  val workWidth = F32.fromBits(request.workWidthBits)
+  val workHeight = F32.fromBits(request.workHeightBits)
+  val workRight = workX + workWidth
+  val workBottom = workY + workHeight
+
+  var side = request.side
+  val (initialX, initialY) = placeForSide(
+    anchorX,
+    anchorY,
+    anchorWidth,
+    anchorHeight,
+    request.alignment,
+    gap,
+    offsetX,
+    offsetY,
+    side,
+    width,
+    height
+  )
+  var x = initialX
+  var y = initialY
+
+  if ((request.adjustments & POPUP_ADJ_FLIP) != 0u32) {
+    var hasAlternate = false
+    var alternateSide = side
+    if (side == POPUP_SIDE_BELOW && y + height > workBottom) {
+      hasAlternate = true
+      alternateSide = POPUP_SIDE_ABOVE
+    } else if (side == POPUP_SIDE_ABOVE && y < workY) {
+      hasAlternate = true
+      alternateSide = POPUP_SIDE_BELOW
+    } else if (side == POPUP_SIDE_RIGHT && x + width > workRight) {
+      hasAlternate = true
+      alternateSide = POPUP_SIDE_LEFT
+    } else if (side == POPUP_SIDE_LEFT && x < workX) {
+      hasAlternate = true
+      alternateSide = POPUP_SIDE_RIGHT
+    }
+    if (hasAlternate) {
+      val (flippedX, flippedY) = placeForSide(
+        anchorX,
+        anchorY,
+        anchorWidth,
+        anchorHeight,
+        request.alignment,
+        gap,
+        offsetX,
+        offsetY,
+        alternateSide,
+        width,
+        height
+      )
+      val fitsBetter = if (alternateSide == POPUP_SIDE_ABOVE) {
+        flippedY >= workY || ppF32Abs(flippedY - workY) < ppF32Abs(y + height - workBottom)
+      } else if (alternateSide == POPUP_SIDE_BELOW) {
+        flippedY + height <= workBottom ||
+          ppF32Abs(flippedY + height - workBottom) < ppF32Abs(workY - y)
+      } else if (alternateSide == POPUP_SIDE_LEFT) {
+        flippedX >= workX || ppF32Abs(flippedX - workX) < ppF32Abs(x + width - workRight)
+      } else {
+        flippedX + width <= workRight ||
+          ppF32Abs(flippedX + width - workRight) < ppF32Abs(workX - x)
+      }
+      if (fitsBetter) {
+        side = alternateSide
+        x = flippedX
+        y = flippedY
+      }
+    }
+  }
+
+  if ((request.adjustments & POPUP_ADJ_SLIDE) != 0u32) {
+    val (slidX, slidY) = slideInto(x, y, width, height, workX, workY, workWidth, workHeight)
+    x = slidX
+    y = slidY
+  }
+
+  if ((request.adjustments & POPUP_ADJ_SHRINK) != 0u32) {
+    val (shrunkX, shrunkY, shrunkWidth, shrunkHeight) =
+      shrinkInto(x, y, width, height, workX, workY, workWidth, workHeight)
+    x = shrunkX
+    y = shrunkY
+    width = shrunkWidth
+    height = shrunkHeight
+  }
+
+  PopupPlacementRes(x.toBits(), y.toBits(), width.toBits(), height.toBits(), side)
+}
+
+@noabort
+internal fun popupSurfaceSizeImpl(
+  widthBits: U32,
+  heightBits: U32,
+  marginBits: U32,
+  scaleBits: U32
+): PopupSurfaceSizeRes {
+  val width = F32.fromBits(widthBits)
+  val height = F32.fromBits(heightBits)
+  val margin = F32.fromBits(marginBits)
+  val scale = F32.fromBits(scaleBits)
+  val surfaceWidth =
+    ppF32NonNegToU32(ppF32Max(ppF32Round((width + 2.0f32 * margin) * scale), 1.0f32))
+  val surfaceHeight =
+    ppF32NonNegToU32(ppF32Max(ppF32Round((height + 2.0f32 * margin) * scale), 1.0f32))
+  PopupSurfaceSizeRes(surfaceWidth, surfaceHeight)
+}
+
+test "headless popup placement flip, slide, shrink, and surface size" {
+  // Bottom-right anchor with ALL adjustments: flips Below -> Above and slides inside x <= 400
+  val firstRequest = PopupReq(
+    (320.0f32).toBits(),
+    (260.0f32).toBits(),
+    (60.0f32).toBits(),
+    (24.0f32).toBits(),
+    (120.0f32).toBits(),
+    (80.0f32).toBits(),
+    POPUP_SIDE_BELOW,
+    POPUP_ALIGN_LEADING,
+    (4.0f32).toBits(),
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    POPUP_ADJ_FLIP | POPUP_ADJ_SLIDE | POPUP_ADJ_SHRINK,
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    (400.0f32).toBits(),
+    (300.0f32).toBits()
+  )
+  val firstPlacement = resolvePopupPlacementImpl(firstRequest)
+  check(firstPlacement.side == POPUP_SIDE_ABOVE)
+  check(F32.fromBits(firstPlacement.xBits) == 280.0f32)
+  check(F32.fromBits(firstPlacement.yBits) == 176.0f32)
+  check(F32.fromBits(firstPlacement.widthBits) == 120.0f32)
+  check(F32.fromBits(firstPlacement.heightBits) == 80.0f32)
+
+  // SHRINK-only clamps left/top overflow and shrinks width/height
+  val secondRequest = PopupReq(
+    (120.0f32).toBits(),
+    (80.0f32).toBits(),
+    (20.0f32).toBits(),
+    (20.0f32).toBits(),
+    (100.0f32).toBits(),
+    (80.0f32).toBits(),
+    POPUP_SIDE_LEFT,
+    POPUP_ALIGN_TRAILING,
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    (-40.0f32).toBits(),
+    POPUP_ADJ_SHRINK,
+    (100.0f32).toBits(),
+    (50.0f32).toBits(),
+    (400.0f32).toBits(),
+    (300.0f32).toBits()
+  )
+  val secondPlacement = resolvePopupPlacementImpl(secondRequest)
+  check(secondPlacement.side == POPUP_SIDE_LEFT)
+  check(F32.fromBits(secondPlacement.xBits) == 100.0f32)
+  check(F32.fromBits(secondPlacement.yBits) == 50.0f32)
+  check(F32.fromBits(secondPlacement.widthBits) == 20.0f32)
+  check(F32.fromBits(secondPlacement.heightBits) == 10.0f32)
+
+  // Surface size with margin and HiDPI scale
+  val surfaceSize = popupSurfaceSizeImpl(
+    (100.0f32).toBits(),
+    (50.0f32).toBits(),
+    (4.0f32).toBits(),
+    (1.5f32).toBits()
+  )
+  check(surfaceSize.width == 162u32 && surfaceSize.height == 87u32)
+}

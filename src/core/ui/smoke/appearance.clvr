@@ -1,0 +1,378 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.unicode.*
+import self.core.ui.*
+import self.core.ui.container.*
+import self.core.ui.scrollbar.*
+
+// Appearance smoke: clear colour, focus ring, styled/unstyled containers and theme mode.
+
+// Phase B decoupling checks: setClearColor (GPU + PaintSink), DEFAULT_FONT_SIZE,
+// parameterized paintFocusRing, and unstyled vs styled scrollView & popup
+internal fun uiSmokeClearColor(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  if (
+    defaultClearColorForMode(ThemeMode.Light) != DEFAULT_CLEAR_COLOR_LIGHT ||
+      defaultClearColorForMode(ThemeMode.Dark) != DEFAULT_CLEAR_COLOR_DARK ||
+      defaultClearColorForMode(ThemeMode.HighContrast) != DEFAULT_CLEAR_COLOR_HC
+  ) {
+    return 90u32
+  }
+
+  var clearGpuRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var readClearGpu = 0u32
+  var defaultFontMatched = false
+  val clearGpuResult = uiStepFast(
+    clearGpuRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setClearColor(0x1122_33ffu32)
+    readClearGpu = clearColor()
+    val zeroSize = measureText("hello", 0.0f32)
+    val defaultSize = measureText("hello", DEFAULT_FONT_SIZE)
+    defaultFontMatched =
+      (zeroSize.width - defaultSize.width).abs() < 1.0e-3f32 &&
+      (zeroSize.height - defaultSize.height).abs() < 1.0e-3f32
+  }
+  if (
+    readClearGpu != 0x1122_33ffu32 || clearGpuResult.header.clearColorRgba8 != 0x1122_33ffu32 ||
+      !defaultFontMatched || clearGpuRuntime.prevScene.quads.len == 0u64
+  ) {
+    return 91u32
+  }
+  val clearQuad = clearGpuRuntime.prevScene.quads[0u64]
+  val clearQuadRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(clearQuad.backgroundRed),
+      bitsToF32(clearQuad.backgroundGreen),
+      bitsToF32(clearQuad.backgroundBlue),
+      bitsToF32(clearQuad.backgroundAlpha)
+    )
+  )
+  if (clearQuadRgba != 0x1122_33ffu32) { return 92u32 }
+
+  var clearPaintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val clearPaintSinkResult = uiStepFast(
+    clearPaintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setClearColor(0x1122_33ffu32)
+  }
+  var sawPaintSinkClearColor = 0u32
+  var sawPaintSinkRootBackground = 0u32
+  var paintSinkOffset = 0u64
+  while (paintSinkOffset < paintBytes.len) decreases (paintBytes.len - paintSinkOffset) {
+    val decoded = decodePaintOp(paintBytes, paintSinkOffset) ?: break
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.FrameClear -> {
+        sawPaintSinkClearColor = operation.rgba8
+      }
+      is PaintOp.FillQuad -> {
+        if (sawPaintSinkRootBackground == 0u32) {
+          sawPaintSinkRootBackground = f32x4ToRgba8(operation.background)
+        }
+      }
+      else -> {}
+    }
+    paintSinkOffset = decoded.nextOffset
+  }
+  if (
+    clearPaintSinkResult.header.clearColorRgba8 != 0x1122_33ffu32 ||
+      sawPaintSinkClearColor != 0x1122_33ffu32 ||
+      sawPaintSinkRootBackground != 0x1122_33ffu32
+  ) {
+    return 93u32
+  }
+
+  1u32
+}
+
+// paintFocusRing default & explicit colorRgba8 / strokeWidth
+internal fun uiSmokeFocusRing(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var ringRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    ringRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    paintFocusRing(Rect(20.0f32, 30.0f32, 80.0f32, 24.0f32), 4.0f32)
+    paintFocusRing(Rect(20.0f32, 80.0f32, 80.0f32, 24.0f32), 5.0f32, 0xaabb_ccffu32, 3.0f32)
+  }
+  if (ringRuntime.prevScene.quads.len != 3u64) { return 94u32 }
+  val defaultRingQuad = ringRuntime.prevScene.quads[1u64]
+  val defaultRingBorder = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(defaultRingQuad.borderColorRed),
+      bitsToF32(defaultRingQuad.borderColorGreen),
+      bitsToF32(defaultRingQuad.borderColorBlue),
+      bitsToF32(defaultRingQuad.borderColorAlpha)
+    )
+  )
+  val customRingQuad = ringRuntime.prevScene.quads[2u64]
+  val customRingBorder = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(customRingQuad.borderColorRed),
+      bitsToF32(customRingQuad.borderColorGreen),
+      bitsToF32(customRingQuad.borderColorBlue),
+      bitsToF32(customRingQuad.borderColorAlpha)
+    )
+  )
+  if (
+    defaultRingBorder != DEFAULT_FOCUS_RING_RGBA8 ||
+      (bitsToF32(defaultRingQuad.borderWidthLeft) - 2.0f32).abs() > 1.0e-3f32 ||
+      (bitsToF32(defaultRingQuad.radiusTopLeft) - 6.0f32).abs() > 1.0e-3f32 ||
+      customRingBorder != 0xaabb_ccffu32 ||
+      (bitsToF32(customRingQuad.borderWidthLeft) - 3.0f32).abs() > 1.0e-3f32 ||
+      (bitsToF32(customRingQuad.radiusTopLeft) - 8.0f32).abs() > 1.0e-3f32 ||
+      (bitsToF32(customRingQuad.boundsX) - 17.0f32).abs() > 1.0e-3f32 ||
+      (bitsToF32(customRingQuad.boundsWidth) - 86.0f32).abs() > 1.0e-3f32
+  ) {
+    return 95u32
+  }
+
+  1u32
+}
+
+// Unstyled scrollView & popup emit transparent/borderless containers (no theme colors)
+internal fun uiSmokeUnstyledContainers(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val anchorRectangle = Rect(20.0f32, 20.0f32, 80.0f32, 24.0f32)
+  var unstyledRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    unstyledRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    {
+      val _ = scrollView("sv_unstyled", 160.0f32, 60.0f32, 4.0f32, 4.0f32, true) {
+        repeat(6u32) {
+          { val _ = it }
+          val _ = allocRect(140.0f32, 24.0f32)
+        }
+      }
+    }
+    val _ =
+      popup("pop_unstyled", true, anchorRectangle, 120.0f32, 60.0f32, PopupPlacement.Below) {
+        val _ = allocRect(100.0f32, 20.0f32)
+      }
+  }
+  if (
+    unstyledRuntime.prevScene.quads.len != 2u64 || unstyledRuntime.prevScene.shadows.len != 0u64
+  ) {
+    return 96u32
+  }
+  val defaultThumbQuad = unstyledRuntime.prevScene.quads[1u64]
+  val defaultThumbRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(defaultThumbQuad.backgroundRed),
+      bitsToF32(defaultThumbQuad.backgroundGreen),
+      bitsToF32(defaultThumbQuad.backgroundBlue),
+      bitsToF32(defaultThumbQuad.backgroundAlpha)
+    )
+  )
+  if (defaultThumbRgba != DEFAULT_SCROLLBAR_THUMB_RGBA8) { return 97u32 }
+
+  1u32
+}
+
+// Styled scrollView & popup emit exact supplied bg/border/radius/shadow/scrollbar
+internal fun uiSmokeStyledContainers(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val anchorRectangle = Rect(20.0f32, 20.0f32, 80.0f32, 24.0f32)
+  var styledRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    styledRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    {
+      val _ = scrollView(
+        "sv_styled",
+        160.0f32,
+        60.0f32,
+        4.0f32,
+        4.0f32,
+        true,
+        Style(
+          bg = 0x1234_56ffu32,
+          border = 0x6543_21ffu32,
+          borderWidth = 2.0f32,
+          radius = 6.0f32
+        ),
+        ScrollbarStyle(color = 0x9988_77ffu32, width = 8.0f32, radius = 4.0f32)
+      ) {
+        repeat(6u32) {
+          { val _ = it }
+          val _ = allocRect(140.0f32, 24.0f32)
+        }
+      }
+    }
+    val _ = popup(
+      "pop_styled",
+      true,
+      anchorRectangle,
+      120.0f32,
+      60.0f32,
+      PopupPlacement.Below,
+      Style(
+        pad = 6.0f32,
+        gap = 4.0f32,
+        bg = 0x2233_44ffu32,
+        border = 0x5566_77ffu32,
+        borderWidth = 1.5f32,
+        radius = 9.0f32,
+        shadowSigma = 5.0f32
+      )
+    ) {
+      val _ = allocRect(100.0f32, 20.0f32)
+    }
+  }
+  if (styledRuntime.prevScene.quads.len != 4u64 || styledRuntime.prevScene.shadows.len != 1u64) {
+    return 98u32
+  }
+  val scrollViewBackgroundQuad = styledRuntime.prevScene.quads[1u64]
+  val scrollViewThumbQuad = styledRuntime.prevScene.quads[2u64]
+  val popupBackgroundQuad = styledRuntime.prevScene.quads[3u64]
+  val scrollViewBackgroundRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(scrollViewBackgroundQuad.backgroundRed),
+      bitsToF32(scrollViewBackgroundQuad.backgroundGreen),
+      bitsToF32(scrollViewBackgroundQuad.backgroundBlue),
+      bitsToF32(scrollViewBackgroundQuad.backgroundAlpha)
+    )
+  )
+  val scrollViewBorderRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(scrollViewBackgroundQuad.borderColorRed),
+      bitsToF32(scrollViewBackgroundQuad.borderColorGreen),
+      bitsToF32(scrollViewBackgroundQuad.borderColorBlue),
+      bitsToF32(scrollViewBackgroundQuad.borderColorAlpha)
+    )
+  )
+  val scrollViewThumbRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(scrollViewThumbQuad.backgroundRed),
+      bitsToF32(scrollViewThumbQuad.backgroundGreen),
+      bitsToF32(scrollViewThumbQuad.backgroundBlue),
+      bitsToF32(scrollViewThumbQuad.backgroundAlpha)
+    )
+  )
+  val popupBackgroundRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(popupBackgroundQuad.backgroundRed),
+      bitsToF32(popupBackgroundQuad.backgroundGreen),
+      bitsToF32(popupBackgroundQuad.backgroundBlue),
+      bitsToF32(popupBackgroundQuad.backgroundAlpha)
+    )
+  )
+  val popupBorderRgba = f32x4ToRgba8(
+    ColorF32(
+      bitsToF32(popupBackgroundQuad.borderColorRed),
+      bitsToF32(popupBackgroundQuad.borderColorGreen),
+      bitsToF32(popupBackgroundQuad.borderColorBlue),
+      bitsToF32(popupBackgroundQuad.borderColorAlpha)
+    )
+  )
+  if (
+    scrollViewBackgroundRgba != 0x1234_56ffu32 || scrollViewBorderRgba != 0x6543_21ffu32 ||
+      (bitsToF32(scrollViewBackgroundQuad.borderWidthLeft) - 2.0f32).abs() > 1.0e-3f32 ||
+      (bitsToF32(scrollViewBackgroundQuad.radiusTopLeft) - 6.0f32).abs() > 1.0e-3f32 ||
+      scrollViewThumbRgba != 0x9988_77ffu32 ||
+      (bitsToF32(scrollViewThumbQuad.boundsWidth) - SCROLLBAR_THUMB_THIN).abs() > 1.0e-3f32 ||
+      (bitsToF32(scrollViewThumbQuad.radiusTopLeft) - 1.0f32).abs() > 1.0e-3f32 ||
+      popupBackgroundRgba != 0x2233_44ffu32 || popupBorderRgba != 0x5566_77ffu32 ||
+      (bitsToF32(popupBackgroundQuad.borderWidthLeft) - 1.5f32).abs() > 1.0e-3f32 ||
+      (bitsToF32(popupBackgroundQuad.radiusTopLeft) - 9.0f32).abs() > 1.0e-3f32
+  ) {
+    return 99u32
+  }
+
+  1u32
+}
+
+// Phase C check: setThemeMode updates themeMode, themeEpoch, and default clearColor while preserving explicit clearColor overrides
+internal fun uiSmokeThemeMode(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var themeModeRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val initialThemeEpoch = themeModeRuntime.themeEpoch
+  val darkModeResult = uiStepFast(
+    themeModeRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setThemeMode(ThemeMode.Dark)
+  }
+  if (
+    !darkModeResult.isBoundary || themeModeRuntime.themeMode != ThemeMode.Dark ||
+      themeModeRuntime.themeEpoch != initialThemeEpoch +% 1u32 ||
+      darkModeResult.header.clearColorRgba8 != DEFAULT_CLEAR_COLOR_DARK
+  ) {
+    return 100u32
+  }
+  val highContrastResult = uiStepFast(
+    themeModeRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setClearColor(0x4455_66ffu32)
+    setThemeMode(ThemeMode.HighContrast)
+  }
+  if (
+    !highContrastResult.isBoundary || themeModeRuntime.themeMode != ThemeMode.HighContrast ||
+      themeModeRuntime.themeEpoch != initialThemeEpoch +% 2u32 ||
+      highContrastResult.header.clearColorRgba8 != 0x4455_66ffu32
+  ) {
+    return 101u32
+  }
+
+  1u32
+}

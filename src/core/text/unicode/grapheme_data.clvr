@@ -1,0 +1,166 @@
+package cuju
+
+// Grapheme_Cluster_Break, Extended_Pictographic and Indic_Conjunct_Break property tables (UAX #29).
+// Of the Indic scripts only Devanagari is covered, conjuncts included.
+
+@derive(Eq, Show)
+enum GcbClass {
+  Other,
+  Cr,
+  Lf,
+  Control,
+  Extend,
+  Zwj,
+  Ri,
+  Prepend,
+  SpacingMark,
+  L,
+  V,
+  T,
+  Lv,
+  Lvt,
+  // Extend with a part of its own in GB9c
+  Linker,
+  Zwnj,
+  // Other that joins a consonant before it in GB9c
+  Consonant
+}
+
+@noabort
+fun unicodeIsCombiningMark(codepoint: U32): Bool =
+  (codepoint >= 0x0300u32 && codepoint <= 0x036fu32) ||
+  (codepoint >= 0x0483u32 && codepoint <= 0x0489u32) ||
+  (codepoint >= 0x0591u32 && codepoint <= 0x05bdu32) ||
+  codepoint == 0x05bfu32 ||
+  codepoint == 0x05c1u32 ||
+  codepoint == 0x05c2u32 ||
+  codepoint == 0x05c4u32 ||
+  codepoint == 0x05c5u32 ||
+  codepoint == 0x05c7u32 ||
+  (codepoint >= 0x0610u32 && codepoint <= 0x061au32) ||
+  (codepoint >= 0x064bu32 && codepoint <= 0x065fu32) ||
+  codepoint == 0x0670u32 ||
+  (codepoint >= 0x06d6u32 && codepoint <= 0x06dcu32) ||
+  (codepoint >= 0x06dfu32 && codepoint <= 0x06e4u32) ||
+  codepoint == 0x06e7u32 ||
+  codepoint == 0x06e8u32 ||
+  (codepoint >= 0x06eau32 && codepoint <= 0x06edu32) ||
+  codepoint == 0x093cu32 ||
+  (codepoint >= 0x0941u32 && codepoint <= 0x0948u32) ||
+  codepoint == 0x094du32 ||
+  codepoint == 0x0e31u32 ||
+  (codepoint >= 0x0e34u32 && codepoint <= 0x0e3au32) ||
+  (codepoint >= 0x0e47u32 && codepoint <= 0x0e4eu32) ||
+  (codepoint >= 0x1ab0u32 && codepoint <= 0x1affu32) ||
+  (codepoint >= 0x1dc0u32 && codepoint <= 0x1dffu32) ||
+  (codepoint >= 0x20d0u32 && codepoint <= 0x20ffu32) ||
+  (codepoint >= 0x302au32 && codepoint <= 0x302fu32) ||
+  codepoint == 0x3099u32 ||
+  codepoint == 0x309au32 ||
+  (codepoint >= 0xfe00u32 && codepoint <= 0xfe0fu32) ||
+  (codepoint >= 0xfe20u32 && codepoint <= 0xfe2fu32) ||
+  (codepoint >= 0xe0100u32 && codepoint <= 0xe01efu32)
+
+@noabort
+fun unicodeIsExtendedPictographic(codepoint: U32): Bool {
+  // Skin-tone modifiers (U+1F3FB..U+1F3FF) are Extend, not Extended_Pictographic
+  if (codepoint >= 0x1f3fbu32 && codepoint <= 0x1f3ffu32) { return false }
+  codepoint == 0x00a9u32 ||
+    codepoint == 0x00aeu32 ||
+    codepoint == 0x203cu32 ||
+    codepoint == 0x2049u32 ||
+    codepoint == 0x2122u32 ||
+    codepoint == 0x2139u32 ||
+    (codepoint >= 0x2194u32 && codepoint <= 0x2199u32) ||
+    codepoint == 0x21a9u32 ||
+    codepoint == 0x21aau32 ||
+    codepoint == 0x231au32 ||
+    codepoint == 0x231bu32 ||
+    codepoint == 0x2328u32 ||
+    codepoint == 0x23cfu32 ||
+    (codepoint >= 0x23e9u32 && codepoint <= 0x23f3u32) ||
+    (codepoint >= 0x23f8u32 && codepoint <= 0x23fau32) ||
+    codepoint == 0x24c2u32 ||
+    codepoint == 0x25aau32 ||
+    codepoint == 0x25abu32 ||
+    codepoint == 0x25b6u32 ||
+    codepoint == 0x25c0u32 ||
+    (codepoint >= 0x25fbu32 && codepoint <= 0x25feu32) ||
+    (codepoint >= 0x2600u32 && codepoint <= 0x27bfu32) ||
+    codepoint == 0x2934u32 ||
+    codepoint == 0x2935u32 ||
+    (codepoint >= 0x2b05u32 && codepoint <= 0x2b07u32) ||
+    codepoint == 0x2b1bu32 ||
+    codepoint == 0x2b1cu32 ||
+    codepoint == 0x2b50u32 ||
+    codepoint == 0x2b55u32 ||
+    codepoint == 0x3030u32 ||
+    codepoint == 0x303du32 ||
+    codepoint == 0x3297u32 ||
+    codepoint == 0x3299u32 ||
+    (codepoint >= 0x1f000u32 && codepoint <= 0x1f0ffu32) ||
+    (codepoint >= 0x1f170u32 && codepoint <= 0x1f19au32) ||
+    (codepoint >= 0x1f200u32 && codepoint <= 0x1f2ffu32) ||
+    (codepoint >= 0x1f300u32 && codepoint <= 0x1faffu32)
+}
+
+@noabort
+fun unicodeGraphemeBreakClass(codepoint: U32): GcbClass {
+  if (codepoint == 0x000du32) { return GcbClass.Cr }
+  if (codepoint == 0x000au32) { return GcbClass.Lf }
+  if (codepoint == 0x200du32) { return GcbClass.Zwj }
+  if (codepoint == 0x200cu32) { return GcbClass.Zwnj }
+  if (codepoint == 0x094du32) { return GcbClass.Linker }
+  if (codepoint >= 0x1f1e6u32 && codepoint <= 0x1f1ffu32) { return GcbClass.Ri }
+  if (codepoint >= 0x1f3fbu32 && codepoint <= 0x1f3ffu32) { return GcbClass.Extend }
+  if (codepoint >= 0xe0020u32 && codepoint <= 0xe007fu32) { return GcbClass.Extend }
+  if (unicodeIsCombiningMark(codepoint)) { return GcbClass.Extend }
+  if (
+    codepoint == 0x0903u32 || codepoint == 0x093bu32 ||
+      (codepoint >= 0x093eu32 && codepoint <= 0x0940u32) ||
+      (codepoint >= 0x0949u32 && codepoint <= 0x094cu32) ||
+      codepoint == 0x094eu32 || codepoint == 0x094fu32
+  ) {
+    return GcbClass.SpacingMark
+  }
+  if (
+    (codepoint >= 0x0915u32 && codepoint <= 0x0939u32) ||
+      (codepoint >= 0x0958u32 && codepoint <= 0x095fu32) ||
+      (codepoint >= 0x0978u32 && codepoint <= 0x097fu32)
+  ) {
+    return GcbClass.Consonant
+  }
+  if (
+    (codepoint >= 0x0600u32 && codepoint <= 0x0605u32) ||
+      codepoint == 0x06ddu32 || codepoint == 0x070fu32 ||
+      codepoint == 0x0890u32 || codepoint == 0x0891u32 ||
+      codepoint == 0x08e2u32 || codepoint == 0x110bdu32 || codepoint == 0x110cdu32
+  ) {
+    return GcbClass.Prepend
+  }
+  if (
+    (codepoint <= 0x001fu32) ||
+      (codepoint >= 0x007fu32 && codepoint <= 0x009fu32) ||
+      codepoint == 0x00adu32 || codepoint == 0x061cu32 || codepoint == 0x180eu32 ||
+      codepoint == 0x200bu32 || codepoint == 0x2028u32 || codepoint == 0x2029u32 ||
+      (codepoint >= 0x2060u32 && codepoint <= 0x206fu32) ||
+      codepoint == 0xfeffu32 ||
+      (codepoint >= 0xfff9u32 && codepoint <= 0xfffbu32)
+  ) {
+    return GcbClass.Control
+  }
+  if ((codepoint >= 0x1100u32 && codepoint <= 0x115fu32) || (codepoint >= 0xa960u32 && codepoint <= 0xa97cu32)) {
+    return GcbClass.L
+  }
+  if ((codepoint >= 0x1160u32 && codepoint <= 0x11a7u32) || (codepoint >= 0xd7b0u32 && codepoint <= 0xd7c6u32)) {
+    return GcbClass.V
+  }
+  if ((codepoint >= 0x11a8u32 && codepoint <= 0x11ffu32) || (codepoint >= 0xd7cbu32 && codepoint <= 0xd7fbu32)) {
+    return GcbClass.T
+  }
+  if (codepoint >= 0xac00u32 && codepoint <= 0xd7a3u32) {
+    val syllableIndex = codepoint -% 0xac00u32
+    if (syllableIndex % 28u32 == 0u32) { return GcbClass.Lv } else { return GcbClass.Lvt }
+  }
+  GcbClass.Other
+}

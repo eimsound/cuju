@@ -1,0 +1,74 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Progress bar: determinate and indeterminate.
+
+impl Ui {
+  // progressBar (determinate & indeterminate)
+  fun progressBar(
+    &mut this,
+    id: String,
+    value: F32,
+    indeterminate: Bool = false,
+    phase: F32 = 0.0f32,
+    width: F32 = 180.0f32,
+    height: F32 = 6.0f32
+  ) {
+    val nodeId = childId(id)
+    val effectiveWidth = f32Max(24.0f32, width)
+    val effectiveHeight = f32Max(4.0f32, height)
+    val bounds = allocRect(effectiveWidth, effectiveHeight)
+    val radius = effectiveHeight * 0.5f32
+
+    val clampedValue = clampF32(value, 0.0f32, 1.0f32)
+    val barBounds = if (indeterminate) {
+      val segmentWidth = bounds.width * 0.3f32
+      val fractionalPhase = phase - f32Floor(phase)
+      val xOffset = (bounds.width - segmentWidth) * clampF32(fractionalPhase, 0.0f32, 1.0f32)
+      Rect(bounds.x + xOffset, bounds.y, segmentWidth, bounds.height)
+    } else {
+      val fillWidth = bounds.width * clampedValue
+      val fillX = if (this.st.isRtl) { bounds.x + bounds.width - fillWidth } else { bounds.x }
+      Rect(fillX, bounds.y, fillWidth, bounds.height)
+    }
+
+    val palette = theme()
+    val propertiesHash = ctrlHash2(
+      nodeId,
+      f32ToBits(clampedValue).toU64() |
+        (if (indeterminate) { f32ToBits(phase).toU64() << 32u64 } else { 0u64 })
+    )
+    val appearanceHash = ctrlHash2(FNV1A_OFFSET_64, palette.accent.toU64())
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    { val _ = paintQuad(bounds, palette.divider, 0u32, 0.0f32, radius) }
+    if (barBounds.width > 0.0f32) {
+      val _ = paintQuad(barBounds, palette.accent, 0u32, 0.0f32, radius)
+    }
+    if (opened) { endPaintNode() }
+    val finalSpan = endSceneSpan(spanStart)
+    markFullRebuild()
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, finalSpan)
+
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      NODE_NONE
+    )
+    recordChildMeta(arenaIndex, finalSpan)
+
+    var percentBuffer = Bytes()
+    appendU32(percentBuffer, f32Round(clampedValue * 100.0f32).truncU32())
+    percentBuffer.push(37u8)
+    val percentText =
+      if (indeterminate) { "indeterminate" } else { String.fromUtf8(percentBuffer) ?: "0%" }
+    pushA11yNode(nodeId, A11yRole.ProgressIndicator, 0u32, bounds, id, percentText)
+  }
+}

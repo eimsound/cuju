@@ -1,0 +1,87 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.tree.arena.*
+
+// Which popup the pointer is over, if any. What lies under it does not see the pointer.
+
+// Popups with one of these are whole; others, such as the panels of a menu, can be parts of one.
+private const WHOLE_POPUP: U32 = NODE_FLAG_LIGHT_DISMISS | NODE_FLAG_MODAL
+
+@noabort
+private fun overlayLayerOf(flags: U32): U32 =
+  flags & (NODE_FLAG_OVERLAY | (NODE_OVERLAY_LAYER_MAX << NODE_OVERLAY_LAYER_SHIFT))
+
+// Index of the popup that the node at `index` is or is in, as long as that is on the overlay layer `layer`.
+private fun popupOnLayer(arena: &UiArena, index: U32, layer: U32): U32 {
+  var currentIndex = index
+  var steps = arena.nodes.len
+  while (steps > 0u64) decreases (steps) {
+    val node = arena.nodes.get(currentIndex.toU64()) ?: return NODE_NONE
+    if (overlayLayerOf(node.flags) != layer) { return NODE_NONE }
+    if (isInputPopup(node.kind, node.flags)) { return currentIndex }
+    currentIndex = node.parent
+    steps = steps - 1u64
+  }
+  NODE_NONE
+}
+
+// The popup on the overlay layer `layer` around (`x`, `y`) that was built last before the node `index`.
+private fun popupBefore(arena: &UiArena, index: U32, layer: U32, x: F32, y: F32): U32 {
+  for (k in 1u32 until index +% 1u32) {
+    val node = arena.nodes.get((index -% k).toU64()) ?: return NODE_NONE
+    val shown = (node.flags & NODE_FLAG_VISIBLE) != 0u32
+    if (
+      shown && overlayLayerOf(node.flags) == layer && isInputPopup(node.kind, node.flags) &&
+        rectContains(rectFromBits(node.boundsBits), x, y)
+    ) {
+      return index -% k
+    }
+  }
+  NODE_NONE
+}
+
+// Nodes of the popup in front at (`x`, `y`).
+private fun popupNodesAt(arena: &UiArena, x: F32, y: F32): Buf<U64> {
+  var found = Buf<U64>()
+  val hit = arenaHitTestInteractive(arena, x, y)
+  val top = arena.nodes.get(hit.toU64()) ?: return found
+  val layer = overlayLayerOf(top.flags)
+  var index = popupOnLayer(arena, hit, layer)
+  // Content of an overlay need not be in its popup node.
+  if (index == NODE_NONE && layer != 0u32) { index = popupBefore(arena, hit, layer, x, y) }
+  var steps = arena.nodes.len
+  while (steps > 0u64) decreases (steps) {
+    val node = arena.nodes.get(index.toU64()) ?: break
+    found.push(node.nodeId)
+    if ((node.flags & WHOLE_POPUP) != 0u32) { break }
+    index = popupOnLayer(arena, node.parent, layer)
+    steps = steps - 1u64
+  }
+  // An overlay that is no popup, such as a toast.
+  if (found.len == 0u64 && layer != 0u32) { found.push(top.nodeId) }
+  found
+}
+
+// Nodes of the popup that has the pointer, at the session's pointer now; none when the page has
+// it. While a button is held (unless a new press started after a lost release), the pointer stays
+// with what that was pressed on.
+internal fun pointerPopupsOf(runtime: &UiRuntime, session: &FrameSession): Buf<U64> {
+  if (runtime.pointerButtons != 0u32 && !session.pressStarts) {
+    val first = runtime.pointerPopups.get(0u64)
+    if (first == null || arenaFindByNodeId(runtime.prevArena, first) != NODE_NONE) {
+      return runtime.pointerPopups.share()
+    }
+  }
+  for (nodeIndex in 0u64 until runtime.prevArena.nodes.len) {
+    val node = runtime.prevArena.nodes[nodeIndex]
+    if (overlayLayerOf(node.flags) != 0u32 || isInputPopup(node.kind, node.flags)) {
+      return popupNodesAt(runtime.prevArena, session.pointerX, session.pointerY)
+    }
+  }
+  Buf<U64>()
+}
+
+// Whether a popup node that is about to be built in the one at `parent` starts a popup of its own.
+internal fun startsPopup(arena: &UiArena, parent: U32, flags: U32): Bool =
+  (flags & WHOLE_POPUP) != 0u32 || popupOnLayer(arena, parent, overlayLayerOf(flags)) == NODE_NONE

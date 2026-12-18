@@ -1,0 +1,135 @@
+package cuju
+
+import self.core.*
+
+// CheckState: two-state and three-state toggling for check boxes and switches.
+
+@derive(Eq, Show)
+enum CheckState: U32 {
+  Unchecked = 0,
+  Checked = 1,
+  Indeterminate = 2
+}
+
+@noabort
+fun checkStateNext(
+  state: CheckState,
+  allowIndeterminate: Bool,
+  toggled: Bool = true,
+  disabled: Bool = false
+): CheckState =
+  if (disabled || !toggled) {
+    state
+  } else if (allowIndeterminate) {
+    when (state) {
+      CheckState.Unchecked -> CheckState.Checked
+      CheckState.Checked -> CheckState.Indeterminate
+      CheckState.Indeterminate -> CheckState.Unchecked
+    }
+  } else {
+    when (state) {
+      CheckState.Checked -> CheckState.Unchecked
+      else -> CheckState.Checked
+    }
+  }
+
+@noabort
+fun checkStateIsChecked(state: CheckState): Bool = state == CheckState.Checked
+
+@noabort
+fun checkStateIsIndeterminate(state: CheckState): Bool = state == CheckState.Indeterminate
+
+@noabort
+fun checkStateFromBool(checked: Bool): CheckState =
+  if (checked) { CheckState.Checked } else { CheckState.Unchecked }
+
+law checkStateNext_disabled_unchanged(
+  state: CheckState,
+  allowIndeterminate: Bool,
+  toggled: Bool
+):
+  checkStateNext(state, allowIndeterminate, toggled, true) == state
+  proof by
+    cases state
+    simp
+
+law checkStateNext_not_toggled_unchanged(
+  state: CheckState,
+  allowIndeterminate: Bool,
+  disabled: Bool
+):
+  checkStateNext(state, allowIndeterminate, false, disabled) == state
+  proof by
+    cases state
+    simp
+
+law checkStateNext_2state_domain_and_flip(state: CheckState):
+  {
+    val nextState = checkStateNext(state, false, true, false)
+    (nextState == CheckState.Unchecked || nextState == CheckState.Checked) &&
+      (state != CheckState.Unchecked || nextState == CheckState.Checked) &&
+      (state != CheckState.Checked || nextState == CheckState.Unchecked)
+  }
+  proof by
+    cases state
+    simp
+
+law checkStateNext_2state_cycle_closure(state: CheckState):
+  state == CheckState.Indeterminate || checkStateNext(checkStateNext(state, false), false) == state
+  proof by
+    cases state
+    simp
+
+law checkStateNext_3state_cycle_closure(state: CheckState):
+  checkStateNext(checkStateNext(checkStateNext(state, true), true), true) == state
+  proof by
+    cases state
+    simp
+
+law checkStateFromBool_roundtrip(checked: Bool):
+  checkStateIsChecked(checkStateFromBool(checked)) == checked
+  proof by simp
+
+data HeadlessCheckableOut(
+  val nodeId: U64,
+  val state: InteractionState,
+  val checkState: CheckState,
+  val changed: Bool
+)
+
+impl Ui {
+  fun headlessCheckable(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    checkState: CheckState,
+    allowIndeterminate: Bool = false,
+    disabled: Bool = false,
+    a11yRole: A11yRole? = null,
+    a11yLabel: String = ""
+  ): HeadlessCheckableOut {
+    val effectiveRole = a11yRole ?: A11yRole.CheckBox
+    val clickable = headlessClickable(id, bounds, disabled, effectiveRole, a11yLabel.share())
+    val currentState = checkState
+    val nextState = if (clickable.clicked && !disabled) {
+      checkStateNext(currentState, allowIndeterminate)
+    } else {
+      currentState
+    }
+    val changed = nextState != currentState
+    if (changed) { markChanged() }
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    if (nextState == CheckState.Checked) { a11yFlags = a11yFlags | A11Y_FLAG_CHECKED }
+    if (nextState == CheckState.Indeterminate) { a11yFlags = a11yFlags | A11Y_FLAG_MIXED }
+    val valueText = if (nextState == CheckState.Checked) {
+      "checked"
+    } else if (nextState == CheckState.Indeterminate) {
+      "mixed"
+    } else {
+      "unchecked"
+    }
+    pushA11yNode(clickable.nodeId, effectiveRole, a11yFlags, bounds, a11yLabel, valueText)
+    HeadlessCheckableOut(clickable.nodeId, clickable.state, nextState, changed)
+  }
+}

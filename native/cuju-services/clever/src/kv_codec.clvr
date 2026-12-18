@@ -1,0 +1,450 @@
+package cuju.services.clever
+
+// CJKV binary format codec and key validation matching `native/cuju-services/src/kv_storage.rs`.
+
+const KV_FILE_MAGIC: U32 = 0x564B_4A43u32
+const KV_FILE_VERSION: U32 = 1u32
+const KV_MAX_ENTRIES: U32 = 65_536u32
+const KV_MAX_KEY_BYTES: U64 = 4096u64
+const KV_HEADER_BYTES: U64 = 12u64
+const KV_CHECKSUM_BYTES: U64 = 8u64
+
+const FNV1A_OFFSET_64: U64 = 0xcbf2_9ce4_8422_2325u64
+const FNV1A_PRIME_64: U64 = 0x0000_0100_0000_01b3u64
+
+const KV_KEY_OK: U32 = 0u32
+const KV_KEY_ERR_EMPTY: U32 = 1u32
+const KV_KEY_ERR_TOO_LONG: U32 = 2u32
+
+const KV_RES_OK: U8 = 0u8
+const KV_RES_ERR_BACKEND: U8 = 1u8
+const KV_RES_ERR_INVALID_KEY: U8 = 2u8
+const KV_RES_ERR_CORRUPTED: U8 = 1u8
+
+internal fun fnv1a64Update(state: U64, chunk: &Slice<U8>): U64 {
+  var hash = state
+  for (i in 0u64 until chunk.len) {
+    hash = (hash ^ sliceByteAt(chunk, i).toU64()) *% FNV1A_PRIME_64
+  }
+  hash
+}
+
+internal fun fnv1a64Range(slice: &Slice<U8>, start: U64, end: U64): U64 {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var hash = FNV1A_OFFSET_64
+  if (start < clampedEnd) {
+    for (i in start until clampedEnd) {
+      hash = (hash ^ sliceByteAt(slice, i).toU64()) *% FNV1A_PRIME_64
+    }
+  }
+  hash
+}
+
+private fun fnv1a64BytesFrom(bytes: &Bytes, start: U64): U64 {
+  var hash = FNV1A_OFFSET_64
+  if (start < bytes.len) {
+    for (i in start until bytes.len) {
+      hash = (hash ^ bytes[i].toU64()) *% FNV1A_PRIME_64
+    }
+  }
+  hash
+}
+
+private fun makeKvErr(tag: U8, message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(tag)
+  pushLe32(output, message.len.truncU32())
+  pushBytesLit(output, message)
+  output
+}
+
+internal fun kvValidateKeyBytes(key: &Slice<U8>): U32 {
+  if (key.len == 0u64) {
+    return KV_KEY_ERR_EMPTY
+  }
+  if (key.len > KV_MAX_KEY_BYTES) {
+    return KV_KEY_ERR_TOO_LONG
+  }
+  KV_KEY_OK
+}
+
+// Validates entry count and builds the 12-byte CJKV file header (`magic`, `version`, `count`).
+// OK:  [0u8 | magic: u32 LE | version: u32 LE | count: u32 LE]
+// Err: [1u8 | messageLen: u32 LE | message]
+internal fun kvEncodeHeaderBytes(count: U64): Bytes {
+  if (count > 0xFFFF_FFFFu64) {
+    val message = b"KV entry count exceeds u32::MAX"
+    return makeKvErr(KV_RES_ERR_BACKEND, message)
+  }
+  if (count > KV_MAX_ENTRIES.toU64()) {
+    var message = Bytes()
+    pushBytesLit(message, b"KV entry count ")
+    pushDecimalU64(message, count)
+    pushBytesLit(message, b" exceeds limit ")
+    pushDecimalU64(message, KV_MAX_ENTRIES.toU64())
+    return makeKvErr(KV_RES_ERR_BACKEND, message)
+  }
+
+  var output = Bytes()
+  output.push(KV_RES_OK)
+  pushLe32(output, KV_FILE_MAGIC)
+  pushLe32(output, KV_FILE_VERSION)
+  pushLe32(output, count.truncU32())
+  output
+}
+
+// Validates one KV entry's key and value length without copying the value onto the Clever heap.
+// OK:  [0u8 | keyLength: u32 LE | valueLength: u32 LE]
+// Err: [1u8 (Backend) | 2u8 (InvalidKey) | messageLen: u32 LE | message]
+internal fun kvEncodeEntryMetaBytes(key: &Slice<U8>, valueLength: U64): Bytes {
+  val keyStatus = kvValidateKeyBytes(key)
+  if (keyStatus == KV_KEY_ERR_EMPTY) {
+    val message = b"storage key must not be empty"
+    return makeKvErr(KV_RES_ERR_INVALID_KEY, message)
+  }
+  if (keyStatus == KV_KEY_ERR_TOO_LONG) {
+    val message = b"key too large"
+    return makeKvErr(KV_RES_ERR_INVALID_KEY, message)
+  }
+  if (!isValidUtf8Range(key, 0u64, key.len)) {
+    val message = b"invalid UTF-8 key"
+    return makeKvErr(KV_RES_ERR_INVALID_KEY, message)
+  }
+  if (valueLength > 0xFFFF_FFFFu64) {
+    val message = b"value too large"
+    return makeKvErr(KV_RES_ERR_BACKEND, message)
+  }
+  var output = Bytes()
+  output.push(KV_RES_OK)
+  pushLe32(output, key.len.truncU32())
+  pushLe32(output, valueLength.truncU32())
+  output
+}
+
+// Validates a CJKV binary file over `&Slice<U8>` (zero payload copies) and returns entry spans:
+// OK:  [0u8 | count: u32 LE | (keyOffset: u64 LE, keyLength: u64 LE, valueOffset: u64 LE, valueLength: u64 LE)*]
+// Err: [1u8 | messageLen: u32 LE | message]
+internal fun kvDecodeFileSpans(fileBytes: &Slice<U8>): Bytes {
+  val minSize = KV_HEADER_BYTES +% KV_CHECKSUM_BYTES
+  if (fileBytes.len < minSize) {
+    var message = Bytes()
+    pushBytesLit(message, b"KV file too short: ")
+    pushDecimalU64(message, fileBytes.len)
+    pushBytesLit(message, b" bytes")
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  val bodyEnd = fileBytes.len -% KV_CHECKSUM_BYTES
+  val storedChecksum = readLe64(fileBytes, bodyEnd)
+  val computedChecksum = fnv1a64Range(fileBytes, 0u64, bodyEnd)
+  if (storedChecksum != computedChecksum) {
+    var message = Bytes()
+    pushBytesLit(message, b"KV file checksum mismatch: expected 0x")
+    pushHexLower64(message, computedChecksum)
+    pushBytesLit(message, b", got 0x")
+    pushHexLower64(message, storedChecksum)
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  val magic = readLe32(fileBytes, 0u64)
+  if (magic != KV_FILE_MAGIC) {
+    var message = Bytes()
+    pushBytesLit(message, b"invalid KV file magic: 0x")
+    pushHexLower32(message, magic)
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  val version = readLe32(fileBytes, 4u64)
+  if (version != KV_FILE_VERSION) {
+    var message = Bytes()
+    pushBytesLit(message, b"unsupported KV file version: ")
+    pushDecimalU64(message, version.toU64())
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  val count = readLe32(fileBytes, 8u64)
+  if (count > KV_MAX_ENTRIES) {
+    var message = Bytes()
+    pushBytesLit(message, b"KV entry count ")
+    pushDecimalU64(message, count.toU64())
+    pushBytesLit(message, b" exceeds max ")
+    pushDecimalU64(message, KV_MAX_ENTRIES.toU64())
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  var position = KV_HEADER_BYTES
+  val remaining = bodyEnd -% position
+  if (count.toU64() > (remaining >> 3u64)) {
+    val message = b"KV entry count exceeds remaining payload bytes"
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  var output = Bytes()
+  output.push(KV_RES_OK)
+  pushLe32(output, count)
+
+  for (_ in 0u64 until count.toU64()) {
+    if (bodyEnd -% position < 4u64) {
+      val message = b"truncated key length"
+      return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+    }
+    val keyLength = readLe32(fileBytes, position).toU64()
+    position = position +% 4u64
+    if (keyLength == 0u64 || keyLength > KV_MAX_KEY_BYTES || bodyEnd -% position < keyLength) {
+      val message = b"invalid or truncated key payload"
+      return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+    }
+    if (!isValidUtf8Range(fileBytes, position, position +% keyLength)) {
+      val message = b"invalid UTF-8 key"
+      return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+    }
+    val keyOffset = position
+    position = position +% keyLength
+
+    if (bodyEnd -% position < 4u64) {
+      val message = b"truncated value length"
+      return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+    }
+    val valueLength = readLe32(fileBytes, position).toU64()
+    position = position +% 4u64
+    if (bodyEnd -% position < valueLength) {
+      val message = b"truncated value payload"
+      return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+    }
+    val valueOffset = position
+    position = position +% valueLength
+
+    pushLe64(output, keyOffset)
+    pushLe64(output, keyLength)
+    pushLe64(output, valueOffset)
+    pushLe64(output, valueLength)
+  }
+
+  if (position != bodyEnd) {
+    var message = Bytes()
+    pushBytesLit(message, b"unexpected ")
+    pushDecimalU64(message, bodyEnd -% position)
+    pushBytesLit(message, b" trailing bytes in KV file")
+    return makeKvErr(KV_RES_ERR_CORRUPTED, message)
+  }
+
+  output
+}
+
+test "kv key validation checks empty and max length" {
+  val empty = b""
+  checkEq(kvValidateKeyBytes(empty.sub(0u64, empty.len)), KV_KEY_ERR_EMPTY)
+
+  val validKey = b"user.theme"
+  checkEq(kvValidateKeyBytes(validKey.sub(0u64, validKey.len)), KV_KEY_OK)
+
+  val maxKey = Bytes.zeros(KV_MAX_KEY_BYTES)
+  checkEq(kvValidateKeyBytes(maxKey.sub(0u64, maxKey.len)), KV_KEY_OK)
+
+  val tooLong = Bytes.zeros(KV_MAX_KEY_BYTES +% 1u64)
+  checkEq(kvValidateKeyBytes(tooLong.sub(0u64, tooLong.len)), KV_KEY_ERR_TOO_LONG)
+}
+
+test "kv zero-copy header, entry meta, streaming fnv1a64, and span decode roundtrip" {
+  val header = kvEncodeHeaderBytes(2u64)
+  checkEq(header.len, 13u64)
+  checkEq(header[0u64], KV_RES_OK)
+  // Verify CJKV magic bytes ("CJKV" LE = 0x43, 0x4A, 0x4B, 0x56)
+  checkEq(header[1u64], 0x43u8)
+  checkEq(header[2u64], 0x4Au8)
+  checkEq(header[3u64], 0x4Bu8)
+  checkEq(header[4u64], 0x56u8)
+
+  val firstKey = b"prefs.bin"
+  val firstValue = x"000102ff"
+  val firstMeta = kvEncodeEntryMetaBytes(firstKey.sub(0u64, firstKey.len), firstValue.len)
+  checkEq(firstMeta.len, 9u64)
+  checkEq(firstMeta[0u64], KV_RES_OK)
+
+  val secondKey = b"user.name"
+  val secondValue = b"Alice"
+  val secondMeta = kvEncodeEntryMetaBytes(secondKey.sub(0u64, secondKey.len), secondValue.len)
+  checkEq(secondMeta.len, 9u64)
+  checkEq(secondMeta[0u64], KV_RES_OK)
+
+  var file = Bytes()
+  pushSliceRange(file, header.sub(0u64, header.len), 1u64, 13u64)
+  pushSliceRange(file, firstMeta.sub(0u64, firstMeta.len), 1u64, 5u64)
+  pushBytesLit(file, firstKey)
+  pushSliceRange(file, firstMeta.sub(0u64, firstMeta.len), 5u64, 9u64)
+  pushBytesLit(file, firstValue)
+  pushSliceRange(file, secondMeta.sub(0u64, secondMeta.len), 1u64, 5u64)
+  pushBytesLit(file, secondKey)
+  pushSliceRange(file, secondMeta.sub(0u64, secondMeta.len), 5u64, 9u64)
+  pushBytesLit(file, secondValue)
+
+  // Streaming FNV-1a64 across two halves must match single-shot FNV-1a64
+  val split = file.len / 2u64
+  val firstHalfHash = fnv1a64Update(FNV1A_OFFSET_64, file.sub(0u64, split))
+  val streamingHash = fnv1a64Update(firstHalfHash, file.sub(split, file.len -% split))
+  val oneShotHash = fnv1a64Update(FNV1A_OFFSET_64, file.sub(0u64, file.len))
+  checkEq(streamingHash, oneShotHash)
+
+  pushLe64(file, streamingHash)
+
+  val decoded = kvDecodeFileSpans(file.sub(0u64, file.len))
+  checkEq(decoded[0u64], KV_RES_OK)
+  checkEq(readLe32(decoded.sub(0u64, decoded.len), 1u64), 2u32)
+  checkEq(decoded.len, 5u64 +% 2u64 *% 32u64)
+
+  val firstKeyOffset = readLe64(decoded.sub(0u64, decoded.len), 5u64)
+  val firstKeyLength = readLe64(decoded.sub(0u64, decoded.len), 13u64)
+  val firstValueOffset = readLe64(decoded.sub(0u64, decoded.len), 21u64)
+  val firstValueLength = readLe64(decoded.sub(0u64, decoded.len), 29u64)
+  checkEq(
+    sliceEqBytes(
+      file.sub(0u64, file.len),
+      firstKeyOffset,
+      firstKeyOffset +% firstKeyLength,
+      firstKey
+    ),
+    true
+  )
+  checkEq(
+    sliceEqBytes(
+      file.sub(0u64, file.len),
+      firstValueOffset,
+      firstValueOffset +% firstValueLength,
+      firstValue
+    ),
+    true
+  )
+
+  val secondKeyOffset = readLe64(decoded.sub(0u64, decoded.len), 37u64)
+  val secondKeyLength = readLe64(decoded.sub(0u64, decoded.len), 45u64)
+  val secondValueOffset = readLe64(decoded.sub(0u64, decoded.len), 53u64)
+  val secondValueLength = readLe64(decoded.sub(0u64, decoded.len), 61u64)
+  checkEq(
+    sliceEqBytes(
+      file.sub(0u64, file.len),
+      secondKeyOffset,
+      secondKeyOffset +% secondKeyLength,
+      secondKey
+    ),
+    true
+  )
+  checkEq(
+    sliceEqBytes(
+      file.sub(0u64, file.len),
+      secondValueOffset,
+      secondValueOffset +% secondValueLength,
+      secondValue
+    ),
+    true
+  )
+}
+
+test "kv decode rejects short, checksum mismatch, bad magic, bad version, invalid utf8, and trailing bytes" {
+  // 1. Too short
+  val shortBuffer = b"CJKV"
+  val shortResult = kvDecodeFileSpans(shortBuffer.sub(0u64, shortBuffer.len))
+  checkEq(shortResult[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 2. Bad magic (with valid checksum)
+  var badMagic = Bytes()
+  pushLe32(badMagic, 0x1234_5678u32)
+  pushLe32(badMagic, KV_FILE_VERSION)
+  pushLe32(badMagic, 0u32)
+  val badMagicChecksum = fnv1a64BytesFrom(badMagic, 0u64)
+  pushLe64(badMagic, badMagicChecksum)
+  val magicResult = kvDecodeFileSpans(badMagic.sub(0u64, badMagic.len))
+  checkEq(magicResult[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 3. Bad version (with valid checksum)
+  var badVersion = Bytes()
+  pushLe32(badVersion, KV_FILE_MAGIC)
+  pushLe32(badVersion, 99u32)
+  pushLe32(badVersion, 0u32)
+  val badVersionChecksum = fnv1a64BytesFrom(badVersion, 0u64)
+  pushLe64(badVersion, badVersionChecksum)
+  val versionResult = kvDecodeFileSpans(badVersion.sub(0u64, badVersion.len))
+  checkEq(versionResult[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 4. Trailing byte (with valid checksum)
+  var trailing = Bytes()
+  pushLe32(trailing, KV_FILE_MAGIC)
+  pushLe32(trailing, KV_FILE_VERSION)
+  pushLe32(trailing, 0u32)
+  trailing.push(0xAAu8)
+  val trailingChecksum = fnv1a64BytesFrom(trailing, 0u64)
+  pushLe64(trailing, trailingChecksum)
+  val trailingResult = kvDecodeFileSpans(trailing.sub(0u64, trailing.len))
+  checkEq(trailingResult[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 5. Invalid UTF-8 key (with valid checksum)
+  var badUtf8 = Bytes()
+  pushLe32(badUtf8, KV_FILE_MAGIC)
+  pushLe32(badUtf8, KV_FILE_VERSION)
+  pushLe32(badUtf8, 1u32)
+  pushLe32(badUtf8, 2u32)
+  badUtf8.push(0xFFu8)
+  badUtf8.push(0xFEu8)
+  pushLe32(badUtf8, 0u32)
+  val badUtf8Checksum = fnv1a64BytesFrom(badUtf8, 0u64)
+  pushLe64(badUtf8, badUtf8Checksum)
+  val utf8Result = kvDecodeFileSpans(badUtf8.sub(0u64, badUtf8.len))
+  checkEq(utf8Result[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 6. Corrupted checksum (flip bit in valid empty store)
+  var corruptedEmpty = Bytes()
+  pushLe32(corruptedEmpty, KV_FILE_MAGIC)
+  pushLe32(corruptedEmpty, KV_FILE_VERSION)
+  pushLe32(corruptedEmpty, 0u32)
+  val corruptedChecksum = fnv1a64BytesFrom(corruptedEmpty, 0u64)
+  pushLe64(corruptedEmpty, corruptedChecksum ^ 1u64)
+  val checksumResult = kvDecodeFileSpans(corruptedEmpty.sub(0u64, corruptedEmpty.len))
+  checkEq(checksumResult[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 7. Valid empty store decodes cleanly to count == 0
+  var validEmpty = Bytes()
+  pushLe32(validEmpty, KV_FILE_MAGIC)
+  pushLe32(validEmpty, KV_FILE_VERSION)
+  pushLe32(validEmpty, 0u32)
+  val emptyChecksum = fnv1a64BytesFrom(validEmpty, 0u64)
+  pushLe64(validEmpty, emptyChecksum)
+  val emptyResult = kvDecodeFileSpans(validEmpty.sub(0u64, validEmpty.len))
+  checkEq(emptyResult[0u64], KV_RES_OK)
+  checkEq(readLe32(emptyResult.sub(0u64, emptyResult.len), 1u64), 0u32)
+
+  // 8. Entry count > KV_MAX_ENTRIES rejected in encode header and decode
+  val overLimitEncodeResult = kvEncodeHeaderBytes(65_537u64)
+  checkEq(overLimitEncodeResult[0u64], KV_RES_ERR_BACKEND)
+
+  var overLimitFile = Bytes()
+  pushLe32(overLimitFile, KV_FILE_MAGIC)
+  pushLe32(overLimitFile, KV_FILE_VERSION)
+  pushLe32(overLimitFile, 65_537u32)
+  val overLimitChecksum = fnv1a64BytesFrom(overLimitFile, 0u64)
+  pushLe64(overLimitFile, overLimitChecksum)
+  val overLimitDecodeResult = kvDecodeFileSpans(overLimitFile.sub(0u64, overLimitFile.len))
+  checkEq(overLimitDecodeResult[0u64], KV_RES_ERR_CORRUPTED)
+
+  // 9. Zero-length key and >u32::MAX value rejected in entry meta; zero-length key rejected in decode
+  val emptyKey = b""
+  val emptyKeyMetaResult = kvEncodeEntryMetaBytes(emptyKey.sub(0u64, emptyKey.len), 0u64)
+  checkEq(emptyKeyMetaResult[0u64], KV_RES_ERR_INVALID_KEY)
+
+  val validKey = b"a"
+  val largeValueResult = kvEncodeEntryMetaBytes(validKey.sub(0u64, validKey.len), 0x1_0000_0000u64)
+  checkEq(largeValueResult[0u64], KV_RES_ERR_BACKEND)
+
+  var zeroKey = Bytes()
+  pushLe32(zeroKey, KV_FILE_MAGIC)
+  pushLe32(zeroKey, KV_FILE_VERSION)
+  pushLe32(zeroKey, 1u32)
+  pushLe32(zeroKey, 0u32)
+  pushLe32(zeroKey, 0u32)
+  val zeroKeyChecksum = fnv1a64BytesFrom(zeroKey, 0u64)
+  pushLe64(zeroKey, zeroKeyChecksum)
+  val zeroKeyResult = kvDecodeFileSpans(zeroKey.sub(0u64, zeroKey.len))
+  checkEq(zeroKeyResult[0u64], KV_RES_ERR_CORRUPTED)
+}

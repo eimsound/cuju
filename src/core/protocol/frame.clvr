@@ -1,0 +1,140 @@
+package cuju
+
+// Per-frame protocol header: version, render-mode bits, frame flags, next-frame delay and the FrameHeader codec.
+
+@noabort
+fun animMinNextFrameDelay(
+  currentDelayMilliseconds: U64,
+  requestedDelayMilliseconds: U64
+): U64 =
+  if (requestedDelayMilliseconds < currentDelayMilliseconds) {
+    requestedDelayMilliseconds
+  } else {
+    currentDelayMilliseconds
+  }
+
+const CUJU_PROTOCOL_VERSION: U32 = 1u32
+
+const CUJU_NO_NEXT_FRAME: U64 = 0xffff_ffff_ffff_ffffu64
+
+@derive(Eq, Show)
+enum RenderMode: U32 {
+  GpuScene = 0,
+  PaintSink = 1
+}
+
+const RENDER_MODE_MASK: U32 = 3u32
+
+const RENDER_FLAG_DISABLE_MEMO: U32 = 256u32
+
+const RENDER_FLAG_DISABLE_PATCH: U32 = 512u32
+
+const RENDER_FLAG_FORCE_FULL_REBUILD: U32 = 1024u32
+
+const FRAME_FLAG_HAS_CHANGES: U32 = 1u32
+
+const FRAME_FLAG_FULL_REDRAW: U32 = 2u32
+
+const FRAME_FLAG_QUIT_REQUESTED: U32 = 4u32
+
+const FRAME_FLAG_HAS_A11Y_DIFF: U32 = 8u32
+
+const FRAME_HEADER_BYTES: U64 = 64u64
+
+@derive(Eq)
+data FrameHeader(
+  val frameId: U64,
+  val nextFrameDelayMs: U64,
+  val protocolVersion: U32,
+  val renderMode: U32,
+  val flags: U32,
+  val clearColorRgba8: U32,
+  val clipCount: U32,
+  val quadCount: U32,
+  val shadowCount: U32,
+  val underlineCount: U32,
+  val monoSpriteCount: U32,
+  val polySpriteCount: U32,
+  val layerCount: U32,
+  val pathFillCount: U32
+)
+
+fun frameHeaderEmpty(frameId: U64, renderMode: U32, clearColorRgba8: U32): FrameHeader =
+  FrameHeader(
+    frameId = frameId,
+    nextFrameDelayMs = CUJU_NO_NEXT_FRAME,
+    protocolVersion = CUJU_PROTOCOL_VERSION,
+    renderMode = renderMode,
+    flags = 0u32,
+    clearColorRgba8 = clearColorRgba8,
+    clipCount = 0u32,
+    quadCount = 0u32,
+    shadowCount = 0u32,
+    underlineCount = 0u32,
+    monoSpriteCount = 0u32,
+    polySpriteCount = 0u32,
+    layerCount = 0u32,
+    pathFillCount = 0u32
+  )
+
+fun writeFrameHeader(output: &mut Buf<U8>, header: &FrameHeader) {
+  writeU64Le(output, header.frameId)
+  writeU64Le(output, header.nextFrameDelayMs)
+  writeU32Le(output, header.protocolVersion)
+  writeU32Le(output, header.renderMode)
+  writeU32Le(output, header.flags)
+  writeU32Le(output, header.clearColorRgba8)
+  writeU32Le(output, header.clipCount)
+  writeU32Le(output, header.quadCount)
+  writeU32Le(output, header.shadowCount)
+  writeU32Le(output, header.underlineCount)
+  writeU32Le(output, header.monoSpriteCount)
+  writeU32Le(output, header.polySpriteCount)
+  writeU32Le(output, header.layerCount)
+  writeU32Le(output, header.pathFillCount)
+}
+
+fun readFrameHeader(bytes: &Bytes, offset: U64): FrameHeader? {
+  if (offset > bytes.len || FRAME_HEADER_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + FRAME_HEADER_BYTES
+  val frameId = takeU64(bytes, cursor, end) ?: return null
+  val nextFrameDelayMilliseconds = takeU64(bytes, cursor, end) ?: return null
+  val protocolVersion = takeU32(bytes, cursor, end) ?: return null
+  val renderMode = takeU32(bytes, cursor, end) ?: return null
+  val flags = takeU32(bytes, cursor, end) ?: return null
+  val clearColorRgba8 = takeU32(bytes, cursor, end) ?: return null
+  val clipCount = takeU32(bytes, cursor, end) ?: return null
+  val quadCount = takeU32(bytes, cursor, end) ?: return null
+  val shadowCount = takeU32(bytes, cursor, end) ?: return null
+  val underlineCount = takeU32(bytes, cursor, end) ?: return null
+  val monochromeSpriteCount = takeU32(bytes, cursor, end) ?: return null
+  val polychromeSpriteCount = takeU32(bytes, cursor, end) ?: return null
+  val layerCount = takeU32(bytes, cursor, end) ?: return null
+  val pathFillCount = takeU32(bytes, cursor, end) ?: return null
+  FrameHeader(
+    frameId,
+    nextFrameDelayMilliseconds,
+    protocolVersion,
+    renderMode,
+    flags,
+    clearColorRgba8,
+    clipCount,
+    quadCount,
+    shadowCount,
+    underlineCount,
+    monochromeSpriteCount,
+    polychromeSpriteCount,
+    layerCount,
+    pathFillCount
+  )
+}
+
+law animMinNextFrameDelay_le_both(currentDelay: U64, requestedDelay: U64):
+  animMinNextFrameDelay(currentDelay, requestedDelay) <= currentDelay &&
+  animMinNextFrameDelay(currentDelay, requestedDelay) <= requestedDelay
+  proof by bv
+
+law animMinNextFrameDelay_no_next_identity(requestedDelay: U64):
+  animMinNextFrameDelay(CUJU_NO_NEXT_FRAME, requestedDelay) == requestedDelay
+  proof by bv

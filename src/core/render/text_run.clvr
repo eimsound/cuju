@@ -1,0 +1,118 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+
+// Backend-agnostic text run representation and dual-backend text emission (`GpuScene` / `PaintSink`).
+
+// Virtual font texture sentinels resolved by host GlyphAtlas (never collide with Renderer TextureId)
+const VIRTUAL_FONT_TEX_REGULAR: U32 = 0xFFFF_0001u32
+
+const VIRTUAL_FONT_TEX_BOLD: U32 = 0xFFFF_0002u32
+
+const VIRTUAL_FONT_TEX_MONO_REGULAR: U32 = 0xFFFF_0003u32
+
+const VIRTUAL_FONT_TEX_MONO_BOLD: U32 = 0xFFFF_0004u32
+
+/// A shaped text run built by UI text layout and consumed by presentation backends.
+data TextRun(
+  val x: F32,
+  val y: F32,
+  val text: String,
+  val fontSize: F32,
+  val colorRgba8: U32,
+  val bold: Bool,
+  val monospace: Bool,
+  val advances: Buf<F32>
+)
+
+/// Maps `(bold, monospace)` style flags to the GPU virtual font texture sentinel.
+@noabort
+fun virtualFontTextureId(bold: Bool, monospace: Bool): U32 =
+  if (monospace) {
+    if (bold) { VIRTUAL_FONT_TEX_MONO_BOLD } else { VIRTUAL_FONT_TEX_MONO_REGULAR }
+  } else if (bold) {
+    VIRTUAL_FONT_TEX_BOLD
+  } else {
+    VIRTUAL_FONT_TEX_REGULAR
+  }
+
+/// Maps monospace style flag to the `PaintSink` glyph-span font family id.
+@noabort
+fun textRunFontId(monospace: Bool): U32 =
+  if (monospace) { GLYPH_FONT_ID_MONOSPACE } else { GLYPH_FONT_ID_PROPORTIONAL }
+
+/// Packs `(bold, monospace)` into `PaintOp.DrawGlyphSpan` `spanFlags`.
+@noabort
+fun textRunSpanFlags(bold: Bool, monospace: Bool): U32 =
+  (if (bold) { GLYPH_SPAN_FLAG_BOLD } else { 0u32 }) |
+  (if (monospace) { GLYPH_SPAN_FLAG_MONOSPACE } else { 0u32 })
+
+/// Emits a `TextRun` into a `GpuScene` as virtual-font `MonoSprite` records.
+fun sceneDrawTextRun(scene: &mut GpuScene, run: &TextRun) {
+  val fontSize = run.fontSize
+  val glyphHeight = fontSize
+  val color = rgba8ToF32x4(run.colorRgba8)
+  val fontTexture = virtualFontTextureId(run.bold, run.monospace)
+  val physicalSize = fontSize * scene.scale
+  var glyphX = run.x
+  var isFirst = true
+  var index = 0u64
+  for (codepoint in run.text.codepoints()) {
+    val characterWidth = if (index < run.advances.len) { run.advances[index] } else { 0.0f32 }
+    val glyphBounds = snapRect(Rect(glyphX, run.y, characterWidth, glyphHeight), scene.scale)
+    val continuationFlag = if (isFirst) { 0.0f32 } else { 1.0f32 }
+    val monochromeSpriteIndex = scenePushMonoSprite(
+      scene,
+      fontTexture,
+      glyphBounds,
+      color,
+      codepoint.toF32(),
+      physicalSize,
+      0.0f32,
+      continuationFlag
+    )
+    if (monochromeSpriteIndex != NODE_NONE) {
+      isFirst = false
+    }
+    glyphX = glyphX + characterWidth
+    index = index +% 1u64
+  }
+}
+
+/// Emits a `TextRun` into a `PaintSink` stream as a `DrawGlyphSpan` op.
+fun psDrawTextRun(paintSink: &mut PaintSink, output: &mut Buf<U8>, run: &TextRun) {
+  val fontId = textRunFontId(run.monospace)
+  val spanFlags = textRunSpanFlags(run.bold, run.monospace)
+  val utf8 = run.text.utf8
+  psDrawGlyphSpan(
+    paintSink,
+    output,
+    run.x,
+    run.y,
+    fontId,
+    run.fontSize,
+    run.colorRgba8,
+    spanFlags,
+    utf8,
+    run.advances
+  )
+}
+
+law virtualFontTextureId_distinct(
+  firstBold: Bool,
+  firstMonospace: Bool,
+  secondBold: Bool,
+  secondMonospace: Bool
+):
+  (firstBold == secondBold && firstMonospace == secondMonospace) ||
+  virtualFontTextureId(firstBold, firstMonospace) !=
+  virtualFontTextureId(secondBold, secondMonospace)
+  proof by bv
+
+law textRunSpanFlags_bits(bold: Bool, monospace: Bool):
+  ((textRunSpanFlags(bold, monospace) & GLYPH_SPAN_FLAG_BOLD) != 0u32) == bold &&
+  ((textRunSpanFlags(bold, monospace) & GLYPH_SPAN_FLAG_MONOSPACE) != 0u32) == monospace
+  proof by bv

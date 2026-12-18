@@ -1,0 +1,46 @@
+package cuju
+
+import self.app.effect.*
+import self.app.platform.*
+import self.core.*
+
+// DesktopServiceRegistry: the drag and drop, menu and tray services of one app behind one value.
+
+data DesktopServiceRegistry(
+  val platform: HostPlatform,
+  val dragDrop: DragDropState,
+  val menus: SystemMenuState,
+  val tray: TrayIconState
+)
+
+fun desktopServiceRegistryNew(
+  platform: HostPlatform? = null,
+  menuBarSupported: Bool = true,
+  nativeContextSupported: Bool = true,
+  traySupported: Bool = true
+): DesktopServiceRegistry = DesktopServiceRegistry(
+  platform = platform ?: HostPlatform.Linux,
+  dragDrop = dragDropStateNew(),
+  menus = systemMenuStateNew(menuBarSupported, nativeContextSupported),
+  tray = trayIconStateNew(traySupported)
+)
+
+/// Bridges host `EffectEvent`s (such as `FilesDropped`) into the Desktop Service Registry.
+fun desktopServicesIngestEffectEvent(
+  registry: &mut DesktopServiceRegistry,
+  event: &EffectEvent,
+  pointerX: F32,
+  pointerY: F32
+): Bool {
+  var dragDrop = registry.dragDrop.share()
+  val handled = dragDropBridgeEffectEvent(dragDrop, event, pointerX, pointerY)
+  if (handled) {
+    registry = DesktopServiceRegistry(
+      platform = registry.platform,
+      dragDrop = dragDrop,
+      menus = registry.menus.share(),
+      tray = registry.tray.share()
+    )
+  }
+  handled
+}

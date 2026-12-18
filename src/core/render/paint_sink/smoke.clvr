@@ -1,0 +1,382 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Smoke test for PaintSink balance and retention.
+
+fun paintSinkSmoke(): U32 {
+  var paintSink = paintSinkNew()
+  var output = Bytes()
+
+  // Frame 1: exercise all 21 PaintOp variants + LIFO rejection
+  if (!psReset(paintSink, output)) { return 10u32 }
+  psFrameClear(paintSink, output, 0x2020_20ffu32, f32ToBits(2.0f32), 800u32, 600u32)
+
+  // Unbalanced pop on empty stack must fail
+  if (
+    psEndNode(paintSink, output) || psPopClip(paintSink, output) ||
+      psPopLayer(paintSink, output) || psPopTransform(paintSink, output)
+  ) {
+    return 11u32
+  }
+  // Retaining a dead/unmounted node must fail
+  if (psRetainNode(paintSink, output, 100u64, 0.0f32, 0.0f32)) { return 12u32 }
+
+  val rectangle = Rect(10.0f32, 20.0f32, 120.0f32, 48.0f32)
+  val color = ColorF32(0.2f32, 0.5f32, 0.9f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.4f32)
+  val radii = cornerRadiiUniform(6.0f32)
+
+  if (!psBeginNode(paintSink, output, 1u64, 0.0f32, 0.0f32, 800.0f32, 600.0f32, b"root")) {
+    return 13u32
+  }
+  // Reset inside open scope must fail
+  if (psReset(paintSink, output)) { return 14u32 }
+  // Duplicate active ancestor nodeId must fail
+  if (psBeginNode(paintSink, output, 1u64, 0.0f32, 0.0f32, 10.0f32, 10.0f32, b"dup")) {
+    return 15u32
+  }
+
+  if (!psPushClip(paintSink, output, rectangle, radii)) { return 16u32 }
+  // Mismatched pop (EndNode while top is Clip) must fail
+  if (
+    psEndNode(paintSink, output) || psPopLayer(paintSink, output) ||
+      psPopTransform(paintSink, output)
+  ) {
+    return 17u32
+  }
+
+  if (!psPushLayer(paintSink, output, 0.9f32, rectangle, radii, 4.0f32)) { return 18u32 }
+  if (!psPushTransform(paintSink, output, 1.25f32, 4.0f32, 8.0f32, 60.0f32, 24.0f32)) {
+    return 19u32
+  }
+  if (
+    paintSink.nodeDepth != 1u32 || paintSink.clipDepth != 1u32 ||
+      paintSink.layerDepth != 1u32 || paintSink.transformDepth != 1u32
+  ) {
+    return 20u32
+  }
+
+  if (!psBeginNode(paintSink, output, 2u64, 10.0f32, 20.0f32, 120.0f32, 48.0f32, b"card")) {
+    return 21u32
+  }
+  psFillQuad(paintSink, output, rectangle, color, borderColor, edgesUniform(1.0f32), radii)
+  psDrawShadow(
+    paintSink,
+    output,
+    rectangle,
+    radii,
+    0.0f32,
+    2.0f32,
+    4.0f32,
+    0.0f32,
+    borderColor,
+    0u32
+  )
+  psDrawUnderline(paintSink, output, rectangle, color, 2.0f32, 1u32)
+  var advances = Buf<F32>()
+  advances.push(8.0f32)
+  advances.push(8.0f32)
+  psDrawGlyphSpan(
+    paintSink,
+    output,
+    14.0f32,
+    36.0f32,
+    1u32,
+    14.0f32,
+    0xffff_ffffu32,
+    0u32,
+    b"ok",
+    advances
+  )
+  psDefinePath(paintSink, output, 7u32, 0u32, rectangle, b"M0 0L10 10Z")
+  psDrawPath(paintSink, output, 7u32, rectangle, 0u32, 1.0f32, 0x00ff_00ffu32)
+  psDrawImage(paintSink, output, 3u32, rectangle, rectangle, radii, 0xffff_ffffu32, 0u32)
+  psReleaseBitmap(paintSink, output, 3u32)
+  psPlaceTextField(
+    paintSink,
+    output,
+    50u64,
+    rectangle,
+    1u32,
+    0u32,
+    2u32,
+    14.0f32,
+    0xffff_ffffu32,
+    b"hi"
+  )
+  if (!psEndNode(paintSink, output)) { return 22u32 }
+
+  if (!psBeginNode(paintSink, output, 3u64, 10.0f32, 80.0f32, 120.0f32, 32.0f32, b"temp")) {
+    return 23u32
+  }
+  if (!psEndNode(paintSink, output)) { return 24u32 }
+
+  if (
+    !psPopTransform(paintSink, output) || !psPopLayer(paintSink, output) ||
+      !psPopClip(paintSink, output) || !psEndNode(paintSink, output)
+  ) {
+    return 25u32
+  }
+  if (!psIsBalanced(paintSink)) { return 26u32 }
+  val droppedFrame1 = psFlushDrops(paintSink, output)
+  if (droppedFrame1 != 0u32) { return 27u32 }
+
+  // Frame 2: retain node 2, drop unmounted node 3 automatically via psFlushDrops, explicit DropNode(99)
+  psBeginFrame(paintSink)
+  psFrameClear(paintSink, output, 0x2020_20ffu32, f32ToBits(2.0f32), 800u32, 600u32)
+  if (!psBeginNode(paintSink, output, 1u64, 0.0f32, 0.0f32, 800.0f32, 600.0f32, b"root")) {
+    return 30u32
+  }
+  if (!psRetainNode(paintSink, output, 2u64, 10.0f32, 20.0f32)) { return 31u32 }
+  if (!psEndNode(paintSink, output)) { return 32u32 }
+  // MF-4.4: Node 3 was unvisited under closed parent 1, so it is already pruned and cannot be retained in same frame!
+  if (psCanRetain(paintSink, 3u64) || psRetainNode(paintSink, output, 3u64, 0.0f32, 0.0f32)) {
+    return 35u32
+  }
+  if (!psDropNode(paintSink, output, 99u64)) { return 36u32 }
+  val droppedFrame2 = psFlushDrops(paintSink, output)
+  if (
+    droppedFrame2 != 1u32 || paintSink.retainCount != 1u32 || paintSink.dropCount != 2u32 ||
+      !psIsBalanced(paintSink)
+  ) {
+    return 33u32
+  }
+  // Node 3 is now dead and cannot be retained in Frame 3
+  psBeginFrame(paintSink)
+  if (psRetainNode(paintSink, output, 3u64, 0.0f32, 0.0f32)) { return 34u32 }
+
+  // Round-trip decode every single PaintOp record in `output`
+  var offset = 0u64
+  var decodedOperations = 0u32
+  var sawRetain2 = false
+  var sawDrop3 = false
+  while (offset < output.len) decreases (output.len - offset) {
+    val decoded = decodePaintOp(output, offset) ?: return 40u32
+    if (paintOpRetainedId(decoded.operation) == 2u64) { sawRetain2 = true }
+    if (paintOpDroppedId(decoded.operation) == 3u64) { sawDrop3 = true }
+    offset = decoded.nextOffset
+    decodedOperations = decodedOperations +% 1u32
+  }
+  if (offset != output.len || decodedOperations != 29u32 || !sawRetain2 || !sawDrop3) {
+    return 41u32
+  }
+
+  // Regression tests for MF-4 & NIT 5:
+  // 1. Reject nodeId == 0u64 sentinel in psBeginNode & psDropNode
+  var secondPaintSink = paintSinkNew()
+  var secondOutput = Bytes()
+  if (
+    psBeginNode(secondPaintSink, secondOutput, 0u64, 0.0f32, 0.0f32, 10.0f32, 10.0f32, b"zero")
+  ) {
+    return 50u32
+  }
+  if (psDropNode(secondPaintSink, secondOutput, 0u64) || secondOutput.len != 0u64) { return 51u32 }
+
+  // Build tree 10 -> 20 -> 30 in frame 1
+  if (
+    !psBeginNode(secondPaintSink, secondOutput, 10u64, 0.0f32, 0.0f32, 100.0f32, 100.0f32, b"p10")
+  ) {
+    return 52u32
+  }
+  // NIT 5: psFlushDrops inside open scope must be a safe no-op
+  val lengthBeforeFlush = secondOutput.len
+  if (psFlushDrops(
+    secondPaintSink,
+    secondOutput
+  ) != 0u32 || secondOutput.len != lengthBeforeFlush) {
+    return 53u32
+  }
+  if (
+    !psBeginNode(secondPaintSink, secondOutput, 20u64, 0.0f32, 0.0f32, 80.0f32, 80.0f32, b"c20")
+  ) {
+    return 54u32
+  }
+  if (
+    !psBeginNode(secondPaintSink, secondOutput, 30u64, 0.0f32, 0.0f32, 40.0f32, 40.0f32, b"g30")
+  ) {
+    return 55u32
+  }
+  if (
+    !psEndNode(secondPaintSink, secondOutput) || !psEndNode(secondPaintSink, secondOutput) ||
+      !psEndNode(secondPaintSink, secondOutput)
+  ) {
+    return 56u32
+  }
+  if (psFlushDrops(secondPaintSink, secondOutput) != 0u32) { return 57u32 }
+
+  // Frame 2: open 20, then:
+  // - MF-4.1: retaining ancestor 10 (whose descendant 20 is active) must fail to prevent cycle 20 -> 10 -> 20
+  // - MF-4.2: dropping active 20 or ancestor 10 of active 20 must return false without mutating secondOutput
+  psBeginFrame(secondPaintSink)
+  if (
+    !psBeginNode(secondPaintSink, secondOutput, 20u64, 0.0f32, 0.0f32, 80.0f32, 80.0f32, b"c20")
+  ) {
+    return 58u32
+  }
+  if (
+    psCanRetain(secondPaintSink, 10u64) ||
+      psRetainNode(secondPaintSink, secondOutput, 10u64, 0.0f32, 0.0f32)
+  ) {
+    return 59u32
+  }
+  val lengthBeforeBadDrop = secondOutput.len
+  if (
+    psDropNode(secondPaintSink, secondOutput, 20u64) ||
+      psDropNode(secondPaintSink, secondOutput, 10u64) || secondOutput.len != lengthBeforeBadDrop
+  ) {
+    return 60u32
+  }
+  // Close 20 without visiting 30 -> MF-4.4 prunes 30 immediately in same frame!
+  if (!psEndNode(secondPaintSink, secondOutput)) { return 61u32 }
+  if (
+    psCanRetain(secondPaintSink, 30u64) ||
+      psRetainNode(secondPaintSink, secondOutput, 30u64, 0.0f32, 0.0f32)
+  ) {
+    return 62u32
+  }
+  // Now 10 is no longer ancestor of an active node -> explicit drop succeeds; flush drops remaining unvisited 30
+  if (!psDropNode(secondPaintSink, secondOutput, 10u64)) { return 63u32 }
+  val flushed = psFlushDrops(secondPaintSink, secondOutput)
+  if (flushed != 1u32 || !psIsBalanced(secondPaintSink)) { return 64u32 }
+
+  // Typed stream helpers: psPatchClearColor (with and without Reset), psPatchOpInPlace, psReorderSlices
+  val streamResult = paintSinkStreamSmoke()
+  if (streamResult != 1u32) { return streamResult }
+  1u32
+}
+
+private fun verifyPatchedFrameClear(
+  operation: &PaintOp,
+  expectedRgba: U32,
+  expectedWidth: U32
+): Bool = when (operation) {
+  is PaintOp.FrameClear -> operation.rgba8 == expectedRgba && operation.widthPixels == expectedWidth
+  else -> false
+}
+
+private fun verifyPatchedRootQuad(
+  operation: &PaintOp,
+  expectedRgba: U32,
+  expectedWidth: F32
+): Bool = when (operation) {
+  is PaintOp.FillQuad -> {
+    val expected = rgba8ToF32x4(expectedRgba)
+    f32ToBits(operation.background.r) == f32ToBits(expected.r) &&
+      f32ToBits(operation.background.g) == f32ToBits(expected.g) &&
+      f32ToBits(operation.background.b) == f32ToBits(expected.b) &&
+      f32ToBits(operation.background.a) == f32ToBits(expected.a) &&
+      f32ToBits(operation.bounds.width) == f32ToBits(expectedWidth)
+  }
+  else -> false
+}
+
+private fun paintSinkStreamSmoke(): U32 {
+  val newColor = 0x1122_33ffu32
+  val viewport = Rect(0.0f32, 0.0f32, 640.0f32, 480.0f32)
+  // 1. With leading Reset
+  var paintSink = paintSinkNew()
+  var output = Bytes()
+  if (!psReset(paintSink, output)) { return 70u32 }
+  psFrameClear(paintSink, output, 0xf3f3_f3ffu32, f32ToBits(1.0f32), 640u32, 480u32)
+  if (!psBeginNode(paintSink, output, 1u64, 0.0f32, 0.0f32, 640.0f32, 480.0f32, b"root")) {
+    return 71u32
+  }
+  psFillQuad(
+    paintSink,
+    output,
+    viewport,
+    rgba8ToF32x4(0xf3f3_f3ffu32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  val transformOffset = output.len
+  if (!psPushTransform(paintSink, output, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)) { return 72u32 }
+  if (!psPopTransform(paintSink, output) || !psEndNode(paintSink, output)) { return 73u32 }
+
+  if (!psPatchClearColor(output, newColor)) { return 74u32 }
+  // Patch PushTransform in place; reject mismatched op length (EndNode vs PushTransform)
+  if (psPatchOpInPlace(output, transformOffset, PaintOp.EndNode)) { return 75u32 }
+  if (!psPatchOpInPlace(
+    output,
+    transformOffset,
+    PaintOp.PushTransform(2.0f32, 10.0f32, 20.0f32, 0.0f32, 0.0f32)
+  )) {
+    return 76u32
+  }
+
+  val decoded0 = decodePaintOp(output, 0u64) ?: return 77u32
+  val decoded1 = decodePaintOp(output, decoded0.nextOffset) ?: return 78u32
+  val decoded2 = decodePaintOp(output, decoded1.nextOffset) ?: return 79u32
+  val decoded3 = decodePaintOp(output, decoded2.nextOffset) ?: return 80u32
+  if (
+    !verifyPatchedFrameClear(decoded1.operation, newColor, 640u32) ||
+      !verifyPatchedRootQuad(decoded3.operation, newColor, 640.0f32)
+  ) {
+    return 81u32
+  }
+
+  // 2. Without leading Reset
+  var paintSinkWithoutReset = paintSinkNew()
+  var secondOutput = Bytes()
+  psFrameClear(
+    paintSinkWithoutReset,
+    secondOutput,
+    0x2020_20ffu32,
+    f32ToBits(2.0f32),
+    320u32,
+    200u32
+  )
+  if (
+    !psBeginNode(
+      paintSinkWithoutReset,
+      secondOutput,
+      2u64,
+      0.0f32,
+      0.0f32,
+      320.0f32,
+      200.0f32,
+      b"root"
+    )
+  ) {
+    return 82u32
+  }
+  psFillQuad(
+    paintSinkWithoutReset,
+    secondOutput,
+    Rect(0.0f32, 0.0f32, 320.0f32, 200.0f32),
+    rgba8ToF32x4(0x2020_20ffu32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  if (!psEndNode(paintSinkWithoutReset, secondOutput)) { return 83u32 }
+  if (!psPatchClearColor(secondOutput, 0x4455_66ffu32)) { return 84u32 }
+  val entry0 = decodePaintOp(secondOutput, 0u64) ?: return 85u32
+  val entry1 = decodePaintOp(secondOutput, entry0.nextOffset) ?: return 86u32
+  val entry2 = decodePaintOp(secondOutput, entry1.nextOffset) ?: return 87u32
+  if (
+    !verifyPatchedFrameClear(entry0.operation, 0x4455_66ffu32, 320u32) ||
+      !verifyPatchedRootQuad(entry2.operation, 0x4455_66ffu32, 320.0f32)
+  ) {
+    return 88u32
+  }
+
+  // 3. psReorderSlices permutes two contiguous child slices while leaving prefix/suffix intact
+  var raw = Bytes()
+  raw.append(b"PRE[AA][BBB]POST")
+  var starts = Buf<U64>()
+  starts.push(3u64)
+  starts.push(7u64)
+  var ends = Buf<U64>()
+  ends.push(7u64)
+  ends.push(12u64)
+  var permutation = Buf<U64>()
+  permutation.push(1u64)
+  permutation.push(0u64)
+  psReorderSlices(raw, starts, ends, permutation)
+  if (raw != b"PRE[BBB][AA]POST") { return 89u32 }
+  1u32
+}

@@ -1,0 +1,333 @@
+package cuju
+
+import self.app.platform.*
+import self.core.*
+
+// System menu state: installing the bar, context-menu requests, item activation (toggle / radio)
+// and shortcut dispatch.
+
+@derive(Eq)
+data SystemMenuActivation(
+  val menuItemId: U32,
+  val checkedAfter: Bool,
+  val fromContextMenu: Bool,
+  val contextRequestId: U32
+)
+
+data SystemMenuState(
+  val menuBarSupported: Bool,
+  val nativeContextSupported: Bool,
+  val menuBarRegistered: Bool,
+  val menuBar: SystemMenuBarSpec,
+  val activeContextMenu: NativeContextMenuSpec?,
+  val nextContextRequestId: U32,
+  val lastActivation: SystemMenuActivation?,
+  val revision: U32
+)
+
+private data MenuActivateResult(val matched: Bool, val checkedAfter: Bool)
+
+/// Recursively activates `targetId` in `items` (toggling `Toggle` and enforcing `Radio` exclusivity).
+internal fun menuActivateInList(
+  items: &mut Buf<SystemMenuItem>,
+  targetId: U32,
+  remainingDepth: U32
+): MenuActivateResult
+  decreases (remainingDepth) {
+    // First check direct children for match
+    var foundIndex = items.len
+    var foundKind = SystemMenuItemKind.Separator
+    var foundGroup = 0u32
+    var foundChecked = false
+    for (i in 0u64 until items.len) {
+      val itemOption = items.get(i)
+      if (itemOption != null && itemOption.id == targetId && itemOption.id != 0u32) {
+        if (
+          !itemOption.enabled || itemOption.kind == SystemMenuItemKind.Separator ||
+            itemOption.kind == SystemMenuItemKind.Header ||
+            itemOption.kind == SystemMenuItemKind.Submenu
+        ) {
+          return MenuActivateResult(false, false)
+        }
+        foundIndex = i
+        foundKind = itemOption.kind
+        foundGroup = itemOption.radioGroup
+        foundChecked = itemOption.checked
+        break
+      }
+    }
+
+    if (foundIndex < items.len) {
+      var nextChecked = foundChecked
+      if (foundKind == SystemMenuItemKind.Toggle) {
+        nextChecked = !foundChecked
+        val itemOption = items.get(foundIndex)
+        if (itemOption != null) {
+          items[foundIndex] = SystemMenuItem(
+            id = itemOption.id,
+            kind = itemOption.kind,
+            label = itemOption.label.share(),
+            keyCode = itemOption.keyCode,
+            abstractModifiers = itemOption.abstractModifiers,
+            enabled = itemOption.enabled,
+            checked = nextChecked,
+            radioGroup = itemOption.radioGroup,
+            children = itemOption.children.share()
+          )
+        }
+      } else if (foundKind == SystemMenuItemKind.Radio) {
+        nextChecked = true
+        for (i in 0u64 until items.len) {
+          val itemOption = items.get(i)
+          if (
+            itemOption != null && itemOption.kind == SystemMenuItemKind.Radio &&
+              itemOption.radioGroup == foundGroup
+          ) {
+            val isTarget = i == foundIndex
+            items[i] = SystemMenuItem(
+              id = itemOption.id,
+              kind = itemOption.kind,
+              label = itemOption.label.share(),
+              keyCode = itemOption.keyCode,
+              abstractModifiers = itemOption.abstractModifiers,
+              enabled = itemOption.enabled,
+              checked = isTarget,
+              radioGroup = itemOption.radioGroup,
+              children = itemOption.children.share()
+            )
+          }
+        }
+      }
+      return MenuActivateResult(true, nextChecked)
+    }
+
+    if (remainingDepth == 0u32) { return MenuActivateResult(false, false) }
+
+    // Recurse into enabled submenus
+    for (i in 0u64 until items.len) {
+      val itemOption = items.get(i)
+      if (itemOption != null && itemOption.kind == SystemMenuItemKind.Submenu && itemOption.enabled) {
+        var children = itemOption.children.share()
+        val submenuResult = menuActivateInList(children, targetId, remainingDepth -% 1u32)
+        if (submenuResult.matched) {
+          items[i] = SystemMenuItem(
+            id = itemOption.id,
+            kind = itemOption.kind,
+            label = itemOption.label.share(),
+            keyCode = itemOption.keyCode,
+            abstractModifiers = itemOption.abstractModifiers,
+            enabled = itemOption.enabled,
+            checked = itemOption.checked,
+            radioGroup = itemOption.radioGroup,
+            children = children
+          )
+          return submenuResult
+        }
+      }
+    }
+    MenuActivateResult(false, false)
+  }
+
+private fun menuFindShortcutInList(
+  items: &Buf<SystemMenuItem>,
+  eventKeyCode: U32,
+  eventModifiers: U32,
+  platform: HostPlatform,
+  remainingDepth: U32
+): U32
+  decreases (remainingDepth) {
+    for (i in 0u64 until items.len) {
+      val itemOption = items.get(i)
+      if (itemOption != null && itemOption.enabled) {
+        if (itemOption.kind == SystemMenuItemKind.Submenu) {
+          if (remainingDepth > 0u32) {
+            val hit = menuFindShortcutInList(
+              itemOption.children,
+              eventKeyCode,
+              eventModifiers,
+              platform,
+              remainingDepth -% 1u32
+            )
+            if (hit != 0u32) { return hit }
+          }
+        } else if (
+          itemOption.kind != SystemMenuItemKind.Separator &&
+            itemOption.kind != SystemMenuItemKind.Header &&
+            itemOption.id != 0u32 &&
+            shortcutMatches(
+              itemOption.keyCode,
+              itemOption.abstractModifiers,
+              eventKeyCode,
+              eventModifiers,
+              platform
+            )
+        ) {
+          return itemOption.id
+        }
+      }
+    }
+    0u32
+  }
+
+fun systemMenuStateNew(
+  menuBarSupported: Bool = true,
+  nativeContextSupported: Bool = true
+): SystemMenuState = SystemMenuState(
+  menuBarSupported = menuBarSupported,
+  nativeContextSupported = nativeContextSupported,
+  menuBarRegistered = false,
+  menuBar = SystemMenuBarSpec(Buf<SystemMenuTop>()),
+  activeContextMenu = null,
+  nextContextRequestId = 1u32,
+  lastActivation = null,
+  revision = 0u32
+)
+
+fun systemMenuBarSet(state: &mut SystemMenuState, specification: SystemMenuBarSpec) {
+  var menusCopy = Buf<SystemMenuTop>.withCapacity(specification.menus.len)
+  for (i in 0u64 until specification.menus.len) {
+    val menu = specification.menus.get(i)
+    if (menu != null) {
+      menusCopy.push(
+        SystemMenuTop(
+          menu.id,
+          menu.label.share(),
+          menuCopyItemList(menu.items, DESKTOP_MAX_MENU_DEPTH)
+        )
+      )
+    }
+  }
+  val hasMenus = menusCopy.len > 0u64
+  state = SystemMenuState(
+    menuBarSupported = state.menuBarSupported,
+    nativeContextSupported = state.nativeContextSupported,
+    menuBarRegistered = hasMenus,
+    menuBar = SystemMenuBarSpec(menusCopy),
+    activeContextMenu = state.activeContextMenu.share(),
+    nextContextRequestId = state.nextContextRequestId,
+    lastActivation = state.lastActivation,
+    revision = state.revision +% 1u32
+  )
+}
+
+fun systemMenuBarClear(state: &mut SystemMenuState) {
+  systemMenuBarSet(state, SystemMenuBarSpec(Buf<SystemMenuTop>()))
+}
+
+fun systemContextMenuRequest(
+  state: &mut SystemMenuState,
+  anchorX: F32,
+  anchorY: F32,
+  items: Buf<SystemMenuItem>
+): U32 {
+  val requestId =
+    if (state.nextContextRequestId == 0u32) { 1u32 } else { state.nextContextRequestId }
+  val nextRequestId = if (requestId == 0xffff_ffffu32) { 1u32 } else { requestId +% 1u32 }
+  val contextMenu = NativeContextMenuSpec(
+    requestId = requestId,
+    anchorX = anchorX,
+    anchorY = anchorY,
+    items = menuCopyItemList(items, DESKTOP_MAX_MENU_DEPTH)
+  )
+  state = SystemMenuState(
+    menuBarSupported = state.menuBarSupported,
+    nativeContextSupported = state.nativeContextSupported,
+    menuBarRegistered = state.menuBarRegistered,
+    menuBar = state.menuBar.share(),
+    activeContextMenu = Some(contextMenu),
+    nextContextRequestId = nextRequestId,
+    lastActivation = state.lastActivation,
+    revision = state.revision +% 1u32
+  )
+  requestId
+}
+
+fun systemContextMenuDismiss(state: &mut SystemMenuState) {
+  state = SystemMenuState(
+    menuBarSupported = state.menuBarSupported,
+    nativeContextSupported = state.nativeContextSupported,
+    menuBarRegistered = state.menuBarRegistered,
+    menuBar = state.menuBar.share(),
+    activeContextMenu = null,
+    nextContextRequestId = state.nextContextRequestId,
+    lastActivation = state.lastActivation,
+    revision = state.revision +% 1u32
+  )
+}
+
+fun systemMenuActivateItem(
+  state: &mut SystemMenuState,
+  itemId: U32,
+  fromContextMenu: Bool = false
+): SystemMenuActivation? {
+  if (fromContextMenu) {
+    val contextMenuOption = state.activeContextMenu.share() ?: return null
+    var items = contextMenuOption.items.share()
+    val result = menuActivateInList(items, itemId, DESKTOP_MAX_MENU_DEPTH)
+    if (!result.matched) { return null }
+    val activation =
+      SystemMenuActivation(itemId, result.checkedAfter, true, contextMenuOption.requestId)
+    state = SystemMenuState(
+      menuBarSupported = state.menuBarSupported,
+      nativeContextSupported = state.nativeContextSupported,
+      menuBarRegistered = state.menuBarRegistered,
+      menuBar = state.menuBar.share(),
+      activeContextMenu = null,
+      nextContextRequestId = state.nextContextRequestId,
+      lastActivation = Some(activation),
+      revision = state.revision +% 1u32
+    )
+    return Some(activation)
+  }
+
+  var menus = state.menuBar.menus.share()
+  for (i in 0u64 until menus.len) {
+    val menuOption = menus.get(i)
+    if (menuOption != null) {
+      var items = menuOption.items.share()
+      val result = menuActivateInList(items, itemId, DESKTOP_MAX_MENU_DEPTH)
+      if (result.matched) {
+        menus[i] = SystemMenuTop(menuOption.id, menuOption.label.share(), items)
+        val activation = SystemMenuActivation(itemId, result.checkedAfter, false, 0u32)
+        state = SystemMenuState(
+          menuBarSupported = state.menuBarSupported,
+          nativeContextSupported = state.nativeContextSupported,
+          menuBarRegistered = state.menuBarRegistered,
+          menuBar = SystemMenuBarSpec(menus),
+          activeContextMenu = state.activeContextMenu.share(),
+          nextContextRequestId = state.nextContextRequestId,
+          lastActivation = Some(activation),
+          revision = state.revision +% 1u32
+        )
+        return Some(activation)
+      }
+    }
+  }
+  null
+}
+
+fun systemMenuDispatchShortcut(
+  state: &mut SystemMenuState,
+  eventKeyCode: U32,
+  eventModifiers: U32,
+  platform: HostPlatform
+): SystemMenuActivation? {
+  if (!state.menuBarRegistered) { return null }
+  val menus = state.menuBar.menus.share()
+  for (i in 0u64 until menus.len) {
+    val menuOption = menus.get(i)
+    if (menuOption != null) {
+      val hitId = menuFindShortcutInList(
+        menuOption.items,
+        eventKeyCode,
+        eventModifiers,
+        platform,
+        DESKTOP_MAX_MENU_DEPTH
+      )
+      if (hitId != 0u32) {
+        return systemMenuActivateItem(state, hitId, false)
+      }
+    }
+  }
+  null
+}

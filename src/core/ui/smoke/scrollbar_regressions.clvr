@@ -1,0 +1,448 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+import self.core.ui.scrollbar.*
+
+// Scrollbar regression checks: modes, memoization, nesting and edge cases.
+
+private fun sbSmokeAlwaysShownRuntime(): UiRuntime {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetScrollBarMode(runtime, ScrollBarMode.AlwaysShown)
+  runtime
+}
+
+// PointerLeave followed by Tick frames does NOT get stuck hovered (contracts & hides cleanly)
+private fun sbSmokePointerLeave(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  { val _ = sbSmokeView(runtime, "lv_sv", sbSmokeTick(1000u64)) }
+  { val _ = sbSmokeView(runtime, "lv_sv", sbSmokeMoveTick(192.0f32, 60.0f32, 1100u64)) }
+  { val _ = sbSmokeView(runtime, "lv_sv", sbSmokeTick(1267u64)) }
+  if (runtime.prevScene.quads.len != 3u64 || runtime.prevScene.pathFills.len != 2u64) {
+    return 210u32
+  }
+  val leave = sbSmokeView(runtime, "lv_sv", sbSmokeLeaveTick(2000u64))
+  if (runtime.hoveredId != 0u64 || leave.header.nextFrameDelayMs != SCROLLBAR_CONTRACT_DELAY_MS) {
+    return 211u32
+  }
+  // Subsequent plain Tick frames still have pointerX=192, pointerY=60; hoveredId==0 must keep bar unhovered
+  val contracting = sbSmokeView(runtime, "lv_sv", sbSmokeTick(2500u64))
+  if (contracting.header.nextFrameDelayMs != 0u64) { return 212u32 }
+  val _ = sbSmokeView(runtime, "lv_sv", sbSmokeTick(2667u64))
+  if (
+    runtime.prevScene.quads.len != 2u64 || runtime.prevScene.pathFills.len != 0u64 ||
+      !sbSmokeNear(runtime.prevScene.quads[1u64].boundsWidth, 2.0f32)
+  ) {
+    return 213u32
+  }
+  val hidden = sbSmokeView(runtime, "lv_sv", sbSmokeTick(4083u64))
+  if (
+    runtime.prevScene.quads.len != 1u64 || hidden.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 214u32
+  }
+  1u32
+}
+
+// A scroll view fully covered by an interactive overlay node; returns the scroll offset.
+private fun sbSmokeOccludedView(runtime: &mut UiRuntime, input: &Bytes): F32 {
+  var scrollY = 0.0f32
+  val _ = uiSmokeFrame(runtime, input) {
+    scrollY = scrollView("occ_sv", 200.0f32, 200.0f32, 0.0f32, 0.0f32) {
+      val _ = allocRect(180.0f32, 1000.0f32)
+    }
+    beginOverlay()
+    val overlayId = childId("occ_modal")
+    val _ = pushArenaNode(
+      overlayId,
+      NodeKind.Button,
+      NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+      overlayId,
+      0u64,
+      Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+      NODE_NONE
+    )
+    endOverlay()
+  }
+  scrollY
+}
+
+// Overlay occlusion prevents an occluded scrollbar from stealing hover or clicks
+private fun sbSmokeOverlayOcclusion(): U32 {
+  var runtime = sbSmokeAlwaysShownRuntime()
+  val _ = sbSmokeOccludedView(runtime, sbSmokeTick(1000u64))
+  val pressed = sbSmokeOccludedView(runtime, sbSmokeDownTick(192.0f32, 160.0f32, 1050u64))
+  if (pressed != 0.0f32) { return 215u32 }
+  1u32
+}
+
+// The wheel over a popup or a modal does not wake the hidden bar of the view behind it.
+private fun sbSmokeWheelInFront(flags: U32): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var wheel = Bytes()
+  encodeInputEvent(wheel, InputEvent.Scroll(50.0f32, 50.0f32, 0.0f32, 40.0f32, 0u32))
+  wheel.append(sbSmokeTick(4100u64))
+  val frames = [sbSmokeTick(1000u64), sbSmokeTick(3500u64), sbSmokeTick(4000u64), wheel]
+  for (k in 0u64 until 4u64) {
+    val _ = uiSmokeFrame(runtime, frames[k]) {
+      {
+        val _ = scrollView("front_sv", 200.0f32, 120.0f32, 0.0f32, 0.0f32) {
+          val _ = allocRect(180.0f32, 600.0f32)
+        }
+      }
+      beginOverlay()
+      val _ = pushArenaNode(
+        99u64,
+        NodeKind.Popup,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | flags,
+        99u64,
+        0u64,
+        Rect(0.0f32, 0.0f32, 100.0f32, 100.0f32),
+        NODE_NONE
+      )
+      endOverlay()
+    }
+    if (k == 0u64 && runtime.prevScene.quads.len != 2u64) { return 216u32 }
+  }
+  if (runtime.prevScene.quads.len != 1u64) { return 217u32 }
+  1u32
+}
+
+private fun sbSmokeMemoBody(ui: &mut Ui) {
+  ui.memo("sb_memo", true, 42u64) {
+    val _ = scrollView("m_sv", 200.0f32, 120.0f32, 0.0f32, 0.0f32) {
+      val _ = allocRect(180.0f32, 600.0f32)
+    }
+  }
+}
+
+// `same`: the fast frame matches the naive one byte for byte and in its next wake-up.
+private data SbParityFrame(val fast: UiFrameResult, val same: Bool)
+
+private fun sbSmokeParityFrame(
+  fastRuntime: &mut UiRuntime,
+  naiveRuntime: &mut UiRuntime,
+  input: &Bytes,
+  switchMode: ScrollBarMode? = null
+): SbParityFrame {
+  val gpu = RenderMode.GpuScene.discriminant
+  var fastSceneBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val fast = uiStepFast(
+    fastRuntime,
+    input,
+    gpu,
+    fastSceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    if (switchMode != null) { setScrollBarMode(switchMode) }
+    sbSmokeMemoBody(this)
+  }
+  val naive = uiStepNaive(
+    naiveRuntime,
+    input,
+    gpu,
+    naiveSceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    if (switchMode != null) { setScrollBarMode(switchMode) }
+    sbSmokeMemoBody(this)
+  }
+  SbParityFrame(
+    fast,
+    scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) &&
+      fast.header.nextFrameDelayMs == naive.header.nextFrameDelayMs
+  )
+}
+
+// stepFast == stepNaive parity inside ui.memo(...) across AutoHide fade, idle hit and pointer-move wake-up
+private fun sbSmokeMemoAutoHide(fastRuntime: &mut UiRuntime, naiveRuntime: &mut UiRuntime): U32 {
+  val mount = sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeTick(1000u64))
+  if (!mount.same) { return 216u32 }
+  // Mid-fade at t=3041: pending timer bypasses memo hit -> exact fade parity
+  val fading = sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeTick(3041u64))
+  if (!fading.same || fading.fast.header.nextFrameDelayMs != 0u64) { return 217u32 }
+  // Fade finishes at t=3083 -> hidden & no pending timer
+  val hidden = sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeTick(3083u64))
+  if (
+    !hidden.same || fastRuntime.prevScene.quads.len != 1u64 ||
+      hidden.fast.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 218u32
+  }
+  // Idle tick at t=3500 -> stepFast hits memo (>0) while matching stepNaive byte-for-byte
+  val idle = sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeTick(3500u64))
+  if (!idle.same || idle.fast.memoHits == 0u32) { return 219u32 }
+  // PointerMove inside scrollView at t=4000 wakes indicator identically in stepFast & stepNaive
+  val woken =
+    sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeMoveTick(50.0f32, 50.0f32, 4000u64))
+  if (
+    !woken.same || fastRuntime.prevScene.quads.len != 2u64 ||
+      woken.fast.header.nextFrameDelayMs != SCROLLBAR_HIDE_DELAY_MS
+  ) {
+    return 220u32
+  }
+  1u32
+}
+
+// scrollBarMode changes invalidate the memo, between frames and in the middle of one
+private fun sbSmokeMemoModeChange(
+  fastRuntime: &mut UiRuntime,
+  naiveRuntime: &mut UiRuntime
+): U32 {
+  // AutoHide -> AlwaysShown invalidates memo & marks changed
+  uiRuntimeSetScrollBarMode(fastRuntime, ScrollBarMode.AlwaysShown)
+  uiRuntimeSetScrollBarMode(naiveRuntime, ScrollBarMode.AlwaysShown)
+  val always = sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeTick(4100u64))
+  if (
+    !always.same || fastRuntime.prevScene.quads.len != 3u64 ||
+      fastRuntime.prevScene.pathFills.len != 2u64 ||
+      !always.fast.isBoundary || (always.fast.header.flags & FRAME_FLAG_HAS_CHANGES) == 0u32 ||
+      always.fast.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 221u32
+  }
+  // Idle AlwaysShown tick hits memo cleanly while matching stepNaive
+  val idle = sbSmokeParityFrame(fastRuntime, naiveRuntime, sbSmokeTick(4200u64))
+  if (!idle.same || idle.fast.memoHits == 0u32) { return 222u32 }
+  // Mid-frame ui.setScrollBarMode(AutoHide) invalidates memo & matches stepNaive
+  val midpointFrame =
+    sbSmokeParityFrame(
+      fastRuntime,
+      naiveRuntime,
+      sbSmokeTick(4300u64),
+      Some(ScrollBarMode.AutoHide)
+    )
+  if (!midpointFrame.same) { return 223u32 }
+  1u32
+}
+
+private data SbRowFrame(val offset: F32, val clicks: U32)
+
+// A scroll view over one full-width clickable row. The row counts presses inside it when `countPress`
+// is set, otherwise releases over it.
+private fun sbSmokeRowView(runtime: &mut UiRuntime, input: &Bytes, countPress: Bool): SbRowFrame {
+  var scrollY = 0.0f32
+  var clicks = 0u32
+  val _ = uiSmokeFrame(runtime, input) {
+    scrollY = scrollView("clk_sv", 200.0f32, 200.0f32, 0.0f32, 0.0f32) {
+      val rowId = childId("full_row")
+      val rectangle = allocRect(200.0f32, 1000.0f32)
+      val _ = pushArenaNode(
+        rowId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+        rowId,
+        0u64,
+        rectangle,
+        NODE_NONE
+      )
+      val over = if (countPress) {
+        this.input.pointerDown && rectContains(rectangle, this.st.pointerX, this.st.pointerY)
+      } else {
+        this.input.pointerUp && isHovered(rowId)
+      }
+      if (
+        !this.st.pointerConsumed && this.input.pointerButton == PointerButton.Primary && over
+      ) {
+        clicks = clicks +% 1u32
+      }
+    }
+  }
+  SbRowFrame(scrollY, clicks)
+}
+
+// Pressing/dragging the bar over a full-width clickable child scrolls without clicking the child
+private fun sbSmokeBarOverRow(): U32 {
+  var runtime = sbSmokeAlwaysShownRuntime()
+  val barX = 192.0f32
+  val mount = sbSmokeRowView(runtime, sbSmokeTick(1000u64), false)
+  val down = sbSmokeRowView(runtime, sbSmokeDownTick(barX, 25.0f32, 1020u64), true)
+  val drag = sbSmokeRowView(runtime, sbSmokeMoveTick(barX, 25.0f32 + 69.6f32, 1040u64), false)
+  val up = sbSmokeRowView(runtime, sbSmokeUpTick(barX, 25.0f32 + 69.6f32, 1060u64), false)
+  val barClicks = mount.clicks +% down.clicks +% drag.clicks +% up.clicks
+  if ((up.offset - 400.0f32).abs() > 1.0f32 || barClicks != 0u32) { return 224u32 }
+  // Clicking the same row away from the scrollbar DOES trigger a click
+  val rowDown = sbSmokeRowView(runtime, sbSmokeDownTick(50.0f32, 50.0f32, 1100u64), false)
+  val rowUp = sbSmokeRowView(runtime, sbSmokeUpTick(50.0f32, 50.0f32, 1120u64), false)
+  if (rowDown.clicks +% rowUp.clicks != 1u32) { return 225u32 }
+  1u32
+}
+
+// interactiveScrollBarStep before the row, interactiveScrollBarPaint after it
+private fun sbSmokeTwoPhaseFrame(runtime: &mut UiRuntime, input: &Bytes, offset: F32): SbRowFrame {
+  var next = offset
+  var clicks = 0u32
+  val _ = uiSmokeFrame(runtime, input) {
+    val boxRectangle = Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32)
+    val scrollbar = interactiveScrollBarStep(
+      "tp_vbar",
+      boxRectangle,
+      offset,
+      200.0f32,
+      1000.0f32,
+      ScrollBarAxis.Vertical
+    )
+    next = scrollbar.nextOffset
+    val rowId = childId("tp_row")
+    val _ = pushArenaNode(
+      rowId,
+      NodeKind.Button,
+      NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+      rowId,
+      0u64,
+      boxRectangle,
+      NODE_NONE
+    )
+    if (!this.st.pointerConsumed && this.input.pointerDown) {
+      clicks = clicks +% 1u32
+    }
+    interactiveScrollBarPaint(scrollbar)
+  }
+  SbRowFrame(next, clicks)
+}
+
+private fun sbSmokeTwoPhase(): U32 {
+  var runtime = sbSmokeAlwaysShownRuntime()
+  val mount = sbSmokeTwoPhaseFrame(runtime, sbSmokeTick(1000u64), 0.0f32)
+  val press =
+    sbSmokeTwoPhaseFrame(runtime, sbSmokeDownTick(192.0f32, 160.0f32, 1020u64), mount.offset)
+  if ((press.offset - 175.0f32).abs() > 1.0f32 || mount.clicks +% press.clicks != 0u32) {
+    return 226u32
+  }
+  1u32
+}
+
+private data SbBarFrame(val offset: F32, val nextFrameDelayMilliseconds: U64)
+
+// A bare 200px vertical bar over `content` px.
+private fun sbSmokeBarFrame(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  offset: F32,
+  content: F32
+): SbBarFrame {
+  var next = offset
+  val result = uiSmokeFrame(runtime, input) {
+    next = interactiveScrollBar(
+      "edge_v",
+      Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+      offset,
+      200.0f32,
+      content
+    )
+  }
+  SbBarFrame(next, result.header.nextFrameDelayMs)
+}
+
+// Content shrinks to non-overflowing during release -> returning to overflow never resumes stale drag
+private fun sbSmokeShrinkDuringDrag(runtime: &mut UiRuntime): U32 {
+  val mount = sbSmokeBarFrame(runtime, sbSmokeTick(1000u64), 0.0f32, 1000.0f32)
+  val down =
+    sbSmokeBarFrame(runtime, sbSmokeDownTick(192.0f32, 25.0f32, 1020u64), mount.offset, 1000.0f32)
+  // Content shrinks to 100 (non-overflowing) during PointerUp
+  val up =
+    sbSmokeBarFrame(runtime, sbSmokeUpTick(192.0f32, 25.0f32, 1040u64), down.offset, 100.0f32)
+  // Content returns to 1000 with PointerMove (button NOT held): must NOT drag
+  val moved =
+    sbSmokeBarFrame(runtime, sbSmokeMoveTick(192.0f32, 100.0f32, 1060u64), up.offset, 1000.0f32)
+  if (moved.offset != 0.0f32) { return 227u32 }
+  1u32
+}
+
+// Re-entering a held arrow schedules SCROLLBAR_REPEAT_DELAY_MS wakeup and resumes repeat
+private fun sbSmokeReenterHeldArrow(runtime: &mut UiRuntime): U32 {
+  val down =
+    sbSmokeBarFrame(runtime, sbSmokeDownTick(192.0f32, 192.0f32, 2000u64), 0.0f32, 1000.0f32)
+  if ((down.offset - 16.0f32).abs() > 1.0e-3f32) { return 228u32 }
+  // Drag off end arrow while keeping button held
+  val draggedOff =
+    sbSmokeBarFrame(runtime, sbSmokeMoveTick(192.0f32, 100.0f32, 2100u64), down.offset, 1000.0f32)
+  // Re-enter end arrow at t=2200, drawn again at t=2216 -> waits for the rest of SCROLLBAR_REPEAT_DELAY_MS
+  val back = sbSmokeBarFrame(
+    runtime,
+    sbSmokeMoveTick(192.0f32, 192.0f32, 2200u64),
+    draggedOff.offset,
+    1000.0f32
+  )
+  val waiting = sbSmokeBarFrame(runtime, sbSmokeTick(2216u64), back.offset, 1000.0f32)
+  if (waiting.nextFrameDelayMilliseconds != SCROLLBAR_REPEAT_DELAY_MS - 16u64) { return 229u32 }
+  val repeated = sbSmokeBarFrame(runtime, sbSmokeTick(2700u64), waiting.offset, 1000.0f32)
+  if ((repeated.offset - 32.0f32).abs() > 1.0e-3f32) { return 230u32 }
+  1u32
+}
+
+// HighContrast + disabled resolves both track fill and track stroke to GrayText (0xa6a6_a6ff)
+private fun sbSmokeHighContrastDisabled(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.HighContrast)
+  val _ = uiSmokeFrame(runtime, sbSmokeTick(1000u64)) {
+    val _ = interactiveScrollBar(
+      "hc_dis",
+      Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+      0.0f32,
+      200.0f32,
+      1000.0f32,
+      ScrollBarAxis.Vertical,
+      ScrollbarStyle(modeOverride = Some(ScrollBarMode.AlwaysShown)),
+      enabled = false
+    )
+  }
+  if (runtime.prevScene.quads.len != 3u64) { return 231u32 }
+  val highContrastTrack = runtime.prevScene.quads[1u64]
+  val grayText = rgba8ToF32x4(0xa6a6_a6ffu32)
+  if (
+    !sbSmokeNear(highContrastTrack.backgroundRed, grayText.r) ||
+      !sbSmokeNear(highContrastTrack.backgroundGreen, grayText.g) ||
+      !sbSmokeNear(highContrastTrack.backgroundBlue, grayText.b) ||
+      !sbSmokeNear(highContrastTrack.backgroundAlpha, 1.0f32) ||
+      !sbSmokeNear(highContrastTrack.borderColorRed, grayText.r) ||
+      !sbSmokeNear(highContrastTrack.borderColorGreen, grayText.g) ||
+      !sbSmokeNear(highContrastTrack.borderColorBlue, grayText.b) ||
+      !sbSmokeNear(highContrastTrack.borderColorAlpha, 1.0f32) ||
+      !sbSmokeNear(highContrastTrack.borderWidthTop, 1.0f32)
+  ) {
+    return 232u32
+  }
+  1u32
+}
+
+internal fun uiScrollBarReviewSmoke(): U32 {
+  val leave = sbSmokePointerLeave()
+  if (leave != 1u32) { return leave }
+  val occlusion = sbSmokeOverlayOcclusion()
+  if (occlusion != 1u32) { return occlusion }
+  val popup = sbSmokeWheelInFront(0u32)
+  if (popup != 1u32) { return popup }
+  val modal = sbSmokeWheelInFront(NODE_FLAG_MODAL)
+  if (modal != 1u32) { return modal }
+
+  var fastRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val memoAutomaticHide = sbSmokeMemoAutoHide(fastRuntime, naiveRuntime)
+  if (memoAutomaticHide != 1u32) { return memoAutomaticHide }
+  val memoMode = sbSmokeMemoModeChange(fastRuntime, naiveRuntime)
+  if (memoMode != 1u32) { return memoMode }
+
+  val overRow = sbSmokeBarOverRow()
+  if (overRow != 1u32) { return overRow }
+  val twoPhase = sbSmokeTwoPhase()
+  if (twoPhase != 1u32) { return twoPhase }
+
+  var edgeRuntime = sbSmokeAlwaysShownRuntime()
+  val shrink = sbSmokeShrinkDuringDrag(edgeRuntime)
+  if (shrink != 1u32) { return shrink }
+  val reenter = sbSmokeReenterHeldArrow(edgeRuntime)
+  if (reenter != 1u32) { return reenter }
+  sbSmokeHighContrastDisabled()
+}

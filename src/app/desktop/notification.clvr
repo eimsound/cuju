@@ -1,0 +1,236 @@
+package cuju
+
+import self.app.effect.*
+import self.core.*
+
+// System notifications: what one shows, queueing one as an effect, and the events it sends back.
+//
+// The id of a notification is the task id that `queueNotification` returns. Its task ends in one
+// `onEffect` call: a `NotificationEventKind.Shown` event, or a `TaskError` where nothing shows
+// notifications. Clicks and the closing follow later under the same id; read all of them with
+// `systemNotificationEvent`.
+
+@derive(Eq, Show)
+enum NotificationUrgency: U8 {
+  Low = 0,
+  Normal = 1,
+  Critical = 2
+}
+
+@derive(Eq, Show)
+enum NotificationEventKind: U8 {
+  Shown = 0,
+  /// The notification itself was clicked; a window system that allows it has raised the window.
+  Activated = 1,
+  ActionClicked = 2,
+  /// Closed by the user.
+  Dismissed = 3,
+  /// Closed by `queueWithdrawNotification`.
+  Withdrawn = 4,
+  /// Closed by the system after its time was up.
+  Expired = 5,
+  /// The system stopped reporting on it, for one because its notification service ended. It may still
+  /// show, but cannot be withdrawn.
+  Lost = 6
+}
+
+@derive(Eq, Show)
+enum SystemNotificationCmdKind: U8 {
+  Post = 1,
+  Withdraw = 2
+}
+
+data SystemNotificationAction(val actionId: String, val label: String)
+
+/// `tag`: a notification takes the place of the one shown before it with the same non-empty tag,
+/// which sends no more events. `actions` become buttons where the system has them.
+data SystemNotificationSpec(
+  val title: String,
+  val body: String = "",
+  val subtitle: String = "",
+  val tag: String = "",
+  val urgency: NotificationUrgency? = null,
+  val actions: Buf<SystemNotificationAction>? = null
+)
+
+/// `actionId` names the button of an `ActionClicked`. `interactive` is for `Shown`: whether the system
+/// reports clicks and shows buttons.
+@derive(Eq)
+data SystemNotificationEvent(
+  val kind: NotificationEventKind,
+  val notificationId: U64,
+  val actionId: String = "",
+  val interactive: Bool = false
+)
+
+data SystemNotificationCmd(
+  val kind: SystemNotificationCmdKind,
+  val notificationId: U64,
+  val specification: SystemNotificationSpec
+)
+
+private fun notifQueueCmd(queue: &mut EffectQueue, command: &SystemNotificationCmd): U64 {
+  var wire = Bytes()
+  encodeSystemNotificationCmd(wire, command)
+  effectQueuePush(
+    queue,
+    effCmdEmpty(EffectCmdKind.Notification, TASK_ID_INVALID).copy(payload = wire)
+  )
+}
+
+/// Shows a system notification. Returns its id, which is also the id of the task.
+fun queueNotification(queue: &mut EffectQueue, specification: SystemNotificationSpec): U64 {
+  val id = effectQueueNextId(queue)
+  notifQueueCmd(queue, SystemNotificationCmd(SystemNotificationCmdKind.Post, id, specification))
+}
+
+/// Takes a notification off the screen. The returned task ends in `TaskOk`, or in a `TaskError` if
+/// the notification is not on the screen any more.
+fun queueWithdrawNotification(queue: &mut EffectQueue, notificationId: U64): U64 {
+  val specification = SystemNotificationSpec(title = "")
+  notifQueueCmd(
+    queue,
+    SystemNotificationCmd(SystemNotificationCmdKind.Withdraw, notificationId, specification)
+  )
+}
+
+/// What `event` says about a notification; `null` for any other event.
+fun systemNotificationEvent(event: &EffectEvent): SystemNotificationEvent? {
+  if (event.kind != EffectEventKind.Notification || event.statusCode > 255u32) { return null }
+  val kind = NotificationEventKind.fromDiscriminant(event.statusCode.truncU8()) ?: return null
+  Some(SystemNotificationEvent(kind, event.taskId, event.text.share(), event.found))
+}
+
+/// The `EffectEvent` that a host sends for `event`, for testing an app without one.
+fun effectEventNotification(event: &SystemNotificationEvent): EffectEvent =
+  effEventEmpty(EffectEventKind.Notification, event.notificationId).copy(
+    statusCode = event.kind.discriminant.toU32(),
+    found = event.interactive,
+    text = event.actionId.share()
+  )
+
+private fun notifCopyActions(
+  actionsOption: &Buf<SystemNotificationAction>?
+): Buf<SystemNotificationAction>? {
+  val actions = actionsOption.share() ?: return null
+  var output = Buf<SystemNotificationAction>.withCapacity(actions.len)
+  for (i in 0u64 until actions.len) {
+    val action = actions.get(i)
+    if (action != null) {
+      output.push(SystemNotificationAction(action.actionId.share(), action.label.share()))
+    }
+  }
+  Some(output)
+}
+
+fun systemNotificationSpecEq(
+  left: &SystemNotificationSpec,
+  right: &SystemNotificationSpec
+): Bool {
+  val leftUrgency = left.urgency ?: NotificationUrgency.Normal
+  val rightUrgency = right.urgency ?: NotificationUrgency.Normal
+  if (
+    left.title != right.title || left.body != right.body || left.subtitle != right.subtitle ||
+      left.tag != right.tag || leftUrgency != rightUrgency
+  ) {
+    return false
+  }
+  val leftActions = left.actions.share()
+  val rightActions = right.actions.share()
+  val leftLength = if (leftActions != null) { leftActions.len } else { 0u64 }
+  val rightLength = if (rightActions != null) { rightActions.len } else { 0u64 }
+  if (leftLength != rightLength) { return false }
+  if (leftActions != null && rightActions != null) {
+    for (i in 0u64 until leftLength) {
+      val leftAction = leftActions.get(i) ?: return false
+      val rightAction = rightActions.get(i) ?: return false
+      if (leftAction.actionId != rightAction.actionId || leftAction.label != rightAction.label) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fun systemNotificationCmdEq(
+  left: &SystemNotificationCmd,
+  right: &SystemNotificationCmd
+): Bool =
+  left.kind == right.kind && left.notificationId == right.notificationId &&
+  systemNotificationSpecEq(left.specification, right.specification)
+
+/// Wire encoder for OS host notification bridges (`org.freedesktop.Notifications` / WinRT / UNUserNotificationCenter).
+fun encodeSystemNotificationCmd(output: &mut Buf<U8>, command: &SystemNotificationCmd) {
+  writeU32Le(output, DESKTOP_NOTIF_MAGIC)
+  writeU32Le(output, DESKTOP_WIRE_VERSION)
+  writeU8(output, command.kind.discriminant)
+  writeU64Le(output, command.notificationId)
+  when (command.kind) {
+    SystemNotificationCmdKind.Post -> {
+      val effectiveUrgency = command.specification.urgency ?: NotificationUrgency.Normal
+      writeU8(output, effectiveUrgency.discriminant)
+      dskWriteString(output, command.specification.title)
+      dskWriteString(output, command.specification.body)
+      dskWriteString(output, command.specification.subtitle)
+      dskWriteString(output, command.specification.tag)
+      val actionsOption = notifCopyActions(command.specification.actions)
+      if (actionsOption != null) {
+        writeU32Le(output, actionsOption.len.truncU32())
+        for (i in 0u64 until actionsOption.len) {
+          val action = actionsOption.get(i)
+          if (action != null) {
+            dskWriteString(output, action.actionId)
+            dskWriteString(output, action.label)
+          }
+        }
+      } else {
+        writeU32Le(output, 0u32)
+      }
+    }
+    SystemNotificationCmdKind.Withdraw -> {}
+  }
+}
+
+/// Bounded OOM-safe wire decoder for OS host notification commands.
+fun decodeSystemNotificationCmd(bytes: &Bytes, offset: U64 = 0u64): SystemNotificationCmd? {
+  var cursor = offset
+  val limit = bytes.len
+  val magic = dskReadU32(bytes, cursor, limit) ?: return null
+  val version = dskReadU32(bytes, cursor, limit) ?: return null
+  if (!desktopWireHeaderValid(magic, DESKTOP_NOTIF_MAGIC, version)) { return null }
+  val kindByte = dskReadU8(bytes, cursor, limit) ?: return null
+  val kind = SystemNotificationCmdKind.fromDiscriminant(kindByte) ?: return null
+  val notificationId = dskReadU64(bytes, cursor, limit) ?: return null
+
+  val specification = when (kind) {
+    SystemNotificationCmdKind.Post -> {
+      val urgencyByte = dskReadU8(bytes, cursor, limit) ?: return null
+      val urgency = NotificationUrgency.fromDiscriminant(urgencyByte) ?: return null
+      val title = dskReadString(bytes, cursor, limit) ?: return null
+      val body = dskReadString(bytes, cursor, limit) ?: return null
+      val subtitle = dskReadString(bytes, cursor, limit) ?: return null
+      val tag = dskReadString(bytes, cursor, limit) ?: return null
+      val actionCountU32 = dskReadU32(bytes, cursor, limit) ?: return null
+      if (actionCountU32 > DESKTOP_MAX_ITEMS) { return null }
+      val actionCount = actionCountU32.toU64()
+      if (actionCount > (limit -% cursor) / 8u64) { return null }
+      var actions = Buf<SystemNotificationAction>.withCapacity(actionCount)
+      for (_ in 0u64 until actionCount) {
+        val actionId = dskReadString(bytes, cursor, limit) ?: return null
+        val label = dskReadString(bytes, cursor, limit) ?: return null
+        actions.push(SystemNotificationAction(actionId, label))
+      }
+      SystemNotificationSpec(
+        title = title,
+        body = body,
+        subtitle = subtitle,
+        tag = tag,
+        urgency = Some(urgency),
+        actions = if (actions.len > 0u64) { Some(actions) } else { null }
+      )
+    }
+    SystemNotificationCmdKind.Withdraw -> SystemNotificationSpec(title = "")
+  }
+  if (cursor != limit) { return null }
+  Some(SystemNotificationCmd(kind, notificationId, specification))
+}

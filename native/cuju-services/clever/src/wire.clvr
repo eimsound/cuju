@@ -1,0 +1,617 @@
+package cuju.services.clever
+
+// Shared internal byte-slice, little-endian wire, decimal/hex formatting,
+// ASCII case-folding, and RFC 3629 UTF-8 helpers (trap-free on untrusted input).
+
+internal fun sliceByteAt(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) {
+    slice[index]
+  } else {
+    0u8
+  }
+
+internal fun readLe16(slice: &Slice<U8>, offset: U64): U16 {
+  val byte0 = sliceByteAt(slice, offset).toU16()
+  val byte1 = sliceByteAt(slice, offset +% 1u64).toU16()
+  byte0 | (byte1 << 8u16)
+}
+
+internal fun readLe32(slice: &Slice<U8>, offset: U64): U32 {
+  val byte0 = sliceByteAt(slice, offset).toU32()
+  val byte1 = sliceByteAt(slice, offset +% 1u64).toU32()
+  val byte2 = sliceByteAt(slice, offset +% 2u64).toU32()
+  val byte3 = sliceByteAt(slice, offset +% 3u64).toU32()
+  byte0 | (byte1 << 8u32) | (byte2 << 16u32) | (byte3 << 24u32)
+}
+
+internal fun readLe64(slice: &Slice<U8>, offset: U64): U64 {
+  val low = readLe32(slice, offset).toU64()
+  val high = readLe32(slice, offset +% 4u64).toU64()
+  low | (high << 32u64)
+}
+
+internal fun pushLe16(output: &mut Buf<U8>, value: U16) {
+  output.push((value & 0xFFu16).truncU8())
+  output.push(((value >> 8u16) & 0xFFu16).truncU8())
+}
+
+internal fun pushLe32(output: &mut Buf<U8>, value: U32) {
+  output.push((value & 0xFFu32).truncU8())
+  output.push(((value >> 8u32) & 0xFFu32).truncU8())
+  output.push(((value >> 16u32) & 0xFFu32).truncU8())
+  output.push(((value >> 24u32) & 0xFFu32).truncU8())
+}
+
+internal fun pushLe64(output: &mut Buf<U8>, value: U64) {
+  pushLe32(output, (value & 0xFFFF_FFFFu64).truncU32())
+  pushLe32(output, ((value >> 32u64) & 0xFFFF_FFFFu64).truncU32())
+}
+
+internal fun writeByteAt(output: &mut Buf<U8>, offset: U64, value: U8) {
+  if (offset < output.len) {
+    output[offset] = value
+  }
+}
+
+internal fun writeLe64At(output: &mut Buf<U8>, offset: U64, value: U64) {
+  if (offset <= output.len && output.len -% offset >= 8u64) {
+    output.storeLe64(offset, value)
+  }
+}
+
+internal fun pushSliceRange(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start < clampedEnd) {
+    for (i in start until clampedEnd) {
+      output.push(sliceByteAt(slice, i))
+    }
+  }
+}
+
+internal fun pushBytesLit(output: &mut Buf<U8>, literal: &Bytes) {
+  for (i in 0u64 until literal.len) {
+    output.push(literal[i])
+  }
+}
+
+internal fun pushDecimalU64(output: &mut Buf<U8>, value: U64) {
+  if (value == 0u64) {
+    output.push(0x30u8)
+    return
+  }
+  var digits = Bytes()
+  var remaining = value
+  for (_ in 0u64 until 20u64) {
+    if (remaining == 0u64) {
+      break
+    }
+    val digit = (remaining % 10u64).truncU8()
+    digits.push(0x30u8 +% digit)
+    remaining = remaining / 10u64
+  }
+  val digitCount = digits.len
+  for (i in 0u64 until digitCount) {
+    val index = (digitCount -% 1u64) -% i
+    if (index < digits.len) {
+      output.push(digits[index])
+    }
+  }
+}
+
+internal fun hexNibbleLower(nibble: U8): U8 =
+  if (nibble < 10u8) {
+    0x30u8 +% nibble
+  } else {
+    0x61u8 +% (nibble -% 10u8)
+  }
+
+internal fun pushHexLower32(output: &mut Buf<U8>, value: U32) {
+  for (i in 0u64 until 8u64) {
+    val shift = ((7u64 -% i) *% 4u64).truncU32() & 31u32
+    val nibble = ((value >> shift) & 0xFu32).truncU8()
+    output.push(hexNibbleLower(nibble))
+  }
+}
+
+internal fun pushHexLower64(output: &mut Buf<U8>, value: U64) {
+  for (i in 0u64 until 16u64) {
+    val shift = ((15u64 -% i) *% 4u64) & 63u64
+    val nibble = ((value >> shift) & 0xFu64).truncU8()
+    output.push(hexNibbleLower(nibble))
+  }
+}
+
+internal fun asciiToLower(byte: U8): U8 =
+  if (byte >= 0x41u8 && byte <= 0x5Au8) {
+    byte +% 32u8
+  } else {
+    byte
+  }
+
+internal fun sliceEqIgnoreAsciiCase(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  target: &Bytes
+): Bool {
+  if (end < start || end > slice.len) {
+    return false
+  }
+  val spanLength = end -% start
+  if (spanLength != target.len) {
+    return false
+  }
+  for (i in 0u64 until spanLength) {
+    val leftByte = asciiToLower(sliceByteAt(slice, start +% i))
+    val rightByte = asciiToLower(target[i])
+    if (leftByte != rightByte) {
+      return false
+    }
+  }
+  true
+}
+
+internal fun sliceEqBytes(slice: &Slice<U8>, start: U64, end: U64, target: &Bytes): Bool {
+  if (end < start || end > slice.len) {
+    return false
+  }
+  val spanLength = end -% start
+  if (spanLength != target.len) {
+    return false
+  }
+  for (i in 0u64 until spanLength) {
+    if (sliceByteAt(slice, start +% i) != target[i]) {
+      return false
+    }
+  }
+  true
+}
+
+internal fun sliceContainsIgnoreAsciiCase(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  needle: &Bytes
+): Bool {
+  if (end < start || end > slice.len) {
+    return false
+  }
+  val haystackLength = end -% start
+  val needleLength = needle.len
+  if (needleLength == 0u64) {
+    return true
+  }
+  if (haystackLength < needleLength) {
+    return false
+  }
+  val maxOffset = (haystackLength -% needleLength) +% 1u64
+  for (offset in 0u64 until maxOffset) {
+    var matched = true
+    for (j in 0u64 until needleLength) {
+      val leftByte = asciiToLower(sliceByteAt(slice, start +% offset +% j))
+      val rightByte = asciiToLower(needle[j])
+      if (leftByte != rightByte) {
+        matched = false
+        break
+      }
+    }
+    if (matched) {
+      return true
+    }
+  }
+  false
+}
+
+internal fun sliceContainsByte(slice: &Slice<U8>, start: U64, end: U64, needle: U8): Bool {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return false
+  }
+  for (i in start until clampedEnd) {
+    if (sliceByteAt(slice, i) == needle) {
+      return true
+    }
+  }
+  false
+}
+
+internal fun findByteInRange(slice: &Slice<U8>, start: U64, end: U64, needle: U8): U64? {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return null
+  }
+  for (i in start until clampedEnd) {
+    if (sliceByteAt(slice, i) == needle) {
+      return Some(i)
+    }
+  }
+  null
+}
+
+internal fun rfindByteInRange(slice: &Slice<U8>, start: U64, end: U64, needle: U8): U64? {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return null
+  }
+  val spanLength = clampedEnd -% start
+  for (offset in 0u64 until spanLength) {
+    val index = (clampedEnd -% 1u64) -% offset
+    if (sliceByteAt(slice, index) == needle) {
+      return Some(index)
+    }
+  }
+  null
+}
+
+internal fun isValidUtf8Range(slice: &Slice<U8>, start: U64, end: U64): Bool {
+  if (start > end || end > slice.len) {
+    return false
+  }
+  val maxSteps = end -% start
+  var position = start
+  for (_ in 0u64 until maxSteps) {
+    if (position >= end) {
+      break
+    }
+    val byte0 = sliceByteAt(slice, position)
+    if (byte0 <= 0x7Fu8) {
+      position = position +% 1u64
+    } else if (byte0 >= 0xC2u8 && byte0 <= 0xDFu8) {
+      if (end -% position < 2u64) {
+        return false
+      }
+      val byte1 = sliceByteAt(slice, position +% 1u64)
+      if (byte1 < 0x80u8 || byte1 > 0xBFu8) {
+        return false
+      }
+      position = position +% 2u64
+    } else if (byte0 >= 0xE0u8 && byte0 <= 0xEFu8) {
+      if (end -% position < 3u64) {
+        return false
+      }
+      val byte1 = sliceByteAt(slice, position +% 1u64)
+      val byte2 = sliceByteAt(slice, position +% 2u64)
+      if (byte2 < 0x80u8 || byte2 > 0xBFu8) {
+        return false
+      }
+      val secondByteValid = if (byte0 == 0xE0u8) {
+        byte1 >= 0xA0u8 && byte1 <= 0xBFu8
+      } else if (byte0 == 0xEDu8) {
+        byte1 >= 0x80u8 && byte1 <= 0x9Fu8
+      } else {
+        byte1 >= 0x80u8 && byte1 <= 0xBFu8
+      }
+      if (!secondByteValid) {
+        return false
+      }
+      position = position +% 3u64
+    } else if (byte0 >= 0xF0u8 && byte0 <= 0xF4u8) {
+      if (end -% position < 4u64) {
+        return false
+      }
+      val byte1 = sliceByteAt(slice, position +% 1u64)
+      val byte2 = sliceByteAt(slice, position +% 2u64)
+      val byte3 = sliceByteAt(slice, position +% 3u64)
+      if (byte2 < 0x80u8 || byte2 > 0xBFu8 || byte3 < 0x80u8 || byte3 > 0xBFu8) {
+        return false
+      }
+      val secondByteValid = if (byte0 == 0xF0u8) {
+        byte1 >= 0x90u8 && byte1 <= 0xBFu8
+      } else if (byte0 == 0xF4u8) {
+        byte1 >= 0x80u8 && byte1 <= 0x8Fu8
+      } else {
+        byte1 >= 0x80u8 && byte1 <= 0xBFu8
+      }
+      if (!secondByteValid) {
+        return false
+      }
+      position = position +% 4u64
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// Decodes one valid UTF-8 codepoint starting at `position` (< `end`), returning (codepoint, byteLength).
+// Caller ensures `[position, end)` is valid UTF-8.
+internal fun utf8CodepointLenAt(slice: &Slice<U8>, position: U64, end: U64): (U32, U64) {
+  if (position >= end) {
+    return (0u32, 0u64)
+  }
+  val byte0 = sliceByteAt(slice, position)
+  if (byte0 <= 0x7Fu8) {
+    return (byte0.toU32(), 1u64)
+  }
+  if (byte0 >= 0xC2u8 && byte0 <= 0xDFu8 && end -% position >= 2u64) {
+    val byte1 = sliceByteAt(slice, position +% 1u64)
+    val codepoint = ((byte0 & 0x1Fu8).toU32() << 6u32) | (byte1 & 0x3Fu8).toU32()
+    return (codepoint, 2u64)
+  }
+  if (byte0 >= 0xE0u8 && byte0 <= 0xEFu8 && end -% position >= 3u64) {
+    val byte1 = sliceByteAt(slice, position +% 1u64)
+    val byte2 = sliceByteAt(slice, position +% 2u64)
+    val codepoint =
+      ((byte0 & 0x0Fu8).toU32() << 12u32) |
+      ((byte1 & 0x3Fu8).toU32() << 6u32) |
+      (byte2 & 0x3Fu8).toU32()
+    return (codepoint, 3u64)
+  }
+  if (byte0 >= 0xF0u8 && byte0 <= 0xF4u8 && end -% position >= 4u64) {
+    val byte1 = sliceByteAt(slice, position +% 1u64)
+    val byte2 = sliceByteAt(slice, position +% 2u64)
+    val byte3 = sliceByteAt(slice, position +% 3u64)
+    val codepoint = ((byte0 & 0x07u8).toU32() << 18u32) | ((byte1 & 0x3Fu8).toU32() << 12u32) |
+      ((byte2 & 0x3Fu8).toU32() << 6u32) | (byte3 & 0x3Fu8).toU32()
+    return (codepoint, 4u64)
+  }
+  (0u32, 1u64)
+}
+
+internal fun isUnicodeWhitespace(codepoint: U32): Bool =
+  (codepoint >= 0x09u32 && codepoint <= 0x0Du32) ||
+  codepoint == 0x20u32 ||
+  codepoint == 0x85u32 ||
+  codepoint == 0xA0u32 ||
+  codepoint == 0x1680u32 ||
+  (codepoint >= 0x2000u32 && codepoint <= 0x200Au32) ||
+  codepoint == 0x2028u32 ||
+  codepoint == 0x2029u32 ||
+  codepoint == 0x202Fu32 ||
+  codepoint == 0x205Fu32 ||
+  codepoint == 0x3000u32
+
+// Trims leading and trailing Unicode whitespace from valid UTF-8 range `[start, end)`.
+internal fun trimUnicodeWhitespaceRange(slice: &Slice<U8>, start: U64, end: U64): (U64, U64) {
+  if (start >= end || end > slice.len) {
+    return (start, start)
+  }
+  val maxSteps = end -% start
+  var trimmedStart = start
+  for (_ in 0u64 until maxSteps) {
+    if (trimmedStart >= end) {
+      break
+    }
+    val (codepoint, step) = utf8CodepointLenAt(slice, trimmedStart, end)
+    if (step == 0u64 || !isUnicodeWhitespace(codepoint)) {
+      break
+    }
+    trimmedStart = trimmedStart +% step
+  }
+  var trimmedEnd = end
+  val remainingSteps = trimmedEnd -% trimmedStart
+  for (_ in 0u64 until remainingSteps) {
+    if (trimmedEnd <= trimmedStart) {
+      break
+    }
+    // Walk back at most 4 bytes to find the UTF-8 leading byte of the last codepoint.
+    var previous = trimmedEnd -% 1u64
+    for (_ in 0u64 until 3u64) {
+      if (previous <= trimmedStart || (sliceByteAt(slice, previous) & 0xC0u8) != 0x80u8) {
+        break
+      }
+      previous = previous -% 1u64
+    }
+    val (codepoint, _) = utf8CodepointLenAt(slice, previous, trimmedEnd)
+    if (!isUnicodeWhitespace(codepoint)) {
+      break
+    }
+    trimmedEnd = previous
+  }
+  (trimmedStart, trimmedEnd)
+}
+
+internal fun parseDecU16Range(slice: &Slice<U8>, start: U64, end: U64): U16? {
+  if (start >= end || end > slice.len) {
+    return null
+  }
+  var position = start
+  if (sliceByteAt(slice, position) == 0x2Bu8) {
+    position = position +% 1u64
+    if (position >= end) {
+      return null
+    }
+  }
+  var accumulator = 0u64
+  for (i in position until end) {
+    val byte = sliceByteAt(slice, i)
+    if (byte < 0x30u8 || byte > 0x39u8) {
+      return null
+    }
+    accumulator = accumulator *% 10u64 +% (byte -% 0x30u8).toU64()
+    if (accumulator > 65535u64) {
+      return null
+    }
+  }
+  Some(accumulator.truncU16())
+}
+
+internal fun parseDecU32Range(slice: &Slice<U8>, start: U64, end: U64): U32? {
+  if (start >= end || end > slice.len) {
+    return null
+  }
+  var position = start
+  if (sliceByteAt(slice, position) == 0x2Bu8) {
+    position = position +% 1u64
+    if (position >= end) {
+      return null
+    }
+  }
+  var accumulator = 0u64
+  for (i in position until end) {
+    val byte = sliceByteAt(slice, i)
+    if (byte < 0x30u8 || byte > 0x39u8) {
+      return null
+    }
+    accumulator = accumulator *% 10u64 +% (byte -% 0x30u8).toU64()
+    if (accumulator > 0xFFFF_FFFFu64) {
+      return null
+    }
+  }
+  Some(accumulator.truncU32())
+}
+
+internal fun parseDecU64Range(slice: &Slice<U8>, start: U64, end: U64): U64? {
+  if (start >= end || end > slice.len) {
+    return null
+  }
+  var position = start
+  if (sliceByteAt(slice, position) == 0x2Bu8) {
+    position = position +% 1u64
+    if (position >= end) {
+      return null
+    }
+  }
+  var accumulator = 0u64
+  for (i in position until end) {
+    val byte = sliceByteAt(slice, i)
+    if (byte < 0x30u8 || byte > 0x39u8) {
+      return null
+    }
+    val digit = (byte -% 0x30u8).toU64()
+    if (accumulator > 1844674407370955161u64 || (accumulator == 1844674407370955161u64 && digit > 5u64)) {
+      return null
+    }
+    accumulator = accumulator *% 10u64 +% digit
+  }
+  Some(accumulator)
+}
+
+internal fun parseHexU64Range(slice: &Slice<U8>, start: U64, end: U64): U64? {
+  if (start >= end || end > slice.len) {
+    return null
+  }
+  var position = start
+  if (sliceByteAt(slice, position) == 0x2Bu8) {
+    position = position +% 1u64
+    if (position >= end) {
+      return null
+    }
+  }
+  var accumulator = 0u64
+  for (i in position until end) {
+    val byte = sliceByteAt(slice, i)
+    val digit = if (byte >= 0x30u8 && byte <= 0x39u8) {
+      (byte -% 0x30u8).toU64()
+    } else if (byte >= 0x61u8 && byte <= 0x66u8) {
+      (byte -% 0x61u8 +% 10u8).toU64()
+    } else if (byte >= 0x41u8 && byte <= 0x46u8) {
+      (byte -% 0x41u8 +% 10u8).toU64()
+    } else {
+      return null
+    }
+    if ((accumulator >> 60u64) != 0u64) {
+      return null
+    }
+    accumulator = (accumulator << 4u64) | digit
+  }
+  Some(accumulator)
+}
+
+test "utf8 validation accepts valid sequences and rejects overlong, surrogates, and >U+10FFFF" {
+  val ascii = b"hello world"
+  check(isValidUtf8Range(ascii.sub(0u64, ascii.len), 0u64, ascii.len))
+
+  // Valid 2-byte (U+00E9), 3-byte (U+4E2D), 4-byte (U+1F600)
+  val multibyte = x"c3a9e4b8adf09f9880"
+  check(isValidUtf8Range(multibyte.sub(0u64, multibyte.len), 0u64, multibyte.len))
+
+  // Overlong 2-byte (0xC0 0xAF)
+  val overlongTwoByte = x"c0af"
+  check(
+    !isValidUtf8Range(
+      overlongTwoByte.sub(0u64, overlongTwoByte.len),
+      0u64,
+      overlongTwoByte.len
+    )
+  )
+
+  // Overlong 3-byte (0xE0 0x80 0xAF)
+  val overlongThreeByte = x"e080af"
+  check(
+    !isValidUtf8Range(
+      overlongThreeByte.sub(0u64, overlongThreeByte.len),
+      0u64,
+      overlongThreeByte.len
+    )
+  )
+
+  // Surrogate U+D800 (0xED 0xA0 0x80)
+  val surrogate = x"eda080"
+  check(!isValidUtf8Range(surrogate.sub(0u64, surrogate.len), 0u64, surrogate.len))
+
+  // Above U+10FFFF (0xF4 0x90 0x80 0x80)
+  val aboveMaximum = x"f4908080"
+  check(!isValidUtf8Range(aboveMaximum.sub(0u64, aboveMaximum.len), 0u64, aboveMaximum.len))
+
+  // Truncated 3-byte
+  val truncated = x"e4b8"
+  check(!isValidUtf8Range(truncated.sub(0u64, truncated.len), 0u64, truncated.len))
+}
+
+test "decimal and hex parsers handle bounds, overflow, and optional plus sign" {
+  val none16: U16? = null
+  val none64: U64? = null
+
+  val maxU16Text = b"65535"
+  checkEq(
+    parseDecU16Range(maxU16Text.sub(0u64, maxU16Text.len), 0u64, maxU16Text.len),
+    Some(65535u16)
+  )
+  val overflowU16Text = b"65536"
+  checkEq(
+    parseDecU16Range(overflowU16Text.sub(0u64, overflowU16Text.len), 0u64, overflowU16Text.len),
+    none16
+  )
+
+  val maxU64Text = b"18446744073709551615"
+  checkEq(
+    parseDecU64Range(maxU64Text.sub(0u64, maxU64Text.len), 0u64, maxU64Text.len),
+    Some(0xFFFF_FFFF_FFFF_FFFFu64)
+  )
+  val overflowU64Text = b"18446744073709551616"
+  checkEq(
+    parseDecU64Range(overflowU64Text.sub(0u64, overflowU64Text.len), 0u64, overflowU64Text.len),
+    none64
+  )
+
+  val validHexadecimal = b"1aF0"
+  checkEq(
+    parseHexU64Range(validHexadecimal.sub(0u64, validHexadecimal.len), 0u64, validHexadecimal.len),
+    Some(0x1AF0u64)
+  )
+  val maximumHexadecimalText = b"ffffffffffffffff"
+  checkEq(
+    parseHexU64Range(
+      maximumHexadecimalText.sub(0u64, maximumHexadecimalText.len),
+      0u64,
+      maximumHexadecimalText.len
+    ),
+    Some(0xFFFF_FFFF_FFFF_FFFFu64)
+  )
+  val overflowHexadecimalText = b"10000000000000000"
+  checkEq(
+    parseHexU64Range(
+      overflowHexadecimalText.sub(0u64, overflowHexadecimalText.len),
+      0u64,
+      overflowHexadecimalText.len
+    ),
+    none64
+  )
+}

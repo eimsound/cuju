@@ -1,0 +1,233 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.text.unicode.*
+
+// Line-indexed multi-line TextDocument: records, construction and flags.
+
+const TEXT_DOC_DEFAULT_UNDO_LIMIT: U64 = 500u64
+
+@derive(Eq, Show)
+enum TextDocEditKind: U8 {
+  Typing = 0,
+  DeleteBackward = 1,
+  DeleteForward = 2,
+  Other = 3
+}
+
+@derive(Eq, Show)
+data TextDocPos(val line: U64, val column: U64)
+
+data TextDocUndoEntry(
+  val kind: TextDocEditKind,
+  val start: U64,
+  val removed: Bytes,
+  val inserted: Bytes,
+  val beforeAnchor: U64,
+  val beforeCursor: U64,
+  val afterAnchor: U64,
+  val afterCursor: U64
+)
+
+@derive(Eq, Show)
+data TextDocUndoResult(val applied: Bool, val anchor: U64, val cursor: U64)
+
+@derive(Eq, Show)
+data TextDocChange(
+  val start: U64,
+  val removedLength: U64,
+  val insertedLength: U64,
+  val firstLine: U64,
+  val removedLines: U64,
+  val insertedLines: U64
+)
+
+/// Line-indexed multi-line UTF-8 text document with O(1) unedited line lookup,
+/// copy-on-edit per-line storage, lazy prefix start offsets, read-only guard,
+/// and coalescing undo/redo history (aligned with Fuju `TextDocument` / `UndoHistory`).
+data TextDocument(
+  val baseText: Bytes,
+  val lineBaseOffsets: Buf<U64>,
+  val lineLengths: Buf<U64>,
+  val lineEditIds: Buf<U32>,
+  val editedLines: Buf<Bytes>,
+  val lineStarts: Buf<U64>,
+  val validStarts: U64,
+  val totalLength: U64,
+  val version: U64,
+  val readOnly: Bool,
+  val undoStack: Buf<TextDocUndoEntry>,
+  val redoStack: Buf<TextDocUndoEntry>,
+  val coalesce: Bool,
+  val undoLimit: U64
+)
+
+fun textDocEmpty(): TextDocument {
+  var offsets = Buf<U64>()
+  var lengths = Buf<U64>()
+  var edits = Buf<U32>()
+  var starts = Buf<U64>()
+  offsets.push(0u64)
+  lengths.push(0u64)
+  edits.push(NODE_NONE)
+  starts.push(0u64)
+  TextDocument(
+    baseText = Bytes(),
+    lineBaseOffsets = offsets,
+    lineLengths = lengths,
+    lineEditIds = edits,
+    editedLines = Buf<Bytes>(),
+    lineStarts = starts,
+    validStarts = 1u64,
+    totalLength = 0u64,
+    version = 0u64,
+    readOnly = false,
+    undoStack = Buf<TextDocUndoEntry>(),
+    redoStack = Buf<TextDocUndoEntry>(),
+    coalesce = false,
+    undoLimit = TEXT_DOC_DEFAULT_UNDO_LIMIT
+  )
+}
+
+fun textDocNewBytes(utf8: &Bytes, readOnly: Bool = false): TextDocument {
+  if (!isValidUtf8(utf8)) {
+    val empty = textDocEmpty()
+    return empty.copy(readOnly = readOnly)
+  }
+  val normalized = taNormalizeNewlines(utf8)
+  var offsets = Buf<U64>()
+  var lengths = Buf<U64>()
+  var edits = Buf<U32>()
+  var starts = Buf<U64>()
+
+  var lineStart = 0u64
+  var i = 0u64
+  while (i < normalized.len) decreases (normalized.len -% i) {
+    if (normalized[i] == 10u8) {
+      offsets.push(lineStart)
+      lengths.push(i -% lineStart)
+      edits.push(NODE_NONE)
+      starts.push(lineStart)
+      lineStart = i +% 1u64
+    }
+    i = i +% 1u64
+  }
+  offsets.push(lineStart)
+  lengths.push(normalized.len -% lineStart)
+  edits.push(NODE_NONE)
+  starts.push(lineStart)
+
+  val lineCount = offsets.len
+  val total = normalized.len
+  TextDocument(
+    baseText = normalized,
+    lineBaseOffsets = offsets,
+    lineLengths = lengths,
+    lineEditIds = edits,
+    editedLines = Buf<Bytes>(),
+    lineStarts = starts,
+    validStarts = lineCount,
+    totalLength = total,
+    version = 0u64,
+    readOnly = readOnly,
+    undoStack = Buf<TextDocUndoEntry>(),
+    redoStack = Buf<TextDocUndoEntry>(),
+    coalesce = false,
+    undoLimit = TEXT_DOC_DEFAULT_UNDO_LIMIT
+  )
+}
+
+fun textDocNew(text: &String, readOnly: Bool = false): TextDocument =
+  textDocNewBytes(text.utf8, readOnly)
+
+/// Fast constructor for repeated-line documents (e.g., 10,000–100,000 lines) sharing one backing line slice.
+fun textDocRepeatLine(lineText: &String, lineCount: U64, readOnly: Bool = false): TextDocument {
+  if (lineCount == 0u64) {
+    val empty = textDocEmpty()
+    return empty.copy(readOnly = readOnly)
+  }
+  val raw = lineText.utf8
+  if (!isValidUtf8(raw)) {
+    val empty = textDocEmpty()
+    return empty.copy(readOnly = readOnly)
+  }
+  // Strip any newline from template line so each line entry is single-line
+  var clean = Bytes.withCapacity(raw.len)
+  var k = 0u64
+  while (k < raw.len) decreases (raw.len -% k) {
+    val byte = raw[k]
+    if (byte != 10u8 && byte != 13u8) {
+      clean.push(byte)
+    }
+    k = k +% 1u64
+  }
+  val lineLength = clean.len
+  val stride = lineLength +% 1u64
+  var offsets = Buf<U64>.withCapacity(lineCount)
+  var lengths = Buf<U64>.withCapacity(lineCount)
+  var edits = Buf<U32>.withCapacity(lineCount)
+  var starts = Buf<U64>.withCapacity(lineCount)
+  var currentStart = 0u64
+  for (i in 0u64 until lineCount) {
+    offsets.push(0u64)
+    lengths.push(lineLength)
+    edits.push(NODE_NONE)
+    starts.push(currentStart)
+    currentStart = currentStart +% stride
+  }
+  val total = if (lineCount > 0u64) { currentStart -% 1u64 } else { 0u64 }
+  TextDocument(
+    baseText = clean,
+    lineBaseOffsets = offsets,
+    lineLengths = lengths,
+    lineEditIds = edits,
+    editedLines = Buf<Bytes>(),
+    lineStarts = starts,
+    validStarts = lineCount,
+    totalLength = total,
+    version = 0u64,
+    readOnly = readOnly,
+    undoStack = Buf<TextDocUndoEntry>(),
+    redoStack = Buf<TextDocUndoEntry>(),
+    coalesce = false,
+    undoLimit = TEXT_DOC_DEFAULT_UNDO_LIMIT
+  )
+}
+
+@noabort
+fun textDocLineCount(document: &TextDocument): U64 = document.lineLengths.len
+
+@noabort
+fun textDocLength(document: &TextDocument): U64 = document.totalLength
+
+@noabort
+fun textDocVersion(document: &TextDocument): U64 = document.version
+
+@noabort
+fun textDocIsReadOnly(document: &TextDocument): Bool = document.readOnly
+
+fun textDocSetReadOnly(document: &mut TextDocument, readOnly: Bool) {
+  document = document.copy(readOnly = readOnly)
+}
+
+@noabort
+fun textDocCanUndo(document: &TextDocument): Bool =
+  !document.readOnly && document.undoStack.len > 0u64
+
+@noabort
+fun textDocCanRedo(document: &TextDocument): Bool =
+  !document.readOnly && document.redoStack.len > 0u64
+
+fun textDocClearUndoHistory(document: &mut TextDocument) {
+  document = document.copy(
+    undoStack = Buf<TextDocUndoEntry>(),
+    redoStack = Buf<TextDocUndoEntry>(),
+    coalesce = false
+  )
+}
+
+fun textDocEndCoalescing(document: &mut TextDocument) {
+  if (document.coalesce) {
+    document = document.copy(coalesce = false)
+  }
+}

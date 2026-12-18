@@ -1,0 +1,206 @@
+package cuju
+
+import self.core.protocol.*
+import self.core.text.unicode.*
+
+// Word ranges, slice measurement, soft wrapping and hit-testing of a single line.
+
+@derive(Eq, Show)
+enum DragGranularity: U8 {
+  Char = 0,
+  Word = 1,
+  Line = 2
+}
+
+@noabort
+private fun taIsWordByte(byte: U8): Bool =
+  (byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 90u8) ||
+  (byte >= 97u8 && byte <= 122u8) ||
+  byte == 95u8 || byte >= 0x80u8
+
+// First cluster boundary at or after the character boundary `position`.
+private fun textDocClusterCeil(bytes: &Bytes, position: U64): U64 =
+  if (graphemeFloorBoundary(
+    bytes,
+    0u64,
+    position
+  ) == position) { position } else { graphemeNextBoundary(bytes, position) }
+
+/// The word, or the run of other characters, around `column`, in whole clusters.
+fun textDocWordRangeAt(lineBytes: &Bytes, column: U64): ByteSpan {
+  if (lineBytes.len == 0u64) { return ByteSpan(0u64, 0u64) }
+  var clamped = utf8ClampBoundary(lineBytes, column)
+  if (clamped >= lineBytes.len) {
+    clamped = utf8PrevChar(lineBytes, lineBytes.len)
+  }
+  clamped = graphemeFloorBoundary(lineBytes, 0u64, clamped)
+  val targetWord = taIsWordByte(lineBytes[clamped])
+  var low = clamped
+  while (low > 0u64) decreases (low) {
+    val previous = utf8PrevChar(lineBytes, low)
+    if (previous < lineBytes.len && taIsWordByte(lineBytes[previous]) == targetWord) {
+      low = previous
+    } else {
+      break
+    }
+  }
+  var high = utf8NextChar(lineBytes, clamped)
+  while (high < lineBytes.len) decreases (lineBytes.len -% high) {
+    if (taIsWordByte(lineBytes[high]) == targetWord) {
+      high = utf8NextChar(lineBytes, high)
+    } else {
+      break
+    }
+  }
+  low = textDocClusterCeil(lineBytes, low)
+  ByteSpan(low, textDocClusterCeil(lineBytes, high) -% low)
+}
+
+fun textDocMeasureSliceWidth(
+  bytes: &Bytes,
+  start: U64,
+  end: U64,
+  fontSize: F32,
+  face: TextFace? = null
+): F32 {
+  val limit = if (end <= bytes.len) { end } else { bytes.len }
+  if (start >= limit) { return 0.0f32 }
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val effectiveFace = face ?: TextFace()
+  var position = start
+  var accumulatedThousandths = 0u64
+  while (position < limit) decreases (limit -% position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val nextPosition =
+      if (decoded.nextPosition > position && decoded.nextPosition <= limit) {
+        decoded.nextPosition
+      } else {
+        position +% 1u64
+      }
+    accumulatedThousandths =
+      accumulatedThousandths +% textFaceAdvanceMilli(decoded.codepoint, effectiveFace).toU64()
+    position = nextPosition
+  }
+  resolvedFontSize * (accumulatedThousandths.toF32() * 0.001f32)
+}
+
+// Where a row from `rowStart` that overflows at `position` ends: before the cluster at `position`,
+// or inside it when the row holds nothing else.
+private fun textDocClusterBreak(lineBytes: &Bytes, rowStart: U64, position: U64): U64 {
+  val cut = graphemeFloorBoundary(lineBytes, rowStart, position)
+  if (cut > rowStart) { cut } else { position }
+}
+
+/// Soft-wraps a single logical line into byte-span visual rows fitting `maxWidth`.
+fun textDocWrapLine(
+  lineBytes: &Bytes,
+  maxWidth: F32,
+  fontSize: F32,
+  face: TextFace? = null
+): Buf<ByteSpan> {
+  var rows = Buf<ByteSpan>()
+  if (lineBytes.len == 0u64 || !(maxWidth > 1.0f32)) {
+    rows.push(ByteSpan(0u64, lineBytes.len))
+    return rows
+  }
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val effectiveFace = face ?: TextFace()
+  var rowStart = 0u64
+  var position = 0u64
+  var rowWidth = 0.0f32
+  var wordWidth = 0.0f32
+  var lastBreakPosition = 0u64
+  var hasBreak = false
+
+  while (position < lineBytes.len) decreases (lineBytes.len -% position) {
+    val decoded = unicodeDecodeUtf8At(lineBytes, position)
+    val nextPosition =
+      if (decoded.nextPosition > position && decoded.nextPosition <= lineBytes.len) {
+        decoded.nextPosition
+      } else {
+        position +% 1u64
+      }
+    val characterWidth = textFaceAdvancePx(decoded.codepoint, resolvedFontSize, effectiveFace)
+    if (position > rowStart && rowWidth + characterWidth > maxWidth) {
+      if (hasBreak && lastBreakPosition > rowStart) {
+        rows.push(ByteSpan(rowStart, lastBreakPosition -% rowStart))
+        rowStart = lastBreakPosition
+        rowWidth = wordWidth
+        hasBreak = false
+        lastBreakPosition = rowStart
+        if (position > rowStart && rowWidth + characterWidth > maxWidth) {
+          val cut = textDocClusterBreak(lineBytes, rowStart, position)
+          rows.push(ByteSpan(rowStart, cut -% rowStart))
+          rowStart = cut
+          rowWidth = textDocMeasureSliceWidth(
+            lineBytes,
+            cut,
+            position,
+            resolvedFontSize,
+            effectiveFace.share()
+          )
+          wordWidth = rowWidth
+          lastBreakPosition = rowStart
+        }
+      } else {
+        val cut = textDocClusterBreak(lineBytes, rowStart, position)
+        rows.push(ByteSpan(rowStart, cut -% rowStart))
+        rowStart = cut
+        rowWidth = textDocMeasureSliceWidth(
+          lineBytes,
+          cut,
+          position,
+          resolvedFontSize,
+          effectiveFace.share()
+        )
+        wordWidth = rowWidth
+        hasBreak = false
+        lastBreakPosition = rowStart
+      }
+    }
+    rowWidth = rowWidth + characterWidth
+    if (decoded.codepoint == 32u32 || decoded.codepoint == 9u32) {
+      lastBreakPosition = nextPosition
+      hasBreak = true
+      wordWidth = 0.0f32
+    } else {
+      wordWidth = wordWidth + characterWidth
+    }
+    position = nextPosition
+  }
+  rows.push(ByteSpan(rowStart, lineBytes.len -% rowStart))
+  rows
+}
+
+/// Hit-tests `localX` inside `lineBytes[byteStart..byteEnd]` and returns the UTF-8 byte offset
+/// where the nearest grapheme cluster starts or ends.
+fun textDocHitTestLineX(
+  lineBytes: &Bytes,
+  byteStart: U64,
+  byteEnd: U64,
+  localX: F32,
+  fontSize: F32,
+  face: TextFace? = null
+): U64 {
+  val limit = if (byteEnd <= lineBytes.len) { byteEnd } else { lineBytes.len }
+  if (byteStart >= limit || !(localX > 0.0f32)) { return byteStart }
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val effectiveFace = face ?: TextFace()
+  var position = byteStart
+  var accumulatedX = 0.0f32
+  while (position < limit) decreases (limit -% position) {
+    val boundary = graphemeNextBoundary(lineBytes, position)
+    val nextPosition = if (boundary > position && boundary <= limit) { boundary } else { limit }
+    val clusterWidth = textDocMeasureSliceWidth(
+      lineBytes,
+      position,
+      nextPosition,
+      resolvedFontSize,
+      effectiveFace.share()
+    )
+    if (localX < accumulatedX + clusterWidth * 0.5f32) { return position }
+    accumulatedX = accumulatedX + clusterWidth
+    position = nextPosition
+  }
+  limit
+}

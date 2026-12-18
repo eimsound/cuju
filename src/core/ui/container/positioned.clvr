@@ -1,0 +1,366 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Absolute and relative-panel containers and their items.
+
+// Extents an item is stretched to because both opposite edges are pinned; null keeps its own size.
+private data ItemStretch(val width: F32?, val height: F32?)
+
+private fun stretchedExtent(available: F32, padding: F32, near: F32?, far: F32?): F32? {
+  if (
+    f32IsFinite(available) && near != null && far != null && f32IsFinite(near) && f32IsFinite(far)
+  ) {
+    val inner = f32Max(0.0f32, available - padding)
+    Some(f32Max(0.0f32, inner - near - far))
+  } else {
+    null
+  }
+}
+
+private fun absoluteItemStretch(ui: &Ui, placement: AbsolutePlacement): ItemStretch {
+  if (ui.containerStack.len == 0u64) { return ItemStretch(null, null) }
+  val top = ui.containerStack[ui.containerStack.len - 1u64].share()
+  if (top.kind != ContainerKind.Absolute) { return ItemStretch(null, null) }
+  ItemStretch(
+    stretchedExtent(
+      top.availableWidth,
+      edgesHorizontal(top.padding),
+      placement.start,
+      placement.end
+    ),
+    stretchedExtent(
+      top.availableHeight,
+      edgesVertical(top.padding),
+      placement.top,
+      placement.bottom
+    )
+  )
+}
+
+// Whether one edge of an item is pinned to the panel or to a sibling written before it.
+private fun isEdgePinned(
+  siblingKeys: &Buf<String>,
+  alignWithPanel: Bool,
+  alignWithSibling: &String,
+  besideSibling: &String
+): Bool {
+  if (alignWithPanel) { return true }
+  for (siblingKey in siblingKeys) {
+    if (
+      siblingKey.len > 0u64 && (siblingKey == alignWithSibling || siblingKey == besideSibling)
+    ) {
+      return true
+    }
+  }
+  false
+}
+
+private fun isStretchAlignment(alignment: Align?): Bool =
+  (alignment ?: Align.Stretch) == Align.Stretch
+
+// Solves the item against the siblings written before it when opposite edges along an axis
+// are pinned and alignment is `Align.Stretch`.
+private fun relativeItemStretch(
+  ui: &Ui,
+  key: &String,
+  placement: &RelativePlacement
+): ItemStretch {
+  if (ui.containerStack.len == 0u64) { return ItemStretch(null, null) }
+  val top = ui.containerStack[ui.containerStack.len - 1u64].share()
+  if (top.kind != ContainerKind.RelativePanel) { return ItemStretch(null, null) }
+  val recorded = top.relativeData.share() ?: return ItemStretch(null, null)
+  val innerWidth = innerExplicitExtent(top.explicitWidth, edgesHorizontal(top.padding))
+  val innerHeight = innerExplicitExtent(top.explicitHeight, edgesVertical(top.padding))
+  val siblingKeys = recorded.keys.share()
+  val stretchHorizontally =
+    innerWidth > 0.0f32 && isStretchAlignment(placement.alignSelfHorizontal) &&
+    isEdgePinned(
+      siblingKeys,
+      placement.alignStartWithPanel,
+      placement.alignStartWith,
+      placement.endOf
+    ) &&
+    isEdgePinned(
+      siblingKeys,
+      placement.alignEndWithPanel,
+      placement.alignEndWith,
+      placement.startOf
+    )
+  val stretchVertically =
+    innerHeight > 0.0f32 && isStretchAlignment(placement.alignSelfVertical) &&
+    isEdgePinned(
+      siblingKeys,
+      placement.alignTopWithPanel,
+      placement.alignTopWith,
+      placement.below
+    ) &&
+    isEdgePinned(
+      siblingKeys,
+      placement.alignBottomWithPanel,
+      placement.alignBottomWith,
+      placement.above
+    )
+  if (!stretchHorizontally && !stretchVertically) { return ItemStretch(null, null) }
+  val itemIndex = top.childSizes.len
+  val placed = relativeDataWith(top, itemIndex, key, placement) ?: return ItemStretch(null, null)
+  var sizes = top.childSizes.share()
+  sizes.push(sizeZero())
+  var rectangles = Buf<Rect>()
+  val _ = relativePanelLayout(
+    0.0f32,
+    0.0f32,
+    innerWidth,
+    innerHeight,
+    placed.keys,
+    placed.placements,
+    sizes,
+    top.gap,
+    top.lineGap,
+    false,
+    rectangles
+  )
+  val solvedRectangle = rectangles.get(itemIndex) ?: return ItemStretch(null, null)
+  ItemStretch(
+    if (stretchHorizontally) { Some(solvedRectangle.width) } else { null },
+    if (stretchVertically) { Some(solvedRectangle.height) } else { null }
+  )
+}
+
+private fun isCollapsed(extent: F32?): Bool = extent != null && extent == 0.0f32
+
+// Opens the item's stack container. An explicit size of 0 means "unset", so a stretch that
+// collapsed to 0 has to reach the children through the available size instead.
+private fun openPositionedItem(ui: &mut Ui, id: &String, stretch: ItemStretch) {
+  val _ = uiBeginContainer(
+    ui,
+    id,
+    ContainerSpec(
+      kind = ContainerKind.Stack,
+      width = stretch.width ?: 0.0f32,
+      height = stretch.height ?: 0.0f32
+    )
+  )
+  if (
+    ui.containerStack.len > 0u64 && (isCollapsed(stretch.width) || isCollapsed(stretch.height))
+  ) {
+    val topIndex = ui.containerStack.len - 1u64
+    val frame = ui.containerStack[topIndex].share()
+    ui.containerStack[topIndex] = frame.copy(
+      availableWidth = stretch.width ?: frame.availableWidth,
+      availableHeight = stretch.height ?: frame.availableHeight,
+      absoluteData = frame.absoluteData.share(),
+      relativeData = frame.relativeData.share()
+    )
+  }
+}
+
+// Zeroes the collapsed extents of a closed item in the arena and in its parent's child sizes.
+private fun collapseStretchedItem(ui: &mut Ui, itemArenaIndex: U32, stretch: ItemStretch) {
+  val zeroWidth = isCollapsed(stretch.width)
+  val zeroHeight = isCollapsed(stretch.height)
+  if ((!zeroWidth && !zeroHeight) || itemArenaIndex.toU64() >= ui.arena.nodes.len) { return }
+  var arena = ui.arena.share()
+  val bounds = rectFromBits(arena.nodes[itemArenaIndex.toU64()].boundsBits)
+  val width = if (zeroWidth) { 0.0f32 } else { bounds.width }
+  val height = if (zeroHeight) { 0.0f32 } else { bounds.height }
+  val _ = arenaSetBounds(arena, itemArenaIndex, Rect(bounds.x, bounds.y, width, height))
+  uiSetArena(ui, arena)
+
+  if (ui.containerStack.len == 0u64) { return }
+  val topIndex = ui.containerStack.len - 1u64
+  val top = ui.containerStack[topIndex].share()
+  if (top.childSizes.len == 0u64) { return }
+  var sizes = top.childSizes.share()
+  val last = sizes[sizes.len - 1u64]
+  sizes[sizes.len - 1u64] = Size(
+    if (zeroWidth) { 0.0f32 } else { last.width },
+    if (zeroHeight) { 0.0f32 } else { last.height }
+  )
+  ui.containerStack[topIndex] = top.copy(
+    childSizes = sizes,
+    absoluteData = top.absoluteData.share(),
+    relativeData = top.relativeData.share()
+  )
+}
+
+// Index of the child that was recorded last.
+private fun lastChildIndex(top: &ContainerFrame): U64 =
+  if (top.childArenaIndices.len > 0u64) { top.childArenaIndices.len - 1u64 } else { 0u64 }
+
+private fun recordAbsolutePlacement(
+  ui: &mut Ui,
+  placement: AbsolutePlacement,
+  paintStart: U64,
+  paintEnd: U64
+) {
+  if (ui.containerStack.len == 0u64) { return }
+  val topIndex = ui.containerStack.len - 1u64
+  val top = ui.containerStack[topIndex].share()
+  if (top.kind != ContainerKind.Absolute) { return }
+  val recorded = top.absoluteData.share()
+  if (recorded == null) { return }
+  var placements = recorded.placements.share()
+  var paintStarts = recorded.paintStarts.share()
+  var paintEnds = recorded.paintEnds.share()
+  val targetIndex = lastChildIndex(top)
+  while (placements.len < targetIndex) decreases (targetIndex - placements.len) {
+    placements.push(AbsolutePlacement())
+    paintStarts.push(0u64)
+    paintEnds.push(0u64)
+  }
+  placements.push(placement)
+  paintStarts.push(paintStart)
+  paintEnds.push(paintEnd)
+  ui.containerStack[topIndex] = top.copy(
+    absoluteData = Some(AbsoluteContainerData(placements, paintStarts, paintEnds)),
+    relativeData = top.relativeData.share()
+  )
+}
+
+// The panel's recorded placements with `placement` at `targetIndex`, children placed without
+// `relativeItem` filled in.
+private fun relativeDataWith(
+  top: &ContainerFrame,
+  targetIndex: U64,
+  key: &String,
+  placement: &RelativePlacement
+): RelativeContainerData? {
+  val recorded = top.relativeData.share()
+  if (recorded == null) { return null }
+  var keys = recorded.keys.share()
+  var placements = recorded.placements.share()
+  while (keys.len < targetIndex) decreases (targetIndex - keys.len) {
+    keys.push("")
+    placements.push(RelativePlacement())
+  }
+  keys.push(key.share())
+  placements.push(placement.share())
+  Some(RelativeContainerData(keys, placements))
+}
+
+private fun recordRelativePlacement(ui: &mut Ui, key: &String, placement: &RelativePlacement) {
+  if (ui.containerStack.len == 0u64) { return }
+  val topIndex = ui.containerStack.len - 1u64
+  val top = ui.containerStack[topIndex].share()
+  if (top.kind != ContainerKind.RelativePanel) { return }
+  ui.containerStack[topIndex] = top.copy(
+    absoluteData = top.absoluteData.share(),
+    relativeData = relativeDataWith(top, lastChildIndex(top), key, placement)
+  )
+}
+
+impl Ui {
+  fun absolute(&mut this, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val resolvedStyle = style ?: Style()
+    val effectiveId =
+      if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "absolute" }
+    val effectiveWidth = sanitizeNonNegF32(resolvedStyle.width)
+    val effectiveHeight = sanitizeNonNegF32(resolvedStyle.height)
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.Absolute,
+        padding = Some(edgesUniform(sanitizeNonNegF32(resolvedStyle.pad))),
+        width = effectiveWidth,
+        height = effectiveHeight,
+        background = resolvedStyle.bg,
+        border = resolvedStyle.border,
+        borderWidth = resolvedStyle.borderWidth,
+        radius = resolvedStyle.radius,
+        shadowSigma = resolvedStyle.shadowSigma,
+        clip = resolvedStyle.clip
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun absoluteItem(
+    &mut this,
+    id: String,
+    placement: AbsolutePlacement,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val stretch = absoluteItemStretch(this, placement)
+    val paintStart = uiCapturePaintOffset(this)
+    val spanStart = sceneBeginSpan(this.scene)
+    val effectiveId = if (id.len > 0u64) { id.share() } else { "abs_item" }
+    openPositionedItem(this, effectiveId, stretch)
+    val itemArenaIndex = currentArenaParent()
+    body(this)
+    val _ = uiEndContainer(this, true)
+    collapseStretchedItem(this, itemArenaIndex, stretch)
+    val span = sceneEndSpan(this.scene, spanStart)
+    val paintEnd = uiCapturePaintOffset(this)
+    recordChildMeta(itemArenaIndex, span)
+    recordAbsolutePlacement(this, placement, paintStart, paintEnd)
+  }
+
+  fun relativePanel(&mut this, style: Style? = null, body: once(&mut Ui).() -> Unit) {
+    val resolvedStyle = style ?: Style()
+    val effectiveId =
+      if (resolvedStyle.id.len > 0u64) { resolvedStyle.id.share() } else { "relative_panel" }
+    val columnGap = sanitizeNonNegF32(resolvedStyle.gap)
+    val rowGap = if (f32IsFinite(resolvedStyle.rowGap) && resolvedStyle.rowGap >= 0.0f32) {
+      resolvedStyle.rowGap
+    } else {
+      columnGap
+    }
+    val effectiveWidth = sanitizeNonNegF32(resolvedStyle.width)
+    val effectiveHeight = sanitizeNonNegF32(resolvedStyle.height)
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.RelativePanel,
+        gap = columnGap,
+        lineGap = rowGap,
+        padding = Some(edgesUniform(sanitizeNonNegF32(resolvedStyle.pad))),
+        width = effectiveWidth,
+        height = effectiveHeight,
+        background = resolvedStyle.bg,
+        border = resolvedStyle.border,
+        borderWidth = resolvedStyle.borderWidth,
+        radius = resolvedStyle.radius,
+        shadowSigma = resolvedStyle.shadowSigma,
+        clip = resolvedStyle.clip
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  fun relativeItem(
+    &mut this,
+    key: String,
+    placement: RelativePlacement,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val stretch = relativeItemStretch(this, key, placement)
+    val effectiveId = if (key.len > 0u64) { key.share() } else { "rel_item" }
+    val spanStart = sceneBeginSpan(this.scene)
+    openPositionedItem(this, effectiveId, stretch)
+    val itemArenaIndex = currentArenaParent()
+    body(this)
+    val _ = uiEndContainer(this, true)
+    collapseStretchedItem(this, itemArenaIndex, stretch)
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(itemArenaIndex, span)
+    recordRelativePlacement(this, key, placement)
+  }
+}

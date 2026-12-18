@@ -1,0 +1,23 @@
+[package]
+name = "cuju-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Not the workspace's "MIT": its build script translates the Fuju-derived
+# `shaders/wgsl/cuju.wgsl` and `storage.wgsl` (Apache-2.0) to HLSL (embedded as source and,
+# when `fxc.exe` is available, bytecode), and its blur and path-packing helpers port functions
+# from Fuju (Apache-2.0). Cuju's own code in this crate stays MIT; see THIRD-PARTY-NOTICES.md,
+# sections 1.1 and 1.5.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+description = "Native Windows platform shell, D3D11 renderer, DirectWrite typography, WIC imaging, and UIA accessibility backend for Cuju."
+
+[dependencies]
+cuju-platform.workspace = true
+bytemuck.workspace = true
+accesskit.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+
+[build-dependencies]
+naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }

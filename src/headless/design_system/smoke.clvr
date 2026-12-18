@@ -1,0 +1,474 @@
+package cuju
+
+import self.core.*
+
+// End-to-end smoke for SystemEnv, contrast math and design tokens.
+
+private fun dsSmokeEnv(): SystemEnv =
+  SystemEnv(
+    themeMode = ThemeMode.Dark,
+    accentColorRgba8 = 0x2266_ccffu32,
+    reducedMotion = true,
+    highContrast = false,
+    scale = 1.5f32,
+    isRtl = true,
+    localeVersion = 7u32,
+    localeTag = "ar-SA"
+  )
+
+// One GPU frame whose output bytes the caller does not inspect.
+private fun dsSmokeFrame(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y,
+    build
+  )
+}
+
+// SystemEnv binary codec roundtrip & malformed input rejection
+private fun dsSmokeEnvCodec(): U32 {
+  val environment = dsSmokeEnv()
+  var encoded = Bytes()
+  encodeSystemEnv(encoded, environment)
+  val decodedOption = decodeSystemEnv(encoded, 0u64)
+  if (decodedOption == null || !systemEnvEq(decodedOption, environment)) { return 10u32 }
+  if (decodeSystemEnv(b"bad", 0u64) != null) { return 11u32 }
+
+  // Trailing garbage bytes must be rejected
+  var encodedTrailing = dsCopyBytes(encoded)
+  writeU8(encodedTrailing, 0x7fu8)
+  if (decodeSystemEnv(encodedTrailing, 0u64) != null) { return 13u32 }
+
+  // Oversized BCP-47 locale tag (> 256 bytes) must be rejected
+  var longTagBytes = Bytes.withCapacity(257u64)
+  for (_ in 0u64 until 257u64) {
+    longTagBytes.push(97u8)
+  }
+  val longTagString = String.fromUtf8(longTagBytes) ?: ""
+  var encodedLongTag = Bytes()
+  encodeSystemEnv(encodedLongTag, environment.share().copy(localeTag = longTagString))
+  if (decodeSystemEnv(encodedLongTag, 0u64) != null) { return 14u32 }
+  1u32
+}
+
+// systemEnvEpoch changes whenever any field changes
+private fun dsSmokeEnvEpoch(): U32 {
+  val environment = dsSmokeEnv()
+  val baseEpoch = systemEnvEpoch(environment)
+  val lightEpoch = systemEnvEpoch(environment.copy(themeMode = ThemeMode.Light))
+  val accentEpoch = systemEnvEpoch(environment.copy(accentColorRgba8 = 0x4488_eeffu32))
+  val motionEpoch = systemEnvEpoch(environment.copy(reducedMotion = false))
+  val highContrastEpoch = systemEnvEpoch(environment.copy(highContrast = true))
+  val scaleEpoch = systemEnvEpoch(environment.copy(scale = 2.0f32))
+  val rtlEpoch = systemEnvEpoch(environment.copy(isRtl = false))
+  val localeVersionEpoch = systemEnvEpoch(environment.copy(localeVersion = 8u32))
+  val localeTagEpoch = systemEnvEpoch(environment.copy(localeTag = "zh-CN"))
+  if (
+    baseEpoch == lightEpoch || baseEpoch == accentEpoch || baseEpoch == motionEpoch ||
+      baseEpoch == highContrastEpoch || baseEpoch == scaleEpoch || baseEpoch == rtlEpoch ||
+      baseEpoch == localeVersionEpoch || baseEpoch == localeTagEpoch
+  ) {
+    return 12u32
+  }
+  1u32
+}
+
+// Luminance, WCAG linear contrast ratio, mixing & readable foreground selection
+private fun dsSmokeContrast(): U32 {
+  val white = packRgba8(255u8, 255u8, 255u8, 255u8)
+  val black = packRgba8(0u8, 0u8, 0u8, 255u8)
+  val darkGrayBackground = packRgba8(0x38u8, 0x38u8, 0x38u8, 255u8)
+  val fluentBlueBackground = packRgba8(0x00u8, 0x5fu8, 0xb8u8, 255u8)
+  val materialPurpleBackground = packRgba8(0x67u8, 0x50u8, 0xa4u8, 255u8)
+  val mediumGrayBackground = packRgba8(0x76u8, 0x76u8, 0x76u8, 255u8)
+  val lightGrayBackground = packRgba8(0xe6u8, 0xe6u8, 0xe6u8, 255u8)
+  if (colorLuminanceU8(white) != 255u8 || colorLuminanceU8(black) != 0u8) { return 20u32 }
+  if (colorRelativeLuminanceX10000(white) != 10_000u32 || colorRelativeLuminanceX10000(black) != 0u32) {
+    return 36u32
+  }
+  if (colorContrastRatioX100(white, black) != 2100u32) { return 21u32 }
+  if (colorContrastRatioX100(white, white) != 100u32) { return 22u32 }
+  if (pickReadableForeground(black, white, black) != white) { return 23u32 }
+  if (pickReadableForeground(white, white, black) != black) { return 24u32 }
+  if (pickReadableForeground(darkGrayBackground, white, black) != white) { return 26u32 }
+  if (pickReadableForeground(fluentBlueBackground, white, black) != white) { return 27u32 }
+  if (pickReadableForeground(materialPurpleBackground, white, black) != white) { return 28u32 }
+  if (pickReadableForeground(lightGrayBackground, white, black) != black) { return 29u32 }
+  if (pickReadableForeground(mediumGrayBackground, white, black) != black) { return 37u32 }
+  val mixedColor = colorMixRgba8(black, white, 128u8)
+  if (rgbaR(mixedColor) < 127u8 || rgbaR(mixedColor) > 129u8) { return 25u32 }
+  1u32
+}
+
+// Persistent and nested scoped design tokens: versions, environmentEpoch and restore on exit
+private fun dsSmokeTokenScopes(ui: &mut Ui): Bool {
+  var passed = true
+  val namespaceTag = "acme.ds"
+  val paletteKey = "palette"
+  val temporaryKey = "ephemeral"
+
+  val baseVersion = ui.designTokenVersion(namespaceTag)
+  if (baseVersion != 1u32) { passed = false }
+
+  ui.putDesignTokenBytes(namespaceTag, paletteKey, b"v1-light")
+  val versionAfterPut = ui.designTokenVersion(namespaceTag)
+  val epochAfterPut = ui.st.environmentEpoch
+  if (
+    versionAfterPut <= baseVersion ||
+      ui.getDesignTokenBytes(namespaceTag, paletteKey) != b"v1-light"
+  ) {
+    passed = false
+  }
+
+  // Calling putDesignTokenBytes with identical bytes must NOT bump version or environmentEpoch
+  ui.putDesignTokenBytes(namespaceTag, paletteKey, b"v1-light")
+  if (
+    ui.designTokenVersion(namespaceTag) != versionAfterPut ||
+      ui.st.environmentEpoch != epochAfterPut
+  ) {
+    passed = false
+  }
+
+  // Nested scoped token override + restore (both existing and previously-absent slot)
+  var darkVersion = 0u32
+  var darkEpoch = 0u64
+  var blueVersion = 0u32
+  var blueEpoch = 0u64
+  ui.withDesignTokenBytes(namespaceTag, paletteKey, b"v2-dark") {
+    darkVersion = designTokenVersion(namespaceTag)
+    darkEpoch = this.st.environmentEpoch
+    if (
+      darkVersion == versionAfterPut || darkEpoch == epochAfterPut ||
+        getDesignTokenBytes(namespaceTag, paletteKey) != b"v2-dark"
+    ) {
+      passed = false
+    }
+    withDesignTokenBytes(namespaceTag, paletteKey, b"v3-hc") {
+      if (getDesignTokenBytes(namespaceTag, paletteKey) != b"v3-hc") { passed = false }
+    }
+    if (getDesignTokenBytes(namespaceTag, paletteKey) != b"v2-dark") { passed = false }
+  }
+  ui.withDesignTokenBytes(namespaceTag, paletteKey, b"v2-blue") {
+    blueVersion = designTokenVersion(namespaceTag)
+    blueEpoch = this.st.environmentEpoch
+  }
+  if (darkVersion == blueVersion || darkEpoch == blueEpoch) { passed = false }
+  if (
+    ui.getDesignTokenBytes(namespaceTag, paletteKey) != b"v1-light" ||
+      ui.designTokenVersion(namespaceTag) != versionAfterPut ||
+      ui.st.environmentEpoch != epochAfterPut
+  ) {
+    passed = false
+  }
+
+  // Persistent putDesignTokenBytes inside withDesignTokenBytes must not be clobbered on exit
+  ui.withDesignTokenBytes(namespaceTag, temporaryKey, b"scoped-only") {
+    if (getDesignTokenBytes(namespaceTag, temporaryKey) != b"scoped-only") { passed = false }
+    putDesignTokenBytes(namespaceTag, "persisted-in-scope", b"keep-me")
+  }
+  if (
+    ui.getDesignTokenBytes(namespaceTag, temporaryKey).len != 0u64 ||
+      ui.getDesignTokenBytes(namespaceTag, "persisted-in-scope") != b"keep-me" ||
+      ui.designTokenVersion(namespaceTag) == versionAfterPut
+  ) {
+    passed = false
+  }
+  passed
+}
+
+// Foreground colors: the one of the window's mode, and the former ones back
+private fun dsSmokeForeground(ui: &mut Ui): Bool {
+  if (ui.foregroundColor() != null) { return false }
+  val colors = ForegroundColors(1u32, 2u32, 3u32)
+  val before = ui.setForegroundColors(Some(colors))
+  if (before != null || ui.foregroundColor() != Some(1u32)) { return false }
+  var dark: U32? = null
+  ui.withTheme(ThemeMode.Dark) { dark = foregroundColor() }
+  if (dark != Some(2u32)) { return false }
+  val former = ui.setForegroundColors(null)
+  former == Some(colors) && ui.foregroundColor() == null
+}
+
+// Scoped `withSystemEnv` + nested restore
+private fun dsSmokeScopedEnv(ui: &mut Ui, environment: &SystemEnv): Bool {
+  var passed = true
+  val outerEnvironment = ui.systemEnv()
+  if (outerEnvironment.themeMode != ThemeMode.Light || outerEnvironment.isRtl) { passed = false }
+
+  val outerOverride = environment.share()
+  val highContrastEnvironment = environment.share().copy(highContrast = true, localeTag = "ja-JP")
+  ui.withSystemEnv(outerOverride) {
+    val inside = systemEnv()
+    if (
+      inside.themeMode != ThemeMode.Dark || !inside.isRtl || !inside.reducedMotion ||
+        inside.localeTag.utf8 != b"ar-SA" || inside.accentColorRgba8 != 0x2266_ccffu32
+    ) {
+      passed = false
+    }
+    withSystemEnv(highContrastEnvironment) {
+      val nestedEnvironment = systemEnv()
+      if (
+        nestedEnvironment.themeMode != ThemeMode.HighContrast || !nestedEnvironment.highContrast ||
+          nestedEnvironment.localeTag.utf8 != b"ja-JP"
+      ) {
+        passed = false
+      }
+    }
+    val restoredOuter = systemEnv()
+    if (restoredOuter.themeMode != ThemeMode.Dark || restoredOuter.localeTag.utf8 != b"ar-SA") {
+      passed = false
+    }
+  }
+
+  val restored = ui.systemEnv()
+  if (restored.themeMode != ThemeMode.Light || restored.isRtl) { passed = false }
+  passed
+}
+
+// Persistent `setSystemEnv` + live `withTheme` override (MUST_FIX-3)
+private fun dsSmokePersistentEnv(ui: &mut Ui, environment: &SystemEnv): Bool {
+  var passed = true
+  val themeEpochBeforeHighContrast = ui.st.themeEpoch
+  val environmentEpochBeforeHighContrast = ui.st.environmentEpoch
+  ui.setSystemEnv(environment.share().copy(highContrast = true))
+  val afterHighContrastSet = ui.readSystemEnv()
+  val themeEpochAfterHighContrast = ui.st.themeEpoch
+  val environmentEpochAfterHighContrast = ui.st.environmentEpoch
+  if (
+    !afterHighContrastSet.highContrast ||
+      afterHighContrastSet.themeMode != ThemeMode.HighContrast ||
+      ui.st.themeMode != ThemeMode.HighContrast ||
+      ui.st.accentRgba8 != 0x2266_ccffu32 ||
+      themeEpochAfterHighContrast == themeEpochBeforeHighContrast ||
+      environmentEpochAfterHighContrast == environmentEpochBeforeHighContrast ||
+      ui.st.clearColorRgba8 != DEFAULT_CLEAR_COLOR_HC
+  ) {
+    passed = false
+  }
+  ui.withTheme(ThemeMode.Light) {
+    val liveOverride = systemEnv()
+    if (liveOverride.highContrast || liveOverride.themeMode != ThemeMode.Light) { passed = false }
+  }
+
+  ui.setSystemEnv(environment)
+  val afterSet = ui.readSystemEnv()
+  if (
+    afterSet.themeMode != ThemeMode.Dark || !afterSet.isRtl ||
+      afterSet.localeVersion != 7u32 || afterSet.localeTag.utf8 != b"ar-SA" ||
+      ui.st.themeMode != ThemeMode.Dark ||
+      ui.st.accentRgba8 != 0x2266_ccffu32 ||
+      ui.st.themeEpoch == themeEpochAfterHighContrast ||
+      ui.st.environmentEpoch == environmentEpochAfterHighContrast ||
+      ui.st.clearColorRgba8 != DEFAULT_CLEAR_COLOR_DARK
+  ) {
+    passed = false
+  }
+  passed
+}
+
+// Scoped `withSystemEnv`, `setSystemEnv`, and nested `withDesignTokenBytes` on `Ui`
+private fun dsSmokeUiScopes(runtime: &mut UiRuntime): U32 {
+  val environment = dsSmokeEnv()
+  var passed = true
+  val result = dsSmokeFrame(runtime, Bytes()) {
+    if (!dsSmokeTokenScopes(this)) { passed = false }
+    if (!dsSmokeForeground(this)) { passed = false }
+    if (!dsSmokeScopedEnv(this, environment)) { passed = false }
+    if (!dsSmokePersistentEnv(this, environment)) { passed = false }
+  }
+  if (!passed) { return 30u32 }
+  if (
+    runtime.themeMode != ThemeMode.Dark || runtime.accentRgba8 != 0x2266_ccffu32 ||
+      !runtime.isRtl || runtime.localeVersion != 7u32 ||
+      result.header.clearColorRgba8 != DEFAULT_CLEAR_COLOR_DARK
+  ) {
+    return 31u32
+  }
+  1u32
+}
+
+private data DsMemoRuns(val token: U32, val environment: U32)
+
+private fun dsSmokeMemoBox(ui: &mut Ui, tag: String, hash: U64, y: F32) {
+  val _ = ui.pushArenaNode(
+    ui.childId(tag),
+    NodeKind.Box,
+    NODE_FLAG_VISIBLE,
+    hash,
+    hash,
+    Rect(0.0f32, y, 40.0f32, 20.0f32),
+    NODE_NONE
+  )
+}
+
+// One frame with a memo under a scoped token and a memo under a scoped env; `runs` counts body runs.
+private fun dsSmokeMemoFrame(
+  runtime: &mut UiRuntime,
+  token: &Bytes,
+  accentRgba8: U32,
+  runs: &mut DsMemoRuns
+) {
+  val environment = systemEnvDefault().copy(accentColorRgba8 = accentRgba8)
+  val _ = dsSmokeFrame(runtime, Bytes()) {
+    withDesignTokenBytes("acme.memo", "theme", token) {
+      memo("tok-card", true, 101u64) {
+        runs = runs.copy(token = runs.token +% 1u32)
+        dsSmokeMemoBox(this, "tbox", 1u64, 0.0f32)
+      }
+    }
+    withSystemEnv(environment) {
+      memo("env-card", true, 202u64) {
+        runs = runs.copy(environment = runs.environment +% 1u32)
+        dsSmokeMemoBox(this, "ebox", 2u64, 30.0f32)
+      }
+    }
+  }
+}
+
+// Multi-frame `ui.memo` invalidation for `withDesignTokenBytes` and `withSystemEnv`
+private fun dsSmokeMemoInvalidation(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var runs = DsMemoRuns(0u32, 0u32)
+
+  // Frame 1: seed memo under b"v2-dark" and accent 0x1122_33ff
+  dsSmokeMemoFrame(runtime, b"v2-dark", 0x1122_33ffu32, runs)
+  if (runs.token != 1u32 || runs.environment != 1u32) { return 32u32 }
+
+  // Frame 2: identical scoped token & env -> BOTH memos must HIT (bodies do NOT re-run)
+  dsSmokeMemoFrame(runtime, b"v2-dark", 0x1122_33ffu32, runs)
+  if (runs.token != 1u32 || runs.environment != 1u32) { return 33u32 }
+
+  // Frame 3: change token payload (b"v2-dark" -> b"v2-blue") and accentColorRgba8 -> BOTH memos MUST invalidate!
+  dsSmokeMemoFrame(runtime, b"v2-blue", 0x99aa_bbffu32, runs)
+  if (runs.token != 2u32 || runs.environment != 2u32) { return 34u32 }
+  1u32
+}
+
+// A live Resize scale change overrides any previously stored slot scale
+private fun dsSmokeLiveScale(runtime: &mut UiRuntime): U32 {
+  var resizeEvent = Bytes()
+  encodeInputEvent(resizeEvent, InputEvent.Resize(800u32, 600u32, f32ToBits(2.0f32)))
+  var observedScale = 0.0f32
+  val _ = dsSmokeFrame(runtime, resizeEvent) {
+    val live = readSystemEnv()
+    observedScale = live.scale
+  }
+  if (f32ToBits(observedScale) != f32ToBits(2.0f32)) { return 35u32 }
+  1u32
+}
+
+// Verify touchDesignToken / peekDesignTokenBytes / hasDesignToken do not mutate clearColor or
+// envEpoch, and that SlotKind.DesignToken slots (including foreground colors) survive >64 idle
+// frames while regular Bytes slots are swept.
+private fun dsSmokeTouchDesignTokenTtl(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val namespaceTag = "acme.ttl"
+  val keepKey = "keep"
+  val idleKey = "idle"
+  val ephemeralSlotId = 0x5454_4c31u64
+  val expectedForeground = ForegroundColors(0x1122_33ffu32, 0x4455_66ffu32, 0x7788_99ffu32)
+  {
+    val _ = dsSmokeFrame(runtime, Bytes()) {
+      putDesignTokenBytes(namespaceTag, keepKey, b"alive-token")
+      putDesignTokenBytes(namespaceTag, idleKey, b"persistent-token")
+      val _ = setForegroundColors(Some(expectedForeground))
+      saveBytesById(ephemeralSlotId, b"ephemeral-bytes")
+    }
+  }
+  var passed = true
+  for (_ in 0u32 until 70u32) {
+    val _ = dsSmokeFrame(runtime, Bytes()) {
+      val clearBefore = clearColor()
+      val epochBefore = envEpoch()
+      val touched = touchDesignToken(namespaceTag, keepKey)
+      val missingTouched = touchDesignToken(namespaceTag, "does-not-exist")
+      if (
+        !touched || missingTouched || clearColor() != clearBefore || envEpoch() != epochBefore
+      ) {
+        passed = false
+      }
+    }
+  }
+  if (!passed) { return 36u32 }
+  var finalPassed = false
+  {
+    val _ = dsSmokeFrame(runtime, Bytes()) {
+      val peekedKeep = peekDesignTokenBytes(namespaceTag, keepKey)
+      val peekedIdle = peekDesignTokenBytes(namespaceTag, idleKey)
+      finalPassed =
+        hasDesignToken(namespaceTag, keepKey) && peekedKeep != null &&
+        peekedKeep == b"alive-token" && hasDesignToken(namespaceTag, idleKey) &&
+        peekedIdle != null && peekedIdle == b"persistent-token" &&
+        foregroundColor() == Some(expectedForeground.light) && !hasSlot(ephemeralSlotId)
+    }
+  }
+  if (!finalPassed) { return 37u32 }
+  1u32
+}
+
+// Verify UiRuntime.systemEnv / UiRuntime.setSystemEnv round-trip preserves OS * user globalScale.
+private fun dsSmokeRuntimeScaleRoundTrip(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val firstFrame = dsSmokeFrame(runtime, Bytes()) {
+    setGlobalScale(2.0f32)
+  }
+  val _ = firstFrame.header.frameId
+  var capturedUiEnv = systemEnvDefault()
+  val secondFrame = dsSmokeFrame(runtime, Bytes()) {
+    capturedUiEnv = systemEnv()
+  }
+  if (
+    secondFrame.header.frameId == 0u64 ||
+      f32ToBits(capturedUiEnv.scale) != f32ToBits(2.0f32) ||
+      f32ToBits(runtime.systemEnv().scale) != f32ToBits(2.0f32)
+  ) {
+    return 38u32
+  }
+  runtime.setSystemEnv(capturedUiEnv)
+  var scaleNextFrame = 0.0f32
+  val thirdFrame = dsSmokeFrame(runtime, Bytes()) {
+    scaleNextFrame = systemEnv().scale
+  }
+  if (
+    thirdFrame.header.frameId == 0u64 ||
+      f32ToBits(scaleNextFrame) != f32ToBits(2.0f32) ||
+      runtime.scaleBits != f32ToBits(1.0f32) ||
+      runtime.userScaleBits != f32ToBits(2.0f32)
+  ) {
+    return 39u32
+  }
+  1u32
+}
+
+export fun designSystemSmoke(): U32 {
+  val codec = dsSmokeEnvCodec()
+  if (codec != 1u32) { return codec }
+  val epoch = dsSmokeEnvEpoch()
+  if (epoch != 1u32) { return epoch }
+  val contrast = dsSmokeContrast()
+  if (contrast != 1u32) { return contrast }
+
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val scopes = dsSmokeUiScopes(runtime)
+  if (scopes != 1u32) { return scopes }
+  val memo = dsSmokeMemoInvalidation()
+  if (memo != 1u32) { return memo }
+  val live = dsSmokeLiveScale(runtime)
+  if (live != 1u32) { return live }
+  val ttl = dsSmokeTouchDesignTokenTtl()
+  if (ttl != 1u32) { return ttl }
+  dsSmokeRuntimeScaleRoundTrip()
+}

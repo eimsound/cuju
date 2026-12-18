@@ -1,0 +1,29 @@
+[package]
+name = "cuju-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The `cuju` command: new, dev, test, build, doctor"
+
+[lib]
+name = "cuju_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cuju"
+path = "src/main.rs"
+
+[dependencies]
+cuju-host-abi.workspace = true
+cuju-platform.workspace = true
+cuju-abi.workspace = true
+cuju-testing.workspace = true
+
+# Builds the `libcuju_host.so` that the tests link apps with.
+[dev-dependencies]
+cuju-host.workspace = true
+
+[build-dependencies]
+cuju-clever-build.workspace = true

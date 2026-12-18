@@ -1,0 +1,180 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Images decoded by the host. It keeps them until `uiReleaseIdleImages` gives them back.
+
+@derive(Eq, Show)
+enum ImageStatus: U32 { Loading = 0, Ready = 1, Failed = 2 }
+
+/// A decoded image: `bitmapId` and `size` (in image pixels) are set once it is `Ready`.
+data ImageSource(val status: ImageStatus, val bitmapId: U32, val size: Size)
+
+const IMAGE_REQUEST_BIT: U32 = 0x8000_0000u32
+
+const IMAGE_SLOT_SEED: U64 = 0x696d_6167_6500_0001u64
+
+// Decoded pixels the host may hold before images no longer shown are released (128 MiB of RGBA8).
+const IMAGE_PIXEL_BUDGET: U64 = 33_554_432u64
+
+// What a slot remembers: the image so far and, while it is `Loading`, the request that will settle it.
+private data ImageSlot(val source: ImageSource, val requestId: U32, val pixels: U64)
+
+private fun imageSlotPayload(
+  status: ImageStatus,
+  requestId: U32,
+  bitmapId: U32,
+  width: U32,
+  height: U32
+): Bytes {
+  var output = Buf<U8>()
+  writeU32Le(output, status.discriminant)
+  writeU32Le(output, requestId)
+  writeU32Le(output, bitmapId)
+  writeU32Le(output, width)
+  writeU32Le(output, height)
+  output
+}
+
+internal fun imageLoadingPayload(requestId: U32): Bytes =
+  imageSlotPayload(ImageStatus.Loading, requestId, 0u32, 0u32, 0u32)
+
+private fun imageSettledPayload(outcome: ImageDecodeOutcome): Bytes =
+  if (outcome.succeeded && outcome.bitmapId != 0u32 && outcome.width != 0u32 && outcome.height != 0u32) {
+    imageSlotPayload(ImageStatus.Ready, 0u32, outcome.bitmapId, outcome.width, outcome.height)
+  } else {
+    imageSlotPayload(ImageStatus.Failed, 0u32, 0u32, 0u32, 0u32)
+  }
+
+private fun imageSlotRead(record: &SlotRecord): ImageSlot? {
+  if (record.kindTag != SlotKind.Image) { return null }
+  val statusRaw = readU32Le(record.payload, 0u64) ?: return null
+  val status = ImageStatus.fromDiscriminant(statusRaw) ?: return null
+  val requestId = readU32Le(record.payload, 4u64) ?: return null
+  val bitmapId = readU32Le(record.payload, 8u64) ?: return null
+  val width = readU32Le(record.payload, 12u64) ?: return null
+  val height = readU32Le(record.payload, 16u64) ?: return null
+  val source = ImageSource(status, bitmapId, Size(width.toF32(), height.toF32()))
+  Some(ImageSlot(source, requestId, width.toU64() * height.toU64()))
+}
+
+private fun imagePendingSlot(table: &SlotTable, requestId: U32): U64? {
+  for (i in 0u64 until table.entries.len) {
+    val record = table.entries[i].share()
+    val slot = imageSlotRead(record)
+    if (slot != null && slot.source.status == ImageStatus.Loading && slot.requestId == requestId) {
+      return Some(record.slotId)
+    }
+  }
+  null
+}
+
+// A request id no pending image has. The frame number goes on counting across a hot reload, so the
+// answer to a request made before the reload does not match one made after it.
+internal fun imageRequestId(table: &SlotTable, slotId: U64, frameId: U64): U32 {
+  var requestId = widgetIdMixU64(slotId, frameId).truncU32() | IMAGE_REQUEST_BIT
+  for (i in 0u64 until table.entries.len) {
+    if (imagePendingSlot(table, requestId) == null) { break }
+    requestId = (requestId +% 1u32) | IMAGE_REQUEST_BIT
+  }
+  requestId
+}
+
+// Settles the images this frame's decode results answer; a bitmap `loadImage` no longer waits for is
+// released.
+internal fun uiStoreDecodedImages(ui: &mut Ui) {
+  val results = ui.input.imageDecodeResults.share()
+  for (outcome in results) {
+    val slotId = imagePendingSlot(ui.slotTable, outcome.requestId)
+    if (slotId != null) {
+      ui.putSlot(slotId, SlotKind.Image, imageSettledPayload(outcome))
+    } else if (outcome.succeeded && (outcome.requestId & IMAGE_REQUEST_BIT) != 0u32) {
+      ui.emitPlatformCmd(PlatformCmd.ReleaseBitmap(outcome.bitmapId))
+    }
+  }
+}
+
+private fun imagePixels(table: &SlotTable): U64 {
+  var pixels = 0u64
+  for (i in 0u64 until table.entries.len) {
+    val slot = imageSlotRead(table.entries[i])
+    if (slot != null) { pixels = pixels +% slot.pixels }
+  }
+  pixels
+}
+
+private data IdleImage(val slotId: U64, val image: ImageSlot)
+
+// The decoded image that has been out of use the longest, if not seen since `beforeFrame`.
+private fun longestIdleImage(table: &SlotTable, beforeFrame: U64): IdleImage? {
+  var idle: IdleImage? = null
+  var oldest = beforeFrame
+  for (i in 0u64 until table.entries.len) {
+    val record = table.entries[i].share()
+    if (record.lastSeenFrame < oldest) {
+      val slot = imageSlotRead(record)
+      if (slot != null && slot.source.status == ImageStatus.Ready) {
+        idle = Some(IdleImage(record.slotId, slot))
+        oldest = record.lastSeenFrame
+      }
+    }
+  }
+  idle
+}
+
+// Over the budget, has the host release the images not seen since `beforeFrame`, oldest first.
+internal fun uiReleaseIdleImages(ui: &mut Ui, beforeFrame: U64) {
+  var pixels = imagePixels(ui.slotTable)
+  for (i in 0u64 until ui.slotTable.entries.len) {
+    if (pixels <= IMAGE_PIXEL_BUDGET) { break }
+    val idle = longestIdleImage(ui.slotTable, beforeFrame) ?: break
+    val _ = slotTableRemove(ui.slotTable, idle.slotId)
+    ui.emitPlatformCmd(PlatformCmd.ReleaseBitmap(idle.image.source.bitmapId))
+    pixels = pixels -% idle.image.pixels
+  }
+}
+
+impl Ui {
+  /// Decodes the image file `bytes` returns (PNG, JPEG, WebP, ...) the first time `key` is seen and
+  /// reports its state on every frame, so one key must always stand for the same file. Call it in
+  /// every frame that shows the image: when the images take much memory, those out of use for a while
+  /// are dropped and decoded again when they come back.
+  fun loadImage(&mut this, key: &String, bytes: once() -> Bytes): ImageSource {
+    val slotId = widgetIdMixTag(IMAGE_SLOT_SEED, key)
+    val recordOption = slotTableGet(this.slotTable, slotId)
+    if (recordOption != null) {
+      val known = imageSlotRead(recordOption)
+      if (known != null) {
+        touchSlot(slotId)
+        return known.source
+      }
+    }
+    val requestId = imageRequestId(this.slotTable, slotId, this.st.environment.frameId)
+    putSlot(slotId, SlotKind.Image, imageLoadingPayload(requestId))
+    emitPlatformCmd(
+      PlatformCmd.RequestImageDecode(
+        requestId,
+        ImageDecodeKind.Auto.discriminant,
+        0u32,
+        0u32,
+        bytes()
+      )
+    )
+    ImageSource(ImageStatus.Loading, 0u32, sizeZero())
+  }
+}
+
+test "image request ids are deterministic, frame-scoped, and collision-free" {
+  val none = slotTableNew()
+  val first = imageRequestId(none, 7u64, 3u64)
+  check((first & IMAGE_REQUEST_BIT) != 0u32)
+  checkEq(imageRequestId(none, 7u64, 3u64), first)
+  check(imageRequestId(none, 7u64, 4u64) != first)
+  var pending = slotTableNew()
+  slotTablePut(pending, 8u64, SlotKind.Image, 3u64, imageLoadingPayload(first))
+  val second = imageRequestId(pending, 7u64, 3u64)
+  check((second & IMAGE_REQUEST_BIT) != 0u32)
+  check(second != first)
+}

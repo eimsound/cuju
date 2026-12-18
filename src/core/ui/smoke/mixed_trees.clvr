@@ -1,0 +1,166 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.render.scene.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Generated trees of containers that each run the other way than the one around it.
+
+internal const MIXED_COLOR: U32 = 0x2050_c0ffu32
+
+// What changes from one phase of a run to the next.
+internal data MixedStep(val width: F32, val phase: U32)
+
+private fun mixedLeaf(ui: &mut Ui, id: String, kind: U32, step: MixedStep) {
+  val width = step.width
+  when (kind % 6u32) {
+    0u32 -> uiSmokeLeaf(ui, id, width, 20.0f32, MIXED_COLOR)
+    1u32 -> uiSmokeLeaf(ui, id, width, 14.0f32, MIXED_COLOR, clipWidth = width * 0.8f32)
+    2u32 -> ui.memo(id, true, f32ToBits(width).toU64()) {
+      uiSmokeLeaf(this, "in", width, 16.0f32, MIXED_COLOR)
+    }
+    3u32 -> ui.viewbox(id, width = width, height = 20.0f32) {
+      withDirection(!this.st.isRtl) {
+        row { uiSmokeLeaf(this, "in", 40.0f32, 10.0f32, MIXED_COLOR, clipWidth = 30.0f32) }
+      }
+    }
+    4u32 -> {
+      val _ = ui.scrollView(id, width, 30.0f32) {
+        uiSmokeLeaf(this, "in", width, 20.0f32 + step.phase.toF32() * 8.0f32, MIXED_COLOR)
+      }
+    }
+    else -> {
+      uiSmokeLeaf(ui, id, width, 20.0f32, MIXED_COLOR)
+      ui.beginOverlay()
+      val popupBounds = Rect(24.0f32, 24.0f32, 50.0f32, 30.0f32)
+      val parentArenaIndex = ui.currentArenaParent()
+      ui.withArenaParent(parentArenaIndex, popupBounds) {
+        uiSmokeLeaf(this, "popup", 50.0f32, 30.0f32, MIXED_COLOR, clipWidth = 40.0f32)
+      }
+      ui.endOverlay()
+    }
+  }
+}
+
+private fun mixedGrid(flow: ContainerSpec): ContainerSpec {
+  var widths = Buf<F32>()
+  var offsets = Buf<F32>()
+  for (i in 0u32 until 2u32) {
+    widths.push(120.0f32)
+    offsets.push(i.toF32() * 123.0f32)
+  }
+  flow.copy(kind = ContainerKind.Grid, gridColumnWidths = widths, gridColumnOffsets = offsets)
+}
+
+private fun mixedContainer(seed: U32, step: MixedStep): ContainerSpec {
+  val flow = ContainerSpec(
+    kind = ContainerKind.Row,
+    gap = 3.0f32,
+    lineGap = 2.0f32,
+    padding = Some(edgesUniform(1.0f32))
+  )
+  when ((seed / 5u32) % 12u32) {
+    0u32 -> flow
+    1u32 -> flow.copy(kind = ContainerKind.Column)
+    2u32 -> flow.copy(kind = ContainerKind.Wrap)
+    3u32 -> flow.copy(kind = ContainerKind.Stack)
+    4u32 -> flow.copy(kind = ContainerKind.Box, clip = true, background = 0xf0f0_f0ffu32)
+    5u32 -> flow.copy(kind = ContainerKind.RelativePanel)
+    6u32 -> flow.copy(kind = ContainerKind.Column, align = Some(Align.End), width = 300.0f32)
+    7u32 -> flow.copy(kind = ContainerKind.Absolute)
+    8u32 -> flow.copy(
+      kind = ContainerKind.RelativePanel,
+      width = 200.0f32 + step.width,
+      clip = true
+    )
+    9u32 -> mixedGrid(flow)
+    10u32 -> flow.copy(
+      kind = ContainerKind.Absolute,
+      width = 200.0f32 + step.width,
+      height = 90.0f32
+    )
+    else -> flow.copy(
+      justify = Some(Justify.SpaceBetween),
+      align = Some(Align.Center),
+      width = 350.0f32,
+      height = 66.0f32
+    )
+  }
+}
+
+private fun mixedRelative(at: U32): RelativePlacement {
+  val above = if (at == 0u32) { "" } else { "${at -% 1u32}" }
+  when (at % 4u32) {
+    0u32 -> RelativePlacement(alignStartWithPanel = true, below = above)
+    1u32 -> RelativePlacement(alignEndWithPanel = true, below = above)
+    2u32 -> RelativePlacement(
+      alignStartWithPanel = true,
+      alignEndWithPanel = true,
+      below = above
+    )
+    else -> RelativePlacement(alignHorizontalCenterWithPanel = true, below = above)
+  }
+}
+
+private fun mixedAbsolute(at: U32): AbsolutePlacement {
+  val top = at.toF32() * 12.0f32
+  when (at % 3u32) {
+    0u32 -> absoluteAt(4.0f32, top, 1i32)
+    1u32 -> absoluteEdges(top = Some(top), end = Some(6.0f32))
+    else -> absoluteEdges(start = Some(5.0f32), top = Some(top), end = Some(5.0f32))
+  }
+}
+
+// Places the children of a panel that is about to close.
+private fun mixedPlace(ui: &mut Ui) {
+  val at = ui.containerStack.len - 1u64
+  val frame = ui.containerStack[at].share()
+  var keys = Buf<String>()
+  var relative = Buf<RelativePlacement>()
+  var absolute = Buf<AbsolutePlacement>()
+  for (i in 0u32 until frame.childSizes.len.truncU32()) {
+    keys.push("${i}")
+    relative.push(mixedRelative(i))
+    absolute.push(mixedAbsolute(i))
+  }
+  if (frame.kind == ContainerKind.Absolute) {
+    ui.containerStack[at] = frame.copy(
+      absoluteData = Some(AbsoluteContainerData(absolute, Buf<U64>(), Buf<U64>())),
+      relativeData = frame.relativeData.share()
+    )
+  } else if (frame.kind == ContainerKind.RelativePanel) {
+    ui.containerStack[at] = frame.copy(
+      absoluteData = frame.absoluteData.share(),
+      relativeData = Some(RelativeContainerData(keys, relative))
+    )
+  }
+}
+
+// Nested containers. `seed` chooses their kinds and their leaves, and whether the first one inside
+// goes away or turns for one phase.
+internal fun mixedTree(ui: &mut Ui, seed: U32, rtl: Bool, step: MixedStep, depth: U32)
+  decreases (depth)
+{
+  uiSetState(ui, ui.st.copy(isRtl = rtl))
+  val spanStart = sceneBeginSpan(ui.scene)
+  { val _ = uiBeginContainer(ui, "tree${seed}", mixedContainer(seed, step)) }
+  val arenaIndex = ui.currentArenaParent()
+  mixedLeaf(ui, "first", seed, step)
+  if (depth > 0u32) {
+    val other = step.phase == 1u32
+    val gone = other && seed % 3u32 == 0u32
+    val turned = other && seed % 3u32 == 1u32
+    if (!gone) {
+      val wider = step.copy(width = step.width + 10.0f32)
+      mixedTree(ui, seed *% 3u32 +% 7u32, if (turned) { rtl } else { !rtl }, wider, depth - 1u32)
+    }
+    mixedTree(ui, seed *% 5u32 +% 14u32, !rtl, step, depth - 1u32)
+    uiSetState(ui, ui.st.copy(isRtl = rtl))
+  }
+  mixedLeaf(ui, "last", seed +% 1u32, step.copy(width = step.width + 4.0f32))
+  mixedPlace(ui)
+  val _ = uiEndContainer(ui, true)
+  ui.recordChildMeta(arenaIndex, sceneEndSpan(ui.scene, spanStart))
+}

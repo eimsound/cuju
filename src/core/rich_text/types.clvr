@@ -1,0 +1,175 @@
+package cuju
+
+import self.core.foundation.*
+
+// Rich text spans, placed layout records and span constructors.
+
+@derive(Eq, Show)
+enum RichTextSpanKind: U8 {
+  Text = 0,
+  InlineCode = 1,
+  Hyperlink = 2,
+  InlineObject = 3
+}
+
+@derive(Eq, Show)
+enum InlineObjectAlign: U8 {
+  Baseline = 0,
+  Center = 1,
+  Top = 2,
+  Bottom = 3
+}
+
+/// A single styled run inside a rich text paragraph (text, inline code pill,
+/// clickable hyperlink, or inline object slot).
+data RichTextSpan(
+  val kind: RichTextSpanKind,
+  val text: String,
+  val fontSize: F32 = 0.0f32,
+  val bold: Bool = false,
+  val italic: Bool = false,
+  val color: U32 = 0u32,
+  val backgroundColor: U32 = 0u32,
+  val cornerRadius: F32 = 0.0f32,
+  val paddingX: F32 = 0.0f32,
+  val underline: Bool = false,
+  val strikethrough: Bool = false,
+  val linkId: String = "",
+  val objectWidth: F32 = 0.0f32,
+  val objectHeight: F32 = 0.0f32,
+  val objectAlign: InlineObjectAlign? = null,
+  val baselineOffset: F32 = 0.0f32,
+  val alternativeText: String = "",
+  val objectBackground: U32 = 0u32,
+  val objectBorder: U32 = 0u32,
+  val objectRadius: F32 = 0.0f32
+)
+
+data RichPlacedPiece(
+  val spanIndex: U32,
+  val lineIndex: U32,
+  val kind: RichTextSpanKind,
+  val x: F32,
+  val y: F32,
+  val width: F32,
+  val height: F32,
+  val ascent: F32,
+  val text: String,
+  val byteStart: U64,
+  val byteEnd: U64,
+  val hasLeftPadding: Bool,
+  val hasRightPadding: Bool,
+  val spanByteStart: U64 = 0u64
+)
+
+data RichLayoutLine(
+  val y: F32,
+  val height: F32,
+  val baseline: F32,
+  val width: F32,
+  val firstPiece: U32,
+  val pieceCount: U32
+)
+
+data RichTextLayout(
+  val lines: Buf<RichLayoutLine>,
+  val pieces: Buf<RichPlacedPiece>,
+  val width: F32,
+  val height: F32,
+  val plainText: String,
+  // Advances the bold and regular spans were measured with.
+  val boldAdvances: Buf<U32> = Buf<U32>(),
+  val regularAdvances: Buf<U32> = Buf<U32>()
+)
+
+data RichTextResult(
+  val clickedLinkId: String,
+  val hoveredLinkId: String,
+  val bounds: Rect,
+  val lineCount: U32,
+  val inlineObjectRectangles: Buf<Rect>
+)
+
+fun richSpan(
+  text: String,
+  fontSize: F32 = 0.0f32,
+  bold: Bool = false,
+  italic: Bool = false,
+  color: U32 = 0u32,
+  underline: Bool = false,
+  strikethrough: Bool = false,
+  backgroundColor: U32 = 0u32,
+  cornerRadius: F32 = 0.0f32,
+  paddingX: F32 = 0.0f32
+): RichTextSpan = RichTextSpan(
+  kind = RichTextSpanKind.Text,
+  text = text,
+  fontSize = fontSize,
+  bold = bold,
+  italic = italic,
+  color = color,
+  backgroundColor = backgroundColor,
+  cornerRadius = cornerRadius,
+  paddingX = paddingX,
+  underline = underline,
+  strikethrough = strikethrough
+)
+
+fun richCodeSpan(
+  text: String,
+  backgroundColor: U32 = 0u32,
+  color: U32 = 0u32,
+  cornerRadius: F32 = 4.0f32,
+  paddingX: F32 = 4.0f32,
+  fontSize: F32 = 0.0f32
+): RichTextSpan = RichTextSpan(
+  kind = RichTextSpanKind.InlineCode,
+  text = text,
+  fontSize = fontSize,
+  color = color,
+  backgroundColor = backgroundColor,
+  cornerRadius = cornerRadius,
+  paddingX = paddingX
+)
+
+fun richHyperlinkSpan(
+  text: String,
+  linkId: String,
+  color: U32 = 0u32,
+  underline: Bool = true,
+  fontSize: F32 = 0.0f32,
+  bold: Bool = false
+): RichTextSpan = RichTextSpan(
+  kind = RichTextSpanKind.Hyperlink,
+  text = text,
+  fontSize = fontSize,
+  bold = bold,
+  color = color,
+  underline = underline,
+  linkId = linkId
+)
+
+fun richInlineObjectSpan(
+  width: F32,
+  height: F32,
+  alternativeText: String = "",
+  align: InlineObjectAlign? = null,
+  baselineOffset: F32 = 0.0f32,
+  label: String = "",
+  backgroundColor: U32 = 0u32,
+  borderColor: U32 = 0u32,
+  cornerRadius: F32 = 4.0f32,
+  textColor: U32 = 0u32
+): RichTextSpan = RichTextSpan(
+  kind = RichTextSpanKind.InlineObject,
+  text = label,
+  color = textColor,
+  objectWidth = f32Max(1.0f32, width),
+  objectHeight = f32Max(1.0f32, height),
+  objectAlign = align,
+  baselineOffset = baselineOffset,
+  alternativeText = alternativeText,
+  objectBackground = backgroundColor,
+  objectBorder = borderColor,
+  objectRadius = f32Max(0.0f32, cornerRadius)
+)

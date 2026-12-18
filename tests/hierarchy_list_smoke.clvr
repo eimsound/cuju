@@ -1,0 +1,372 @@
+import cuju.*
+
+// HierarchyList: expand / collapse, virtualized rows, keyboard navigation and parity.
+
+private fun smokeBytesEq(first: &Bytes, second: &Bytes): Bool {
+  if (first.len != second.len) { return false }
+  for (i in 0u64 until first.len) {
+    val firstByte = first.get(i) ?: return false
+    val secondByte = second.get(i) ?: return false
+    if (firstByte != secondByte) { return false }
+  }
+  true
+}
+
+private fun evTick(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrDown(
+  x: F32,
+  y: F32,
+  modifiers: U32,
+  clicks: U32,
+  timestampMilliseconds: U64
+): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evKeyDown(keyCode: U32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.KeyDown(keyCode, modifiers, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evScroll(x: F32, y: F32, dy: F32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Scroll(x, y, 0.0f32, dy, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun buildHierarchyDemoNodes(): Buf<TreeNodeSpec> {
+  // Root 0 (id 1, expanded) -> Children 1, 2 (2 is collapsed parent with children 3, 4)
+  // Root 5 (id 6, collapsed) -> 120 children (6..125) to exercise virtualization
+  var nodes = Buf<TreeNodeSpec>()
+  nodes.push(TreeNodeSpec(1u64, INDEX_NONE, 0u32, true, true)) // 0: Introduction (expanded)
+  nodes.push(TreeNodeSpec(2u64, 0u32, 1u32, false, false)) // 1: Why Cuju
+  nodes.push(TreeNodeSpec(3u64, 0u32, 1u32, true, false)) // 2: Principles (collapsed)
+  nodes.push(TreeNodeSpec(4u64, 2u32, 2u32, false, false)) // 3: Zero traps
+  nodes.push(TreeNodeSpec(5u64, 2u32, 2u32, false, false)) // 4: Proofs
+  nodes.push(TreeNodeSpec(6u64, INDEX_NONE, 0u32, true, false)) // 5: Large Section (collapsed)
+  for (i in 0u32 until 120u32) {
+    nodes.push(TreeNodeSpec(100u64 +% i.toU64(), 5u32, 1u32, false, false))
+  }
+  nodes
+}
+
+// What one frame of a hierarchy list reported.
+private data HierarchyStep(
+  val result: HierarchyListResult,
+  val renderedRows: U32,
+  val paintSinkLength: U64,
+  val nextFrameDelayMilliseconds: U64
+)
+
+private fun emptyHierarchyResult(): HierarchyListResult =
+  HierarchyListResult(
+    0u32,
+    VisibleRange(0u32, 0u32),
+    0u32,
+    INDEX_NONE,
+    INDEX_NONE,
+    INDEX_NONE,
+    0.0f32,
+    0.0f32
+  )
+
+// One frame of "hl_main" with a text row per node; `runtime`, `nodes` and `state` carry the session across
+// frames. Every step clears its output buffers, so fresh ones are equivalent.
+private fun hierarchyMainFrame(
+  runtime: &mut UiRuntime,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState,
+  input: &Bytes,
+  renderMode: U32
+): HierarchyStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var result = emptyHierarchyResult()
+  var renderedRows = 0u32
+  val frame = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    renderedRows = 0u32
+    result = hierarchyList("hl_main", nodes, 400.0f32, 160.0f32, state) { entry, bounds ->
+        renderedRows = renderedRows +% 1u32
+      paintText(
+        bounds.x,
+        bounds.y + 8.0f32,
+        "Node ${entry.nodeId}",
+        13.0f32,
+        0x1a1a1affu32,
+        entry.depth == 0u32
+      )
+    }
+  }
+  HierarchyStep(result, renderedRows, paintSinkBytes.len, frame.header.nextFrameDelayMs)
+}
+
+private fun testHierarchyExpandAndNavigate(
+  runtime: &mut UiRuntime,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState
+): I32 {
+  val gpuMode = RenderMode.GpuScene.discriminant
+
+  // Frame 0: visible rows = [0, 1, 2, 5] -> 4 rows
+  val initialFrame = hierarchyMainFrame(runtime, nodes, state, evTick(5000u64), gpuMode)
+  if (initialFrame.result.visibleRowCount != 4u32 || initialFrame.renderedRows != 4u32) {
+    return 301i32
+  }
+
+  // Frame 1: Click row 2 (nodeIdx 2 "Principles", y = 2*32 + 16 = 80, x = 120) -> focuses list & selects node 2
+  val clickFrame = hierarchyMainFrame(
+    runtime,
+    nodes,
+    state,
+    evPtrDown(120.0f32, 80.0f32, 0u32, 1u32, 5020u64),
+    gpuMode
+  )
+  if (clickFrame.result.activeRow != 2u32 || clickFrame.result.selectedNodeIndex != 2u32) {
+    return 302i32
+  }
+
+  // Frame 2: ArrowRight expands node 2 ("Principles"), visible rows become 6 ([0,1,2,3,4,5])
+  val expandFrame =
+    hierarchyMainFrame(runtime, nodes, state, evKeyDown(KEY_ARROW_RIGHT, 0u32, 5040u64), gpuMode)
+  if (
+    expandFrame.result.visibleRowCount != 6u32 || expandFrame.result.toggledNodeIndex != 2u32 ||
+      expandFrame.result.activeRow != 2u32
+  ) {
+    return 303i32
+  }
+
+  // Frame 3: ArrowRight again descends into first child (nodeIdx 3, row 3)
+  val descendFrame =
+    hierarchyMainFrame(runtime, nodes, state, evKeyDown(KEY_ARROW_RIGHT, 0u32, 5060u64), gpuMode)
+  if (descendFrame.result.activeRow != 3u32 || descendFrame.result.selectedNodeIndex != 3u32) {
+    return 304i32
+  }
+
+  // Frame 4: ArrowLeft ascends from leaf child (row 3) back to parent (row 2, nodeIdx 2)
+  val ascendFrame =
+    hierarchyMainFrame(runtime, nodes, state, evKeyDown(KEY_ARROW_LEFT, 0u32, 5080u64), gpuMode)
+  if (ascendFrame.result.activeRow != 2u32 || ascendFrame.result.selectedNodeIndex != 2u32) {
+    return 305i32
+  }
+
+  // Frame 5: ArrowLeft again collapses parent (nodeIdx 2), back to 4 visible rows
+  val collapseFrame =
+    hierarchyMainFrame(runtime, nodes, state, evKeyDown(KEY_ARROW_LEFT, 0u32, 5100u64), gpuMode)
+  if (collapseFrame.result.visibleRowCount != 4u32 || collapseFrame.result.toggledNodeIndex != 2u32) {
+    return 306i32
+  }
+  0i32
+}
+
+private fun testHierarchyLargeSection(
+  runtime: &mut UiRuntime,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState
+): I32 {
+  // Frame 6: Expand Large Section (nodeIdx 5) -> 124 visible rows, but only ~10 virtualized rows rendered!
+  val _ = treeToggleExpanded(nodes, 5u32)
+  val largeFrame =
+    hierarchyMainFrame(runtime, nodes, state, evTick(5120u64), RenderMode.PaintSink.discriminant)
+  if (
+    largeFrame.result.visibleRowCount != 124u32 || largeFrame.renderedRows == 0u32 ||
+      largeFrame.renderedRows > 16u32 || largeFrame.paintSinkLength == 0u64
+  ) {
+    return 307i32
+  }
+  0i32
+}
+
+// One GPU-scene frame of "hl_ptr", whose rows draw nothing.
+private fun hierarchyPointerFrame(
+  runtime: &mut UiRuntime,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState,
+  input: &Bytes
+): HierarchyStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var result = emptyHierarchyResult()
+  val frame = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    result = hierarchyList("hl_ptr", nodes, 400.0f32, 160.0f32, state) { entry, bounds -> }
+  }
+  HierarchyStep(result, 0u32, paintSinkBytes.len, frame.header.nextFrameDelayMs)
+}
+
+private fun testHierarchyPointerChevron(): I32 {
+  // 3b. Pointer chevron toggle on initially non-overflowing list requests next frame & activates scrollbar
+  var pointerRuntime = uiRuntimeNew(500u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetScrollBarMode(pointerRuntime, ScrollBarMode.AlwaysShown)
+  var pointerNodes = buildHierarchyDemoNodes()
+  var pointerState = hierarchyListStateNew()
+  val _ = hierarchyPointerFrame(pointerRuntime, pointerNodes, pointerState, evTick(5200u64))
+  // Row 3 (y = 3*32 + 16 = 112) is nodeIdx 5 ("Large Section", depth 0 -> chevron at x = 12..24)
+  val chevronFrame = hierarchyPointerFrame(
+    pointerRuntime,
+    pointerNodes,
+    pointerState,
+    evPtrDown(18.0f32, 112.0f32, 0u32, 1u32, 5216u64)
+  )
+  if (
+    chevronFrame.result.toggledNodeIndex != 5u32 || chevronFrame.result.visibleRowCount != 124u32 ||
+      chevronFrame.nextFrameDelayMilliseconds != 0u64
+  ) {
+    return 308i32
+  }
+  0i32
+}
+
+private data HierarchyBytes(val scene: Bytes, val paintSink: Bytes)
+
+private fun hierarchyParityPage(
+  ui: &mut Ui,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState
+) {
+  val _ = ui.hierarchyList("hl_par", nodes, 400.0f32, 160.0f32, state) { entry, bounds ->
+      paintText(
+        bounds.x,
+        bounds.y + 8.0f32,
+        "Node ${entry.nodeId}",
+        13.0f32,
+        0xffff_ffffu32,
+        false
+      )
+  }
+}
+
+private fun hierarchyParityFast(
+  runtime: &mut UiRuntime,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState,
+  input: &Bytes,
+  renderMode: U32
+): HierarchyBytes {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    hierarchyParityPage(this, nodes, state)
+  }
+  HierarchyBytes(sceneBytes, paintSinkBytes)
+}
+
+private fun hierarchyParityNaive(
+  runtime: &mut UiRuntime,
+  nodes: &mut Buf<TreeNodeSpec>,
+  state: &mut HierarchyListState,
+  input: &Bytes,
+  renderMode: U32
+): HierarchyBytes {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepNaive(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    hierarchyParityPage(this, nodes, state)
+  }
+  HierarchyBytes(sceneBytes, paintSinkBytes)
+}
+
+private fun testHierarchyPaintParity(): I32 {
+  // 3c. HierarchyList uiStepFast == uiStepNaive byte-for-byte parity (GpuScene & PaintSink)
+  var fastRuntime = uiRuntimeNew(500u32, 300u32, 1.0f32, ThemeMode.Dark)
+  var naiveRuntime = uiRuntimeNew(500u32, 300u32, 1.0f32, ThemeMode.Dark)
+  uiRuntimeSetScrollBarMode(fastRuntime, ScrollBarMode.AlwaysShown)
+  uiRuntimeSetScrollBarMode(naiveRuntime, ScrollBarMode.AlwaysShown)
+  var fastNodes = buildHierarchyDemoNodes()
+  var naiveNodes = buildHierarchyDemoNodes()
+  { val _ = treeToggleExpanded(fastNodes, 5u32) }
+  { val _ = treeToggleExpanded(naiveNodes, 5u32) }
+  var fastState = hierarchyListStateNew()
+  var naiveState = hierarchyListStateNew()
+  val gpuMode = RenderMode.GpuScene.discriminant
+  val tickEvent = evTick(5300u64)
+  val initialFast = hierarchyParityFast(fastRuntime, fastNodes, fastState, tickEvent, gpuMode)
+  val initialNaive = hierarchyParityNaive(naiveRuntime, naiveNodes, naiveState, tickEvent, gpuMode)
+  if (initialFast.scene.len == 0u64 || !smokeBytesEq(initialFast.scene, initialNaive.scene)) {
+    return 309i32
+  }
+  val paintMode = RenderMode.PaintSink.discriminant
+  val scrollEvent = evScroll(120.0f32, 80.0f32, 64.0f32, 5316u64)
+  val scrolledFast = hierarchyParityFast(fastRuntime, fastNodes, fastState, scrollEvent, paintMode)
+  val scrolledNaive =
+    hierarchyParityNaive(naiveRuntime, naiveNodes, naiveState, scrollEvent, paintMode)
+  if (
+    scrolledFast.paintSink.len == 0u64 ||
+      !smokeBytesEq(scrolledFast.paintSink, scrolledNaive.paintSink)
+  ) {
+    return 310i32
+  }
+  0i32
+}
+
+private fun testHierarchyList(): I32 {
+  // Keyboard navigation and the large section run in order on one runtime, node buffer and state.
+  var runtime = uiRuntimeNew(500u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetScrollBarMode(runtime, ScrollBarMode.AlwaysShown)
+  var nodes = buildHierarchyDemoNodes()
+  var state = hierarchyListStateNew()
+  val navigate = testHierarchyExpandAndNavigate(runtime, nodes, state)
+  if (navigate != 0i32) { return navigate }
+  val large = testHierarchyLargeSection(runtime, nodes, state)
+  if (large != 0i32) { return large }
+
+  val chevron = testHierarchyPointerChevron()
+  if (chevron != 0i32) { return chevron }
+  testHierarchyPaintParity()
+}
+
+export fun hierarchyListSmoke(): I32 {
+  val hierarchyResult = testHierarchyList()
+  if (hierarchyResult != 0i32) { return hierarchyResult }
+  1i32
+}

@@ -1,0 +1,31 @@
+[package]
+name = "cuju-services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cuju-platform.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true
+zune-core.workspace = true
+image-webp.workspace = true
+gif.workspace = true
+accesskit.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+harfrust.workspace = true
+skrifa.workspace = true
+libloading.workspace = true
+zbus.workspace = true
+accesskit_unix.workspace = true
+
+[build-dependencies]
+cuju-clever-build.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["p2p"] }

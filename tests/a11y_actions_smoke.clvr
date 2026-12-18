@@ -1,0 +1,241 @@
+import cuju.*
+import cuju.basic.*
+
+// Every action a host offers to assistive technology has to do something. The audit draws all controls,
+// walks the accessibility tree they publish and sends each enabled node the actions that its role and
+// flags promise. Disabled controls must ignore them. A new control only has to be added to `actionPage` or
+// `actionMenu`: it always gets the same value and notes in `log` what it reports.
+
+private enum Scene { Page, DisabledPage, Menu }
+
+private fun note(log: &mut String, what: String) { log = "${log.share()}${what}; " }
+
+private fun demoTree(): Buf<TreeNodeSpec> {
+  var nodes = Buf<TreeNodeSpec>()
+  nodes.push(TreeNodeSpec(1u64, INDEX_NONE, 0u32, true, true))
+  nodes.push(TreeNodeSpec(2u64, 0u32, 1u32, false, false))
+  nodes.push(TreeNodeSpec(3u64, INDEX_NONE, 0u32, true, false))
+  nodes.push(TreeNodeSpec(4u64, 2u32, 1u32, false, false))
+  nodes
+}
+
+impl Ui {
+  fun actionRect(&mut this): Rect = allocRect(400.0f32, 24.0f32)
+
+  fun actionButtons(&mut this, log: &mut String, disabled: Bool) {
+    { val _ = button("button", "Button", enabled = !disabled) { note(log, "button") } }
+    if (
+      checkBox("check", CheckState.Unchecked, "Check", enabled = !disabled) !=
+        CheckState.Unchecked
+    ) {
+      note(log, "check")
+    }
+    {
+      val _ =
+        toggleSwitch("switch", false, "Switch", enabled = !disabled) { _ -> note(log, "switch") }
+    }
+    if (headlessClickable("clickable", actionRect(), disabled, a11yLabel = "Clickable").clicked) {
+      note(log, "clickable")
+    }
+    val box =
+      headlessCheckable(
+        "checkable",
+        actionRect(),
+        CheckState.Unchecked,
+        disabled = disabled,
+        a11yLabel = "Checkable"
+      )
+    if (box.changed) { note(log, "checkable") }
+    for (i in 0u32 until 2u32) {
+      val bounds = actionRect()
+      val radioResult =
+        headlessRadioOption("radio$i", bounds, 0u32, i, 2u32, disabled, a11yLabel = "Radio $i")
+      if (radioResult.changed) { note(log, "radio ${radioResult.selectedIndex}") }
+    }
+    val repeat =
+      headlessRepeatButton(
+        "repeat",
+        actionRect(),
+        16u32,
+        disabled = disabled,
+        a11yLabel = "Repeat"
+      )
+    if (repeat.ticks > 0u32) { note(log, "repeat ${repeat.ticks}") }
+  }
+
+  fun actionValues(&mut this, log: &mut String, disabled: Bool) {
+    val level = slider("slider", 50.0f32, enabled = !disabled)
+    if (level != 50.0f32) { note(log, "slider ${level.truncI32()}") }
+    val amount =
+      headlessAdjustable(
+        "adjustable",
+        actionRect(),
+        50i32,
+        0i32,
+        100i32,
+        disabled = disabled,
+        a11yLabel = "Adjustable"
+      )
+    if (amount.changed) { note(log, "adjustable ${amount.value}") }
+    val split =
+      headlessSplitPanel("split", actionRect(), 500u32, 20u32, 20u32, 8u32, disabled = disabled)
+    if (split.changed) { note(log, "split ${split.ratioPermille}") }
+  }
+
+  fun actionTexts(&mut this, log: &mut String, disabled: Bool) {
+    note(log, textField("field", initialText = "a", enabled = !disabled))
+    note(log, textField("secret", initialText = "b", password = true, enabled = !disabled))
+    val editor =
+      headlessTextEditorWithUndo(
+        "editor",
+        actionRect(),
+        "c",
+        disabled = disabled,
+        a11yLabel = "Editor"
+      )
+    note(log, editor.text.share())
+    var area = "d"
+    if (textArea("area", area, height = 60.0f32, enabled = !disabled)) { note(log, area) }
+    var spans = Buf<RichTextSpan>()
+    spans.push(richSpan("Read "))
+    spans.push(richHyperlinkSpan("rich link", "rich"))
+    val rich = richText("rich", spans)
+    note(log, rich.clickedLinkId.share())
+    var stream = streamingTextNew()
+    streamingTextAppendSpan(stream, richHyperlinkSpan("stream link", "stream"))
+    val streamed = streamingText("stream", stream)
+    note(log, streamed.clickedLinkId.share())
+  }
+
+  fun actionCollections(&mut this, log: &mut String, disabled: Bool) {
+    var nodes = demoTree()
+    var rows = hierarchyListStateNew()
+    val rowStyle = HierarchyListStyle(disabled = disabled)
+    val treeResult = hierarchyList("tree", nodes, 240.0f32, 120.0f32, rows, rowStyle) {
+      entry, bounds ->
+    }
+    note(
+      log,
+      "tree ${treeResult.selectedNodeIndex} ${treeResult.toggledNodeIndex} ${treeResult.activatedNodeIndex}"
+    )
+    var tiles = selectionModelNew(SelectionMode.Single, 4u32)
+    val tileStyle = GridViewStyle(disabled = disabled)
+    val _ =
+      gridView("grid", 4u32, 400.0f32, 260.0f32, tiles, tileStyle) { index, bounds, selected -> }
+    for (i in 0u32 until 4u32) {
+      if (selectionModelIsSelected(tiles, i)) { note(log, "tile $i") }
+    }
+  }
+
+  fun actionPage(&mut this, log: &mut String, disabled: Bool) {
+    column(Style(id = "page", pad = 8.0f32, gap = 4.0f32)) {
+      actionButtons(log, disabled)
+      actionValues(log, disabled)
+      actionTexts(log, disabled)
+      actionCollections(log, disabled)
+    }
+  }
+
+  fun actionMenu(&mut this, log: &mut String) {
+    val anchor = Rect(20.0f32, 20.0f32, 80.0f32, 24.0f32)
+    val _ = menu("menu", true, anchor, 160.0f32, 120.0f32) {
+      { val _ = menuItem("first", "First item") { note(log, "first") } }
+      { val _ = menuItem("off", "Disabled item", enabled = false) { note(log, "off") } }
+    }
+  }
+}
+
+private fun actionInput(nodeId: U64, action: A11yAction): Bytes {
+  val value = if (action == A11yAction.SetValue) { b"73" } else { Bytes() }
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.A11yAction(nodeId, action, value))
+  bytes
+}
+
+// Draws one frame and returns what the controls reported.
+private fun step(runtime: &mut UiRuntime, input: &Bytes, scene: Scene): String {
+  var sceneBytes = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var log = ""
+  val mode = RenderMode.GpuScene.discriminant
+  val _ = uiStepNaive(runtime, input, mode, sceneBytes, paint, commands, a11y) {
+    if (scene == Scene.Menu) {
+      actionMenu(log)
+    } else {
+      actionPage(log, scene == Scene.DisabledPage)
+    }
+  }
+  log
+}
+
+// The actions that hosts offer for a node unless it is disabled: `native/cuju-services/src/accessibility.rs` and
+// `web/src/dom_paint_sink/a11y_targets.js`. Collapse is offered by neither yet.
+private fun nodeActions(node: &A11yNode): Buf<A11yAction> {
+  var output = Buf<A11yAction>()
+  val role = node.role
+  val pressable =
+    role == A11yRole.Button || role == A11yRole.CheckBox || role == A11yRole.Switch ||
+    role == A11yRole.RadioButton || role == A11yRole.Link || role == A11yRole.MenuItem ||
+    role == A11yRole.Tab
+  val text =
+    role == A11yRole.TextInput || role == A11yRole.MultilineTextInput ||
+    role == A11yRole.PasswordInput
+  // Choosing what is chosen already changes nothing.
+  val chosen =
+    (node.flags & A11Y_FLAG_SELECTED) != 0u32 ||
+    (role == A11yRole.RadioButton && (node.flags & A11Y_FLAG_CHECKED) != 0u32)
+  if ((pressable || (node.flags & A11Y_FLAG_CLICKABLE) != 0u32) && !chosen) {
+    output.push(A11yAction.Click)
+  }
+  if (role == A11yRole.Slider) {
+    output.push(A11yAction.Increment)
+    output.push(A11yAction.Decrement)
+  }
+  if ((text || role == A11yRole.Slider) && (node.flags & A11Y_FLAG_READ_ONLY) == 0u32) {
+    output.push(A11yAction.SetValue)
+  }
+  val expanded = A11Y_FLAG_CLICKABLE | A11Y_FLAG_EXPANDED
+  if ((node.flags & expanded) == expanded) { output.push(A11yAction.Collapse) }
+  output
+}
+
+// Tries every action on its own copy of the scene. Returns how many of them are offered and lists in
+// `wrong` those without an effect, and those that a disabled control carries out.
+private fun auditActions(scene: Scene, wrong: &mut String): U32 {
+  var runtime = uiRuntimeNew(800u32, 1400u32, 1.0f32, ThemeMode.Light)
+  for (_ in 0u32 until 3u32) { val _ = step(runtime, Bytes(), scene) }
+  var idleRuntime = runtime.share()
+  val idle = step(idleRuntime, actionInput(1u64, A11yAction.Click), scene)
+  val nodes = runtime.prevA11y.nodes.share()
+  var offered = 0u32
+  for (node in nodes) {
+    val disabled = (node.flags & A11Y_FLAG_DISABLED) != 0u32
+    val actions = nodeActions(node)
+    for (action in actions) {
+      if (!disabled) { offered = offered +% 1u32 }
+      var actionRuntime = runtime.share()
+      val ignored = step(actionRuntime, actionInput(node.nodeId, action), scene) == idle
+      if (ignored != disabled) {
+        val what =
+          "action ${action.discriminant} on role ${node.role.discriminant} '${node.label}'"
+        val state = if (disabled) { "disabled" } else { "enabled" }
+        wrong = "${wrong.share()}$state: $what; "
+      }
+    }
+  }
+  offered
+}
+
+/// The actions that do the wrong thing, or how many are offered per scene if there are none.
+fun a11yActionsReport(): String {
+  var wrong = ""
+  val page = auditActions(Scene.Page, wrong)
+  val disabled = auditActions(Scene.DisabledPage, wrong)
+  val menu = auditActions(Scene.Menu, wrong)
+  if (wrong.len > 0u64) { wrong } else { "page $page disabled $disabled menu $menu" }
+}
+
+fun a11yActionsSmoke(): I32 =
+  if (a11yActionsReport() == "page 30 disabled 2 menu 1") { 1i32 } else { 0i32 }

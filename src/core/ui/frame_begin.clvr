@@ -1,0 +1,316 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Frame start: environment, root nodes and the per-frame Ui record.
+
+// Environment, render mode and retention policy of the frame about to be built.
+private data FramePlan(
+  val environment: FrameEnv,
+  val environmentEpoch: U64,
+  val mode: RenderMode,
+  val configuration: RetainedConfig
+)
+
+private fun planFrame(
+  runtime: &UiRuntime,
+  session: &FrameSession,
+  renderMode: U32,
+  useMemo: Bool,
+  usePatch: Bool,
+  forceFullRebuild: Bool
+): FramePlan {
+  val mode = RenderMode.fromDiscriminant(renderMode & RENDER_MODE_MASK) ?: RenderMode.GpuScene
+  val operatingSystemScale = validScale(bitsToF32(session.scaleBits))
+  val userScale = validUserScale(bitsToF32(session.userScaleBits))
+  val effectiveScaleBits = f32ToBits(validScale(operatingSystemScale * userScale))
+  val environment =
+    FrameEnv(
+      runtime.nextFrameId,
+      session.widthPixels,
+      session.heightPixels,
+      effectiveScaleBits,
+      session.themeEpoch
+    )
+  val environmentBoundary = uiEnvIsBoundary(
+    runtime.prevEnv.frameId,
+    environment.frameId,
+    runtime.prevEnv.widthPx,
+    environment.widthPx,
+    runtime.prevEnv.heightPx,
+    environment.heightPx,
+    runtime.prevEnv.scaleBits,
+    environment.scaleBits,
+    runtime.prevEnv.themeEpoch,
+    environment.themeEpoch,
+    runtime.prevLocaleVersion,
+    runtime.localeVersion,
+    runtime.prevRtl,
+    runtime.isRtl,
+    runtime.prevRenderMode,
+    mode.discriminant,
+    runtime.prevScrollBarMode.discriminant,
+    runtime.scrollBarMode.discriminant,
+    runtime.prevFontEpoch,
+    session.fontEpoch
+  )
+  val configuration =
+    uiResolveRetainedConfig(renderMode, useMemo, usePatch, forceFullRebuild, environmentBoundary)
+  val environmentEpoch =
+    if (configuration.forceFullRebuild) { runtime.envEpoch +% 1u64 } else { runtime.envEpoch }
+  FramePlan(environment, environmentEpoch, mode, configuration)
+}
+
+// Memo entries of the previous frame, marked dead until this frame touches them again.
+private fun agedMemoTable(previousMemo: &MemoTable, clear: Bool): MemoTable {
+  if (clear) {
+    return memoTableNew()
+  }
+  var table = previousMemo.share()
+  memoTableMarkAllDead(table)
+  table
+}
+
+private fun agedMemoSnaps(runtime: &UiRuntime, clear: Bool): Buf<UiMemoSnap> {
+  var snapshots = Buf<UiMemoSnap>()
+  if (!clear) {
+    for (i in 0u64 until runtime.memoSnaps.len) {
+      snapshots.push(runtime.memoSnaps[i].share().copy(alive = false))
+    }
+  }
+  snapshots
+}
+
+private fun frameStartState(
+  runtime: &UiRuntime,
+  session: &FrameSession,
+  input: &FrameInput,
+  plan: &FramePlan,
+  clearColor: U32,
+  rootId: U64,
+  rootIndex: U32
+): UiState {
+  val wheelLayer = if (input.hasScroll) {
+    inputLayerAt(runtime.prevArena, input.scrollX, input.scrollY)
+  } else {
+    0u64
+  }
+  val modal = runtime.prevArena.nodes.get(topModal(runtime.prevArena).toU64())
+  val openPopup = openPopupOf(runtime)
+  UiState(
+    themeMode = session.themeMode,
+    themeEpoch = session.themeEpoch,
+    clearColorRgba8 = clearColor,
+    accentRgba8 = session.accentRgba8,
+    reducedMotion = session.reducedMotion,
+    environment = plan.environment,
+    operatingSystemScaleBits = session.scaleBits,
+    userScaleBits = session.userScaleBits,
+    pendingUserScaleBits = session.userScaleBits,
+    environmentEpoch = plan.environmentEpoch,
+    renderMode = plan.mode,
+    retainedConfiguration = plan.configuration,
+    isBoundary = plan.configuration.forceFullRebuild,
+    localeVersion = runtime.localeVersion,
+    frameStartLocaleVersion = runtime.localeVersion,
+    isRtl = runtime.isRtl,
+    frameStartRtl = runtime.isRtl,
+    previousImeActive = runtime.prevImeActive,
+    previousImeRectangle = runtime.prevImeRect,
+    imeActiveThisFrame = false,
+    imeRectangleThisFrame = rectZero(),
+    hoveredId = session.hoveredId,
+    previousHoveredId = runtime.hoveredId,
+    activeId = session.activeId,
+    previousActiveId = runtime.activeId,
+    focusedId = session.focusedId,
+    previousFocusedId = runtime.focusedId,
+    focusVisible = session.focusVisible,
+    lastInputWasKeyboard = session.lastInputWasKeyboard,
+    deltaMilliseconds =
+      animClampDtMs(runtime.prevTimestampMs, input.timestampMilliseconds, ANIM_MAX_DT_MS),
+    nextFrameDelayMilliseconds = CUJU_NO_NEXT_FRAME,
+    openPopupId = openPopup,
+    previousOpenPopupId = openPopup,
+    popupDismissedThisFrame = false,
+    overlayDepth = 0u32,
+    pointerX = session.pointerX,
+    pointerY = session.pointerY,
+    pointerButtons = session.pointerButtons,
+    windowFocused = session.windowFocused,
+    rootId = rootId,
+    rootIndex = rootIndex,
+    memoHits = 0u32,
+    patchHits = 0u32,
+    fullRebuilds = 0u32,
+    quitRequested = session.quitRequested,
+    hasChanges = false,
+    keyConsumed = session.keyConsumed,
+    pointerConsumed = false,
+    scrollConsumed = wheelLayer != 0u64,
+    scrollBarMode = runtime.scrollBarMode,
+    frameStartScrollBarMode = runtime.scrollBarMode,
+    fontScaleBits = runtime.fontScaleBits,
+    fontEpoch = session.fontEpoch,
+    frameStartFontEpoch = session.fontEpoch,
+    fontConfigurationSynchronized = runtime.fontConfigSynced,
+    monospaceAdvances = session.monospaceAdvances,
+    systemAccentRgba8 = session.systemAccentRgba8,
+    systemReducedMotion = session.systemReducedMotion,
+    wheelLayer = wheelLayer,
+    modalId = if (modal != null) { modal.nodeId } else { 0u64 },
+    settledFocusId = runtime.settledFocusId,
+    startFocusId = session.focusedId,
+    hadInput = session.hadInput,
+    closingPress = session.closingPress,
+    cursorSetThisFrame = false,
+    cursorShapeThisFrame = CursorShape.Default
+  )
+}
+
+fun uiBeginFrame(
+  runtime: &UiRuntime,
+  inputBytes: &Bytes,
+  renderMode: U32,
+  useMemo: Bool,
+  usePatch: Bool,
+  forceFullRebuild: Bool
+): Ui {
+  var session = frameSessionStart(runtime)
+  var clipboardText = runtime.clipboardText.share()
+  var input = frameInputEmpty()
+  var boldAdvances = runtime.boldAdvances.share()
+  var regularAdvances = runtime.regularAdvances.share()
+  foldInputEvents(inputBytes, session, input, clipboardText, boldAdvances, regularAdvances)
+  val pressedAwayPopups = routeFrameInput(runtime, input, session)
+
+  val plan = planFrame(runtime, session, renderMode, useMemo, usePatch, forceFullRebuild)
+  val rebuild = plan.configuration.forceFullRebuild
+  val scale = validScale(bitsToF32(plan.environment.scaleBits))
+  val viewport = Size(session.widthPixels.toF32() / scale, session.heightPixels.toF32() / scale)
+  val viewportRectangle = Rect(0.0f32, 0.0f32, viewport.width, viewport.height)
+  val clearColor = defaultClearColorForMode(session.themeMode)
+
+  var idBuffer = Buf<U64>()
+  idBuffer.push(FNV1A_OFFSET_64)
+  var ids = IdStack(idBuffer)
+  val rootId = idStackPushTag(ids, "root")
+
+  var arena = arenaNew()
+  val rootIndex = arenaPushNode(
+    arena,
+    NODE_NONE,
+    rootId,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE,
+    rootId,
+    clearColor.toU64(),
+    viewportRectangle,
+    NODE_NONE
+  )
+
+  var target =
+    targetNew(
+      plan.mode,
+      session.widthPixels,
+      session.heightPixels,
+      scale,
+      runtime.prevPaintSink.share()
+    )
+  targetBeginFrame(
+    target,
+    rootId,
+    viewportRectangle,
+    clearColor,
+    plan.environment.scaleBits,
+    plan.environment.widthPx,
+    plan.environment.heightPx,
+    plan.configuration.forceFullRebuild
+  )
+  val scene = uiTake(target.scene, sceneEmpty())
+  val paintSink = uiTake(target.paintSink, paintSinkNew())
+  val paintSinkBytes = uiTake(target.paintSinkBytes, Bytes())
+
+  var a11y = a11yTreeNew()
+  val _ = a11yAddNode(a11y, rootId, 0u64, A11yRole.Window, 0u32, viewportRectangle, "Window", "")
+  a11ySetRoot(a11y, rootId)
+  var a11yParentStack = Buf<U64>()
+  a11yParentStack.push(rootId)
+
+  var containerStack = Buf<ContainerFrame>()
+  containerStack.push(
+    uiColumnFrame(
+      rootIndex,
+      rootId,
+      Point(0.0f32, 0.0f32),
+      viewport,
+      viewport,
+      runtime.isRtl,
+      primitiveSpanEmpty(),
+      plan.mode == RenderMode.PaintSink
+    )
+  )
+
+  // Built before `input` moves into the record.
+  var wholeInput = Buf<FrameInput>()
+  wholeInput.push(input.share())
+  val state = frameStartState(runtime, session, input, plan, clearColor, rootId, rootIndex)
+  // Ensure O(1) hash indices are populated even when `UiRuntime` was decoded from bytes
+  // (e.g. gallery / ABI shim codecs reconstruct `MemoTable(entries)` with an empty index).
+  var previousArena = runtime.prevArena.share()
+  arenaEnsureIndex(previousArena)
+  var slotTable = runtime.slotTable.share()
+  slotTableEnsureIndex(slotTable)
+  var previousMemo = runtime.memoTable.share()
+  memoTableEnsureIndex(previousMemo)
+  var previousSnapshotsIndex = runtime.memoSnapshotsIndex.share()
+  uiSnapEnsureIndex(runtime.memoSnaps, previousSnapshotsIndex)
+  val currentSnapshotsIndex = if (rebuild) { Buf<U64>() } else { previousSnapshotsIndex.share() }
+  var ui = Ui(
+    arena = arena,
+    previousArena = previousArena,
+    idStack = ids,
+    scene = scene,
+    previousScene = runtime.prevScene.share(),
+    paintSink = paintSink,
+    paintSinkBytes = paintSinkBytes,
+    a11y = a11y,
+    previousA11y = runtime.prevA11y.share(),
+    a11yParentStack = a11yParentStack,
+    platformCommands = Bytes(),
+    slotTable = slotTable,
+    memoTable = agedMemoTable(previousMemo, rebuild),
+    previousMemoTable = previousMemo,
+    memoSnapshots = agedMemoSnaps(runtime, rebuild),
+    previousMemoSnapshots = runtime.memoSnaps.share(),
+    memoSlotIds = Buf<U64>(),
+    memoSlotFrameStarts = Buf<U64>(),
+    clipboardText = clipboardText,
+    fontFamily = runtime.fontFamily.share(),
+    monospaceFontFamily = runtime.monoFontFamily.share(),
+    input = inputOfReach(input, InputReach.All, session.closingPress),
+    containerStack = containerStack,
+    focusOrder = Buf<U64>(),
+    st = state,
+    inputReach = InputReach.All,
+    wholeInput = wholeInput,
+    inputScopes = Buf<InputScope>(),
+    contextAreas = Buf<U64>(),
+    heldClips = if (session.pressStarts) { Buf<U64>() } else { runtime.heldClips.share() },
+    pointerPopups = pointerPopupsOf(runtime, session),
+    boldAdvances = boldAdvances,
+    regularAdvances = regularAdvances,
+    memoSnapshotsIndex = currentSnapshotsIndex,
+    previousMemoSnapshotsIndex = previousSnapshotsIndex,
+    pressedAwayPopups = pressedAwayPopups
+  )
+  openInputScopes(ui)
+  uiStoreDecodedImages(ui)
+  ui
+}

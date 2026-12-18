@@ -1,0 +1,406 @@
+package cuju
+
+// Smoke test for atlas allocation, eviction and compaction.
+
+private fun atlasEntriesSeparatedAndInBounds(allocator: &AtlasAllocator): Bool {
+  val padding = allocator.padding.toU64()
+  val atlasWidth = allocator.width.toU64()
+  val atlasHeight = allocator.height.toU64()
+  for (i in 0u64 until allocator.entries.len) {
+    val firstEntry = allocator.entries[i]
+    val firstLeft = firstEntry.x.toU64()
+    val firstTop = firstEntry.y.toU64()
+    val firstRight = firstLeft +% firstEntry.width.toU64()
+    val firstBottom = firstTop +% firstEntry.height.toU64()
+    if (
+      firstLeft < padding || firstTop < padding ||
+        firstRight +% padding > atlasWidth || firstBottom +% padding > atlasHeight
+    ) {
+      return false
+    }
+    for (j in (i +% 1u64) until allocator.entries.len) {
+      val secondEntry = allocator.entries[j]
+      val secondLeft = secondEntry.x.toU64()
+      val secondTop = secondEntry.y.toU64()
+      val secondRight = secondLeft +% secondEntry.width.toU64()
+      val secondBottom = secondTop +% secondEntry.height.toU64()
+      // Strictly separated by at least `padding` (1px) horizontally or vertically
+      // Applies to both live and in-flight retired entries!
+      val separatedHorizontally =
+        (firstRight +% padding <= secondLeft) || (secondRight +% padding <= firstLeft)
+      val separatedVertically =
+        (firstBottom +% padding <= secondTop) || (secondBottom +% padding <= firstTop)
+      if (!separatedHorizontally && !separatedVertically) { return false }
+    }
+  }
+  true
+}
+
+private fun atlasFindLiveLastUsedFrame(allocator: &AtlasAllocator, key: U64): U64 {
+  for (i in 0u64 until allocator.entries.len) {
+    val entry = allocator.entries[i]
+    if (entry.alive && entry.key == key) {
+      return entry.lastUsedFrame
+    }
+  }
+  0u64
+}
+
+private fun atlasCountRetiredEntries(allocator: &AtlasAllocator): U32 {
+  var retired = 0u32
+  for (i in 0u64 until allocator.entries.len) {
+    if (!allocator.entries[i].alive) {
+      retired = retired +% 1u32
+    }
+  }
+  retired
+}
+
+// Rejection, packing, hits, age-based eviction and compaction on one full-size atlas.
+private fun atlasRejectPackEvictSmoke(): U32 {
+  var atlas = atlasNew(ATLAS_DEFAULT_SIZE, ATLAS_DEFAULT_SIZE)
+
+  // 1. Oversize and zero-size rejection
+  val badZero = atlasAlloc(atlas, 1u64, 0u32, 16u32, 1u64)
+  if (badZero.status != AtlasStatus.Invalid) { return 10u32 }
+  val badBig = atlasAlloc(atlas, 2u64, 1025u32, 32u32, 1u64)
+  if (badBig.status != AtlasStatus.Invalid) { return 11u32 }
+  val badExact = atlasAlloc(atlas, 3u64, 1024u32, 32u32, 1u64)
+  if (badExact.status != AtlasStatus.Invalid) { return 12u32 }
+
+  // 2. Pack 60 entries of varying sizes across multiple shelves on frame 1
+  for (i in 0u32 until 60u32) {
+    val width = 48u32 +% ((i % 5u32) *% 24u32)
+    val height = 32u32 +% ((i % 4u32) *% 16u32)
+    val result = atlasAlloc(atlas, 100u64 +% i.toU64(), width, height, 1u64)
+    if (result.status != AtlasStatus.Allocated) { return 20u32 }
+  }
+  if (atlas.liveCount != 60u32 || atlas.shelves.len < 2u64) { return 21u32 }
+  if (!atlasEntriesSeparatedAndInBounds(atlas)) { return 22u32 }
+
+  // 3. Cache hit touches lastUsedFrame and returns same rect
+  val hit = atlasGetOrTouch(atlas, 105u64, 10u64)
+  if (hit.status != AtlasStatus.Hit) { return 23u32 }
+  val secondHit = atlasAlloc(atlas, 105u64, hit.width, hit.height, 120u64)
+  if (secondHit.status != AtlasStatus.Hit || secondHit.x != hit.x || secondHit.y != hit.y) {
+    return 24u32
+  }
+
+  // Pin entry 100 so it is NEVER evicted even after 200 frames
+  if (!atlasSetPinned(atlas, 100u64, true)) { return 25u32 }
+
+  // 4. Frame 119: age is 118 < 120 -> NOTHING may be evicted!
+  val evictedEarly = atlasEvictStale(atlas, 119u64, 118u64)
+  if (evictedEarly != 0u32 || atlas.liveCount != 60u32) { return 30u32 }
+
+  // 5. Touch key 101 on frame 120 (previous frame relative to 121) and key 102 on frame 121 (current frame)
+  atlasGetOrTouch(atlas, 101u64, 120u64)
+  atlasGetOrTouch(atlas, 102u64, 121u64)
+
+  // Frame 121, minProtectedFrame = 120:
+  // - key 100 is pinned -> survives
+  // - key 101 used on frame 120 (prev frame) -> survives
+  // - key 102 used on frame 121 (current frame) -> survives
+  // - key 105 used on frame 120 (prev frame) -> survives
+  // - remaining 56 entries last used on frame 1 (age = 120 >= 120) -> evicted!
+  val evictedAtFrame121 = atlasEvictStale(atlas, 121u64, 120u64)
+  if (evictedAtFrame121 != 56u32 || atlas.liveCount != 4u32) { return 31u32 }
+
+  // 6. Compact surviving entries and verify invariants still hold and generation increments
+  val generationBeforeMainCompact = atlasGeneration(atlas)
+  if (!atlasCompact(atlas)) { return 32u32 }
+  if (atlas.liveCount != 4u32 || !atlasEntriesSeparatedAndInBounds(atlas)) { return 33u32 }
+  if (atlasGeneration(atlas) != generationBeforeMainCompact +% 1u64) { return 34u32 }
+  1u32
+}
+
+// Fill a smaller 256x256 atlas with 4 120x120 entries:
+//    key=10 @ (1,1), key=11 @ (122,1), key=12 @ (1,122), key=13 @ (122,122)
+private fun atlasReclaimSlotsSmoke(): U32 {
+  var smallAtlas = atlasNew(256u32, 256u32)
+  for (i in 0u32 until 4u32) {
+    val result = atlasAlloc(smallAtlas, 10u64 +% i.toU64(), 120u32, 120u32, 1u64)
+    if (result.status != AtlasStatus.Allocated) { return 40u32 }
+  }
+  val fullResult = atlasAlloc(smallAtlas, 99u64, 120u32, 120u32, 50u64)
+  if (fullResult.status != AtlasStatus.Full) { return 41u32 }
+
+  // At frame 50 (age 49 < 120), tryAllocWithEvict MUST NOT evict fresh entries!
+  val stillFull = atlasTryAllocWithEvict(smallAtlas, 99u64, 120u32, 120u32, 50u64, 49u64)
+  if (stillFull.status != AtlasStatus.Full) { return 42u32 }
+
+  // Keep key=13 @ (122, 122) protected at frame 125; at frame 126, keys 10,11,12 evict into freeRectangles.
+  // key=99 MUST allocate in-place via freeRectangles WITHOUT relocating key=13 or bumping generation!
+  val keepEntry13 = atlasGetOrTouch(smallAtlas, 13u64, 125u64)
+  if (keepEntry13.status != AtlasStatus.Hit || keepEntry13.x != 122u32 || keepEntry13.y != 122u32) {
+    return 43u32
+  }
+  val generationBefore = atlasGeneration(smallAtlas)
+  val reclaimed = atlasTryAllocWithEvict(smallAtlas, 99u64, 120u32, 120u32, 126u64, 125u64)
+  if (reclaimed.status != AtlasStatus.Allocated || smallAtlas.liveCount != 2u32) { return 44u32 }
+  if (atlasGeneration(smallAtlas) != generationBefore) { return 45u32 }
+  val checkEntry13 = atlasGetOrTouch(smallAtlas, 13u64, 126u64)
+  if (
+    checkEntry13.status != AtlasStatus.Hit || checkEntry13.x != 122u32 || checkEntry13.y != 122u32
+  ) {
+    return 46u32
+  }
+  if (!atlasEntriesSeparatedAndInBounds(smallAtlas)) { return 47u32 }
+
+  // Verify sub-slot guillotine splitting in freeRectangles preserves 1px separation without bumping generation
+  val splitFirst = atlasAlloc(smallAtlas, 100u64, 50u32, 50u32, 126u64)
+  val splitSecond = atlasAlloc(smallAtlas, 101u64, 50u32, 50u32, 126u64)
+  if (splitFirst.status != AtlasStatus.Allocated || splitSecond.status != AtlasStatus.Allocated) {
+    return 48u32
+  }
+  if (
+    atlasGeneration(smallAtlas) != generationBefore ||
+      !atlasEntriesSeparatedAndInBounds(smallAtlas)
+  ) {
+    return 49u32
+  }
+
+  // While key=13 is protected, requesting an oversized 200x120 block that cannot fit in any single
+  // freeRectangle MUST NOT trigger atlasCompact or silently relocate key=13!
+  val blockedCompact = atlasTryAllocWithEvict(smallAtlas, 102u64, 200u32, 120u32, 126u64, 125u64)
+  if (
+    blockedCompact.status != AtlasStatus.Full || atlasGeneration(smallAtlas) != generationBefore
+  ) {
+    return 50u32
+  }
+  val stillEntry13 = atlasGetOrTouch(smallAtlas, 13u64, 126u64)
+  if (stillEntry13.x != 122u32 || stillEntry13.y != 122u32) { return 51u32 }
+
+  // Explicit atlasCompact relocating non-origin key=13 MUST increment atlas.generation
+  if (!atlasCompact(smallAtlas)) { return 52u32 }
+  if (atlasGeneration(smallAtlas) != generationBefore +% 1u64) { return 53u32 }
+  if (!atlasEntriesSeparatedAndInBounds(smallAtlas)) { return 54u32 }
+  1u32
+}
+
+// Regression 1: Repeated same-key resize with a pinned survivor (no slot leak + in-flight protection)
+private fun atlasResizeInFlightSmoke(): U32 {
+  var resizeAtlas = atlasNew(256u32, 256u32)
+  // Frame 1: allocate pinned key=1 (120x120) @ (1, 1) and key=2 (120x120) @ (122, 1)
+  val pinnedEntry = atlasAlloc(resizeAtlas, 1u64, 120u32, 120u32, 1u64)
+  if (
+    pinnedEntry.status != AtlasStatus.Allocated ||
+      pinnedEntry.x != 1u32 || pinnedEntry.y != 1u32 ||
+      !atlasSetPinned(resizeAtlas, 1u64, true)
+  ) {
+    return 60u32
+  }
+  val keyTwoFrameOne = atlasAlloc(resizeAtlas, 2u64, 120u32, 120u32, 1u64)
+  if (keyTwoFrameOne.status != AtlasStatus.Allocated) { return 61u32 }
+
+  // Frame 2: resize key=2 to 119x120 (retires Frame 1's 120x120 slot with lastUsedFrame=1)
+  val keyTwoFrameTwo = atlasAlloc(resizeAtlas, 2u64, 119u32, 120u32, 2u64)
+  if (keyTwoFrameTwo.status != AtlasStatus.Allocated || resizeAtlas.liveCount != 2u32) {
+    return 62u32
+  }
+
+  // Frame 3: use key=2 (lastUsedFrame=3), then resize key=2 to 120x120
+  // (retires Frame 2's 119x120 slot with lastUsedFrame=3, still in-flight at Frame 4)
+  val touchKeyTwoFrameThree = atlasGetOrTouch(resizeAtlas, 2u64, 3u64)
+  if (touchKeyTwoFrameThree.status != AtlasStatus.Hit) { return 63u32 }
+  val keyTwoFrameThree = atlasAlloc(resizeAtlas, 2u64, 120u32, 120u32, 3u64)
+  if (keyTwoFrameThree.status != AtlasStatus.Allocated || resizeAtlas.liveCount != 2u32) {
+    return 64u32
+  }
+
+  // Frame 4: atlas is full (pinned key=1, retired-F1, retired-F3, live key=2) -> AtlasStatus.Full
+  val keyTwoFrameFourFull = atlasAlloc(resizeAtlas, 2u64, 119u32, 120u32, 4u64)
+  if (
+    keyTwoFrameFourFull.status != AtlasStatus.Full ||
+      atlasCountRetiredEntries(resizeAtlas) != 2u32 ||
+      !atlasEntriesSeparatedAndInBounds(resizeAtlas)
+  ) {
+    return 65u32
+  }
+
+  // At Frame 4 (minProtectedFrame=3):
+  // - Frame 1's retired slot (lastUsedFrame=1) CAN be reclaimed into freeRectangles
+  // - Frame 3's retired slot (lastUsedFrame=3) is STILL protected and MUST be kept!
+  val evictedAtFrameFour = atlasEvictStale(resizeAtlas, 4u64, 3u64)
+  if (
+    evictedAtFrameFour != 1u32 ||
+      atlasCountRetiredEntries(resizeAtlas) != 1u32 ||
+      resizeAtlas.liveCount != 2u32 ||
+      !atlasEntriesSeparatedAndInBounds(resizeAtlas)
+  ) {
+    return 66u32
+  }
+
+  // Allocate 119x120 into the reclaimed Frame 1 slot on Frame 4 (retires Frame 3's 120x120 with lastUsedFrame=3).
+  // Now both remaining retired slots have lastUsedFrame=3 (in-flight at Frame 4, minProtectedFrame=3).
+  val generationBeforeResize = atlasGeneration(resizeAtlas)
+  val keyTwoFrameFourAllocated = atlasAlloc(resizeAtlas, 2u64, 119u32, 120u32, 4u64)
+  if (
+    keyTwoFrameFourAllocated.status != AtlasStatus.Allocated ||
+      atlasCountRetiredEntries(resizeAtlas) != 2u32 ||
+      !atlasEntriesSeparatedAndInBounds(resizeAtlas)
+  ) {
+    return 67u32
+  }
+  val keyTwoFrameFourProtected =
+    atlasTryAllocWithEvict(resizeAtlas, 2u64, 120u32, 120u32, 4u64, 3u64)
+  if (
+    keyTwoFrameFourProtected.status != AtlasStatus.Full ||
+      atlasGeneration(resizeAtlas) != generationBeforeResize
+  ) {
+    return 68u32
+  }
+
+  // Keep live key=2 protected at Frame 203 so at Frame 204 (minProtectedFrame=203) ONLY the
+  // retired slots are reclaimable (key=1 is pinned, live key=2 is protected).
+  val keepKeyTwo = atlasGetOrTouch(resizeAtlas, 2u64, 203u64)
+  if (keepKeyTwo.status != AtlasStatus.Hit) { return 69u32 }
+  val keyTwoFrame204 = atlasTryAllocWithEvict(resizeAtlas, 2u64, 120u32, 120u32, 204u64, 203u64)
+  if (
+    keyTwoFrame204.status != AtlasStatus.Allocated ||
+      resizeAtlas.liveCount != 2u32 ||
+      atlasGeneration(resizeAtlas) != generationBeforeResize ||
+      !atlasEntriesSeparatedAndInBounds(resizeAtlas)
+  ) {
+    return 70u32
+  }
+  val checkPinnedEntry = atlasGetOrTouch(resizeAtlas, 1u64, 204u64)
+  if (
+    checkPinnedEntry.status != AtlasStatus.Hit ||
+      checkPinnedEntry.x != 1u32 || checkPinnedEntry.y != 1u32
+  ) {
+    return 71u32
+  }
+  1u32
+}
+
+// Direct reviewer sequence: Frame 1 alloc -> Frame 2 119x120 -> Frame 3 120x120 -> Frame 4 119x120 (FULL)
+// -> Frame 204 atlasTryAllocWithEvict(a, 2, 119, 120, 204, 203) succeeds without moving pinned key=1 or bumping generation!
+private fun atlasResizeSequenceSmoke(): U32 {
+  var resizeSequenceAtlas = atlasNew(256u32, 256u32)
+  val sequencePinned = atlasAlloc(resizeSequenceAtlas, 1u64, 120u32, 120u32, 1u64)
+  if (
+    sequencePinned.status != AtlasStatus.Allocated ||
+      !atlasSetPinned(resizeSequenceAtlas, 1u64, true)
+  ) {
+    return 72u32
+  }
+  if (atlasAlloc(
+    resizeSequenceAtlas,
+    2u64,
+    120u32,
+    120u32,
+    1u64
+  ).status != AtlasStatus.Allocated) { return 73u32 }
+  if (atlasAlloc(
+    resizeSequenceAtlas,
+    2u64,
+    119u32,
+    120u32,
+    2u64
+  ).status != AtlasStatus.Allocated) { return 74u32 }
+  if (atlasAlloc(
+    resizeSequenceAtlas,
+    2u64,
+    120u32,
+    120u32,
+    3u64
+  ).status != AtlasStatus.Allocated) { return 75u32 }
+  if (atlasAlloc(
+    resizeSequenceAtlas,
+    2u64,
+    119u32,
+    120u32,
+    4u64
+  ).status != AtlasStatus.Full) { return 76u32 }
+  val generationBeforeSequence = atlasGeneration(resizeSequenceAtlas)
+  val sequenceAllocated =
+    atlasTryAllocWithEvict(resizeSequenceAtlas, 2u64, 119u32, 120u32, 204u64, 203u64)
+  if (
+    sequenceAllocated.status != AtlasStatus.Allocated ||
+      sequenceAllocated.width != 119u32 || sequenceAllocated.height != 120u32 ||
+      resizeSequenceAtlas.liveCount != 2u32 ||
+      atlasGeneration(resizeSequenceAtlas) != generationBeforeSequence ||
+      !atlasEntriesSeparatedAndInBounds(resizeSequenceAtlas)
+  ) {
+    return 77u32
+  }
+  val sequencePinnedCheck = atlasGetOrTouch(resizeSequenceAtlas, 1u64, 204u64)
+  if (
+    sequencePinnedCheck.status != AtlasStatus.Hit ||
+      sequencePinnedCheck.x != 1u32 || sequencePinnedCheck.y != 1u32
+  ) {
+    return 78u32
+  }
+  1u32
+}
+
+// Regression 2: Expired key resize via atlasTryAllocWithEvict + invalid-size non-mutation
+private fun atlasExpiredResizeSmoke(): U32 {
+  var expiredAtlas = atlasNew(256u32, 256u32)
+  for (i in 0u32 until 4u32) {
+    val result = atlasAlloc(expiredAtlas, 10u64 +% i.toU64(), 120u32, 120u32, 1u64)
+    if (result.status != AtlasStatus.Allocated) { return 80u32 }
+  }
+  // Touch keys 10, 11, 12 at Frame 125, leaving key=13 untouched at lastUsedFrame=1
+  if (atlasGetOrTouch(expiredAtlas, 10u64, 125u64).status != AtlasStatus.Hit) { return 81u32 }
+  if (atlasGetOrTouch(expiredAtlas, 11u64, 125u64).status != AtlasStatus.Hit) { return 82u32 }
+  if (atlasGetOrTouch(expiredAtlas, 12u64, 125u64).status != AtlasStatus.Hit) { return 83u32 }
+
+  // Invalid 0x0 request MUST return AtlasStatus.Invalid and leave key=13.lastUsedFrame == 1
+  val badResize = atlasAlloc(expiredAtlas, 13u64, 0u32, 0u32, 999u64)
+  if (
+    badResize.status != AtlasStatus.Invalid ||
+      atlasFindLiveLastUsedFrame(expiredAtlas, 13u64) != 1u64
+  ) {
+    return 84u32
+  }
+
+  // Full-atlas size-mismatch request MUST return AtlasStatus.Full and leave key=13.lastUsedFrame == 1
+  val fullResize = atlasAlloc(expiredAtlas, 13u64, 60u32, 60u32, 126u64)
+  if (
+    fullResize.status != AtlasStatus.Full ||
+      atlasFindLiveLastUsedFrame(expiredAtlas, 13u64) != 1u64
+  ) {
+    return 85u32
+  }
+
+  // atlasTryAllocWithEvict MUST evict expired key=13 and allocate 60x60 in-place with keys 10..12 untouched!
+  val generationBeforeExpired = atlasGeneration(expiredAtlas)
+  val expiredAllocated =
+    atlasTryAllocWithEvict(expiredAtlas, 13u64, 60u32, 60u32, 126u64, 125u64)
+  if (
+    expiredAllocated.status != AtlasStatus.Allocated ||
+      expiredAllocated.x != 122u32 || expiredAllocated.y != 122u32 ||
+      expiredAllocated.width != 60u32 || expiredAllocated.height != 60u32 ||
+      expiredAtlas.liveCount != 4u32 ||
+      atlasGeneration(expiredAtlas) != generationBeforeExpired ||
+      atlasFindLiveLastUsedFrame(expiredAtlas, 13u64) != 126u64 ||
+      !atlasEntriesSeparatedAndInBounds(expiredAtlas)
+  ) {
+    return 86u32
+  }
+  val checkKey10 = atlasGetOrTouch(expiredAtlas, 10u64, 126u64)
+  val checkKey11 = atlasGetOrTouch(expiredAtlas, 11u64, 126u64)
+  val checkKey12 = atlasGetOrTouch(expiredAtlas, 12u64, 126u64)
+  if (
+    checkKey10.x != 1u32 || checkKey10.y != 1u32 ||
+      checkKey11.x != 122u32 || checkKey11.y != 1u32 ||
+      checkKey12.x != 1u32 || checkKey12.y != 122u32
+  ) {
+    return 87u32
+  }
+  1u32
+}
+
+fun atlasSmoke(): U32 {
+  val rejectPackEvict = atlasRejectPackEvictSmoke()
+  if (rejectPackEvict != 1u32) { return rejectPackEvict }
+  val reclaimSlots = atlasReclaimSlotsSmoke()
+  if (reclaimSlots != 1u32) { return reclaimSlots }
+  val resizeInFlight = atlasResizeInFlightSmoke()
+  if (resizeInFlight != 1u32) { return resizeInFlight }
+  val resizeSequence = atlasResizeSequenceSmoke()
+  if (resizeSequence != 1u32) { return resizeSequence }
+  atlasExpiredResizeSmoke()
+}

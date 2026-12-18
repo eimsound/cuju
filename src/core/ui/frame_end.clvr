@@ -1,0 +1,311 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Frame end: sweeping, presentation finalization, accessibility diff and the next UiRuntime.
+
+private fun scaleRectForHost(rectangle: Rect, userScale: F32): Rect =
+  if (userScale == 1.0f32) {
+    rectangle
+  } else {
+    Rect(
+      rectangle.x * userScale,
+      rectangle.y * userScale,
+      rectangle.width * userScale,
+      rectangle.height * userScale
+    )
+  }
+
+// Emits the frame-level IME command once so multi-textField focus shifts never clobber SetImeEnabled(1).
+// When focus moves from one editor to another, turns the input method off and back on so the host
+// ends the previous composition instead of carrying it into the newly focused editor.
+private fun emitImeChange(ui: &mut Ui) {
+  if (ui.st.imeActiveThisFrame) {
+    val hostRectangle = scaleRectForHost(ui.st.imeRectangleThisFrame, ui.globalScale())
+    val rectangleChanged =
+      !rectBitsEq(rectToBits(ui.st.previousImeRectangle), rectToBits(hostRectangle))
+    val focusMoved = ui.st.previousImeActive && ui.st.focusedId != ui.st.previousFocusedId
+    if (focusMoved) {
+      ui.emitPlatformCmd(PlatformCmd.SetImeEnabled(0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    }
+    if (!ui.st.previousImeActive || rectangleChanged || focusMoved) {
+      val imeRectangle = ui.st.imeRectangleThisFrame
+      ui.emitPlatformCmd(
+        PlatformCmd.SetImeEnabled(
+          1u32,
+          imeRectangle.x,
+          imeRectangle.y,
+          imeRectangle.width,
+          imeRectangle.height
+        )
+      )
+    }
+  } else if (ui.st.previousImeActive) {
+    ui.emitPlatformCmd(PlatformCmd.SetImeEnabled(0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  }
+}
+
+// Re-syncs restored custom font families to a fresh host after hot reload or state-file decode.
+private fun emitPendingFontConfig(ui: &mut Ui) {
+  if (!ui.st.fontConfigurationSynchronized) {
+    if (ui.fontFamily.len > 0u64 || ui.monospaceFontFamily.len > 0u64) {
+      val family = ui.fontFamily.utf8
+      val monospaceFamily = ui.monospaceFontFamily.utf8
+      ui.emitPlatformCmd(PlatformCmd.SetFontConfig(family, monospaceFamily))
+    }
+    uiSetState(ui, ui.st.copy(fontConfigurationSynchronized = true))
+  }
+}
+
+// Resets the host cursor back to `Default` once a frame stops requesting a custom cursor.
+private fun emitCursorReset(ui: &mut Ui, previousCursor: CursorShape): CursorShape {
+  if (ui.st.cursorSetThisFrame) {
+    ui.st.cursorShapeThisFrame
+  } else if (previousCursor != CursorShape.Default) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Default))
+    CursorShape.Default
+  } else {
+    CursorShape.Default
+  }
+}
+
+// Slot table without the slots no widget touched for 64 frames.
+private fun sweptSlotTable(ui: &mut Ui): SlotTable {
+  if (ui.st.environment.frameId <= 64u64) { return ui.slotTable.share() }
+  val minKeepFrame = ui.st.environment.frameId - 64u64
+  uiReleaseIdleImages(ui, minKeepFrame)
+  var slots = ui.slotTable.share()
+  val _ = slotTableSweep(slots, minKeepFrame)
+  slots
+}
+
+// Re-stamps the root node when the clear colour changed while the frame was built.
+private fun stampRootClearColor(ui: &Ui, arena: &mut UiArena) {
+  val rootPosition = ui.st.rootIndex.toU64()
+  if (rootPosition < arena.nodes.len) {
+    val rootNode = arena.nodes[rootPosition]
+    if (rootNode.appearanceHash != ui.st.clearColorRgba8.toU64()) {
+      arena.nodes[rootPosition] = rootNode.copy(appearanceHash = ui.st.clearColorRgba8.toU64())
+    }
+  }
+}
+
+private fun frameFlags(
+  ui: &Ui,
+  droppedNodes: U32,
+  a11yOperations: U32,
+  platformCommandLength: U64,
+  fullRedraw: Bool,
+  visualChanged: Bool
+): U32 {
+  val hasChanges =
+    ui.st.hasChanges || ui.st.isBoundary || visualChanged || ui.st.patchHits > 0u32 ||
+    droppedNodes > 0u32 || a11yOperations > 0u32 || platformCommandLength > 0u64
+  var flags = 0u32
+  if (hasChanges) { flags = flags | FRAME_FLAG_HAS_CHANGES }
+  if (fullRedraw) {
+    flags = flags | FRAME_FLAG_FULL_REDRAW
+  }
+  if (ui.st.quitRequested) { flags = flags | FRAME_FLAG_QUIT_REQUESTED }
+  if (a11yOperations > 0u32) { flags = flags | FRAME_FLAG_HAS_A11Y_DIFF }
+  flags
+}
+
+// Where the next frame finds the pointer.
+private fun pointerAtEnd(ui: &Ui): Point =
+  if (ui.input.pointerCancel) { pointerAway() } else { Point(ui.st.pointerX, ui.st.pointerY) }
+
+// Whether one more frame has to show what this one changed, such as what moved under a resting
+// pointer. A frame that was asked for this way does not ask again unless there was input, so
+// content that changes in every frame does not keep the app awake.
+private fun needsSettleFrame(ui: &Ui, runtime: &UiRuntime): Bool {
+  if (!ui.st.hadInput && runtime.settling) { return false }
+  val pointer = pointerAtEnd(ui)
+  ui.st.hasChanges || hoveredAt(ui.arena, ui.a11y, pointer.x, pointer.y) != ui.st.hoveredId
+}
+
+private fun frameResult(
+  ui: &Ui,
+  header: FrameHeader,
+  droppedNodes: U32,
+  a11yOperations: U32
+): UiFrameResult =
+  UiFrameResult(
+    header = header,
+    isBoundary = ui.st.isBoundary,
+    memoHits = ui.st.memoHits,
+    patchHits = ui.st.patchHits,
+    fullRebuilds = ui.st.fullRebuilds,
+    droppedNodes = droppedNodes,
+    a11yOperations = a11yOperations,
+    quitRequested = ui.st.quitRequested
+  )
+
+fun uiEndFrame(
+  ui: &mut Ui,
+  runtime: &mut UiRuntime,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  outputPlatformCommands: &mut Buf<U8>,
+  outputA11yBytes: &mut Buf<U8>
+): UiFrameResult {
+  outputSceneBytes.clear()
+  outputPaintSinkBytes.clear()
+  outputPlatformCommands.clear()
+  outputA11yBytes.clear()
+
+  closeInputScopes(ui)
+  emitImeChange(ui)
+  emitPendingFontConfig(ui)
+  val finalCursorShape = emitCursorReset(ui, runtime.lastCursorShape)
+
+  var finalMemo = ui.memoTable.share()
+  val memoDrops = memoTableSweepDead(finalMemo)
+  var finalSnapshots = ui.memoSnapshots.share()
+  var finalSnapshotsIndex = ui.memoSnapshotsIndex.share()
+  uiSweepDeadSnapsIndexed(finalSnapshots, finalSnapshotsIndex)
+  val finalSlots = sweptSlotTable(ui)
+  var finalArena = ui.arena.share()
+  stampRootClearColor(ui, finalArena)
+
+  val initialHeader =
+    frameHeaderEmpty(
+      ui.st.environment.frameId,
+      ui.st.renderMode.discriminant,
+      ui.st.clearColorRgba8
+    )
+  var target = PresentationTarget(
+    mode = ui.st.renderMode,
+    scene = ui.scene.share(),
+    paintSink = ui.paintSink.share(),
+    paintSinkBytes = ui.paintSinkBytes.share()
+  )
+  val finished = targetFinishFrame(
+    target,
+    runtime.prevScene,
+    ui.st.environment.widthPx,
+    ui.st.environment.heightPx,
+    runtime.prevEnv.widthPx,
+    runtime.prevEnv.heightPx,
+    runtime.prevTileCols,
+    runtime.prevTileRows,
+    runtime.prevTileHashes,
+    ui.st.clearColorRgba8,
+    ui.st.isBoundary,
+    ui.st.fullRebuilds,
+    memoDrops,
+    initialHeader,
+    outputSceneBytes,
+    outputPaintSinkBytes,
+    ui.input.hadAnyEvent
+  )
+  val finalScene = uiTake(target.scene, sceneEmpty())
+  val finalPaintSink = uiTake(target.paintSink, paintSinkNew())
+  val droppedNodes = finished.droppedNodes
+  val fullRedraw = finished.fullRedraw
+  val visualChanged = finished.visualChanged
+  val nextTileColumns = finished.tileGrid.columns
+  val nextTileRows = finished.tileGrid.rows
+  val nextTileHashes = finished.tileGrid.hashes.share()
+
+  val settling = needsSettleFrame(ui, runtime)
+  if (settling) { ui.requestAnimationFrame() }
+  var finalA11y = ui.a11y.share()
+  a11ySetFocus(finalA11y, ui.st.focusedId)
+  declareContextMenus(ui, finalA11y)
+  val a11yStatistics =
+    a11yComputeDiff(ui.previousA11y, finalA11y, ui.st.isBoundary, outputA11yBytes)
+  outputPlatformCommands.append(ui.platformCommands)
+  val header = finished.header.copy(
+    flags = frameFlags(
+      ui,
+      droppedNodes,
+      a11yStatistics.totalOperations,
+      outputPlatformCommands.len,
+      fullRedraw,
+      visualChanged
+    ),
+    nextFrameDelayMs = ui.st.nextFrameDelayMilliseconds
+  )
+
+  val primaryReleased = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
+  val timestampMilliseconds = ui.input.timestampMilliseconds
+  val pointer = pointerAtEnd(ui)
+  runtime = UiRuntime(
+    slotTable = finalSlots,
+    memoTable = finalMemo,
+    memoSnaps = finalSnapshots,
+    prevArena = finalArena,
+    prevScene = finalScene,
+    prevPaintSink = finalPaintSink,
+    prevA11y = finalA11y,
+    prevEnv = ui.st.environment,
+    envEpoch = ui.st.environmentEpoch,
+    prevRenderMode = ui.st.renderMode.discriminant,
+    hoveredId = ui.st.hoveredId,
+    activeId = if (primaryReleased) { 0u64 } else { ui.st.activeId },
+    focusedId = ui.st.focusedId,
+    focusVisible = ui.st.focusVisible,
+    lastInputWasKeyboard = ui.st.lastInputWasKeyboard,
+    prevTimestampMs =
+      if (timestampMilliseconds > 0u64) { timestampMilliseconds } else { runtime.prevTimestampMs },
+    pointerX = pointer.x,
+    pointerY = pointer.y,
+    pointerButtons = ui.st.pointerButtons,
+    prevFocusOrder = ui.focusOrder.share(),
+    themeMode = ui.st.themeMode,
+    themeEpoch = ui.st.themeEpoch,
+    accentRgba8 = ui.st.accentRgba8,
+    reducedMotion = ui.st.reducedMotion,
+    localeVersion = ui.st.localeVersion,
+    prevLocaleVersion = ui.st.frameStartLocaleVersion,
+    isRtl = ui.st.isRtl,
+    prevRtl = ui.st.frameStartRtl,
+    prevImeActive = ui.st.imeActiveThisFrame,
+    prevImeRect =
+      if (ui.st.imeActiveThisFrame) {
+    scaleRectForHost(ui.st.imeRectangleThisFrame, ui.globalScale())
+  } else {
+    rectZero()
+  },
+    clipboardText = ui.clipboardText.share(),
+    openPopupId = ui.st.openPopupId,
+    windowFocused = ui.st.windowFocused,
+    nextFrameId = ui.st.environment.frameId +% 1u64,
+    widthPx = ui.st.environment.widthPx,
+    heightPx = ui.st.environment.heightPx,
+    scaleBits = ui.st.operatingSystemScaleBits,
+    userScaleBits = ui.st.pendingUserScaleBits,
+    prevUserScaleBits = ui.st.userScaleBits,
+    scrollBarMode = ui.st.scrollBarMode,
+    prevScrollBarMode = ui.st.frameStartScrollBarMode,
+    fontFamily = ui.fontFamily.share(),
+    monoFontFamily = ui.monospaceFontFamily.share(),
+    fontScaleBits = ui.st.fontScaleBits,
+    fontEpoch = ui.st.fontEpoch,
+    prevFontEpoch = ui.st.frameStartFontEpoch,
+    fontConfigSynced = ui.st.fontConfigurationSynchronized,
+    systemAccentRgba8 = ui.st.systemAccentRgba8,
+    systemReducedMotion = ui.st.systemReducedMotion,
+    monoAdvances = ui.st.monospaceAdvances,
+    settledFocusId = ui.st.startFocusId,
+    settling = settling,
+    heldClips =
+      if (ui.st.pointerButtons != 0u32) { ui.heldClips.share() } else { Buf<U64>() },
+    pointerPopups = ui.pointerPopups.share(),
+    boldAdvances = ui.boldAdvances.share(),
+    regularAdvances = ui.regularAdvances.share(),
+    prevTileCols = nextTileColumns,
+    prevTileRows = nextTileRows,
+    prevTileHashes = nextTileHashes,
+    memoSnapshotsIndex = finalSnapshotsIndex,
+    lastCursorShape = finalCursorShape
+  )
+
+  frameResult(ui, header, droppedNodes, a11yStatistics.totalOperations)
+}

@@ -1,0 +1,83 @@
+package cuju
+
+import self.core.tree.memo.*
+
+// Whole-frame entry points: fast (retained) and naive (full rebuild) stepping.
+
+fun buildUi(ui: &mut Ui, body: once(&mut Ui).() -> Unit) {
+  body(ui)
+}
+
+fun uiStepCore(
+  runtime: &mut UiRuntime,
+  inputBytes: &Bytes,
+  renderMode: U32,
+  useMemo: Bool,
+  usePatch: Bool,
+  forceFullRebuild: Bool,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  outputPlatformCommands: &mut Buf<U8>,
+  outputA11yBytes: &mut Buf<U8>,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  var ui = uiBeginFrame(runtime, inputBytes, renderMode, useMemo, usePatch, forceFullRebuild)
+  build(ui)
+  uiEndFrame(
+    ui,
+    runtime,
+    outputSceneBytes,
+    outputPaintSinkBytes,
+    outputPlatformCommands,
+    outputA11yBytes
+  )
+}
+
+fun uiStepFast(
+  runtime: &mut UiRuntime,
+  inputBytes: &Bytes,
+  renderMode: U32,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  outputPlatformCommands: &mut Buf<U8>,
+  outputA11yBytes: &mut Buf<U8>,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult {
+  val configuration = retainedConfigFromRenderMode(renderMode, false)
+  uiStepCore(
+    runtime,
+    inputBytes,
+    renderMode,
+    configuration.useMemo,
+    configuration.usePatch,
+    configuration.forceFullRebuild,
+    outputSceneBytes,
+    outputPaintSinkBytes,
+    outputPlatformCommands,
+    outputA11yBytes,
+    build
+  )
+}
+
+fun uiStepNaive(
+  runtime: &mut UiRuntime,
+  inputBytes: &Bytes,
+  renderMode: U32,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  outputPlatformCommands: &mut Buf<U8>,
+  outputA11yBytes: &mut Buf<U8>,
+  build: once(&mut Ui).() -> Unit
+): UiFrameResult = uiStepCore(
+  runtime,
+  inputBytes,
+  renderMode,
+  false,
+  false,
+  true,
+  outputSceneBytes,
+  outputPaintSinkBytes,
+  outputPlatformCommands,
+  outputA11yBytes,
+  build
+)

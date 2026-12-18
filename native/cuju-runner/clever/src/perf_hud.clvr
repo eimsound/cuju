@@ -1,0 +1,596 @@
+package cuju.runner.clever
+
+// Pure Performance HUD rolling statistics and scene quad/damage composition.
+
+const PERF_HISTORY_CAPACITY: U32 = 60u32
+const PERF_EMA_ALPHA: F32 = 0.15f32
+
+@noabort
+internal fun unpackU64(low: U32, high: U32): U64 = low.toU64() | (high.toU64() << 32u64)
+
+@noabort
+internal fun packU64Lo(value: U64): U32 = value.truncU32()
+
+@noabort
+internal fun packU64Hi(value: U64): U32 = (value >> 32u64).truncU32()
+
+/// Resets all PerfHud rolling counters and history length to zero.
+@noabort
+internal fun perfHudResetImpl(): PerfHudStatsPod =
+  PerfHudStatsPod(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+
+/// Records one frame's telemetry into `state` and the chronological `historyBits` ring buffer
+/// (capacity 60), updating EMA (`alpha = 0.15`) and rolling peak frame time.
+@noabort
+internal fun perfHudRecordFrameImpl(
+  state: PerfHudStatsPod,
+  historyBits: &mut Slice<U32>,
+  frameMillisecondsBits: U32,
+  memoHits: U32,
+  patchHits: U32,
+  fullRebuilds: U32,
+  damageRatioBits: U32
+): PerfHudStatsPod {
+  val rawMilliseconds = F32.fromBits(frameMillisecondsBits)
+  val clampedMilliseconds =
+    if (f32IsFinite(rawMilliseconds)) { maxF32(rawMilliseconds, 0.0f32) } else { 0.0f32 }
+  val rawDamageRatio = F32.fromBits(damageRatioBits)
+  val clampedDamageRatio =
+    if (f32IsFinite(rawDamageRatio)) { clampF32(rawDamageRatio, 0.0f32, 1.0f32) } else { 0.0f32 }
+
+  val previousCount = unpackU64(state.frameCountLow, state.frameCountHigh)
+  val nextCount = satAddU64(previousCount, 1u64)
+
+  val previousAverage = F32.fromBits(state.exponentialMovingAverageFrameMillisecondsBits)
+  val nextAverage = if (nextCount == 1u64) {
+    clampedMilliseconds
+  } else {
+    previousAverage * (1.0f32 - PERF_EMA_ALPHA) + clampedMilliseconds * PERF_EMA_ALPHA
+  }
+
+  val capacity = minU64(historyBits.len, PERF_HISTORY_CAPACITY.toU64())
+  var newLength = minU64(state.historyLength.toU64(), capacity)
+  val clampedMillisecondsBits = clampedMilliseconds.toBits()
+
+  if (capacity > 0u64) {
+    if (newLength >= capacity) {
+      val shiftLimit = capacity -% 1u64
+      for (i in 0u64 until shiftLimit) {
+        val nextIndex = i +% 1u64
+        if (nextIndex < historyBits.len) {
+          historyBits[i] = historyBits[nextIndex]
+        }
+      }
+      if (shiftLimit < historyBits.len) {
+        historyBits[shiftLimit] = clampedMillisecondsBits
+      }
+      newLength = capacity
+    } else {
+      if (newLength < historyBits.len) {
+        historyBits[newLength] = clampedMillisecondsBits
+      }
+      newLength = newLength +% 1u64
+    }
+  }
+
+  var peak = 0.0f32
+  for (i in 0u64 until newLength) {
+    if (i < historyBits.len) {
+      val sample = F32.fromBits(historyBits[i])
+      if (sample > peak) {
+        peak = sample
+      }
+    }
+  }
+
+  PerfHudStatsPod(
+    packU64Lo(nextCount),
+    packU64Hi(nextCount),
+    clampedMillisecondsBits,
+    nextAverage.toBits(),
+    peak.toBits(),
+    memoHits,
+    patchHits,
+    fullRebuilds,
+    clampedDamageRatio.toBits(),
+    newLength.truncU32()
+  )
+}
+
+/// Estimates FPS from `exponentialMovingAverageFrameMillisecondsBits` (`0.0` when `<= 0.001ms`, capped at `9999.0`).
+@noabort
+internal fun perfHudEstimatedFpsImpl(exponentialMovingAverageFrameMillisecondsBits: U32): U32 {
+  val averageMilliseconds = F32.fromBits(exponentialMovingAverageFrameMillisecondsBits)
+  val framesPerSecond = if (!f32IsFinite(averageMilliseconds)) {
+    9999.0f32
+  } else if (averageMilliseconds <= 0.001f32) {
+    0.0f32
+  } else {
+    minF32(1000.0f32 / averageMilliseconds, 9999.0f32)
+  }
+  framesPerSecond.toBits()
+}
+
+/// Computes the fraction of viewport pixels covered by `rectangles` (`0.0..=1.0`).
+@noabort
+internal fun perfHudComputeDamageRatioImpl(
+  rectangles: &Slice<DamageRectBits>,
+  width: U32,
+  height: U32,
+  fullRedraw: U32
+): U32 {
+  if (width == 0u32 || height == 0u32) {
+    return (0.0f32).toBits()
+  }
+  if (fullRedraw != 0u32) {
+    return (1.0f32).toBits()
+  }
+  if (rectangles.len == 0u64) {
+    return (0.0f32).toBits()
+  }
+  val viewportWidth = width.toI64()
+  val viewportHeight = height.toI64()
+  val totalPixels = (viewportWidth *% viewportHeight).toF64()
+  var dirtyPixels = 0.0f64
+  for (i in 0u64 until rectangles.len) {
+    val rectangle = rectangles[i]
+    val rectangleX = rectangle.xBits.truncI32().toI64()
+    val rectangleY = rectangle.yBits.truncI32().toI64()
+    val rectangleWidth = rectangle.width.toI64()
+    val rectangleHeight = rectangle.height.toI64()
+    val left = clampI64(rectangleX, 0i64, viewportWidth)
+    val top = clampI64(rectangleY, 0i64, viewportHeight)
+    val right = clampI64(rectangleX +% rectangleWidth, 0i64, viewportWidth)
+    val bottom = clampI64(rectangleY +% rectangleHeight, 0i64, viewportHeight)
+    val clampedWidth = maxI64(right -% left, 0i64)
+    val clampedHeight = maxI64(bottom -% top, 0i64)
+    dirtyPixels = dirtyPixels + (clampedWidth *% clampedHeight).toF64()
+  }
+  val ratio = clampF64(dirtyPixels / totalPixels, 0.0f64, 1.0f64)
+  ratio.toF32().toBits()
+}
+
+/// Green within 60fps budget (`<= 16.7ms`), amber within 30fps (`<= 33.3ms`), red beyond.
+@noabort
+internal fun frameTimeColor(milliseconds: F32, alpha: F32): (F32, F32, F32, F32) {
+  if (milliseconds <= 16.7f32) {
+    (0.20f32, 0.85f32, 0.52f32, alpha)
+  } else if (milliseconds <= 33.3f32) {
+    (0.95f32, 0.72f32, 0.18f32, alpha)
+  } else {
+    (0.92f32, 0.26f32, 0.28f32, alpha)
+  }
+}
+
+/// Composes the top-right Performance HUD into the overlay binary wire format.
+@noabort
+internal fun composePerfHudWireImpl(
+  width: U32,
+  height: U32,
+  scaleBits: U32,
+  clipIndex: U32,
+  startOrder: U32,
+  hasExistingDamage: U32,
+  enabled: U32,
+  state: PerfHudStatsPod,
+  historyBits: &Slice<U32>
+): Bytes {
+  var output = Bytes()
+  if (enabled == 0u32 || width == 0u32 || height == 0u32) {
+    output.pushLe32(0u32)
+    return output
+  }
+
+  val scale = F32.fromBits(sanitizeScaleImpl(scaleBits))
+  val viewportWidth = width.toF32()
+  val viewportHeight = height.toF32()
+
+  // HUD card geometry in top-right corner
+  val margin = minF32(10.0f32 * scale, viewportWidth * 0.05f32)
+  val hudWidth = minF32(232.0f32 * scale, maxF32(viewportWidth - margin * 2.0f32, 1.0f32))
+  val hudHeight = minF32(84.0f32 * scale, maxF32(viewportHeight - margin * 2.0f32, 1.0f32))
+  val hudX = maxF32(viewportWidth - hudWidth - margin, 0.0f32)
+  val hudY = minF32(margin, maxF32(viewportHeight - hudHeight, 0.0f32))
+
+  val damageFlag = if (hasExistingDamage != 0u32) { 1u32 } else { 0u32 }
+  val damageXBits = f32FloorToI32Bits(hudX)
+  val damageYBits = f32FloorToI32Bits(hudY)
+  val damageWidth = satAddU32(f32CeilToU32(hudWidth), 2u32)
+  val damageHeight = satAddU32(f32CeilToU32(hudHeight), 2u32)
+  beginOverlayWire(
+    output,
+    viewportWidth,
+    viewportHeight,
+    damageFlag,
+    damageXBits,
+    damageYBits,
+    damageWidth,
+    damageHeight
+  )
+
+  var order = startOrder
+  var quadCount = 0u32
+
+  val averageMilliseconds = F32.fromBits(state.exponentialMovingAverageFrameMillisecondsBits)
+  val peakMilliseconds = F32.fromBits(state.peakFrameMillisecondsBits)
+  val damageRatio = F32.fromBits(state.damageRatioBits)
+  val frameCount = unpackU64(state.frameCountLow, state.frameCountHigh)
+  val (accentRed, accentGreen, accentBlue, accentAlpha) =
+    frameTimeColor(averageMilliseconds, 1.0f32)
+  val radius = minF32(6.0f32 * scale, hudHeight * 0.2f32)
+
+  // 1. Card background + border
+  val borderWidth = 1.0f32 * scale
+  pushQuadWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    hudX,
+    hudY,
+    hudWidth,
+    hudHeight,
+    0.06f32,
+    0.08f32,
+    0.11f32,
+    0.88f32,
+    0.30f32,
+    0.38f32,
+    0.48f32,
+    0.75f32,
+    radius,
+    radius,
+    radius,
+    radius,
+    borderWidth,
+    borderWidth,
+    borderWidth,
+    borderWidth
+  )
+
+  // 2. Left status accent stripe
+  pushQuadWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    hudX,
+    hudY,
+    minF32(4.0f32 * scale, hudWidth),
+    hudHeight,
+    accentRed,
+    accentGreen,
+    accentBlue,
+    accentAlpha,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    radius,
+    0.0f32,
+    0.0f32,
+    radius,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32
+  )
+
+  // 3. Three bitmap text lines
+  val pixelSize = maxF32(1.25f32 * scale, 1.0f32)
+  val textX = hudX + 10.0f32 * scale
+  val maxCharacters =
+    maxU64(f32FloorToU32((hudWidth - 16.0f32 * scale) / (6.0f32 * pixelSize)).toU64(), 1u64)
+
+  // Line 1: "FPS {:4.0}  {:.1}MS PK {:.1}"
+  val framesPerSecond =
+    F32.fromBits(perfHudEstimatedFpsImpl(state.exponentialMovingAverageFrameMillisecondsBits))
+  var line1 = Bytes()
+  line1.append(b"FPS ")
+  pushF32Fixed0RightPad(line1, framesPerSecond, 4u64)
+  line1.append(b"  ")
+  pushF32Fixed1(line1, averageMilliseconds)
+  line1.append(b"MS PK ")
+  pushF32Fixed1(line1, peakMilliseconds)
+  var truncatedLine1 = Bytes()
+  truncateLineInto(line1.sub(0u64, line1.len), maxCharacters, truncatedLine1)
+  drawBitmapTextWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    textX,
+    hudY + 8.0f32 * scale,
+    pixelSize,
+    accentRed,
+    accentGreen,
+    accentBlue,
+    accentAlpha,
+    truncatedLine1.sub(0u64, truncatedLine1.len)
+  )
+
+  // Line 2: "MEMO {}  PATCH {}  FULL {}"
+  var line2 = Bytes()
+  line2.append(b"MEMO ")
+  pushU32Dec(line2, state.memoHits)
+  line2.append(b"  PATCH ")
+  pushU32Dec(line2, state.patchHits)
+  line2.append(b"  FULL ")
+  pushU32Dec(line2, state.fullRebuilds)
+  var truncatedLine2 = Bytes()
+  truncateLineInto(line2.sub(0u64, line2.len), maxCharacters, truncatedLine2)
+  drawBitmapTextWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    textX,
+    hudY + 24.0f32 * scale,
+    pixelSize,
+    0.86f32,
+    0.91f32,
+    0.96f32,
+    0.95f32,
+    truncatedLine2.sub(0u64, truncatedLine2.len)
+  )
+
+  // Line 3: "DMG {:3}%  F#{}"
+  val damagePercentFloat = clampF32(f32Round(damageRatio * 100.0f32), 0.0f32, 100.0f32)
+  val damagePercent = f32NonNegToU32(damagePercentFloat.toBits())
+  var line3 = Bytes()
+  line3.append(b"DMG ")
+  pushU64RightPad(line3, damagePercent.toU64(), 3u64)
+  line3.append(b"%  F#")
+  pushU64Dec(line3, frameCount)
+  var truncatedLine3 = Bytes()
+  truncateLineInto(line3.sub(0u64, line3.len), maxCharacters, truncatedLine3)
+  drawBitmapTextWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    textX,
+    hudY + 40.0f32 * scale,
+    pixelSize,
+    0.72f32,
+    0.82f32,
+    0.92f32,
+    0.95f32,
+    truncatedLine3.sub(0u64, truncatedLine3.len)
+  )
+
+  // 4. Damage ratio horizontal progress bar
+  val barX = textX
+  val barY = hudY + 56.0f32 * scale
+  val barWidth = maxF32(hudWidth - 18.0f32 * scale, 1.0f32)
+  val barHeight = maxF32(5.0f32 * scale, 1.0f32)
+  if (barY + barHeight < hudY + hudHeight) {
+    val barRadius = 2.0f32 * scale
+    pushQuadWire(
+      output,
+      order,
+      quadCount,
+      clipIndex,
+      barX,
+      barY,
+      barWidth,
+      barHeight,
+      0.16f32,
+      0.20f32,
+      0.26f32,
+      0.95f32,
+      0.0f32,
+      0.0f32,
+      0.0f32,
+      0.0f32,
+      barRadius,
+      barRadius,
+      barRadius,
+      barRadius,
+      0.0f32,
+      0.0f32,
+      0.0f32,
+      0.0f32
+    )
+    val fillWidth = maxF32(barWidth * clampF32(damageRatio, 0.0f32, 1.0f32), 0.0f32)
+    if (fillWidth > 0.5f32) {
+      pushQuadWire(
+        output,
+        order,
+        quadCount,
+        clipIndex,
+        barX,
+        barY,
+        fillWidth,
+        barHeight,
+        0.24f32,
+        0.68f32,
+        0.96f32,
+        0.95f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        barRadius,
+        barRadius,
+        barRadius,
+        barRadius,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32
+      )
+    }
+  }
+
+  // 5. Mini sparkline of recent frame times (up to 30 bars)
+  val sparklineTop = hudY + 65.0f32 * scale
+  val sparklineHeight = maxF32(hudY + hudHeight - sparklineTop - 4.0f32 * scale, 0.0f32)
+  val historyCount = minU64(state.historyLength.toU64(), historyBits.len)
+  if (sparklineHeight >= 2.0f32 && historyCount > 0u64) {
+    val count = minU64(historyCount, 30u64)
+    val startIndex = historyCount -% count
+    val stepWidth = barWidth / 30.0f32
+    val barItemWidth = maxF32(stepWidth - 1.0f32, 1.0f32)
+    for (i in 0u64 until count) {
+      val historyIndex = startIndex +% i
+      if (historyIndex < historyBits.len) {
+        val milliseconds = F32.fromBits(historyBits[historyIndex])
+        val normalized = clampF32(milliseconds / 33.3f32, 0.1f32, 1.0f32)
+        val barItemHeight = maxF32(sparklineHeight * normalized, 1.0f32)
+        val barItemX = barX + i.toF32() * stepWidth
+        val barItemY = sparklineTop + (sparklineHeight - barItemHeight)
+        val (sampleRed, sampleGreen, sampleBlue, sampleAlpha) = frameTimeColor(milliseconds, 0.9f32)
+        pushSolidQuadWire(
+          output,
+          order,
+          quadCount,
+          clipIndex,
+          barItemX,
+          barItemY,
+          barItemWidth,
+          barItemHeight,
+          sampleRed,
+          sampleGreen,
+          sampleBlue,
+          sampleAlpha
+        )
+      }
+    }
+  }
+
+  finishOverlayWire(output, quadCount)
+  output
+}
+
+test "perfHud rolling stats EMA peak and 60-frame ring eviction" {
+  var history = Buf<U32>.withCapacity(60u64)
+  for (_ in 0u64 until 60u64) {
+    history.push(0u32)
+  }
+
+  var state = perfHudResetImpl()
+  // Frame 1: 8.0ms, memo=12, patch=3, full=1, damage=0.25
+  state = perfHudRecordFrameImpl(
+    state,
+    history.sub(0u64, history.len),
+    (8.0f32).toBits(),
+    12u32,
+    3u32,
+    1u32,
+    (0.25f32).toBits()
+  )
+  check(unpackU64(state.frameCountLow, state.frameCountHigh) == 1u64)
+  check(state.exponentialMovingAverageFrameMillisecondsBits == (8.0f32).toBits())
+  check(state.peakFrameMillisecondsBits == (8.0f32).toBits())
+  check(state.historyLength == 1u32)
+
+  // Frame 2: 16.0ms -> EMA = 8.0 * 0.85 + 16.0 * 0.15 = 9.2
+  state = perfHudRecordFrameImpl(
+    state,
+    history.sub(0u64, history.len),
+    (16.0f32).toBits(),
+    20u32,
+    4u32,
+    0u32,
+    (0.12f32).toBits()
+  )
+  check(unpackU64(state.frameCountLow, state.frameCountHigh) == 2u64)
+  check(state.peakFrameMillisecondsBits == (16.0f32).toBits())
+  val secondAverage = F32.fromBits(state.exponentialMovingAverageFrameMillisecondsBits)
+  check(secondAverage > 9.19f32 && secondAverage < 9.21f32)
+
+  // Non-finite inputs clamp cleanly to 0.0
+  val nanBits = 0x7FC0_0000u32
+  state =
+    perfHudRecordFrameImpl(
+      state,
+      history.sub(0u64, history.len),
+      nanBits,
+      0u32,
+      0u32,
+      0u32,
+      nanBits
+    )
+  check(state.lastFrameMillisecondsBits == (0.0f32).toBits())
+  check(state.damageRatioBits == (0.0f32).toBits())
+
+  // Push 60 frames of 5.0ms so old 16.0ms peak is evicted from the 60-sample window
+  for (_ in 0u64 until 60u64) {
+    state = perfHudRecordFrameImpl(
+      state,
+      history.sub(0u64, history.len),
+      (5.0f32).toBits(),
+      1u32,
+      2u32,
+      0u32,
+      (0.5f32).toBits()
+    )
+  }
+  check(state.historyLength == 60u32)
+  check(state.peakFrameMillisecondsBits == (5.0f32).toBits())
+}
+
+test "perfHud estimatedFps damageRatio and composition" {
+  check(perfHudEstimatedFpsImpl((0.0f32).toBits()) == (0.0f32).toBits())
+  val estimatedFramesPerSecond = F32.fromBits(perfHudEstimatedFpsImpl((20.0f32).toBits()))
+  check(estimatedFramesPerSecond > 49.9f32 && estimatedFramesPerSecond < 50.1f32)
+  check(perfHudEstimatedFpsImpl((0.002f32).toBits()) == (9999.0f32).toBits())
+
+  var rectangles = Buf<DamageRectBits>()
+  rectangles.push(DamageRectBits(0u32, 0u32, 200u32, 100u32))
+  val ratio = F32.fromBits(
+    perfHudComputeDamageRatioImpl(rectangles.sub(0u64, rectangles.len), 400u32, 200u32, 0u32)
+  )
+  check(ratio > 0.249f32 && ratio < 0.251f32)
+  check(
+    perfHudComputeDamageRatioImpl(rectangles.sub(0u64, rectangles.len), 400u32, 200u32, 1u32) ==
+      (1.0f32).toBits()
+  )
+
+  var history = Buf<U32>.withCapacity(60u64)
+  for (_ in 0u64 until 60u64) {
+    history.push(0u32)
+  }
+  val state = perfHudRecordFrameImpl(
+    perfHudResetImpl(),
+    history.sub(0u64, history.len),
+    (12.0f32).toBits(),
+    5u32,
+    2u32,
+    1u32,
+    (0.5f32).toBits()
+  )
+
+  // Disabled returns applied = 0
+  val disabled = composePerfHudWireImpl(
+    400u32,
+    300u32,
+    (1.0f32).toBits(),
+    0u32,
+    1u32,
+    0u32,
+    0u32,
+    state,
+    history.sub(0u64, history.len)
+  )
+  check(disabled.loadLe32(0u64) == 0u32)
+
+  // Enabled emits applied = 1, clip, damage rect, and > 10 quads
+  val enabled = composePerfHudWireImpl(
+    400u32,
+    300u32,
+    (1.0f32).toBits(),
+    0u32,
+    1u32,
+    1u32,
+    1u32,
+    state,
+    history.sub(0u64, history.len)
+  )
+  check(enabled.loadLe32(0u64) == 1u32)
+  check(enabled.loadLe32(52u64) == 1u32) // hasDamage
+  val quadCount = enabled.loadLe32(72u64)
+  check(quadCount > 10u32)
+  check(enabled.len == OVERLAY_WIRE_HEADER_BYTES +% quadCount.toU64() *% 96u64)
+}

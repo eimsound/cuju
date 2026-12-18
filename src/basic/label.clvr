@@ -1,0 +1,126 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Static text: label and text.
+
+impl Ui {
+  // label / text
+  fun label(
+    &mut this,
+    id: String,
+    content: String,
+    fontSize: F32 = 0.0f32,
+    colorRgba8: U32 = 0u32,
+    bold: Bool = false,
+    muted: Bool = false
+  ) {
+    val nodeId = childId(id)
+    val palette = theme()
+    val effectiveFontSize = if (fontSize > 0.0f32) { fontSize } else { palette.fontSizeBody }
+    val color = if (colorRgba8 != 0u32) {
+      colorRgba8
+    } else if (muted) {
+      palette.textMuted
+    } else {
+      palette.textPrimary
+    }
+    val measured = measureText(content, effectiveFontSize, bold = bold)
+    val bounds = allocRect(f32Max(1.0f32, measured.width), measured.height)
+
+    val propertiesHash = ctrlHashStr(
+      ctrlHash2(
+        nodeId,
+        f32ToBits(effectiveFontSize).toU64() | (if (bold) { 1u64 << 32u64 } else { 0u64 })
+      ),
+      content
+    )
+    val appearanceHash = ctrlHash2(FNV1A_OFFSET_64, color.toU64())
+    val decision = decideLeafUpdate(nodeId, propertiesHash, appearanceHash, bounds)
+
+    val spanStart = beginSceneSpan()
+    var finalSpan = primitiveSpanEmpty()
+
+    if (decision == RetainedDecision.ReuseMemo) {
+      if (isGpuMode()) {
+        val replayOption = tryReplayLeafGpu(nodeId)
+        if (replayOption != null) {
+          finalSpan = replayOption
+          markMemoHit()
+        } else {
+          paintText(
+            bounds.x,
+            bounds.y + effectiveFontSize * 0.15f32,
+            content,
+            effectiveFontSize,
+            color,
+            bold
+          )
+          finalSpan = endSceneSpan(spanStart)
+          markFullRebuild()
+        }
+      } else if (tryRetainPaintNode(nodeId, bounds.x, bounds.y)) {
+        markMemoHit()
+      } else {
+        val opened = beginPaintNode(nodeId, bounds, id.utf8)
+        paintText(
+          bounds.x,
+          bounds.y + effectiveFontSize * 0.15f32,
+          content,
+          effectiveFontSize,
+          color,
+          bold
+        )
+        if (opened) { endPaintNode() }
+        markFullRebuild()
+      }
+    } else {
+      val opened = beginPaintNode(nodeId, bounds, id.utf8)
+      paintText(
+        bounds.x,
+        bounds.y + effectiveFontSize * 0.15f32,
+        content,
+        effectiveFontSize,
+        color,
+        bold
+      )
+      if (opened) { endPaintNode() }
+      finalSpan = endSceneSpan(spanStart)
+      markFullRebuild()
+    }
+
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, finalSpan)
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Text,
+      NODE_FLAG_VISIBLE,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      NODE_NONE
+    )
+    recordChildMeta(arenaIndex, finalSpan)
+    pushA11yNode(nodeId, A11yRole.Label, 0u32, bounds, content, "")
+  }
+
+  fun text(
+    &mut this,
+    content: String,
+    fontSize: F32 = 0.0f32,
+    colorRgba8: U32 = 0u32,
+    bold: Bool = false,
+    muted: Bool = false,
+    id: String = "text"
+  ) {
+    val effectiveId = if (id.utf8 == b"text") {
+      var idBuffer = Bytes()
+      idBuffer.append(b"text#")
+      appendU32(idBuffer, currentChildIndex())
+      String.fromUtf8(idBuffer) ?: "text"
+    } else {
+      id
+    }
+    label(effectiveId, content, fontSize, colorRgba8, bold, muted)
+  }
+}

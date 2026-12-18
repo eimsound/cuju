@@ -1,0 +1,129 @@
+package cuju
+
+import self.core.*
+
+// Tooltip: hover-delay state machine, its retained slot codec and Ui hook.
+
+@derive(Eq)
+data ToolTipState(val visible: Bool, val hovered: Bool, val elapsedMilliseconds: U32)
+
+@noabort
+fun toolTipStateEmpty(): ToolTipState = ToolTipState(false, false, 0u32)
+
+@noabort
+fun toolTipStep(
+  state: ToolTipState,
+  hovered: Bool,
+  elapsedMilliseconds: U32,
+  openDelayMilliseconds: U32,
+  closeDelayMilliseconds: U32,
+  disabled: Bool = false
+): ToolTipState {
+  if (disabled) {
+    return ToolTipState(false, false, 0u32)
+  }
+  if (hovered) {
+    if (state.visible) {
+      return ToolTipState(true, true, 0u32)
+    }
+    val base = if (state.hovered) { state.elapsedMilliseconds } else { 0u32 }
+    val accumulated = satAddU32(base, elapsedMilliseconds)
+    if (accumulated >= openDelayMilliseconds) {
+      ToolTipState(true, true, 0u32)
+    } else {
+      ToolTipState(false, true, accumulated)
+    }
+  } else {
+    if (!state.visible) {
+      return ToolTipState(false, false, 0u32)
+    }
+    val base = if (!state.hovered) { state.elapsedMilliseconds } else { 0u32 }
+    val accumulated = satAddU32(base, elapsedMilliseconds)
+    if (accumulated >= closeDelayMilliseconds) {
+      ToolTipState(false, false, 0u32)
+    } else {
+      ToolTipState(true, false, accumulated)
+    }
+  }
+}
+
+law toolTipStep_disabled_hides(
+  state: ToolTipState,
+  hovered: Bool,
+  elapsed: U32,
+  openMilliseconds: U32,
+  closeMilliseconds: U32
+):
+  !toolTipStep(state, hovered, elapsed, openMilliseconds, closeMilliseconds, true).visible
+  proof by simp
+
+private fun hlEncodeTooltip(state: &ToolTipState): Bytes {
+  var buffer = Bytes()
+  writeU8(buffer, if (state.visible) { 1u8 } else { 0u8 })
+  writeU8(buffer, if (state.hovered) { 1u8 } else { 0u8 })
+  writeU32Le(buffer, state.elapsedMilliseconds)
+  buffer
+}
+
+private fun hlDecodeTooltip(bytes: &Bytes): ToolTipState {
+  if (bytes.len < 6u64) { return toolTipStateEmpty() }
+  val visibleByte = readU8(bytes, 0u64) ?: 0u8
+  val hoveredByte = readU8(bytes, 1u64) ?: 0u8
+  val elapsedMilliseconds = readU32Le(bytes, 2u64) ?: 0u32
+  ToolTipState(visibleByte != 0u8, hoveredByte != 0u8, elapsedMilliseconds)
+}
+
+data HeadlessTooltipOut(
+  val nodeId: U64,
+  val visible: Bool,
+  val bounds: Rect,
+  val resolvedSide: OverlaySide
+)
+
+impl Ui {
+  fun headlessTooltip(
+    &mut this,
+    id: String,
+    anchorBounds: Rect,
+    elapsedMilliseconds: U32,
+    openDelayMilliseconds: U32 = 500u32,
+    closeDelayMilliseconds: U32 = 100u32,
+    tooltipWidth: F32 = 140.0f32,
+    tooltipHeight: F32 = 28.0f32,
+    disabled: Bool = false
+  ): HeadlessTooltipOut {
+    val nodeId = childId(id)
+    val slotId = hlSlotKey(nodeId, 0x1005u64)
+    val previous = hlDecodeTooltip(rememberBytesById(slotId, Bytes()))
+    val hovered = !disabled && rectContains(anchorBounds, this.st.pointerX, this.st.pointerY)
+    val next = toolTipStep(
+      previous,
+      hovered,
+      elapsedMilliseconds,
+      openDelayMilliseconds,
+      closeDelayMilliseconds,
+      disabled
+    )
+    saveBytesById(slotId, hlEncodeTooltip(next))
+    if (next.visible != previous.visible) { markChanged() }
+
+    val placed = computeOverlayRect(
+      f32Round(anchorBounds.x).truncI32(),
+      f32Round(anchorBounds.y).truncI32(),
+      f32Max(0.0f32, f32Round(anchorBounds.width)).truncI32(),
+      f32Max(0.0f32, f32Round(anchorBounds.height)).truncI32(),
+      f32Max(0.0f32, f32Round(tooltipWidth)).truncI32(),
+      f32Max(0.0f32, f32Round(tooltipHeight)).truncI32(),
+      f32Max(0.0f32, f32Round(viewportWidth())).truncI32(),
+      f32Max(0.0f32, f32Round(viewportHeight())).truncI32(),
+      OverlaySide.Top
+    )
+    val tooltipBounds = Rect(
+      placed.x.toF32(),
+      placed.y.toF32(),
+      placed.width.toF32(),
+      placed.height.toF32()
+    )
+    HeadlessTooltipOut(nodeId, next.visible, tooltipBounds, placed.resolvedSide)
+  }
+}

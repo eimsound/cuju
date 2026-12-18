@@ -1,0 +1,118 @@
+package cuju
+
+import self.core.foundation.*
+
+// Grid track sizing (fixed, auto and star tracks).
+
+@derive(Eq)
+enum GridTrackKind: U8 { Fixed = 0, Auto = 1, Star = 2 }
+
+data GridTrack(val kind: GridTrackKind, val value: F32, val minSize: F32, val maxSize: F32)
+
+fun gridTrackFixed(pixels: F32): GridTrack =
+  GridTrack(GridTrackKind.Fixed, pixels, 0.0f32, f32PosInf())
+
+fun gridTrackAuto(minSize: F32, maxSize: F32): GridTrack =
+  GridTrack(GridTrackKind.Auto, 0.0f32, minSize, maxSize)
+
+fun gridTrackStar(weight: F32, minSize: F32, maxSize: F32): GridTrack =
+  GridTrack(GridTrackKind.Star, weight, minSize, maxSize)
+
+fun gridTrackSizes(
+  tracks: &Buf<GridTrack>,
+  autoContentSizes: &Buf<F32>,
+  availableSpace: F32,
+  gap: F32,
+  scale: F32,
+  outputSizes: &mut Buf<F32>
+): F32 {
+  outputSizes.clear()
+  val count = tracks.len
+  if (count == 0u64) { return 0.0f32 }
+  val safeScale = validScale(scale)
+  val roundedGap = roundToDevicePixel(f32Max(0.0f32, gap), safeScale)
+  var nonStarTotal = if (count > 1u64) { roundedGap * (count - 1u64).toF32() } else { 0.0f32 }
+  var starWeights = Buf<F32>()
+  var starMinimums = Buf<F32>()
+  var starMaximums = Buf<F32>()
+  var starNeeds = Buf<F32>()
+
+  for (i in 0u64 until count) {
+    val track = tracks[i]
+    val content =
+      if (i < autoContentSizes.len) { f32Max(0.0f32, autoContentSizes[i]) } else { 0.0f32 }
+    when (track.kind) {
+      GridTrackKind.Fixed -> {
+        val minBound = f32Max(0.0f32, track.minSize)
+        val maxBound = f32Max(minBound, track.maxSize)
+        val trackSize = roundToDevicePixel(clampF32(track.value, minBound, maxBound), safeScale)
+        outputSizes.push(trackSize)
+        nonStarTotal = nonStarTotal + trackSize
+      }
+      GridTrackKind.Auto -> {
+        val minBound = f32Max(0.0f32, track.minSize)
+        val maxBound = f32Max(minBound, track.maxSize)
+        val trackSize = roundToDevicePixel(clampF32(content, minBound, maxBound), safeScale)
+        outputSizes.push(trackSize)
+        nonStarTotal = nonStarTotal + trackSize
+      }
+      GridTrackKind.Star -> {
+        val minBound = roundToDevicePixel(f32Max(0.0f32, track.minSize), safeScale)
+        outputSizes.push(minBound)
+        starWeights.push(f32Max(0.0f32, track.value))
+        starMinimums.push(track.minSize)
+        starMaximums.push(track.maxSize)
+        starNeeds.push(content)
+      }
+    }
+  }
+
+  if (starWeights.len > 0u64) {
+    if (f32IsFinite(availableSpace)) {
+      var starShares = Buf<F32>()
+      val freeSpace = f32Max(0.0f32, availableSpace - nonStarTotal)
+      distributeFlex(starWeights, starMinimums, starMaximums, freeSpace, safeScale, starShares)
+      var starIndex = 0u64
+      for (i in 0u64 until count) {
+        if (tracks[i].kind == GridTrackKind.Star) {
+          outputSizes[i] = starShares[starIndex]
+          starIndex = starIndex + 1u64
+        }
+      }
+    } else {
+      var perWeight = 0.0f32
+      var starIndex = 0u64
+      for (i in 0u64 until count) {
+        val track = tracks[i]
+        if (track.kind == GridTrackKind.Star) {
+          val weight = starWeights[starIndex]
+          if (weight > 0.0f32) {
+            perWeight = f32Max(perWeight, starNeeds[starIndex] / weight)
+          }
+          starIndex = starIndex + 1u64
+        }
+      }
+      starIndex = 0u64
+      for (i in 0u64 until count) {
+        val track = tracks[i]
+        if (track.kind == GridTrackKind.Star) {
+          val rawSize = ceilToDevicePixel(perWeight * starWeights[starIndex], safeScale)
+          val minBound = roundToDevicePixel(f32Max(0.0f32, track.minSize), safeScale)
+          val maxBound = if (f32IsFinite(track.maxSize)) {
+            roundToDevicePixel(f32Max(minBound, track.maxSize), safeScale)
+          } else {
+            f32PosInf()
+          }
+          outputSizes[i] = clampF32(rawSize, minBound, maxBound)
+          starIndex = starIndex + 1u64
+        }
+      }
+    }
+  }
+
+  var total = if (count > 1u64) { roundedGap * (count - 1u64).toF32() } else { 0.0f32 }
+  for (i in 0u64 until count) {
+    total = total + outputSizes[i]
+  }
+  total
+}

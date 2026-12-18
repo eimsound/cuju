@@ -1,0 +1,362 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.scene.*
+
+// Tile-hash damage tracker with buffer-age history.
+
+data DamageHistorySlot(val frameId: U64, val isFull: Bool, val dirtyTiles: Buf<U8>)
+
+data DamageResult(val kind: DamageKind, val rectangles: Buf<IntRect>)
+
+data DamageTracker(
+  val widthPixels: I32,
+  val heightPixels: I32,
+  val columns: I32,
+  val rows: I32,
+  val currentHashes: Buf<U64>,
+  val previousHashes: Buf<U64>,
+  val forcedDirty: Buf<U8>,
+  val history: Buf<DamageHistorySlot>,
+  val frameSequence: U64,
+  val needsFull: Bool,
+  val lastKind: DamageKind,
+  val lastRectangles: Buf<IntRect>
+)
+
+private fun makeTileHashes(count: U64): Buf<U64> {
+  var buffer = Buf<U64>()
+  for (i in 0u64 until count) {
+    buffer.push(DAMAGE_HASH_SEED)
+  }
+  buffer
+}
+
+private fun makeTileFlags(count: U64): Buf<U8> {
+  var buffer = Buf<U8>()
+  for (i in 0u64 until count) {
+    buffer.push(0u8)
+  }
+  buffer
+}
+
+private fun makeEmptyHistory(tileCount: U64): Buf<DamageHistorySlot> {
+  var history = Buf<DamageHistorySlot>()
+  for (i in 0u32 until DAMAGE_HISTORY_FRAMES) {
+    history.push(DamageHistorySlot(0u64, true, makeTileFlags(tileCount)))
+  }
+  history
+}
+
+fun damageTrackerNew(widthPixels: I32, heightPixels: I32): DamageTracker {
+  val width = if (widthPixels > 0i32) { widthPixels } else { 0i32 }
+  val height = if (heightPixels > 0i32) { heightPixels } else { 0i32 }
+  val columns = damageTileCount(width)
+  val rows = damageTileCount(height)
+  val tileCount = (columns.toI64() *% rows.toI64()).truncU64()
+  DamageTracker(
+    widthPixels = width,
+    heightPixels = height,
+    columns = columns,
+    rows = rows,
+    currentHashes = makeTileHashes(tileCount),
+    previousHashes = makeTileHashes(tileCount),
+    forcedDirty = makeTileFlags(tileCount),
+    history = makeEmptyHistory(tileCount),
+    frameSequence = 0u64,
+    needsFull = true,
+    lastKind = DamageKind.Full,
+    lastRectangles = Buf<IntRect>()
+  )
+}
+
+fun damageTrackerInvalidateAll(tracker: &mut DamageTracker) {
+  tracker = tracker.copy(needsFull = true)
+}
+
+fun damageTrackerBeginFrame(tracker: &mut DamageTracker, widthPixels: I32, heightPixels: I32) {
+  val width = if (widthPixels > 0i32) { widthPixels } else { 0i32 }
+  val height = if (heightPixels > 0i32) { heightPixels } else { 0i32 }
+  if (width != tracker.widthPixels || height != tracker.heightPixels) {
+    tracker = damageTrackerNew(width, height)
+    return
+  }
+  val tileCount = tracker.currentHashes.len
+  var current = tracker.currentHashes.share()
+  var forced = tracker.forcedDirty.share()
+  for (i in 0u64 until tileCount) {
+    current[i] = DAMAGE_HASH_SEED
+    if (i < forced.len) {
+      forced[i] = 0u8
+    }
+  }
+  tracker = tracker.copy(currentHashes = current, forcedDirty = forced)
+}
+
+fun damageTrackerRecordPrimHash(
+  tracker: &mut DamageTracker,
+  bounds: IntRect,
+  primitiveHash: U64
+) {
+  if (tracker.columns <= 0i32 || tracker.rows <= 0i32) { return }
+  val clipped = intRectClip(bounds, tracker.widthPixels, tracker.heightPixels)
+  if (intRectIsEmpty(clipped)) { return }
+  val startTileX = damageTileIndex(clipped.x, tracker.columns)
+  val startTileY = damageTileIndex(clipped.y, tracker.rows)
+  val endTileX = damageTileIndex(clipped.x +% clipped.width -% 1i32, tracker.columns)
+  val endTileY = damageTileIndex(clipped.y +% clipped.height -% 1i32, tracker.rows)
+  val columnsU64 = tracker.columns.toI64().truncU64()
+  var current = tracker.currentHashes.share()
+  var tileY = startTileY
+  while (tileY <= endTileY) decreases ((endTileY.toI64() -% tileY.toI64() +% 1i64).truncU64()) {
+    val rowBase = tileY.toI64().truncU64() *% columnsU64
+    var tileX = startTileX
+    while (tileX <= endTileX) decreases ((endTileX.toI64() -% tileX.toI64() +% 1i64).truncU64()) {
+      val index = rowBase +% tileX.toI64().truncU64()
+      if (index < current.len) {
+        current[index] = damageMixHash(current[index], primitiveHash)
+      }
+      tileX = tileX +% 1i32
+    }
+    tileY = tileY +% 1i32
+  }
+  tracker = tracker.copy(currentHashes = current)
+}
+
+fun damageTrackerRecordPrimHashInflated(
+  tracker: &mut DamageTracker,
+  bounds: IntRect,
+  paddingPixels: I32,
+  primitiveHash: U64
+) {
+  damageTrackerRecordPrimHash(
+    tracker,
+    damageRectInflateClipped(bounds, paddingPixels, tracker.widthPixels, tracker.heightPixels),
+    primitiveHash
+  )
+}
+
+fun damageTrackerRecordRect(tracker: &mut DamageTracker, bounds: IntRect) {
+  if (tracker.columns <= 0i32 || tracker.rows <= 0i32) { return }
+  val clipped = intRectClip(bounds, tracker.widthPixels, tracker.heightPixels)
+  if (intRectIsEmpty(clipped)) { return }
+  val startTileX = damageTileIndex(clipped.x, tracker.columns)
+  val startTileY = damageTileIndex(clipped.y, tracker.rows)
+  val endTileX = damageTileIndex(clipped.x +% clipped.width -% 1i32, tracker.columns)
+  val endTileY = damageTileIndex(clipped.y +% clipped.height -% 1i32, tracker.rows)
+  val columnsU64 = tracker.columns.toI64().truncU64()
+  var forced = tracker.forcedDirty.share()
+  var tileY = startTileY
+  while (tileY <= endTileY) decreases ((endTileY.toI64() -% tileY.toI64() +% 1i64).truncU64()) {
+    val rowBase = tileY.toI64().truncU64() *% columnsU64
+    var tileX = startTileX
+    while (tileX <= endTileX) decreases ((endTileX.toI64() -% tileX.toI64() +% 1i64).truncU64()) {
+      val index = rowBase +% tileX.toI64().truncU64()
+      if (index < forced.len) {
+        forced[index] = 1u8
+      }
+      tileX = tileX +% 1i32
+    }
+    tileY = tileY +% 1i32
+  }
+  tracker = tracker.copy(forcedDirty = forced)
+}
+
+internal fun tilesToDamageResult(
+  dirty: &Buf<U8>,
+  columns: I32,
+  rows: I32,
+  widthPixels: I32,
+  heightPixels: I32
+): DamageResult {
+  if (widthPixels <= 0i32 || heightPixels <= 0i32 || columns <= 0i32 || rows <= 0i32) {
+    return DamageResult(DamageKind.None, Buf<IntRect>())
+  }
+  val columnsU64 = columns.toI64().truncU64()
+  var rawRectangles = Buf<IntRect>()
+  var tileY = 0i32
+  while (tileY < rows) decreases ((rows.toI64() -% tileY.toI64()).truncU64()) {
+    val rowBase = tileY.toI64().truncU64() *% columnsU64
+    var tileX = 0i32
+    while (tileX < columns) decreases ((columns.toI64() -% tileX.toI64()).truncU64()) {
+      val index = rowBase +% tileX.toI64().truncU64()
+      if (index < dirty.len && dirty[index] != 0u8) {
+        val runStart = tileX
+        while (
+          tileX < columns && (rowBase +% tileX.toI64().truncU64()) < dirty.len &&
+            dirty[rowBase +% tileX.toI64().truncU64()] != 0u8
+        ) decreases ((columns.toI64() -% tileX.toI64()).truncU64()) {
+          tileX = tileX +% 1i32
+        }
+        val rectangleX = runStart *% DAMAGE_TILE_SIZE
+        val rectangleY = tileY *% DAMAGE_TILE_SIZE
+        val rectangleWidth = (tileX -% runStart) *% DAMAGE_TILE_SIZE
+        val clipped = intRectClip(
+          IntRect(rectangleX, rectangleY, rectangleWidth, DAMAGE_TILE_SIZE),
+          widthPixels,
+          heightPixels
+        )
+        if (!intRectIsEmpty(clipped)) {
+          rawRectangles.push(clipped)
+        }
+      } else {
+        tileX = tileX +% 1i32
+      }
+    }
+    tileY = tileY +% 1i32
+  }
+
+  if (rawRectangles.len == 0u64) {
+    return DamageResult(DamageKind.None, rawRectangles)
+  }
+
+  val merged = damageMergeRects(rawRectangles, DAMAGE_MAX_RECTS, widthPixels, heightPixels)
+  var totalArea = 0i64
+  for (i in 0u64 until merged.len) {
+    totalArea = totalArea +% intRectAreaI64(merged[i])
+  }
+  val viewportArea = widthPixels.toI64() *% heightPixels.toI64()
+  // >85% damaged -> promote to full frame redraw
+  if (viewportArea > 0i64 && totalArea *% 100i64 > viewportArea *% 85i64) {
+    var fullRectangles = Buf<IntRect>()
+    fullRectangles.push(IntRect(0i32, 0i32, widthPixels, heightPixels))
+    return DamageResult(DamageKind.Full, fullRectangles)
+  }
+  DamageResult(DamageKind.Partial, merged)
+}
+
+fun damageTrackerEndFrame(tracker: &mut DamageTracker): DamageResult {
+  val tileCount = tracker.currentHashes.len
+  var dirty = makeTileFlags(tileCount)
+  var anyDirty = false
+  for (i in 0u64 until tileCount) {
+    val previousHash =
+      if (i < tracker.previousHashes.len) { tracker.previousHashes[i] } else { DAMAGE_HASH_SEED }
+    val forced = if (i < tracker.forcedDirty.len) { tracker.forcedDirty[i] != 0u8 } else { false }
+    if (tracker.currentHashes[i] != previousHash || forced) {
+      dirty[i] = 1u8
+      anyDirty = true
+    }
+  }
+
+  // Copy currentHashes -> previousHashes for next frame comparison
+  var nextPrevious = Buf<U64>()
+  for (i in 0u64 until tileCount) {
+    nextPrevious.push(tracker.currentHashes[i])
+  }
+
+  val nextSequence = tracker.frameSequence +% 1u64
+  val slotIndex = nextSequence % DAMAGE_HISTORY_FRAMES.toU64()
+  var history = tracker.history.share()
+
+  val result = if (tracker.needsFull) {
+    var fullRectangles = Buf<IntRect>()
+    if (tracker.widthPixels > 0i32 && tracker.heightPixels > 0i32) {
+      fullRectangles.push(IntRect(0i32, 0i32, tracker.widthPixels, tracker.heightPixels))
+    }
+    if (slotIndex < history.len) {
+      history[slotIndex] = DamageHistorySlot(nextSequence, true, makeTileFlags(tileCount))
+    }
+    DamageResult(DamageKind.Full, fullRectangles)
+  } else if (!anyDirty) {
+    if (slotIndex < history.len) {
+      history[slotIndex] = DamageHistorySlot(nextSequence, false, dirty)
+    }
+    DamageResult(DamageKind.None, Buf<IntRect>())
+  } else {
+    val partialResult = tilesToDamageResult(
+      dirty,
+      tracker.columns,
+      tracker.rows,
+      tracker.widthPixels,
+      tracker.heightPixels
+    )
+    if (slotIndex < history.len) {
+      history[slotIndex] =
+        DamageHistorySlot(nextSequence, partialResult.kind == DamageKind.Full, dirty)
+    }
+    partialResult
+  }
+
+  tracker = tracker.copy(
+    previousHashes = nextPrevious,
+    history = history,
+    frameSequence = nextSequence,
+    needsFull = false,
+    lastKind = result.kind,
+    lastRectangles = result.rectangles.share()
+  )
+  result
+}
+
+fun damageTrackerQueryBufferAge(tracker: &DamageTracker, bufferAge: U32): DamageResult {
+  if (tracker.widthPixels <= 0i32 || tracker.heightPixels <= 0i32) {
+    return DamageResult(DamageKind.None, Buf<IntRect>())
+  }
+  if (!damageBufferAgeValid(bufferAge, tracker.frameSequence)) {
+    var fullRectangles = Buf<IntRect>()
+    fullRectangles.push(IntRect(0i32, 0i32, tracker.widthPixels, tracker.heightPixels))
+    return DamageResult(DamageKind.Full, fullRectangles)
+  }
+  if (bufferAge == 1u32) {
+    return DamageResult(tracker.lastKind, tracker.lastRectangles.share())
+  }
+
+  val tileCount = tracker.currentHashes.len
+  var unionDirty = makeTileFlags(tileCount)
+  val ageU64 = bufferAge.toU64()
+  val firstFrame = tracker.frameSequence -% ageU64 +% 1u64
+
+  for (k in 0u64 until ageU64) {
+    val frame = firstFrame +% k
+    val slotIndex = frame % DAMAGE_HISTORY_FRAMES.toU64()
+    if (slotIndex >= tracker.history.len) {
+      var fullRectangles = Buf<IntRect>()
+      fullRectangles.push(IntRect(0i32, 0i32, tracker.widthPixels, tracker.heightPixels))
+      return DamageResult(DamageKind.Full, fullRectangles)
+    }
+    val slot = tracker.history[slotIndex].share()
+    if (slot.frameId != frame || slot.isFull || slot.dirtyTiles.len != tileCount) {
+      var fullRectangles = Buf<IntRect>()
+      fullRectangles.push(IntRect(0i32, 0i32, tracker.widthPixels, tracker.heightPixels))
+      return DamageResult(DamageKind.Full, fullRectangles)
+    }
+    for (i in 0u64 until tileCount) {
+      if (slot.dirtyTiles[i] != 0u8) {
+        unionDirty[i] = 1u8
+      }
+    }
+  }
+
+  tilesToDamageResult(
+    unionDirty,
+    tracker.columns,
+    tracker.rows,
+    tracker.widthPixels,
+    tracker.heightPixels
+  )
+}
+
+fun sceneApplyDamageRects(scene: &mut GpuScene, result: &DamageResult) {
+  scene.damageRects.clear()
+  if (result.kind == DamageKind.Partial) {
+    for (i in 0u64 until result.rectangles.len) {
+      sceneAddDamageIntRect(scene, result.rectangles[i])
+    }
+  }
+}
+
+// Finalizes the current frame, resolves damage for `bufferAge`, and writes partial rects to `scene.damageRects`.
+// Note: when returning `DamageKind.None`, `scene.damageRects` is cleared; callers MUST inspect the returned
+// `DamageKind` and skip frame submission on `DamageKind.None` because renderers treat an empty
+// `scene.damageRects` list as a full redraw (`DamageKind.Full`).
+fun damageTrackerCommitToScene(
+  tracker: &mut DamageTracker,
+  scene: &mut GpuScene,
+  bufferAge: U32
+): DamageKind {
+  damageTrackerEndFrame(tracker)
+  val result = damageTrackerQueryBufferAge(tracker, bufferAge)
+  sceneApplyDamageRects(scene, result)
+  result.kind
+}

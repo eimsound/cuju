@@ -1,0 +1,167 @@
+package cuju
+
+import std.*
+
+// Scalar helpers: bit casts, NaN-aware min/max, clamping, rounding and range mapping.
+
+const F32_POS_INF_BITS: U32 = 0x7f80_0000u32
+
+fun f32ToBits(value: F32): U32 = value.toBits()
+
+fun bitsToF32(bits: U32): F32 = F32.fromBits(bits)
+
+fun i32ToBits(value: I32): U32 = value.truncU32()
+
+fun bitsToI32(bits: U32): I32 = bits.truncI32()
+
+fun u32ToI32(value: U32): I32 = value.truncI32()
+
+fun i32ToU32(value: I32): U32 = value.truncU32()
+
+fun f32PosInf(): F32 = F32.fromBits(F32_POS_INF_BITS)
+
+fun f32IsFinite(value: F32): Bool = (value.toBits() & 0x7f80_0000u32) != 0x7f80_0000u32
+
+fun f32IsNaN(value: F32): Bool = value != value
+
+fun f32Min(first: F32, second: F32): F32 =
+  if (f32IsNaN(first)) { second } else if (f32IsNaN(second)) { first } else if (first < second) {
+    first
+  } else {
+    second
+  }
+
+fun f32Max(first: F32, second: F32): F32 =
+  if (f32IsNaN(first)) { second } else if (f32IsNaN(second)) { first } else if (first > second) {
+    first
+  } else {
+    second
+  }
+
+fun f32Floor(value: F32): F32 = value.floor()
+
+fun f32Ceil(value: F32): F32 = value.ceil()
+
+fun f32Round(value: F32): F32 = value.round()
+
+fun f64Floor(value: F64): F64 = value.floor()
+
+fun f64Round(value: F64): F64 = value.round()
+
+fun f32Lerp(start: F32, end: F32, t: F32): F32 = start + (end - start) * t
+
+fun minU32(first: U32, second: U32): U32 = if (first < second) { first } else { second }
+
+fun maxU32(first: U32, second: U32): U32 = if (first > second) { first } else { second }
+
+fun minI32(first: I32, second: I32): I32 = if (first < second) { first } else { second }
+
+fun maxI32(first: I32, second: I32): I32 = if (first > second) { first } else { second }
+
+fun minI64(first: I64, second: I64): I64 = if (first < second) { first } else { second }
+
+fun maxI64(first: I64, second: I64): I64 = if (first > second) { first } else { second }
+
+fun clampU32(value: U32, low: U32, high: U32): U32 {
+  val clampedLow = if (value < low) { low } else { value }
+  if (clampedLow > high) { high } else { clampedLow }
+}
+
+fun clampI32(value: I32, low: I32, high: I32): I32 {
+  val clampedLow = if (value < low) { low } else { value }
+  if (clampedLow > high) { high } else { clampedLow }
+}
+
+fun clampF32(value: F32, low: F32, high: F32): F32 = f32Min(f32Max(value, low), high)
+
+fun sliderNormalized(value: F32, minValue: F32, maxValue: F32): F32 {
+  if (!(maxValue > minValue)) { return 0.0f32 }
+  clampF32((value - minValue) / (maxValue - minValue), 0.0f32, 1.0f32)
+}
+
+fun sliderValueFromRatio(ratio: F32, minValue: F32, maxValue: F32, step: F32): F32 {
+  if (!(maxValue > minValue)) { return minValue }
+  val clampedRatio = clampF32(ratio, 0.0f32, 1.0f32)
+  val raw = minValue + (maxValue - minValue) * clampedRatio
+  if (f32IsFinite(step) && step > 0.0f32) {
+    val snapped = minValue + f32Round((raw - minValue) / step) * step
+    clampF32(snapped, minValue, maxValue)
+  } else {
+    clampF32(raw, minValue, maxValue)
+  }
+}
+
+internal fun sanitizeNonNegF32(value: F32): F32 =
+  if (f32IsFinite(value) && value > 0.0f32) { value } else { 0.0f32 }
+
+law i32Bits_roundtrip(value: I32): bitsToI32(i32ToBits(value)) == value
+  proof by simp
+
+law u32Bits_roundtrip(bits: U32): i32ToBits(bitsToI32(bits)) == bits
+  proof by simp
+
+law i32U32_roundtrip(value: I32): u32ToI32(i32ToU32(value)) == value
+  proof by simp
+
+law u32I32_roundtrip(value: U32): i32ToU32(u32ToI32(value)) == value
+  proof by simp
+
+law clampU32_bounds(value: U32, low: U32, high: U32):
+  low > high || (clampU32(value, low, high) >= low && clampU32(value, low, high) <= high)
+  proof by bv
+
+law clampU32_idempotent(value: U32, low: U32, high: U32):
+  low > high || clampU32(clampU32(value, low, high), low, high) == clampU32(value, low, high)
+  proof by bv
+
+law clampI32_bounds(value: I32, low: I32, high: I32):
+  low > high || (clampI32(value, low, high) >= low && clampI32(value, low, high) <= high)
+  proof by simp
+
+law clampI32_idempotent(value: I32, low: I32, high: I32):
+  low > high || clampI32(clampI32(value, low, high), low, high) == clampI32(value, low, high)
+  proof by simp
+
+fun mathSmoke(): U32 {
+  if (f32ToBits(0.0f32) != 0u32) { return 10u32 }
+  if (f32ToBits(-1.5f32) != 0xbfc0_0000u32) { return 11u32 }
+  if (bitsToF32(0x4229_0000u32) != 42.25f32) { return 12u32 }
+  if (i32ToBits(-1i32) != 0xffff_ffffu32) { return 13u32 }
+  if (bitsToI32(0x8000_0000u32) != -2147483648i32) { return 14u32 }
+  if (f32IsFinite(f32PosInf())) { return 15u32 }
+  val notANumber = bitsToF32(0x7fc0_0000u32)
+  if (f32Max(0.0f32, notANumber) != 0.0f32 || f32Max(notANumber, 5.0f32) != 5.0f32) { return 16u32 }
+  if (f32Min(0.0f32, notANumber) != 0.0f32 || f32Min(notANumber, 5.0f32) != 5.0f32) { return 17u32 }
+
+  val roundedScaled = roundToDevicePixel(10.4f32, 1.25f32)
+  if ((roundedScaled - 10.4f32).abs() > 1.0e-5f32) { return 20u32 }
+  val roundedWhole = roundToDevicePixel(1.0f32, 2.0f32)
+  if ((roundedWhole - 1.0f32).abs() > 1.0e-5f32) { return 21u32 }
+  val ceiledValue = ceilToDevicePixel(1.1f32, 2.0f32)
+  if ((ceiledValue - 1.5f32).abs() > 1.0e-5f32) { return 22u32 }
+  if ((snapWidth(0.2f32, 2.0f32) - 0.5f32).abs() > 1.0e-5f32) { return 23u32 }
+  val snappedBounds = snapRect(Rect(10.1f32, 20.4f32, 30.2f32, 40.3f32), 2.0f32)
+  if ((snappedBounds.x - 10.0f32).abs() > 1.0e-5f32 || (snappedBounds.y - 20.5f32).abs() > 1.0e-5f32) {
+    return 24u32
+  }
+  if ((snappedBounds.width - 30.5f32).abs() > 1.0e-5f32 || (snappedBounds.height - 40.0f32).abs() > 1.0e-5f32) {
+    return 25u32
+  }
+
+  if (easeLinear(0.5f32) != 0.5f32) { return 30u32 }
+  if (easeInCubic(0.5f32) != 0.125f32) { return 31u32 }
+  if (easeOutCubic(0.5f32) != 0.875f32) { return 32u32 }
+  if (easeInOutCubic(0.5f32) != 0.5f32) { return 33u32 }
+  val bezierValue = cubicBezier(0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32)
+  if (!(bezierValue > 0.7f32 && bezierValue < 1.0f32)) { return 34u32 }
+
+  val springResult = springStep(0.0f32, 0.0f32, 100.0f32, 380.0f32, 1.0f32, 0.016f32)
+  if (!(springResult.value > 0.0f32 && springResult.value < 100.0f32 && springResult.velocity > 0.0f32)) {
+    return 40u32
+  }
+  val springInfiniteStiffness = springStep(10.0f32, 2.0f32, 100.0f32, f32PosInf(), 1.0f32, 0.016f32)
+  if (springInfiniteStiffness.value != 10.0f32 || springInfiniteStiffness.velocity != 2.0f32) { return 41u32 }
+  val springInfiniteDamping = springStep(10.0f32, 2.0f32, 100.0f32, 380.0f32, f32PosInf(), 0.016f32)
+  if (springInfiniteDamping.value != 10.0f32 || springInfiniteDamping.velocity != 2.0f32) { return 42u32 }
+  1u32
+}

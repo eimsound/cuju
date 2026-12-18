@@ -1,0 +1,606 @@
+package cuju
+
+import self.core.*
+
+// Text undo / redo history, its retained slot codec and the undoable text editor Ui hook.
+
+internal const HEADLESS_KEY_Y: U32 = 89u32
+internal const HEADLESS_KEY_Z: U32 = 90u32
+internal const HEADLESS_MAX_TEXT_HISTORY: U32 = 256u32
+private const HEADLESS_TEXT_EDITOR_SLOT_SALT: U64 = 0x1008u64
+private const HEADLESS_TEXT_EDITOR_DRAG_SALT: U64 = 0x1009u64
+
+data TextEditSnapshot(val text: Bytes, val cursor: U64, val anchor: U64)
+
+data UndoHistory(
+  val entries: Buf<TextEditSnapshot>,
+  val cursorIndex: U32,
+  val maxEntries: U32
+)
+
+@noabort
+internal fun undoIndexNormalizeMax(maxEntries: U32): U32 =
+  if (maxEntries == 0u32) { 1u32 } else { maxEntries }
+
+@noabort
+internal fun undoIndexPushLen(length: U32, cursorIndex: U32, maxEntries: U32): U32 {
+  val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+  val kept = minU32(minU32(cursorIndex, length), effectiveMaximum)
+  if (kept < effectiveMaximum) { kept +% 1u32 } else { effectiveMaximum }
+}
+
+@noabort
+internal fun undoIndexUndoCur(length: U32, cursorIndex: U32, maxEntries: U32): U32 {
+  val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+  val clampedLength = minU32(length, effectiveMaximum)
+  val clampedCursor = minU32(cursorIndex, clampedLength)
+  if (clampedCursor > 1u32) { clampedCursor -% 1u32 } else { clampedCursor }
+}
+
+@noabort
+internal fun undoIndexRedoCur(length: U32, cursorIndex: U32, maxEntries: U32): U32 {
+  val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+  val clampedLength = minU32(length, effectiveMaximum)
+  val clampedCursor = minU32(cursorIndex, clampedLength)
+  if (clampedCursor < clampedLength) { clampedCursor +% 1u32 } else { clampedCursor }
+}
+
+private fun hlCopySnap(snapshot: &TextEditSnapshot): TextEditSnapshot =
+  TextEditSnapshot(hlCopyBytes(snapshot.text), snapshot.cursor, snapshot.anchor)
+
+fun undoHistoryNew(maxEntries: U32 = 64u32): UndoHistory =
+  UndoHistory(Buf<TextEditSnapshot>(), 0u32, undoIndexNormalizeMax(maxEntries))
+
+fun undoHistoryCanUndo(history: &UndoHistory): Bool =
+  history.cursorIndex > 1u32 && history.cursorIndex.toU64() <= history.entries.len
+
+fun undoHistoryCanRedo(history: &UndoHistory): Bool =
+  history.cursorIndex.toU64() < history.entries.len
+
+fun undoHistoryCurrent(history: &UndoHistory): TextEditSnapshot? {
+  if (history.cursorIndex == 0u32) { return null }
+  val index = (history.cursorIndex -% 1u32).toU64()
+  if (index >= history.entries.len) { return null }
+  Some(hlCopySnap(history.entries[index]))
+}
+
+fun undoHistoryPush(history: &mut UndoHistory, snapshot: &TextEditSnapshot) {
+  val effectiveMaximum = undoIndexNormalizeMax(history.maxEntries)
+  val currentLength =
+    if (history.entries.len > 0xffff_fffeu64) {
+      0xffff_fffeu32
+    } else {
+      history.entries.len.truncU32()
+    }
+  val kept = minU32(minU32(history.cursorIndex, currentLength), effectiveMaximum)
+  val startIndex = if (kept >= effectiveMaximum) { 1u32 } else { 0u32 }
+  val nextLength = if (kept >= effectiveMaximum) { effectiveMaximum } else { kept +% 1u32 }
+  var nextEntries = Buf<TextEditSnapshot>.withCapacity(nextLength.toU64())
+  var i = startIndex
+  while (i < kept) decreases (kept -% i) {
+    val entryIndexU64 = i.toU64()
+    if (entryIndexU64 < history.entries.len) {
+      nextEntries.push(hlCopySnap(history.entries[entryIndexU64]))
+    }
+    i = i +% 1u32
+  }
+  nextEntries.push(hlCopySnap(snapshot))
+  val finalCursor = if (nextEntries.len > 0xffff_fffeu64) {
+    0xffff_fffeu32
+  } else {
+    nextEntries.len.truncU32()
+  }
+  history = UndoHistory(nextEntries, finalCursor, effectiveMaximum)
+}
+
+fun undoHistoryPushState(history: &mut UndoHistory, state: &TextEditState) {
+  val snapshot = TextEditSnapshot(hlCopyBytes(state.text), state.cursor, state.anchor)
+  undoHistoryPush(history, snapshot)
+}
+
+fun undoHistoryUndo(history: &mut UndoHistory): TextEditSnapshot? {
+  if (!undoHistoryCanUndo(history)) { return null }
+  val nextCursor = history.cursorIndex -% 1u32
+  val index = (nextCursor -% 1u32).toU64()
+  if (index >= history.entries.len) { return null }
+  val output = hlCopySnap(history.entries[index])
+  history = UndoHistory(history.entries.share(), nextCursor, history.maxEntries)
+  Some(output)
+}
+
+fun undoHistoryRedo(history: &mut UndoHistory): TextEditSnapshot? {
+  if (!undoHistoryCanRedo(history)) { return null }
+  val index = history.cursorIndex.toU64()
+  if (index >= history.entries.len) { return null }
+  val nextCursor = history.cursorIndex +% 1u32
+  val output = hlCopySnap(history.entries[index])
+  history = UndoHistory(history.entries.share(), nextCursor, history.maxEntries)
+  Some(output)
+}
+
+law undoIndexPush_bounds(length: U32, cursor: U32, maxEntries: U32):
+  {
+    val nextLength = undoIndexPushLen(length, cursor, maxEntries)
+    val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+    nextLength >= 1u32 && nextLength <= effectiveMaximum
+  }
+  proof by bv
+
+law undoIndexUndo_transition(length: U32, cursor: U32, maxEntries: U32):
+  {
+    val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+    val clampedLength = minU32(length, effectiveMaximum)
+    val nextCursor = undoIndexUndoCur(length, cursor, maxEntries)
+    nextCursor <= clampedLength &&
+      (!(length <= effectiveMaximum && cursor > 1u32 && cursor <= length) ||
+          nextCursor == cursor -% 1u32)
+  }
+  proof by bv
+
+law undoIndexRedo_transition(length: U32, cursor: U32, maxEntries: U32):
+  {
+    val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+    val clampedLength = minU32(length, effectiveMaximum)
+    val nextCursor = undoIndexRedoCur(length, cursor, maxEntries)
+    nextCursor <= clampedLength &&
+      (!(length <= effectiveMaximum && cursor < length) || nextCursor == cursor +% 1u32)
+  }
+  proof by bv
+
+law undoIndex_undo_redo_roundtrip(length: U32, cursor: U32, maxEntries: U32):
+  {
+    val effectiveMaximum = undoIndexNormalizeMax(maxEntries)
+    !(maxEntries >= 1u32 && length <= effectiveMaximum && cursor > 1u32 && cursor <= length) ||
+      undoIndexRedoCur(length, undoIndexUndoCur(length, cursor, maxEntries), maxEntries) == cursor
+  }
+  proof by bv
+
+@noabort
+private fun hlClampTextHistoryMax(maxEntries: U32): U32 =
+  minU32(undoIndexNormalizeMax(maxEntries), HEADLESS_MAX_TEXT_HISTORY)
+
+internal fun hlEncodeTextHistory(state: &TextEditState, history: &UndoHistory): Bytes {
+  var buffer = Bytes()
+  writeU32Le(buffer, state.cursor.truncU32())
+  writeU32Le(buffer, state.anchor.truncU32())
+  writeBytesPrefixed(buffer, state.text)
+  val clampedMaximum = hlClampTextHistoryMax(history.maxEntries)
+  val maxEntriesU64 = HEADLESS_MAX_TEXT_HISTORY.toU64()
+  val totalLength = history.entries.len
+  val startIndex = if (totalLength > maxEntriesU64) { totalLength -% maxEntriesU64 } else { 0u64 }
+  val entryCount =
+    if (totalLength > maxEntriesU64) { HEADLESS_MAX_TEXT_HISTORY } else { totalLength.truncU32() }
+  val shiftedCursor = if (history.cursorIndex == 0u32 || entryCount == 0u32) {
+    0u32
+  } else if (history.cursorIndex.toU64() <= startIndex) {
+    1u32
+  } else {
+    val differenceU64 = history.cursorIndex.toU64() -% startIndex
+    if (differenceU64 > entryCount.toU64()) { entryCount } else { differenceU64.truncU32() }
+  }
+  writeU32Le(buffer, shiftedCursor)
+  writeU32Le(buffer, clampedMaximum)
+  writeU32Le(buffer, entryCount)
+  for (i in 0u32 until entryCount) {
+    val entryIndexU64 = startIndex +% i.toU64()
+    if (entryIndexU64 < history.entries.len) {
+      val entry = history.entries[entryIndexU64].share()
+      writeU32Le(buffer, entry.cursor.truncU32())
+      writeU32Le(buffer, entry.anchor.truncU32())
+      writeBytesPrefixed(buffer, entry.text)
+    }
+  }
+  buffer
+}
+
+private data HlDecodedTextHistory(val edit: TextEditState, val history: UndoHistory)
+
+internal fun hlDecodeTextHistory(bytes: &Bytes, defaultMaximum: U32): HlDecodedTextHistory? {
+  if (bytes.len < 12u64) { return null }
+  val cursor = (readU32Le(bytes, 0u64) ?: return null).toU64()
+  val anchor = (readU32Le(bytes, 4u64) ?: return null).toU64()
+  val textSpan = readBytesPrefixed(bytes, 8u64) ?: return null
+  val text = sliceBytes(bytes, textSpan)
+  if (!isValidUtf8(text)) { return null }
+  val clampedCursor = utf8ClampBoundary(text, cursor)
+  val clampedAnchor = utf8ClampBoundary(text, anchor)
+  val edit = TextEditState(text, clampedCursor, clampedAnchor)
+  var offset = textSpan.offset +% textSpan.length
+  val historyCursor = readU32Le(bytes, offset) ?: return null
+  offset = offset +% 4u64
+  val historyMaximum = readU32Le(bytes, offset) ?: return null
+  offset = offset +% 4u64
+  val historyLength = readU32Le(bytes, offset) ?: return null
+  offset = offset +% 4u64
+  val effectiveMaximum =
+    hlClampTextHistoryMax(if (historyMaximum == 0u32) { defaultMaximum } else { historyMaximum })
+  val cappedLength = minU32(historyLength, effectiveMaximum)
+  var entries = Buf<TextEditSnapshot>.withCapacity(cappedLength.toU64())
+  for (_ in 0u32 until cappedLength) {
+    val entryCursor = (readU32Le(bytes, offset) ?: return null).toU64()
+    offset = offset +% 4u64
+    val entryAnchor = (readU32Le(bytes, offset) ?: return null).toU64()
+    offset = offset +% 4u64
+    val entrySpan = readBytesPrefixed(bytes, offset) ?: return null
+    val entryText = sliceBytes(bytes, entrySpan)
+    if (!isValidUtf8(entryText)) { return null }
+    val clampedEntryCursor = utf8ClampBoundary(entryText, entryCursor)
+    val clampedEntryAnchor = utf8ClampBoundary(entryText, entryAnchor)
+    entries.push(TextEditSnapshot(entryText, clampedEntryCursor, clampedEntryAnchor))
+    offset = entrySpan.offset +% entrySpan.length
+  }
+  val finalCursor = minU32(historyCursor, entries.len.truncU32())
+  Some(HlDecodedTextHistory(edit, UndoHistory(entries, finalCursor, effectiveMaximum)))
+}
+
+data HeadlessTextEditorOut(
+  val nodeId: U64,
+  val state: InteractionState,
+  val text: String,
+  val cursor: U64,
+  val anchor: U64,
+  val changed: Bool,
+  val canUndo: Bool,
+  val canRedo: Bool
+)
+
+// Editor state retained in `slotId`, or a fresh history seeded with `initialText`.
+private fun hlLoadTextHistory(
+  ui: &mut Ui,
+  slotId: U64,
+  initialText: &String,
+  maxHistory: U32
+): (TextEditState, UndoHistory) {
+  val retained = hlDecodeTextHistory(ui.rememberBytesById(slotId, Bytes()), maxHistory)
+  if (retained != null) { return (retained.edit.share(), retained.history.share()) }
+  val edit = textEditNew(hlCopyBytes(initialText.utf8))
+  var history = undoHistoryNew(maxHistory)
+  undoHistoryPushState(history, edit)
+  (edit, history)
+}
+
+private fun hlApplyNativeSelection(ui: &Ui, edit: &mut TextEditState) {
+  val selectionEnd = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionEnd.toU64())
+  val selectionStart = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionStart.toU64())
+  edit = edit.copy(cursor = selectionEnd, anchor = selectionStart)
+}
+
+// Mirrors an edit made in the host's native text field. Returns true when the text changed.
+private fun hlApplyNativeTextEvent(
+  ui: &mut Ui,
+  nodeId: U64,
+  readOnly: Bool,
+  edit: &mut TextEditState,
+  history: &mut UndoHistory
+): Bool {
+  if (ui.input.nativeTextKind == NativeTextEventKind.Replace && !readOnly) {
+    if (textEditReplaceRange(edit, 0u64, edit.text.len, ui.input.nativeTextUtf8)) {
+      hlApplyNativeSelection(ui, edit)
+      undoHistoryPushState(history, edit)
+      return true
+    }
+  } else if (ui.input.nativeTextKind == NativeTextEventKind.Selection) {
+    hlApplyNativeSelection(ui, edit)
+  } else if (ui.input.nativeTextKind == NativeTextEventKind.Focus) {
+    ui.requestFocus(nodeId)
+  }
+  false
+}
+
+private fun hlRestoreHistoryEntry(edit: &mut TextEditState, entry: &TextEditSnapshot?): Bool {
+  val target = entry.share() ?: return false
+  edit = TextEditState(target.text.share(), target.cursor, target.anchor)
+  true
+}
+
+// Backspace / Delete. Only a deletion that removed something becomes an undo step.
+private fun hlDeleteKey(edit: &mut TextEditState, history: &mut UndoHistory, forward: Bool): Bool {
+  val previousLength = edit.text.len
+  if (forward) { textEditDeleteForward(edit) } else { textEditBackspace(edit) }
+  if (edit.text.len == previousLength) { return false }
+  undoHistoryPushState(history, edit)
+  true
+}
+
+private fun hlCopyToClipboard(ui: &mut Ui, selected: Bytes) {
+  ui.emitPlatformCmd(PlatformCmd.SetClipboard(selected.share()))
+  val textOption = String.fromUtf8(selected)
+  if (textOption != null) { ui.setClipboard(textOption) }
+}
+
+// Undo / redo, select all, clipboard shortcuts, deletion and caret movement.
+// Returns true when the text changed.
+private fun hlHandleEditorKey(
+  ui: &mut Ui,
+  readOnly: Bool,
+  canCopy: Bool,
+  edit: &mut TextEditState,
+  history: &mut UndoHistory
+): Bool {
+  val keyCode = ui.input.keyDownCode
+  val hasPrimary = (ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  val hasShift = (ui.input.keyDownModifiers & MOD_SHIFT) != 0u32
+  var changed = false
+  if (hasPrimary && keyCode == HEADLESS_KEY_Z && !hasShift && !readOnly) {
+    changed = hlRestoreHistoryEntry(edit, undoHistoryUndo(history))
+  } else if (
+    hasPrimary && (keyCode == HEADLESS_KEY_Y || (hasShift && keyCode == HEADLESS_KEY_Z)) &&
+      !readOnly
+  ) {
+    changed = hlRestoreHistoryEntry(edit, undoHistoryRedo(history))
+  } else if (hasPrimary && keyCode == KEY_A) {
+    textEditSelectAll(edit)
+  } else if (hasPrimary && keyCode == KEY_C) {
+    if (canCopy) {
+      val selected = textEditSelectedBytes(edit)
+      if (selected.len > 0u64) { hlCopyToClipboard(ui, selected) }
+    }
+  } else if (hasPrimary && keyCode == KEY_X && !readOnly) {
+    if (canCopy) {
+      val selected = textEditSelectedBytes(edit)
+      if (selected.len > 0u64) {
+        hlCopyToClipboard(ui, selected)
+        changed = hlDeleteKey(edit, history, false)
+      }
+    }
+  } else if (hasPrimary && keyCode == KEY_V && !readOnly) {
+    ui.emitPlatformCmd(PlatformCmd.RequestClipboard)
+  } else if ((keyCode == KEY_BACKSPACE || keyCode == KEY_DELETE) && !readOnly) {
+    changed = hlDeleteKey(edit, history, keyCode == KEY_DELETE)
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    textEditMoveLeft(edit, hasShift)
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    textEditMoveRight(edit, hasShift)
+  } else if (keyCode == KEY_HOME) {
+    edit = edit.copy(cursor = 0u64, anchor = if (hasShift) { edit.anchor } else { 0u64 })
+  } else if (keyCode == KEY_END) {
+    val endPosition = edit.text.len
+    edit =
+      edit.copy(cursor = endPosition, anchor = if (hasShift) { edit.anchor } else { endPosition })
+  } else {
+    return false
+  }
+  ui.markKeyConsumed()
+  changed
+}
+
+// Where the caret of `edit` is drawn, 1 px wide and as tall as the field, so an input method
+// opens its candidate window next to the caret (clamped inside `bounds` while scrolling catches up).
+private fun hlCaretImeBounds(
+  ui: &Ui,
+  bounds: Rect,
+  originX: F32,
+  fontSize: F32,
+  maskCodepoint: U32,
+  edit: &TextEditState
+): Rect {
+  val offset = if (maskCodepoint != 0u32) {
+    var count = 0u64
+    var byteIndex = 0u64
+    val stop = if (edit.cursor < edit.text.len) { edit.cursor } else { edit.text.len }
+    while (byteIndex < stop) decreases (stop -% byteIndex) {
+      byteIndex =
+        graphemeStepNextClamp(
+          byteIndex,
+          unicodeDecodeUtf8At(edit.text, byteIndex).nextPosition,
+          stop
+        )
+      count = count +% 1u64
+    }
+    count.toF32() * ui.measureCodepoint(maskCodepoint, fontSize)
+  } else {
+    ui.measureBytesPrefix(edit.text, edit.cursor, fontSize)
+  }
+  val caretX =
+    clampF32(originX + offset, bounds.x, bounds.x + f32Max(0.0f32, bounds.width - 1.0f32))
+  Rect(caretX, bounds.y, 1.0f32, bounds.height)
+}
+
+// Typing, paste and key handling while the editor owns focus. Returns true when the text changed.
+private fun hlHandleFocusedEditor(
+  ui: &mut Ui,
+  readOnly: Bool,
+  canCopy: Bool,
+  edit: &mut TextEditState,
+  history: &mut UndoHistory
+): Bool {
+  var changed = false
+  if (ui.input.hasTextInput && !readOnly && ui.input.textInput.len > 0u64) {
+    if (textEditInsert(edit, ui.input.textInput)) {
+      undoHistoryPushState(history, edit)
+      changed = true
+    }
+  }
+  if (ui.input.hasClipboardData && !readOnly && ui.input.clipboardData.len > 0u64) {
+    if (textEditInsert(edit, ui.input.clipboardData)) {
+      undoHistoryPushState(history, edit)
+      changed = true
+    }
+  }
+  if (ui.input.keyDown && !ui.st.keyConsumed) {
+    if (hlHandleEditorKey(ui, readOnly, canCopy, edit, history)) { changed = true }
+  }
+  changed
+}
+
+// Hover cursor, click caret placement, multi-click and drag selection.
+// Returns true when focus or selection changed and the frame should repaint.
+private fun hlHandleEditorPointer(
+  ui: &mut Ui,
+  nodeId: U64,
+  disabled: Bool,
+  effectiveHitBounds: Rect,
+  effectiveFontSize: F32,
+  effectiveOriginX: F32,
+  maskCodepoint: U32,
+  edit: &mut TextEditState,
+  drag: &mut TextEditDragState
+): Bool {
+  if (disabled) {
+    drag = drag.copy(dragging = false)
+    return false
+  }
+  if (!ui.st.pointerConsumed && rectContains(effectiveHitBounds, ui.st.pointerX, ui.st.pointerY)) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+  }
+  val primaryUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
+  if (
+    ui.input.pointerDown && !ui.st.pointerConsumed &&
+      ui.input.pointerButton == PointerButton.Primary &&
+      rectContains(effectiveHitBounds, ui.input.pointerX, ui.input.pointerY)
+  ) {
+    val wasFocused = ui.st.previousFocusedId == nodeId
+    ui.requestFocus(nodeId)
+    ui.markPointerConsumed()
+    val hitOffset =
+      textEditHitTestX(
+        edit.text,
+        ui.input.pointerX - effectiveOriginX,
+        effectiveFontSize,
+        maskCodepoint,
+        ui.textFace()
+      )
+    val shiftHeld = (ui.input.pointerModifiers & MOD_SHIFT) != 0u32
+    val selectionChanged = textEditPointerDown(
+      edit,
+      drag,
+      hitOffset,
+      ui.input.pointerClickCount,
+      shiftHeld,
+      primaryUp,
+      maskCodepoint != 0u32,
+      wasFocused
+    )
+    return !wasFocused || selectionChanged
+  }
+  if (
+    drag.dragging && !ui.input.pointerDown && (ui.input.pointerMoved || primaryUp) &&
+      !ui.input.pointerCancel && ui.isFocused(nodeId) && ui.st.windowFocused
+  ) {
+    val hitOffset =
+      textEditHitTestX(
+        edit.text,
+        ui.input.pointerX - effectiveOriginX,
+        effectiveFontSize,
+        maskCodepoint,
+        ui.textFace()
+      )
+    return textEditPointerDrag(edit, drag, hitOffset, primaryUp)
+  }
+  if (
+    drag.dragging &&
+      (ui.input.pointerCancel || ui.input.pointerDown || !ui.isFocused(nodeId) ||
+          !ui.st.windowFocused)
+  ) {
+    drag = drag.copy(dragging = false)
+  }
+  false
+}
+
+impl Ui {
+  /// Resets the retained text, undo/redo history, and pointer drag state of
+  /// `headlessTextEditorWithUndo` for `nodeId` so the next call re-seeds from `initialText`.
+  fun headlessTextEditorReset(&mut this, nodeId: U64) {
+    saveBytesById(hlSlotKey(nodeId, HEADLESS_TEXT_EDITOR_SLOT_SALT), Bytes())
+    saveBytesById(hlSlotKey(nodeId, HEADLESS_TEXT_EDITOR_DRAG_SALT), Bytes())
+  }
+
+  fun headlessTextEditorWithUndo(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    initialText: String,
+    maxHistory: U32 = 64u32,
+    disabled: Bool = false,
+    readOnly: Bool = false,
+    a11yLabel: String = "",
+    fontSize: F32 = 14.0f32,
+    textOriginX: F32? = null,
+    maskCodepoint: U32 = 0u32,
+    hitBounds: Rect? = null,
+    allowClipboardCopy: Bool = false
+  ): HeadlessTextEditorOut {
+    val nodeId = childId(id)
+    val slotId = hlSlotKey(nodeId, HEADLESS_TEXT_EDITOR_SLOT_SALT)
+    val dragSlotId = hlSlotKey(nodeId, HEADLESS_TEXT_EDITOR_DRAG_SALT)
+    registerFocusable(nodeId, disabled)
+    val (loadedEdit, loadedHistory) =
+      hlLoadTextHistory(this, slotId, initialText, hlClampTextHistoryMax(maxHistory))
+    var edit = loadedEdit
+    var history = loadedHistory
+    var drag = textEditDecodeDrag(rememberBytesById(dragSlotId, Bytes()), edit.text)
+
+    val effectiveHitBounds = hitBounds ?: bounds
+    val effectiveFontSize = scaledFontSize(fontSize)
+    val effectiveOriginX = if (textOriginX != null && f32IsFinite(textOriginX)) {
+      textOriginX
+    } else {
+      bounds.x + 10.0f32
+    }
+
+    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
+    val hovered = !disabled && (isHovered(nodeId) || pointerInBounds)
+    val visualChanged = hlHandleEditorPointer(
+      this,
+      nodeId,
+      disabled,
+      effectiveHitBounds,
+      effectiveFontSize,
+      effectiveOriginX,
+      maskCodepoint,
+      edit,
+      drag
+    )
+    val focused = !disabled && isFocused(nodeId)
+
+    var changed = false
+    if (!disabled && this.input.hasNativeTextEvent && this.input.nativeTextFieldId == nodeId) {
+      drag = drag.copy(dragging = false)
+      changed = hlApplyNativeTextEvent(this, nodeId, readOnly, edit, history)
+    }
+    if (
+      !disabled && !readOnly && hlHasA11yAction(this, nodeId, A11yAction.SetValue) &&
+        textEditReplaceRange(edit, 0u64, edit.text.len, this.input.a11yValue)
+    ) {
+      undoHistoryPushState(history, edit)
+      changed = true
+    }
+    val isMasked = maskCodepoint != 0u32
+    val canCopy = allowClipboardCopy && !isMasked
+    if (
+      focused && hlHandleFocusedEditor(this, readOnly, canCopy, edit, history)
+    ) {
+      changed = true
+    }
+    if (focused && !readOnly) {
+      claimIme(hlCaretImeBounds(this, bounds, effectiveOriginX, fontSize, maskCodepoint, edit))
+    }
+    saveBytesById(slotId, hlEncodeTextHistory(edit, history))
+    saveBytesById(dragSlotId, textEditEncodeDrag(drag))
+    if (changed || visualChanged) { markChanged() }
+
+    val textString = String.fromUtf8(hlCopyBytes(edit.text)) ?: ""
+    val interactionState = resolveInteractionState(hovered, false, focused, disabled)
+    var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE
+    if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+    val _ =
+      pushArenaNode(nodeId, NodeKind.Input, nodeFlags, nodeId, edit.text.len, bounds, NODE_NONE)
+    var a11yFlags = A11Y_FLAG_FOCUSABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    if (readOnly) { a11yFlags = a11yFlags | A11Y_FLAG_READ_ONLY }
+    val a11yRole = if (isMasked) { A11yRole.PasswordInput } else { A11yRole.TextInput }
+    val a11yValue = if (isMasked) { "" } else { textString.share() }
+    pushA11yNode(nodeId, a11yRole, a11yFlags, bounds, a11yLabel, a11yValue)
+
+    HeadlessTextEditorOut(
+      nodeId,
+      interactionState,
+      textString,
+      edit.cursor,
+      edit.anchor,
+      changed,
+      undoHistoryCanUndo(history),
+      undoHistoryCanRedo(history)
+    )
+  }
+}

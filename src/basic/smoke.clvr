@@ -1,0 +1,417 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Controls smoke: `stepFast == stepNaive` over a multi-frame demo app, PaintSink retention, and
+// the `controlsSmoke` entry point that also runs the regressions.
+
+private data DemoAppModel(
+  val count: I32,
+  val enabled: Bool,
+  val checkState: CheckState,
+  val sliderValue: F32,
+  val menuOpen: Bool,
+  val menuPick: I32
+)
+
+private fun demoModelEq(first: &DemoAppModel, second: &DemoAppModel): Bool =
+  first.count == second.count && first.enabled == second.enabled &&
+  first.checkState == second.checkState &&
+  f32ToBits(first.sliderValue) == f32ToBits(second.sliderValue) &&
+  first.menuOpen == second.menuOpen && first.menuPick == second.menuPick
+
+private fun ctrlBuildDemoApp(
+  ui: &mut Ui,
+  model: &mut DemoAppModel,
+  outputText: &mut String,
+  outputVisibleRange: &mut VisibleRange
+) {
+  buildUi(ui) {
+    column(Style(gap = 8.0f32, pad = 12.0f32)) {
+      text("Cuju Controls Demo")
+      row(Style(gap = 8.0f32, align = Align.Center)) {
+        {
+          val _ = button("inc", "+") {
+            model = model.copy(count = model.count + 1i32)
+          }
+        }
+        val nextEnabled = toggleSwitch("sw_enable", model.enabled, label = "Active") { _ -> }
+        model = model.copy(enabled = nextEnabled)
+        val nextCheckState =
+          checkBox("chk_tri", model.checkState, label = "Tri", allowIndeterminate = true)
+        model = model.copy(checkState = nextCheckState)
+      }
+      val nextSlider = slider("sld_vol", model.sliderValue, step = 5.0f32, width = 160.0f32)
+      model = model.copy(sliderValue = nextSlider)
+      progressBar("prg_vol", nextSlider / 100.0f32, width = 160.0f32)
+      outputText = textField("tf_name", placeholder = "Name", width = 180.0f32)
+      row(Style(gap = 8.0f32, align = Align.Center)) {
+        icon("ico_ok", BasicIcon.Check)
+        val thumb = ImageSource(ImageStatus.Ready, 1u32, Size(24.0f32, 24.0f32))
+        image(
+          "img_thumb",
+          thumb,
+          24.0f32,
+          24.0f32,
+          ImageFit.Fill,
+          radius = 4.0f32,
+          alternativeText = "thumb"
+        )
+      }
+      memo("static_summary", true, 9001u64) {
+        card("summary_card") {
+          text("Static Memo Card")
+        }
+      }
+      outputVisibleRange = virtualList("vlist", 100u32, 20.0f32, 200.0f32, 60.0f32, 1u32) {
+        var rowBuffer = Bytes()
+        rowBuffer.append(b"Row ")
+        appendU32(rowBuffer, it)
+        val rowText = String.fromUtf8(rowBuffer) ?: "Row"
+        text(rowText)
+      }
+      val dismissed =
+        menu(
+          "ctx_menu",
+          model.menuOpen,
+          Rect(12.0f32, 40.0f32, 80.0f32, 28.0f32),
+          140.0f32,
+          64.0f32
+        ) {
+          {
+            val _ = menuItem("mi_one", "Action 1") {
+              model = model.copy(menuPick = model.menuPick + 1i32)
+            }
+          }
+        }
+      if (dismissed) {
+        model = model.copy(menuOpen = false)
+      }
+    }
+  }
+}
+
+private fun ctrlVerifyA11yStream(bytes: &Bytes): Bool {
+  var offset = 0u64
+  while (offset < bytes.len) decreases (bytes.len - offset) {
+    val decoded = decodeA11yDiffOp(bytes, offset) ?: return false
+    offset = decoded.nextOffset
+  }
+  offset == bytes.len
+}
+
+private fun ctrlPaintOpIsRetain(operation: &PaintOp): Bool = when (operation) {
+  is PaintOp.RetainNode -> true
+  else -> false
+}
+
+private fun ctrlPaintOpIsPlaceTextField(operation: &PaintOp): Bool = when (operation) {
+  is PaintOp.PlaceTextField -> true
+  else -> false
+}
+
+private fun ctrlVerifyPaintStream(
+  bytes: &Bytes,
+  requireRetain: Bool,
+  requireTextField: Bool
+): Bool {
+  var offset = 0u64
+  var count = 0u32
+  var sawRetain = false
+  var sawTextField = false
+  while (offset < bytes.len) decreases (bytes.len - offset) {
+    val decoded = decodePaintOp(bytes, offset) ?: return false
+    if (ctrlPaintOpIsRetain(decoded.operation)) { sawRetain = true }
+    if (ctrlPaintOpIsPlaceTextField(decoded.operation)) { sawTextField = true }
+    offset = decoded.nextOffset
+    count = count +% 1u32
+  }
+  if (offset != bytes.len || count == 0u32) { return false }
+  if (requireRetain && !sawRetain) { return false }
+  if (requireTextField && !sawTextField) { return false }
+  true
+}
+
+// One retained run of the demo app: its runtime and model, plus what the last frame reported.
+private data DemoRun(
+  val runtime: UiRuntime,
+  val model: DemoAppModel,
+  val text: String,
+  val visibleRange: VisibleRange,
+  val a11y: Bytes
+)
+
+private fun demoRunNew(): DemoRun =
+  DemoRun(
+    uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light),
+    DemoAppModel(0i32, false, CheckState.Unchecked, 25.0f32, false, 0i32),
+    "",
+    VisibleRange(0u32, 0u32),
+    Bytes()
+  )
+
+private fun demoStepFast(run: &mut DemoRun, input: &Bytes): UiFrameResult {
+  var runtime = run.runtime.share()
+  var model = run.model
+  var text = run.text.share()
+  var visibleRange = run.visibleRange
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val result =
+    uiStepFast(runtime, input, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+      ctrlBuildDemoApp(this, model, text, visibleRange)
+    }
+  run = DemoRun(runtime, model, text, visibleRange, a11y)
+  result
+}
+
+private fun demoStepNaive(run: &mut DemoRun, input: &Bytes): UiFrameResult {
+  var runtime = run.runtime.share()
+  var model = run.model
+  var text = run.text.share()
+  var visibleRange = run.visibleRange
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val result =
+    uiStepNaive(runtime, input, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+      ctrlBuildDemoApp(this, model, text, visibleRange)
+    }
+  run = DemoRun(runtime, model, text, visibleRange, a11y)
+  result
+}
+
+// `stepFast == stepNaive`: same layout, same primitives, same app state.
+private fun demoRunsMatch(fast: &DemoRun, naive: &DemoRun): Bool =
+  arenasLayoutEq(fast.runtime.prevArena, naive.runtime.prevArena) &&
+  scenesPrimitivesEq(fast.runtime.prevScene, naive.runtime.prevScene) &&
+  demoModelEq(fast.model, naive.model)
+
+private fun demoKeyDown(keyCode: U32): Bytes {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.KeyDown(keyCode, 0u32, 0u32))
+  events
+}
+
+private fun ctrlCheckDemoMountAndIdle(fast: &mut DemoRun, naive: &mut DemoRun): U32 {
+  // Frame 1: Initial build (boundary)
+  val fastFirstFrame = demoStepFast(fast, Bytes())
+  val naiveFirstFrame = demoStepNaive(naive, Bytes())
+  if (!fastFirstFrame.isBoundary || !naiveFirstFrame.isBoundary) { return 10u32 }
+  if (!demoRunsMatch(fast, naive)) { return 11u32 }
+  if (!ctrlVerifyA11yStream(fast.a11y) || fastFirstFrame.a11yOperations == 0u32) { return 12u32 }
+  // VirtualList must only materialize visible rows + overscan (< 10 out of 100)
+  if (
+    fast.visibleRange.startIndex != 0u32 || fast.visibleRange.endIndex == 0u32 ||
+      fast.visibleRange.endIndex >= 10u32
+  ) {
+    return 13u32
+  }
+  if (arenaFindByNodeId(fast.runtime.prevArena, fast.runtime.prevFocusOrder[0u64]) == NODE_NONE) {
+    return 14u32
+  }
+
+  // Frame 2: Idle frame -> stepFast hits memo (>0), still identical to stepNaive
+  val fastSecondFrame = demoStepFast(fast, Bytes())
+  val naiveSecondFrame = demoStepNaive(naive, Bytes())
+  if (
+    fastSecondFrame.isBoundary || fastSecondFrame.memoHits == 0u32 ||
+      naiveSecondFrame.memoHits != 0u32
+  ) {
+    return 20u32
+  }
+  if (!demoRunsMatch(fast, naive)) { return 21u32 }
+  if (!ctrlVerifyA11yStream(fast.a11y)) { return 22u32 }
+  0u32
+}
+
+private fun ctrlCheckDemoHoverAndClick(fast: &mut DemoRun, naive: &mut DemoRun): U32 {
+  val incrementIndex = arenaFindByNodeId(fast.runtime.prevArena, fast.runtime.prevFocusOrder[0u64])
+  val incrementBounds =
+    rectFromBits(fast.runtime.prevArena.nodes[incrementIndex.toU64()].boundsBits)
+  val incrementCenterX = incrementBounds.x + incrementBounds.width * 0.5f32
+  val incrementCenterY = incrementBounds.y + incrementBounds.height * 0.5f32
+
+  // Frame 3: Pointer hover over button -> partial damage covers the button without full redraw
+  var hoverEvent = Bytes()
+  encodeInputEvent(hoverEvent, InputEvent.PointerMove(incrementCenterX, incrementCenterY, 0u32))
+  val fastHoverFrame = demoStepFast(fast, hoverEvent)
+  { val _ = demoStepNaive(naive, hoverEvent) }
+  if (
+    fastHoverFrame.isBoundary || fastHoverFrame.patchHits == 0u32 ||
+      fastHoverFrame.fullRebuilds == 0u32 ||
+      fast.runtime.prevScene.damageRects.len == 0u64 ||
+      (fastHoverFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32
+  ) {
+    return 30u32
+  }
+  if (!demoRunsMatch(fast, naive)) { return 31u32 }
+
+  // Frame 4: Pointer down + up clicking "+" button -> trailing callback increments count to 1
+  var clickEvent = Bytes()
+  encodeInputEvent(
+    clickEvent,
+    InputEvent.PointerDown(incrementCenterX, incrementCenterY, PointerButton.Primary, 1u32, 0u32)
+  )
+  encodeInputEvent(
+    clickEvent,
+    InputEvent.PointerUp(incrementCenterX, incrementCenterY, PointerButton.Primary, 0u32)
+  )
+  { val _ = demoStepFast(fast, clickEvent) }
+  { val _ = demoStepNaive(naive, clickEvent) }
+  if (fast.model.count != 1i32 || naive.model.count != 1i32) { return 40u32 }
+  if (!demoRunsMatch(fast, naive)) { return 41u32 }
+  0u32
+}
+
+private fun ctrlCheckDemoKeyboard(fast: &mut DemoRun, naive: &mut DemoRun): U32 {
+  // Frame 5: Tab moves focus from button (index 0) -> switch (index 1), then Space toggles switch
+  val tabEvent = demoKeyDown(KEY_TAB)
+  { val _ = demoStepFast(fast, tabEvent) }
+  { val _ = demoStepNaive(naive, tabEvent) }
+  val spaceEvent = demoKeyDown(KEY_SPACE)
+  { val _ = demoStepFast(fast, spaceEvent) }
+  { val _ = demoStepNaive(naive, spaceEvent) }
+  if (!fast.model.enabled || !naive.model.enabled) { return 50u32 }
+  if (!demoRunsMatch(fast, naive)) { return 51u32 }
+
+  // Frame 6: Focus textField (index 4 in focusOrder), type "Hi", Backspace -> "H"
+  if (fast.runtime.prevFocusOrder.len < 5u64) { return 60u32 }
+  val textFieldNodeId = fast.runtime.prevFocusOrder[4u64]
+  var focusTypeEvent = Bytes()
+  encodeInputEvent(
+    focusTypeEvent,
+    InputEvent.A11yAction(textFieldNodeId, A11yAction.Focus, Bytes())
+  )
+  encodeInputEvent(focusTypeEvent, InputEvent.TextInput(b"Hi"))
+  { val _ = demoStepFast(fast, focusTypeEvent) }
+  { val _ = demoStepNaive(naive, focusTypeEvent) }
+  if (fast.text.utf8 != b"Hi" || naive.text.utf8 != b"Hi") { return 61u32 }
+
+  val backspaceEvent = demoKeyDown(KEY_BACKSPACE)
+  { val _ = demoStepFast(fast, backspaceEvent) }
+  { val _ = demoStepNaive(naive, backspaceEvent) }
+  if (fast.text.utf8 != b"H" || naive.text.utf8 != b"H") { return 62u32 }
+  if (!demoRunsMatch(fast, naive)) { return 63u32 }
+  0u32
+}
+
+private fun ctrlCheckDemoBoundary(fast: &mut DemoRun, naive: &mut DemoRun): U32 {
+  // Frame 7: Theme + Resize boundary -> Dark mode + 1024x768, full rebuild, fast == naive
+  var boundaryEvent = Bytes()
+  encodeInputEvent(boundaryEvent, InputEvent.Resize(1024u32, 768u32, f32ToBits(2.0f32)))
+  encodeInputEvent(boundaryEvent, InputEvent.Appearance(1u32, 0u32, 0u32, 0u32))
+  val fastBoundaryFrame = demoStepFast(fast, boundaryEvent)
+  val naiveBoundaryFrame = demoStepNaive(naive, boundaryEvent)
+  if (
+    !fastBoundaryFrame.isBoundary || !naiveBoundaryFrame.isBoundary ||
+      fastBoundaryFrame.memoHits != 0u32
+  ) {
+    return 70u32
+  }
+  if (!demoRunsMatch(fast, naive)) { return 71u32 }
+  if (!ctrlVerifyA11yStream(fast.a11y)) { return 72u32 }
+  0u32
+}
+
+private fun ctrlCheckDemoFrameParity(): U32 {
+  var fast = demoRunNew()
+  var naive = demoRunNew()
+  val mounted = ctrlCheckDemoMountAndIdle(fast, naive)
+  if (mounted != 0u32) { return mounted }
+  val pointer = ctrlCheckDemoHoverAndClick(fast, naive)
+  if (pointer != 0u32) { return pointer }
+  val keyboard = ctrlCheckDemoKeyboard(fast, naive)
+  if (keyboard != 0u32) { return keyboard }
+  ctrlCheckDemoBoundary(fast, naive)
+}
+
+private fun ctrlCheckPaintSinkRetain(): U32 {
+  var frameScene = Bytes()
+  var framePaint = Bytes()
+  var frameCommands = Bytes()
+  var frameA11y = Bytes()
+  // PaintSink mode verification: Frame A initial (PlaceTextField) -> Frame B idle (RetainNode + balanced)
+  var paintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var paintSinkModel = DemoAppModel(0i32, false, CheckState.Unchecked, 50.0f32, true, 0i32)
+  var paintSinkText = ""
+  var paintSinkVisibleRange = VisibleRange(0u32, 0u32)
+  val firstFrame =
+    uiStepFast(
+      paintSinkRuntime,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      ctrlBuildDemoApp(this, paintSinkModel, paintSinkText, paintSinkVisibleRange)
+    }
+  if (
+    !firstFrame.isBoundary || !psIsBalanced(paintSinkRuntime.prevPaintSink) ||
+      !ctrlVerifyPaintStream(framePaint, false, true)
+  ) {
+    return 80u32
+  }
+  val secondFrame =
+    uiStepFast(
+      paintSinkRuntime,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      frameScene,
+      framePaint,
+      frameCommands,
+      frameA11y
+    ) {
+      ctrlBuildDemoApp(this, paintSinkModel, paintSinkText, paintSinkVisibleRange)
+    }
+  if (
+    secondFrame.isBoundary || !psIsBalanced(paintSinkRuntime.prevPaintSink) ||
+      secondFrame.memoHits == 0u32 || !ctrlVerifyPaintStream(framePaint, true, true)
+  ) {
+    return 81u32
+  }
+  if (!ctrlVerifyA11yStream(frameA11y)) { return 82u32 }
+  0u32
+}
+
+fun controlsSmoke(): U32 {
+  val frameParityResult = ctrlCheckDemoFrameParity()
+  if (frameParityResult != 0u32) { return frameParityResult }
+  val paintSinkResult = ctrlCheckPaintSinkRetain()
+  if (paintSinkResult != 0u32) { return paintSinkResult }
+  val damageBoundsResult = ctrlCheckPatchDamageRects()
+  if (damageBoundsResult != 0u32) { return damageBoundsResult }
+  val virtualListResult = ctrlCheckVirtualListScroll()
+  if (virtualListResult != 0u32) { return virtualListResult }
+  val textFieldResult = ctrlCheckTextFieldFocusAndClipboard()
+  if (textFieldResult != 0u32) { return textFieldResult }
+  val pointerCancelResult = ctrlCheckPointerCancel()
+  if (pointerCancelResult != 0u32) { return pointerCancelResult }
+  val scrollbarResult = ctrlCheckScrollbarFollowsAlign()
+  if (scrollbarResult != 0u32) { return scrollbarResult }
+  val centeredLayoutResult = ctrlCheckCenteredLayoutNoDrift()
+  if (centeredLayoutResult != 0u32) { return centeredLayoutResult }
+  val boxChangeResult = ctrlCheckBoxChangeDamage()
+  if (boxChangeResult != 0u32) { return boxChangeResult }
+  val leafRemovalResult = ctrlCheckLeafRemovalDamage()
+  if (leafRemovalResult != 0u32) { return leafRemovalResult }
+  val themeCardResult = ctrlCheckThemeAndCard()
+  if (themeCardResult != 0u32) { return themeCardResult }
+  val focusRingResult = ctrlCheckFocusRingModality()
+  if (focusRingResult != 0u32) { return focusRingResult }
+  val nestedListsResult = ctrlCheckListsInScrollView()
+  if (nestedListsResult != 0u32) { return nestedListsResult }
+  val imagesResult = ctrlCheckImages()
+  if (imagesResult != 0u32) { return imagesResult }
+  val regularAdvancesAndScrollResult = ctrlCheckRegularAdvancesScrollAndReset()
+  if (regularAdvancesAndScrollResult != 0u32) { return regularAdvancesAndScrollResult }
+  val imeAndPasswordResult = ctrlCheckTextFieldImeAndPasswordSafety()
+  if (imeAndPasswordResult != 0u32) { return imeAndPasswordResult }
+  1u32
+}

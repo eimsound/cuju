@@ -1,0 +1,88 @@
+package cuju
+
+import std.*
+
+// Point/size/rect/edge/corner-radius records and device-pixel snapping.
+
+data Point(val x: F32, val y: F32)
+
+data Size(val width: F32, val height: F32)
+
+data Rect(val x: F32, val y: F32, val width: F32, val height: F32)
+
+data IntRect(val x: I32, val y: I32, val width: I32, val height: I32)
+
+fun intRectEq(first: IntRect, second: IntRect): Bool =
+  first.x == second.x && first.y == second.y && first.width == second.width &&
+  first.height == second.height
+
+data Edges(val left: F32, val top: F32, val right: F32, val bottom: F32)
+
+data CornerRadii(val topLeft: F32, val topRight: F32, val bottomRight: F32, val bottomLeft: F32)
+
+fun pointZero(): Point = Point(0.0f32, 0.0f32)
+
+fun sizeZero(): Size = Size(0.0f32, 0.0f32)
+
+fun rectZero(): Rect = Rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+fun intRectZero(): IntRect = IntRect(0i32, 0i32, 0i32, 0i32)
+
+fun edgesZero(): Edges = Edges(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+fun edgesUniform(value: F32): Edges = Edges(value, value, value, value)
+
+fun edgesSymmetric(horizontal: F32, vertical: F32): Edges =
+  Edges(horizontal, vertical, horizontal, vertical)
+
+fun edgesHorizontal(edges: &Edges): F32 = edges.left + edges.right
+
+fun edgesVertical(edges: &Edges): F32 = edges.top + edges.bottom
+
+fun cornerRadiiZero(): CornerRadii = CornerRadii(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+fun cornerRadiiUniform(radius: F32): CornerRadii = CornerRadii(radius, radius, radius, radius)
+
+fun validScale(scale: F32): F32 =
+  if (f32IsFinite(scale) && scale > 0.0f32) { scale } else { 1.0f32 }
+
+fun pixelGridTolerance(units: F32): F32 =
+  (1.0f32 / 1024.0f32) + (units.abs() * (1.0f32 / 1048576.0f32))
+
+fun roundToDevicePixel(value: F32, scale: F32): F32 {
+  if (!f32IsFinite(value)) { return value }
+  val safeScale = validScale(scale)
+  val units = value * safeScale
+  (units + 0.5f32 + pixelGridTolerance(units)).floor() / safeScale
+}
+
+fun ceilToDevicePixel(value: F32, scale: F32): F32 {
+  if (!f32IsFinite(value)) { return value }
+  val safeScale = validScale(scale)
+  val units = value * safeScale
+  (units - pixelGridTolerance(units)).ceil() / safeScale
+}
+
+fun floorToDevicePixel(value: F32, scale: F32): F32 {
+  if (!f32IsFinite(value)) { return value }
+  val safeScale = validScale(scale)
+  val units = value * safeScale
+  (units + pixelGridTolerance(units)).floor() / safeScale
+}
+
+fun snapWidth(width: F32, scale: F32): F32 {
+  if (!f32IsFinite(width)) { return width }
+  if (width <= 0.0f32) { return 0.0f32 }
+  val safeScale = validScale(scale)
+  val snapped = roundToDevicePixel(width, safeScale)
+  if (snapped > 0.0f32) { snapped } else { 1.0f32 / safeScale }
+}
+
+fun snapRect(rectangle: Rect, scale: F32): Rect {
+  val safeScale = validScale(scale)
+  val left = roundToDevicePixel(rectangle.x, safeScale)
+  val top = roundToDevicePixel(rectangle.y, safeScale)
+  val right = roundToDevicePixel(rectangle.x + f32Max(0.0f32, rectangle.width), safeScale)
+  val bottom = roundToDevicePixel(rectangle.y + f32Max(0.0f32, rectangle.height), safeScale)
+  Rect(left, top, f32Max(0.0f32, right - left), f32Max(0.0f32, bottom - top))
+}

@@ -1,0 +1,92 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.ui.*
+
+// Direction resolution and visual-order painting of bidirectional text.
+
+@noabort
+internal fun rtHasNonAsciiOrBidi(bytes: &Bytes): Bool {
+  var i = 0u64
+  while (i < bytes.len) decreases (bytes.len -% i) {
+    if (bytes[i] >= 0x80u8) { return true }
+    i = i +% 1u64
+  }
+  false
+}
+
+internal fun rtResolveDir(uiIsRtl: Bool, bytes: &Bytes): BidiDirection {
+  if (uiIsRtl) { return BidiDirection.Rtl }
+  if (rtHasNonAsciiOrBidi(bytes)) { return bidiDetectBaseDir(bytes) }
+  BidiDirection.Ltr
+}
+
+internal fun rtReverseGraphemes(bytes: &Bytes, start: U64, end: U64): String {
+  val limit = if (end <= bytes.len) { end } else { bytes.len }
+  if (start >= limit) { return "" }
+  val slice = sliceBytes(bytes, ByteSpan(start, limit -% start))
+  val boundaries = graphemeFindBoundaries(slice)
+  if (boundaries.len < 2u64) {
+    return String.fromUtf8(slice) ?: ""
+  }
+  var output = Bytes.withCapacity(slice.len)
+  var i = boundaries.len -% 1u64
+  while (i > 0u64) decreases (i) {
+    val graphemeStart = boundaries[i -% 1u64]
+    val graphemeEnd = boundaries[i]
+    if (graphemeEnd > graphemeStart && graphemeEnd <= slice.len) {
+      output.append(slice.sub(graphemeStart, graphemeEnd -% graphemeStart))
+    }
+    i = i -% 1u64
+  }
+  String.fromUtf8(output) ?: ""
+}
+
+internal fun rtPaintBidiText(
+  ui: &mut Ui,
+  x: F32,
+  y: F32,
+  text: &String,
+  fontSize: F32,
+  colorRgba8: U32,
+  bold: Bool,
+  baseDirection: BidiDirection
+) {
+  val bytes = text.utf8
+  if (baseDirection == BidiDirection.Ltr && !rtHasNonAsciiOrBidi(bytes)) {
+    uiPaintTextAtSize(ui, x, y, text, fontSize, colorRgba8, bold)
+    return
+  }
+  val runs = bidiReorderRuns(bytes, baseDirection)
+  var currentX = x
+  for (runIndex in 0u64 until runs.len) {
+    val run = runs[runIndex]
+    val segmentWidth =
+      textDocMeasureSliceWidth(bytes, run.startByte, run.endByte, fontSize, ui.textFace(bold))
+    if (run.endByte > run.startByte && run.endByte <= bytes.len) {
+      val segmentText =
+        if (isRtlLevel(run.level)) {
+          rtReverseGraphemes(bytes, run.startByte, run.endByte)
+        } else {
+          String.fromUtf8(
+            sliceBytes(bytes, ByteSpan(run.startByte, run.endByte -% run.startByte))
+          ) ?: ""
+        }
+      if (segmentText.len > 0u64) {
+        uiPaintTextAtSize(ui, currentX, y, segmentText, fontSize, colorRgba8, bold)
+      }
+    }
+    currentX = currentX + segmentWidth
+  }
+}
+
+// Right-to-left text fills the available width so that its lines can be right-aligned.
+internal fun rtTextBoxWidth(isRtlLine: Bool, maxWidth: F32, contentWidth: F32): F32 =
+  if (isRtlLine) {
+    f32Max(1.0f32, maxWidth)
+  } else {
+    f32Max(1.0f32, f32Min(maxWidth, f32Max(contentWidth, 1.0f32)))
+  }

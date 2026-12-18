@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `map_quad`, `shade_quad` and the per-pixel work of `quad_fragment`. That WGSL file is derived
+// from Fuju's `shaders/wgsl/Fuju.wgsl` (https://github.com/eimsound/Fuju; Fuju's NOTICE reads
+// "Fuju / Copyright 2026 Tryanks") and is under the Apache License, Version 2.0
+// (`LICENSES/Apache-2.0.txt`). The translated portions are modified (translated from WGSL to
+// Clever and adapted to a CPU renderer by the Cuju contributors) and remain under Apache-2.0.
+// Other code in this file is offered under the MIT License. See `NOTICE` and section 1.1 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Quad primitive rasterization: fill, rounded corners, and per-side borders.
+
+const QUAD_STRIDE: U64 = 24u64
+
+data QuadData(
+  val clip: U32,
+  val boundsX: F32,
+  val boundsY: F32,
+  val boundsWidth: F32,
+  val boundsHeight: F32,
+  val backgroundRed: F32,
+  val backgroundGreen: F32,
+  val backgroundBlue: F32,
+  val backgroundAlpha: F32,
+  val borderRed: F32,
+  val borderGreen: F32,
+  val borderBlue: F32,
+  val borderAlpha: F32,
+  val topLeftRadius: F32,
+  val topRightRadius: F32,
+  val bottomRightRadius: F32,
+  val bottomLeftRadius: F32,
+  val leftBorderWidth: F32,
+  val topBorderWidth: F32,
+  val rightBorderWidth: F32,
+  val bottomBorderWidth: F32
+)
+
+@noabort
+internal fun loadQuad(quads: &Slice<U32>, index: U64): QuadData {
+  val base = index *% QUAD_STRIDE
+  QuadData(
+    sliceU32(quads, base +% 1u64),
+    sliceF32(quads, base +% 4u64),
+    sliceF32(quads, base +% 5u64),
+    sliceF32(quads, base +% 6u64),
+    sliceF32(quads, base +% 7u64),
+    sliceF32(quads, base +% 8u64),
+    sliceF32(quads, base +% 9u64),
+    sliceF32(quads, base +% 10u64),
+    sliceF32(quads, base +% 11u64),
+    sliceF32(quads, base +% 12u64),
+    sliceF32(quads, base +% 13u64),
+    sliceF32(quads, base +% 14u64),
+    sliceF32(quads, base +% 15u64),
+    sliceF32(quads, base +% 16u64),
+    sliceF32(quads, base +% 17u64),
+    sliceF32(quads, base +% 18u64),
+    sliceF32(quads, base +% 19u64),
+    sliceF32(quads, base +% 20u64),
+    sliceF32(quads, base +% 21u64),
+    sliceF32(quads, base +% 22u64),
+    sliceF32(quads, base +% 23u64)
+  )
+}
+
+@noabort
+internal fun mapQuad(quad: QuadData, scale: F32, offsetX: F32, offsetY: F32): QuadData {
+  if (isIdentityTransform(scale, offsetX, offsetY)) { return quad }
+  quad.copy(
+    boundsX = quad.boundsX * scale + offsetX,
+    boundsY = quad.boundsY * scale + offsetY,
+    boundsWidth = quad.boundsWidth * scale,
+    boundsHeight = quad.boundsHeight * scale,
+    topLeftRadius = quad.topLeftRadius * scale,
+    topRightRadius = quad.topRightRadius * scale,
+    bottomRightRadius = quad.bottomRightRadius * scale,
+    bottomLeftRadius = quad.bottomLeftRadius * scale,
+    leftBorderWidth = quad.leftBorderWidth * scale,
+    topBorderWidth = quad.topBorderWidth * scale,
+    rightBorderWidth = quad.rightBorderWidth * scale,
+    bottomBorderWidth = quad.bottomBorderWidth * scale
+  )
+}
+
+@noabort
+internal fun shadeQuad(pointX: F32, pointY: F32, quad: QuadData): Rgba {
+  val background = rgbaPremultiply(
+    quad.backgroundRed,
+    quad.backgroundGreen,
+    quad.backgroundBlue,
+    quad.backgroundAlpha
+  )
+
+  val halfWidth = quad.boundsWidth * 0.5f32
+  val halfHeight = quad.boundsHeight * 0.5f32
+  val centerX = pointX - (quad.boundsX + halfWidth)
+  val centerY = pointY - (quad.boundsY + halfHeight)
+  val cornerRadius = pickCornerRadius(
+    centerX,
+    centerY,
+    quad.topLeftRadius,
+    quad.topRightRadius,
+    quad.bottomRightRadius,
+    quad.bottomLeftRadius
+  )
+
+  val borderX = if (centerX < 0.0f32) { quad.leftBorderWidth } else { quad.rightBorderWidth }
+  val borderY = if (centerY < 0.0f32) { quad.topBorderWidth } else { quad.bottomBorderWidth }
+  val reducedX = if (borderX == 0.0f32) { -ANTIALIAS_THRESHOLD } else { borderX }
+  val reducedY = if (borderY == 0.0f32) { -ANTIALIAS_THRESHOLD } else { borderY }
+
+  val cornerToPointX = centerX.abs() - halfWidth
+  val cornerToPointY = centerY.abs() - halfHeight
+  val cornerCenterToPointX = cornerToPointX + cornerRadius
+  val cornerCenterToPointY = cornerToPointY + cornerRadius
+  val isNearRoundedCorner = cornerCenterToPointX >= 0.0f32 && cornerCenterToPointY >= 0.0f32
+
+  val innerX = cornerToPointX + reducedX
+  val innerY = cornerToPointY + reducedY
+  val isBeyondInner = innerX > 0.0f32 || innerY > 0.0f32
+  val isWithinInner = innerX < -ANTIALIAS_THRESHOLD && innerY < -ANTIALIAS_THRESHOLD
+
+  if (isWithinInner && !isNearRoundedCorner) {
+    return background
+  }
+
+  val outerSdf = roundedRectSdfImpl(cornerCenterToPointX, cornerCenterToPointY, cornerRadius)
+
+  val innerSdf = if (cornerCenterToPointX <= 0.0f32 || cornerCenterToPointY <= 0.0f32) {
+    -f32Max(innerX, innerY)
+  } else if (isBeyondInner) {
+    -1.0f32
+  } else if (reducedX == reducedY) {
+    -(outerSdf + reducedX)
+  } else {
+    val ellipseRadiusX = f32Max(cornerRadius - reducedX, 0.0f32)
+    val ellipseRadiusY = f32Max(cornerRadius - reducedY, 0.0f32)
+    if (ellipseRadiusX <= 0.0f32 || ellipseRadiusY <= 0.0f32) {
+      -f32Max(innerX, innerY)
+    } else {
+      quarterEllipseSdf(cornerCenterToPointX, cornerCenterToPointY, ellipseRadiusX, ellipseRadiusY)
+    }
+  }
+
+  var color = background
+  val borderSdf = f32Max(innerSdf, outerSdf)
+  if (borderSdf < ANTIALIAS_THRESHOLD) {
+    val borderColor =
+      rgbaPremultiply(quad.borderRed, quad.borderGreen, quad.borderBlue, quad.borderAlpha)
+    val borderOverBackground =
+      rgbaAdd(borderColor, rgbaScale(background, 1.0f32 - borderColor.a))
+    color = rgbaMix(background, borderOverBackground, saturateF32(ANTIALIAS_THRESHOLD - innerSdf))
+  }
+
+  rgbaScale(color, saturateF32(ANTIALIAS_THRESHOLD - outerSdf))
+}
+
+@noabort
+internal fun drawSingleQuad(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  source: QuadData,
+  clips: &Slice<U32>,
+  totalClips: U64
+) {
+  val clipIndex = checkedClipIdx(source.clip, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip) ||
+      !allFinite4(source.boundsX, source.boundsY, source.boundsWidth, source.boundsHeight)) {
+    return
+  }
+  val quad = mapQuad(source, clip.transformScale, clip.transformOffsetX, clip.transformOffsetY)
+  if (!allFinite4(quad.boundsX, quad.boundsY, quad.boundsWidth, quad.boundsHeight) ||
+      quad.boundsWidth <= 0.0f32 ||
+      quad.boundsHeight <= 0.0f32) {
+    return
+  }
+
+  var minX = quad.boundsX
+  var minY = quad.boundsY
+  var maxX = quad.boundsX + quad.boundsWidth
+  var maxY = quad.boundsY + quad.boundsHeight
+
+  val shaped =
+    hasRadii(
+      quad.topLeftRadius,
+      quad.topRightRadius,
+      quad.bottomRightRadius,
+      quad.bottomLeftRadius
+    ) ||
+    hasRadii(
+      quad.leftBorderWidth,
+      quad.topBorderWidth,
+      quad.rightBorderWidth,
+      quad.bottomBorderWidth
+    )
+  val aligned = f32Floor(minX) == minX &&
+    f32Floor(minY) == minY &&
+    f32Floor(maxX) == maxX &&
+    f32Floor(maxY) == maxY
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  if (shaped || !aligned) {
+    minX = minX - 1.0f32
+    minY = minY - 1.0f32
+    maxX = maxX + 1.0f32
+    maxY = maxY + 1.0f32
+  }
+
+  val span = coverSpan(
+    pass,
+    minX,
+    minY,
+    maxX,
+    maxY,
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val simple = !shaped && aligned && !roundedClip
+  val fill = rgbaPremultiply(
+    quad.backgroundRed,
+    quad.backgroundGreen,
+    quad.backgroundBlue,
+    quad.backgroundAlpha
+  )
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    for (x in span.startX until span.endX) {
+      if (simple) {
+        targetBlendPixel(destination, pass.width, x, y, fill)
+      } else {
+        val pointX = pass.originX + x.toF32() + 0.5f32
+        var color = shadeQuad(pointX, pointY, quad)
+        if (roundedClip) {
+          color = rgbaScale(color, clipCoverage(pointX, pointY, clip))
+        }
+        targetBlendPixel(destination, pass.width, x, y, color)
+      }
+    }
+  }
+}
+
+@noabort
+fun drawQuadBatchImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  quads: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>
+) {
+  val quadCount = quads.len / QUAD_STRIDE
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val start = first.toU64()
+  val end = minU64(start +% count.toU64(), quadCount)
+  for (i in start until end) {
+    drawSingleQuad(destination, pass, loadQuad(quads, i), clips, totalClips)
+  }
+}
+
+test "drawQuadBatchImpl renders solid quad directly into framebuffer" {
+  var framebuffer = Bytes.zeros(64u64) // 4x4 RGBA8
+  var clips = Buf<U32>()
+  // Default clip [-1e7, -1e7, 2e7, 2e7], radii 0, transform [1, 0, 0], flags 0
+  clips.push((-1.0e7f32).toBits())
+  clips.push((-1.0e7f32).toBits())
+  clips.push((2.0e7f32).toBits())
+  clips.push((2.0e7f32).toBits())
+  for (_index in 0u64 until 4u64) { clips.push(0u32) }
+  clips.push((1.0f32).toBits())
+  clips.push(0u32)
+  clips.push(0u32)
+  clips.push(0u32)
+
+  var quads = Buf<U32>()
+  // order, clip, layer, reserved
+  quads.push(0u32)
+  quads.push(0u32)
+  quads.push(0u32)
+  quads.push(0u32)
+  // bounds [1, 1, 2, 2]
+  quads.push((1.0f32).toBits())
+  quads.push((1.0f32).toBits())
+  quads.push((2.0f32).toBits())
+  quads.push((2.0f32).toBits())
+  // background [1, 0, 0, 1] (opaque red)
+  quads.push((1.0f32).toBits())
+  quads.push(0u32)
+  quads.push(0u32)
+  quads.push((1.0f32).toBits())
+  // border_color [0; 4], radii [0; 4], border_widths [0; 4]
+  for (_index in 0u64 until 12u64) { quads.push(0u32) }
+
+  val pass = PassInfo(
+    0.0f32,
+    0.0f32,
+    4u32,
+    4u32,
+    PxRect(0i32, 0i32, 4i32, 4i32),
+    PxRect(0i32, 0i32, 4i32, 4i32)
+  )
+  drawQuadBatchImpl(
+    framebuffer.sub(0u64, framebuffer.len),
+    pass,
+    quads.sub(0u64, quads.len),
+    0u32,
+    1u32,
+    clips.sub(0u64, clips.len)
+  )
+  // (0,0) untouched, (1,1) opaque red
+  check(framebuffer[0u64] == 0u8 && framebuffer[3u64] == 0u8)
+  val pixelOffset = (1u64 *% 4u64 +% 1u64) *% 4u64
+  check(
+    framebuffer[pixelOffset] == 255u8 &&
+      framebuffer[pixelOffset +% 1u64] == 0u8 &&
+      framebuffer[pixelOffset +% 3u64] == 255u8
+  )
+}

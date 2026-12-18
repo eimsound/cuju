@@ -1,0 +1,315 @@
+package cuju
+
+import self.core.*
+
+// SplitPanel: pane size computation and splitter dragging.
+
+@derive(Eq)
+data SplitSizes(val firstPixels: U32, val secondPixels: U32)
+
+@noabort
+fun splitPanelComputeSizes(
+  totalPixels: U32,
+  ratioPermille: U32,
+  minFirstPixels: U32,
+  minSecondPixels: U32,
+  handlePixels: U32
+): SplitSizes {
+  if (totalPixels <= handlePixels) {
+    return SplitSizes(0u32, 0u32)
+  }
+  val available = totalPixels -% handlePixels
+  val clampedRatio = minU32(ratioPermille, 1000u32)
+  val desired = ((available.toU64() *% clampedRatio.toU64() +% 500u64) / 1000u64).truncU32()
+  val effectiveMinimumFirst = minU32(minFirstPixels, available)
+  val effectiveMaximumFirst =
+    if (minSecondPixels < available) { available -% minSecondPixels } else { 0u32 }
+  val first = if (effectiveMinimumFirst <= effectiveMaximumFirst) {
+    clampU32(desired, effectiveMinimumFirst, effectiveMaximumFirst)
+  } else {
+    effectiveMinimumFirst
+  }
+  val second = available -% first
+  SplitSizes(first, second)
+}
+
+@noabort
+fun splitPanelDragRatio(
+  totalPixels: U32,
+  currentRatioPermille: U32,
+  deltaPixels: I32,
+  minFirstPixels: U32,
+  minSecondPixels: U32,
+  handlePixels: U32
+): U32 {
+  val currentRatio = minU32(currentRatioPermille, 1000u32)
+  if (totalPixels <= handlePixels) { return currentRatio }
+  val available = totalPixels -% handlePixels
+  if (available == 0u32) { return currentRatio }
+  val sizes = splitPanelComputeSizes(
+    totalPixels,
+    currentRatio,
+    minFirstPixels,
+    minSecondPixels,
+    handlePixels
+  )
+  val rawFirst = sizes.firstPixels.toI64() +% deltaPixels.toI64()
+  val effectiveMinimumFirst = minU32(minFirstPixels, available).toI64()
+  val effectiveMaximumFirst =
+    (if (minSecondPixels < available) { available -% minSecondPixels } else { 0u32 }).toI64()
+  val nextFirst = if (effectiveMinimumFirst <= effectiveMaximumFirst) {
+    if (rawFirst < effectiveMinimumFirst) {
+      effectiveMinimumFirst
+    } else if (rawFirst > effectiveMaximumFirst) {
+      effectiveMaximumFirst
+    } else {
+      rawFirst
+    }
+  } else {
+    effectiveMinimumFirst
+  }
+  val nextUnsigned = if (nextFirst <= 0i64) { 0u64 } else { nextFirst.truncU64() }
+  val availableU64 = available.toU64()
+  val permille = (nextUnsigned *% 1000u64 +% (availableU64 >> 1u64)) / availableU64
+  if (permille >= 1000u64) { 1000u32 } else { permille.truncU32() }
+}
+
+law splitPanelComputeSizes_conservation(
+  totalPixels: U32,
+  ratioPermille: U32,
+  minFirstPixels: U32,
+  minSecondPixels: U32,
+  handlePixels: U32
+):
+  {
+    val sizes = splitPanelComputeSizes(
+      totalPixels,
+      ratioPermille,
+      minFirstPixels,
+      minSecondPixels,
+      handlePixels
+    )
+    totalPixels < handlePixels ||
+      (sizes.firstPixels.toU64() +% sizes.secondPixels.toU64() +% handlePixels.toU64() ==
+          totalPixels.toU64())
+  }
+  proof by simp
+
+law splitPanelComputeSizes_small_zero(
+  totalPixels: U32,
+  ratioPermille: U32,
+  minFirstPixels: U32,
+  minSecondPixels: U32,
+  handlePixels: U32
+):
+  {
+    val sizes = splitPanelComputeSizes(
+      totalPixels,
+      ratioPermille,
+      minFirstPixels,
+      minSecondPixels,
+      handlePixels
+    )
+    totalPixels > handlePixels || (sizes.firstPixels == 0u32 && sizes.secondPixels == 0u32)
+  }
+  proof by simp
+
+law splitPanelDragRatio_bounds(
+  totalPixels: U32,
+  ratio: U32,
+  deltaPixels: I32,
+  minFirst: U32,
+  minSecond: U32,
+  handlePixels: U32
+):
+  splitPanelDragRatio(totalPixels, ratio, deltaPixels, minFirst, minSecond, handlePixels) <= 1000u32
+  proof by simp
+
+// How far Increment / Decrement move the handle.
+private const SPLIT_A11Y_STEP_PX: I32 = 8i32
+
+data HeadlessSplitOut(
+  val nodeId: U64,
+  val ratioPermille: U32,
+  val firstBounds: Rect,
+  val handleBounds: Rect,
+  val secondBounds: Rect,
+  val handleState: InteractionState,
+  val dragging: Bool,
+  val changed: Bool
+)
+
+// The three regions `sizes` cuts `bounds` into, along the split axis.
+private data SplitRects(val first: Rect, val handle: Rect, val second: Rect)
+
+private fun splitPanelRects(
+  bounds: Rect,
+  sizes: SplitSizes,
+  handlePixels: U32,
+  vertical: Bool
+): SplitRects {
+  val firstLength = sizes.firstPixels.toF32()
+  val handleLength = handlePixels.toF32()
+  val secondLength = sizes.secondPixels.toF32()
+  if (vertical) {
+    SplitRects(
+      first = Rect(bounds.x, bounds.y, bounds.width, firstLength),
+      handle = Rect(bounds.x, bounds.y + firstLength, bounds.width, handleLength),
+      second = Rect(bounds.x, bounds.y + firstLength + handleLength, bounds.width, secondLength)
+    )
+  } else {
+    SplitRects(
+      first = Rect(bounds.x, bounds.y, firstLength, bounds.height),
+      handle = Rect(bounds.x + firstLength, bounds.y, handleLength, bounds.height),
+      second = Rect(bounds.x + firstLength + handleLength, bounds.y, secondLength, bounds.height)
+    )
+  }
+}
+
+// Whether the handle is held this frame, and how far it moved since the last one.
+private data SplitDrag(val dragging: Bool, val deltaPixels: I32)
+
+private fun splitPanelTrackDrag(
+  ui: &mut Ui,
+  nodeId: U64,
+  hovered: Bool,
+  vertical: Bool,
+  disabled: Bool
+): SplitDrag {
+  val dragSlot = hlSlotKey(nodeId, 0x1006u64)
+  val lastPositionSlot = hlSlotKey(nodeId, 0x1007u64)
+  val wasDragging = ui.rememberBoolById(dragSlot, false)
+  val previousPosition = ui.rememberI32ById(lastPositionSlot, 0i32)
+  val currentPosition =
+    f32Round(if (vertical) { ui.st.pointerY } else { ui.st.pointerX }).truncI32()
+  val pointerDown =
+    ui.input.pointerDown && !ui.st.pointerConsumed &&
+    ui.input.pointerButton == PointerButton.Primary
+  val pointerUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
+
+  val dragging = if (disabled || pointerUp || ui.input.pointerCancel) {
+    false
+  } else if (hovered && pointerDown) {
+    ui.markPointerConsumed()
+    true
+  } else {
+    wasDragging
+  }
+  ui.saveBoolById(dragSlot, dragging)
+  ui.saveI32ById(lastPositionSlot, currentPosition)
+  SplitDrag(
+    dragging,
+    if (dragging && wasDragging) { currentPosition -% previousPosition } else { 0i32 }
+  )
+}
+
+// Where a drag or an accessibility action wants the handle: `deltaPixels` away from `ratioPermille`.
+private data SplitMove(val ratioPermille: U32, val deltaPixels: I32)
+
+private fun splitPanelMove(
+  ui: &Ui,
+  nodeId: U64,
+  ratioPermille: U32,
+  dragPixels: I32,
+  disabled: Bool
+): SplitMove {
+  if (disabled) { return SplitMove(ratioPermille, dragPixels) }
+  val deltaPixels = dragPixels +% hlA11yStep(ui, nodeId) *% SPLIT_A11Y_STEP_PX
+  val target = hlA11yNumber(ui, nodeId) ?: return SplitMove(ratioPermille, deltaPixels)
+  SplitMove(f32Round(clampF32(target, 0.0f32, 1000.0f32)).truncU32(), deltaPixels)
+}
+
+// The handle is the interactive node; assistive tech sees it as a slider over the ratio.
+private fun splitPanelPushHandleNode(
+  ui: &mut Ui,
+  nodeId: U64,
+  label: String,
+  handleBounds: Rect,
+  ratioPermille: U32,
+  disabled: Bool
+) {
+  var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE
+  if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+  val _ = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Custom,
+    nodeFlags,
+    nodeId,
+    ratioPermille.toU64(),
+    handleBounds,
+    NODE_NONE
+  )
+  var ratioBuffer = Bytes()
+  appendI32(ratioBuffer, ratioPermille.truncI32())
+  ui.pushA11yNode(
+    nodeId,
+    A11yRole.Slider,
+    if (disabled) { A11Y_FLAG_DISABLED } else { 0u32 },
+    handleBounds,
+    label,
+    String.fromUtf8(ratioBuffer) ?: ""
+  )
+}
+
+impl Ui {
+  fun headlessSplitPanel(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    ratioPermille: U32,
+    minFirstPixels: U32,
+    minSecondPixels: U32,
+    handlePixels: U32,
+    vertical: Bool = false,
+    disabled: Bool = false
+  ): HeadlessSplitOut {
+    val nodeId = childId(id)
+    val totalPixels =
+      f32Max(0.0f32, f32Round(if (vertical) { bounds.height } else { bounds.width })).truncU32()
+    val effectiveHandlePixels = minU32(handlePixels, totalPixels)
+    val currentRatio = minU32(ratioPermille, 1000u32)
+
+    val currentSizes = splitPanelComputeSizes(
+      totalPixels,
+      ratioPermille,
+      minFirstPixels,
+      minSecondPixels,
+      handlePixels
+    )
+    val currentHandle =
+      splitPanelRects(bounds, currentSizes, effectiveHandlePixels, vertical).handle
+    val hovered = !disabled && rectContains(currentHandle, this.st.pointerX, this.st.pointerY)
+    val drag = splitPanelTrackDrag(this, nodeId, hovered, vertical, disabled)
+    val move = splitPanelMove(this, nodeId, currentRatio, drag.deltaPixels, disabled)
+    val nextRatio = if (move.ratioPermille != currentRatio || move.deltaPixels != 0i32) {
+      splitPanelDragRatio(
+        totalPixels,
+        move.ratioPermille,
+        move.deltaPixels,
+        minFirstPixels,
+        minSecondPixels,
+        handlePixels
+      )
+    } else {
+      currentRatio
+    }
+    val changed = nextRatio != currentRatio
+    if (changed) { markChanged() }
+
+    val sizes =
+      splitPanelComputeSizes(totalPixels, nextRatio, minFirstPixels, minSecondPixels, handlePixels)
+    val panes = splitPanelRects(bounds, sizes, effectiveHandlePixels, vertical)
+    splitPanelPushHandleNode(this, nodeId, id, panes.handle, nextRatio, disabled)
+
+    HeadlessSplitOut(
+      nodeId,
+      nextRatio,
+      panes.first,
+      panes.handle,
+      panes.second,
+      resolveInteractionState(hovered, drag.dragging, false, disabled),
+      drag.dragging,
+      changed
+    )
+  }
+}

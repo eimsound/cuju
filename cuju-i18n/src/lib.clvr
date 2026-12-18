@@ -1,0 +1,50 @@
+package cuju.i18n
+
+// =============================================================================
+// `cuju.i18n` Public Facade (ADR-014)
+// Thin i18n bridge package between `cuju` (`Ui`/`UiRuntime`/`SystemEnv`) and
+// `i18n` (BCP-47 `Locale`, Bidi isolation, `L10nFormatter`, `BasicFormatter`).
+// =============================================================================
+
+public import self.pure.*
+public import self.bridge.*
+public import self.formatter.*
+public import i18n.{
+  Locale,
+  LocaleError,
+  TextDirection,
+  parseLocale,
+  matchLocale,
+  isRtl,
+  L10nFormatter,
+  BasicFormatter,
+  basicFormatter,
+  DecimalValue,
+  NumberStyle,
+  CurrencyDisplay,
+  NumberFormatOptions,
+  DateTimeValue,
+  DateTimeStyle,
+  TextWidth,
+  NumericStyle,
+  MonthStyle,
+  DateTimeFormatOptions,
+  defaultNumberFormatOptions,
+  defaultDateTimeFormatOptions,
+  decimalFromI64,
+  decimalFromU64,
+  decimalValue,
+  buildString,
+  isolate,
+  isolateDir,
+}
+
+export fun i18nSmoke(): I32 {
+  val pureResult = pureSmoke()
+  if (pureResult != 1i32) { return pureResult }
+  val bridgeResult = bridgeSmoke()
+  if (bridgeResult != 1i32) { return bridgeResult +% 100i32 }
+  val formatterResult = formatterSmoke()
+  if (formatterResult != 1i32) { return formatterResult +% 200i32 }
+  1i32
+}

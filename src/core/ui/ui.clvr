@@ -1,0 +1,5 @@
+package cuju
+
+// Base `core.ui` layer: intentionally does not re-export `core.ui.scrollbar` or
+// `core.ui.container` (which depend downward on `core.ui`). Both are re-exported from
+// `src/core/core.clvr` so `cuju.core.*` and `cuju.*` stay source-compatible with an acyclic L3.

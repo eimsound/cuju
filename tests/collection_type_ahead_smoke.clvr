@@ -1,0 +1,254 @@
+import cuju.*
+
+// Typing in a GridView or a HierarchyList moves to the next item whose label starts with the typed text.
+
+private data TypeAheadStep(
+  val grid: GridViewResult,
+  val tree: HierarchyListResult,
+  val names: String
+)
+
+private fun keys(text: String, modifiers: U32 = 0u32): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(
+    bytes,
+    InputEvent.KeyDown(if (text == " ") { KEY_SPACE } else { 0u32 }, modifiers, 0u32)
+  )
+  encodeInputEvent(bytes, InputEvent.TextInput(text.utf8))
+  bytes
+}
+
+private fun keyDown(code: U32, modifiers: U32 = 0u32): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.KeyDown(code, modifiers, 0u32))
+  bytes
+}
+
+private fun clickOn(runtime: &UiRuntime, label: &String): Bytes {
+  var bytes = Bytes()
+  val nodes = runtime.prevA11y.nodes.share()
+  for (node in nodes) {
+    if (node.role == A11yRole.ListItem && node.label == label) {
+      val bounds = rectFromBits(node.boundsBits)
+      val x = bounds.x + bounds.width * 0.5f32
+      val y = bounds.y + bounds.height * 0.5f32
+      encodeInputEvent(bytes, InputEvent.PointerMove(x, y, 0u32))
+      encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+      encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+    }
+  }
+  bytes
+}
+
+private fun fruit(first: String): Buf<String> {
+  var output = Buf<String>()
+  output.push(first)
+  output.push("Cherry")
+  output.push("Big banana")
+  output.push("Blueberry")
+  for (i in 4u32 until 99u32) {
+    output.push("Item $i")
+  }
+  output.push("Zebra")
+  output
+}
+
+private fun treeNodes(): Buf<TreeNodeSpec> {
+  var output = Buf<TreeNodeSpec>()
+  output.push(TreeNodeSpec(1u64, INDEX_NONE, 0u32, true, false))
+  output.push(TreeNodeSpec(2u64, 0u32, 1u32, false, false))
+  for (i in 3u64 until 60u64) {
+    output.push(TreeNodeSpec(i, INDEX_NONE, 0u32, false, false))
+  }
+  output
+}
+
+private fun treeLabels(): Buf<String> {
+  var output = Buf<String>()
+  output.push("Folder")
+  output.push("Hidden")
+  for (i in 3u64 until 59u64) {
+    output.push("Row $i")
+  }
+  output.push("Last")
+  output
+}
+
+private fun step(
+  runtime: &mut UiRuntime,
+  tiles: &mut SelectionModel,
+  rows: &mut HierarchyListState,
+  events: &Bytes,
+  focus: &String,
+  labels: Buf<String>
+): TypeAheadStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11y = Bytes()
+  var treeItems = treeNodes()
+  var grid: GridViewResult? = null
+  var tree: HierarchyListResult? = null
+  val _ = uiStepNaive(
+    runtime,
+    events,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    commandBytes,
+    a11y
+  ) {
+    if (focus.len > 0u64) { requestFocus(childId(focus)) }
+    grid = Some(
+      gridView(
+        "grid",
+        labels.len.truncU32(),
+        340.0f32,
+        260.0f32,
+        tiles,
+        itemLabels = labels.share()
+      ) { index, bounds, selected -> }
+    )
+    treeItems = treeNodes()
+    tree = Some(
+      hierarchyList("tree", treeItems, 240.0f32, 160.0f32, rows, nodeLabels = treeLabels()) {
+      entry, bounds ->
+    }
+    )
+  }
+  var names = ""
+  val nodes = runtime.prevA11y.nodes.share()
+  for (node in nodes) {
+    if (node.role == A11yRole.ListItem) { names = "${names.share()}${node.label}, " }
+  }
+  TypeAheadStep(grid!!, tree!!, names)
+}
+
+private fun gridTyping(): I32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var tiles = selectionModelNew(SelectionMode.Extended, 100u32)
+  var rows = hierarchyListStateNew()
+  val start = step(runtime, tiles, rows, Bytes(), "grid", fruit("Apple"))
+  if (!start.names.contains("Apple, Cherry, ")) { return 2i32 }
+
+  // Lock keys are modifiers too, and must not keep typing from working.
+  val capsLockResult =
+    step(runtime, tiles, rows, keys("B", MOD_CAPS_LOCK), "", fruit("Apple"))
+  if (!capsLockResult.grid.selectionChanged || !selectionModelIsSelected(tiles, 2u32)) {
+    return 3i32
+  }
+  if (selectionModelCount(tiles) != 1u32) { return 4i32 }
+  { val _ = step(runtime, tiles, rows, keys("l"), "", fruit("Apple")) }
+  if (tiles.activeIndex != 3u32) { return 5i32 }
+
+  // A space goes to the query, not to the tile.
+  { val _ = step(runtime, tiles, rows, Bytes(), "tree", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, Bytes(), "grid", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("b"), "", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("i"), "", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("g"), "", fruit("Apple")) }
+  val space = step(runtime, tiles, rows, keys(" "), "", fruit("Apple"))
+  if (tiles.activeIndex != 2u32 || space.grid.invokedIndex != INDEX_NONE) { return 6i32 }
+  val controlResult = step(runtime, tiles, rows, keys("c", MOD_CONTROL), "", fruit("Apple"))
+  if (tiles.activeIndex != 2u32 || controlResult.grid.selectionChanged) { return 7i32 }
+
+  // Other items start a new query.
+  { val _ = step(runtime, tiles, rows, keys("x"), "", fruit("Xylophone")) }
+  if (tiles.activeIndex != 0u32) { return 8i32 }
+
+  // So does losing the focus.
+  { val _ = step(runtime, tiles, rows, Bytes(), "tree", fruit("Xylophone")) }
+  { val _ = step(runtime, tiles, rows, Bytes(), "grid", fruit("Xylophone")) }
+  val far = step(runtime, tiles, rows, keys("z"), "", fruit("Xylophone"))
+  if (tiles.activeIndex != 99u32 || far.grid.visibleItems.endIndex != 100u32) { return 9i32 }
+  1i32
+}
+
+// In a grid with check boxes typing moves the focus and leaves the checks alone.
+private fun gridTypingMulti(): I32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var tiles = selectionModelNew(SelectionMode.Multi, 100u32)
+  var rows = hierarchyListStateNew()
+  val _ = step(runtime, tiles, rows, Bytes(), "grid", fruit("Apple"))
+  val typed = step(runtime, tiles, rows, keys("c"), "", fruit("Apple"))
+  if (tiles.activeIndex != 1u32 || selectionModelCount(tiles) != 0u32) { return 2i32 }
+  if (typed.grid.selectionChanged) { return 3i32 }
+  1i32
+}
+
+private fun treeTyping(): I32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var tiles = selectionModelNew(SelectionMode.Single, 100u32)
+  var rows = hierarchyListStateNew()
+  val start = step(runtime, tiles, rows, Bytes(), "tree", fruit("Apple"))
+  if (!start.names.contains("Folder, Row 3, ")) { return 2i32 }
+  val hidden = step(runtime, tiles, rows, keys("h"), "", fruit("Apple"))
+  if (hidden.tree.selectedNodeIndex != INDEX_NONE) { return 3i32 }
+  { val _ = step(runtime, tiles, rows, Bytes(), "grid", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, Bytes(), "tree", fruit("Apple")) }
+  val last = step(runtime, tiles, rows, keys("l"), "", fruit("Apple"))
+  if (last.tree.selectedNodeIndex != 58u32 || last.tree.activeRow != 57u32) { return 4i32 }
+  if (last.tree.visibleRange.endIndex != 58u32 || last.tree.toggledNodeIndex != INDEX_NONE) {
+    return 5i32
+  }
+  1i32
+}
+
+// A navigation key or a click ends what was typed.
+private fun typingEnds(): I32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var tiles = selectionModelNew(SelectionMode.Extended, 100u32)
+  var rows = hierarchyListStateNew()
+  { val _ = step(runtime, tiles, rows, Bytes(), "grid", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("b"), "", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keyDown(KEY_HOME), "", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("c"), "", fruit("Apple")) }
+  if (tiles.activeIndex != 1u32) { return 2i32 }
+  { val _ = step(runtime, tiles, rows, clickOn(runtime, "Apple"), "", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("z"), "", fruit("Apple")) }
+  if (tiles.activeIndex != 99u32) { return 3i32 }
+
+  { val _ = step(runtime, tiles, rows, Bytes(), "tree", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keys("l"), "", fruit("Apple")) }
+  { val _ = step(runtime, tiles, rows, keyDown(KEY_HOME), "", fruit("Apple")) }
+  val row = step(runtime, tiles, rows, keys("r"), "", fruit("Apple"))
+  if (row.tree.activeRow != 1u32) { return 4i32 }
+  { val _ = step(runtime, tiles, rows, clickOn(runtime, "Row 3"), "", fruit("Apple")) }
+  val last = step(runtime, tiles, rows, keys("l"), "", fruit("Apple"))
+  if (last.tree.activeRow != 57u32) { return 5i32 }
+  1i32
+}
+
+// In a grid with check boxes only Space and clicks check, and Enter with Ctrl invokes nothing.
+private fun gridKeysMulti(): I32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var tiles = selectionModelNew(SelectionMode.Multi, 100u32)
+  var rows = hierarchyListStateNew()
+  { val _ = step(runtime, tiles, rows, Bytes(), "grid", fruit("Apple")) }
+  val moved = step(runtime, tiles, rows, keyDown(KEY_ARROW_RIGHT), "", fruit("Apple"))
+  if (tiles.activeIndex != 1u32 || moved.grid.selectionChanged) { return 2i32 }
+  { val _ = step(runtime, tiles, rows, keyDown(KEY_SPACE), "", fruit("Apple")) }
+  if (selectionModelCount(tiles) != 1u32) { return 3i32 }
+  val controlResult =
+    step(runtime, tiles, rows, keyDown(KEY_ENTER, MOD_CONTROL), "", fruit("Apple"))
+  val enter = step(runtime, tiles, rows, keyDown(KEY_ENTER), "", fruit("Apple"))
+  if (controlResult.grid.invokedIndex != INDEX_NONE || enter.grid.invokedIndex != 1u32) {
+    return 4i32
+  }
+  if (selectionModelCount(tiles) != 1u32) { return 5i32 }
+  1i32
+}
+
+export fun collectionTypeAheadSmoke(): I32 {
+  val grid = gridTyping()
+  if (grid != 1i32) { return 10i32 + grid }
+  val multipleResult = gridTypingMulti()
+  if (multipleResult != 1i32) { return 20i32 + multipleResult }
+  val tree = treeTyping()
+  if (tree != 1i32) { return 30i32 + tree }
+  val ends = typingEnds()
+  if (ends != 1i32) { return 40i32 + ends }
+  val multipleKeysResult = gridKeysMulti()
+  if (multipleKeysResult != 1i32) { return 50i32 + multipleKeysResult }
+  1i32
+}

@@ -1,0 +1,29 @@
+package cuju
+
+import self.core.*
+
+// Smoke for the collection kernels and LazyList state.
+
+export fun collectionsSmoke(): I32 {
+  // 1. GridView column & nav math
+  if (gridViewColumnCount(500u32, 160u32, 8u32) != 3u32) { return 10i32 }
+  if (gridViewColumnCount(100u32, 160u32, 8u32) != 1u32) { return 11i32 }
+  if (gridViewRowCount(10u32, 3u32) != 4u32) { return 12i32 }
+  if (gridViewNavStep(0u32, 10u32, 3u32, 2u32, KEY_ARROW_DOWN, false) != 3u32) { return 13i32 }
+  if (gridViewNavStep(3u32, 10u32, 3u32, 2u32, KEY_ARROW_RIGHT, true) != 2u32) { return 14i32 }
+
+  // 2. LazyList 100k anchor stability
+  var listState = lazyListStateNew(40.0f32, 4.0f32)
+  lazyListScrollToIndex(listState, 50_000u32, Some(ScrollAlignment.Start))
+  { val _ = lazyListApplyPendingScrollTo(listState, 100_000u32, 320.0f32) }
+  if (listState.anchorIndex != 50_000u32) { return 20i32 }
+  val scrollBefore = listState.scrollY
+  { val _ = lazyListRecordHeight(listState, 49_999u32, 100.0f32) }
+  if (listState.anchorIndex != 50_000u32 || listState.anchorOffset != 0.0f32) { return 21i32 }
+  if ((listState.scrollY - (scrollBefore + 60.0f32)).abs() > 0.1f32) { return 22i32 }
+
+  // 3. HierarchyList indent
+  if (hierarchyIndentPx(2u32, 12u32, 20u32) != 52u32) { return 30i32 }
+
+  1i32
+}

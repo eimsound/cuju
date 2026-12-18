@@ -1,0 +1,450 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// The `selectionArea` container: cross-paragraph drag, keyboard and copy handling.
+
+const NODE_FLAG_SELECTION_AREA: U32 = 1024u32
+
+private fun selIsPointerOverInteractiveChild(arena: &UiArena, pointerX: F32, pointerY: F32): Bool {
+  val hitIndex = arenaHitTestInteractive(arena, pointerX, pointerY)
+  if (hitIndex == NODE_NONE || hitIndex.toU64() >= arena.nodes.len) { return false }
+  val node = arena.nodes[hitIndex.toU64()]
+  val kind = node.kind
+  kind == NodeKind.Button || kind == NodeKind.Input || kind == NodeKind.Popup ||
+    kind == NodeKind.Custom ||
+    (kind == NodeKind.Text && (node.flags & NODE_FLAG_FOCUSABLE) != 0u32)
+}
+
+private fun selHasDescendantSelectionAreaAt(
+  arena: &UiArena,
+  outerNodeId: U64,
+  pointerX: F32,
+  pointerY: F32
+): Bool {
+  val outerIndex = arenaFindByNodeId(arena, outerNodeId)
+  if (outerIndex == NODE_NONE) { return false }
+  val nodeCount = arena.nodes.len
+  for (i in 0u64 until nodeCount) {
+    if (i.truncU32() != outerIndex) {
+      val nodeOption = arena.nodes.get(i)
+      if (nodeOption != null) {
+        if (
+          (nodeOption.flags & NODE_FLAG_SELECTION_AREA) != 0u32 &&
+            (nodeOption.flags & NODE_FLAG_VISIBLE) != 0u32 &&
+            rectContains(rectFromBits(nodeOption.boundsBits), pointerX, pointerY)
+        ) {
+          var current = nodeOption.parent
+          var steps = nodeOption.depth
+          while (current != NODE_NONE && steps > 0u32) decreases (steps) {
+            if (current == outerIndex) { return true }
+            val parentOption = arena.nodes.get(current.toU64())
+            if (parentOption == null) { break }
+            if (
+              (parentOption.flags & NODE_FLAG_CLIP) != 0u32 &&
+                !rectContains(rectFromBits(parentOption.boundsBits), pointerX, pointerY)
+            ) {
+              break
+            }
+            current = parentOption.parent
+            steps = steps -% 1u32
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+// Primary press over the area's own text: select by click count, or extend with Shift. A press
+// outside every participant clears the selection.
+private fun selAreaPress(
+  ui: &mut Ui,
+  state: &mut SelectionAreaState,
+  nodeId: U64,
+  list: &Buf<SelectionParticipantRecord>
+) {
+  val hit = selResolvePointerInList(list, ui.st.pointerX, ui.st.pointerY, true)
+  if (hit == null) {
+    // Clicked outside participants -> clear selection if not clicking button/etc.
+    if (state.hasSelection) {
+      selectionAreaClear(state)
+      ui.markChanged()
+    }
+    return
+  }
+  ui.setFocus(nodeId)
+  ui.markPointerConsumed()
+  val participant = list[hit.participantIndex.toU64()].share()
+  val shift = (ui.input.pointerModifiers & MOD_SHIFT) != 0u32
+  val startDrag = !ui.input.pointerUp
+  val granularity = selClickGranularity(ui.input.pointerClickCount, participant.atomic)
+  if (granularity == DragGranularity.Char && shift && state.hasSelection) {
+    state = state.copy(
+      hasSelection = true,
+      focusParticipant = hit.participantIndex,
+      focusOffset = hit.offset,
+      dragging = startDrag,
+      dragGranularity = DragGranularity.Char,
+      focused = true
+    )
+  } else {
+    val range = selClickRange(participant.text.utf8, hit.offset, granularity)
+    selBeginSelection(state, hit.participantIndex, range, granularity, startDrag, true)
+  }
+  ui.markChanged()
+}
+
+// Extend the selection to `hit` in whole units of the drag granularity, keeping the unit that was
+// clicked first selected in either direction.
+private fun selAreaDragTo(
+  state: &mut SelectionAreaState,
+  list: &Buf<SelectionParticipantRecord>,
+  hit: SelectionPos
+) {
+  val participant = list[hit.participantIndex.toU64()].share()
+  val participantBytes = participant.text.utf8
+  when (state.dragGranularity) {
+    DragGranularity.Line -> {
+      if (hit.participantIndex < state.dragAnchorParticipant) {
+        state = state.copy(
+          anchorParticipant = state.dragAnchorParticipant,
+          anchorOffset = state.dragAnchorHigh,
+          focusParticipant = hit.participantIndex,
+          focusOffset = 0u64
+        )
+      } else {
+        state = state.copy(
+          anchorParticipant = state.dragAnchorParticipant,
+          anchorOffset = state.dragAnchorLow,
+          focusParticipant = hit.participantIndex,
+          focusOffset = participantBytes.len
+        )
+      }
+    }
+    DragGranularity.Word -> {
+      val wordLow = if (participant.atomic) { 0u64 } else { textDocWordRangeAt(
+        participantBytes,
+        hit.offset
+      ).offset }
+      val wordHigh =
+        if (participant.atomic) {
+          participantBytes.len
+        } else {
+          val wordRange = textDocWordRangeAt(participantBytes, hit.offset)
+          wordRange.offset +% wordRange.length
+        }
+      val comparison =
+        selectionPosCompare(
+          hit.participantIndex,
+          wordLow,
+          state.dragAnchorParticipant,
+          state.dragAnchorLow
+        )
+      if (comparison < 0i32) {
+        state = state.copy(
+          anchorParticipant = state.dragAnchorParticipant,
+          anchorOffset = state.dragAnchorHigh,
+          focusParticipant = hit.participantIndex,
+          focusOffset = wordLow
+        )
+      } else {
+        state = state.copy(
+          anchorParticipant = state.dragAnchorParticipant,
+          anchorOffset = state.dragAnchorLow,
+          focusParticipant = hit.participantIndex,
+          focusOffset = wordHigh
+        )
+      }
+    }
+    DragGranularity.Char -> {
+      state = state.copy(
+        hasSelection = true,
+        focusParticipant = hit.participantIndex,
+        focusOffset = hit.offset
+      )
+    }
+  }
+}
+
+// Pre-body pointer interaction (0-frame lag when previousList is populated, without stealing button/input/link clicks)
+private fun selAreaHandlePointer(
+  ui: &mut Ui,
+  state: &mut SelectionAreaState,
+  nodeId: U64,
+  list: &Buf<SelectionParticipantRecord>
+) {
+  val pointerX = ui.st.pointerX
+  val pointerY = ui.st.pointerY
+  if (
+    ui.input.pointerDown && !ui.st.pointerConsumed &&
+      ui.input.pointerButton == PointerButton.Primary &&
+      !selIsPointerOverInteractiveChild(ui.previousArena, pointerX, pointerY) &&
+      !selHasDescendantSelectionAreaAt(ui.previousArena, nodeId, pointerX, pointerY)
+  ) {
+    selAreaPress(ui, state, nodeId, list)
+  } else if (state.dragging && (ui.input.pointerMoved || ui.input.pointerUp) && !ui.input.pointerCancel) {
+    val hit = selResolvePointerInList(list, pointerX, pointerY, false)
+    if (hit != null) {
+      selAreaDragTo(state, list, hit)
+      ui.markChanged()
+    }
+    if (ui.input.pointerUp) {
+      state = state.copy(dragging = false)
+    }
+  } else if (state.dragging && ui.input.pointerCancel) {
+    state = state.copy(dragging = false)
+  }
+}
+
+// What a key press did to the area
+private enum SelKeyOutcome {
+  Ignored,
+  Handled,
+  Copied
+}
+
+// Ctrl+A select all, Ctrl+C copy
+private fun selAreaHandleShortcut(ui: &mut Ui, state: &mut SelectionAreaState): SelKeyOutcome {
+  val keyCode = ui.input.keyDownCode
+  val control = (ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  if (control && keyCode == KEY_A) {
+    selectionAreaSelectAll(state)
+    ui.markKeyConsumed()
+    ui.markChanged()
+    return SelKeyOutcome.Handled
+  }
+  if (!control || keyCode != KEY_C) { return SelKeyOutcome.Ignored }
+  val copied = selectionAreaSelectedText(state)
+  if (copied.len == 0u64) {
+    ui.markKeyConsumed()
+    return SelKeyOutcome.Handled
+  }
+  ui.emitPlatformCmd(PlatformCmd.SetClipboard(copied.utf8))
+  ui.setClipboard(copied.share())
+  state = state.copy(lastCopied = copied)
+  ui.markKeyConsumed()
+  SelKeyOutcome.Copied
+}
+
+// Shift+Right / Shift+Down: move the focus end forward, into the next participant when needed.
+private fun selAreaExtendForward(
+  state: &mut SelectionAreaState,
+  list: &Buf<SelectionParticipantRecord>,
+  keyCode: U32
+) {
+  if (!state.hasSelection) {
+    // Start from first non-excluded participant
+    for (i in 0u64 until list.len) {
+      if (!list[i].excluded) {
+        val firstParticipant = list[i].share()
+        val participantBytes = firstParticipant.text.utf8
+        val nextOffset =
+          if (keyCode == KEY_ARROW_DOWN || firstParticipant.atomic) {
+            participantBytes.len
+          } else {
+            graphemeNextBoundary(participantBytes, 0u64)
+          }
+        state = state.copy(
+          hasSelection = true,
+          anchorParticipant = i.truncU32(),
+          anchorOffset = 0u64,
+          focusParticipant = i.truncU32(),
+          focusOffset = nextOffset
+        )
+        break
+      }
+    }
+  } else if (state.focusParticipant.toU64() < list.len) {
+    val currentParticipant = list[state.focusParticipant.toU64()].share()
+    val participantBytes = currentParticipant.text.utf8
+    if (keyCode == KEY_ARROW_RIGHT && state.focusOffset < participantBytes.len) {
+      val stepOffset =
+        if (currentParticipant.atomic) {
+          participantBytes.len
+        } else {
+          graphemeNextBoundary(participantBytes, state.focusOffset)
+        }
+      state = state.copy(focusOffset = stepOffset)
+    } else {
+      val nextParticipantOption = selNextNonExcludedPart(list, state.focusParticipant)
+      if (nextParticipantOption != null) {
+        val nextParticipantIndex = nextParticipantOption
+        val nextParticipant = list[nextParticipantIndex.toU64()].share()
+        val nextParticipantBytes = nextParticipant.text.utf8
+        val nextOffset = if (keyCode == KEY_ARROW_DOWN) {
+          if (nextParticipant.atomic) {
+            nextParticipantBytes.len
+          } else {
+            graphemeFloorBoundary(
+              nextParticipantBytes,
+              0u64,
+              utf8ClampBoundary(nextParticipantBytes, state.focusOffset)
+            )
+          }
+        } else {
+          0u64
+        }
+        state = state.copy(focusParticipant = nextParticipantIndex, focusOffset = nextOffset)
+      } else {
+        state = state.copy(focusOffset = participantBytes.len)
+      }
+    }
+  }
+}
+
+// Shift+Left / Shift+Up: move the focus end backward, into the previous participant when needed.
+private fun selAreaExtendBackward(
+  state: &mut SelectionAreaState,
+  list: &Buf<SelectionParticipantRecord>,
+  keyCode: U32
+) {
+  if (state.hasSelection && state.focusParticipant.toU64() < list.len) {
+    val currentParticipant = list[state.focusParticipant.toU64()].share()
+    val participantBytes = currentParticipant.text.utf8
+    if (keyCode == KEY_ARROW_LEFT && state.focusOffset > 0u64) {
+      val stepOffset =
+        if (currentParticipant.atomic) { 0u64 } else { graphemePrevBoundary(
+          participantBytes,
+          state.focusOffset
+        ) }
+      state = state.copy(focusOffset = stepOffset)
+    } else {
+      val previousParticipantOption = selPrevNonExcludedPart(list, state.focusParticipant)
+      if (previousParticipantOption != null) {
+        val previousParticipantIndex = previousParticipantOption
+        val previousParticipant = list[previousParticipantIndex.toU64()].share()
+        val previousParticipantBytes = previousParticipant.text.utf8
+        val previousOffset = if (keyCode == KEY_ARROW_UP) {
+          if (previousParticipant.atomic) {
+            0u64
+          } else {
+            graphemeFloorBoundary(
+              previousParticipantBytes,
+              0u64,
+              utf8ClampBoundary(previousParticipantBytes, state.focusOffset)
+            )
+          }
+        } else {
+          previousParticipantBytes.len
+        }
+        state =
+          state.copy(focusParticipant = previousParticipantIndex, focusOffset = previousOffset)
+      } else {
+        state = state.copy(focusOffset = 0u64)
+      }
+    }
+  }
+}
+
+// Shift+arrow extension
+private fun selAreaHandleArrow(
+  ui: &mut Ui,
+  state: &mut SelectionAreaState,
+  list: &Buf<SelectionParticipantRecord>
+) {
+  val keyCode = ui.input.keyDownCode
+  if ((ui.input.keyDownModifiers & MOD_SHIFT) == 0u32) { return }
+  if (keyCode == KEY_ARROW_RIGHT || keyCode == KEY_ARROW_DOWN) {
+    selAreaExtendForward(state, list, keyCode)
+  } else if (keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_UP) {
+    selAreaExtendBackward(state, list, keyCode)
+  } else {
+    return
+  }
+  ui.markKeyConsumed()
+  ui.markChanged()
+}
+
+impl Ui {
+  /// Cross-paragraph selection scope (`SelectionArea`).
+  /// Supports drag-selection across paragraphs, double-click word select, triple-click paragraph
+  /// select, Shift+Arrow extension, Ctrl+A select all, Ctrl+C copy (respecting `selectionExcluded`
+  /// and custom participant `copyText`), while letting buttons/links inside still handle clicks.
+  /// Returns `true` if text was copied to clipboard this frame.
+  fun selectionArea(
+    &mut this,
+    id: String,
+    state: &mut SelectionAreaState,
+    style: Style? = null,
+    body: (&mut Ui).(&mut SelectionAreaState) -> Unit
+  ): Bool {
+    val effectiveStyle = style ?: Style()
+    val effectiveId =
+      if (effectiveStyle.id.len > 0u64) {
+        effectiveStyle.id.share()
+      } else if (id.len > 0u64) {
+        id.share()
+      } else {
+        "selection_area"
+      }
+    val columnStyle = effectiveStyle.copy(id = effectiveId.share())
+    val nodeId = childId(effectiveId)
+    registerFocusable(nodeId, false)
+
+    // Snapshot previous frame's participants for 0-frame-lag drag/keyboard updates
+    val previousList = if (state.participants.len > 0u64) {
+      state.participants.share()
+    } else {
+      state.previousParticipants.share()
+    }
+    state = state.copy(
+      areaNodeId = nodeId,
+      previousParticipants = previousList.share(),
+      participants = Buf<SelectionParticipantRecord>(),
+      excludeDepth = 0u32
+    )
+
+    var copiedThisFrame = false
+
+    if (previousList.len > 0u64) {
+      selAreaHandlePointer(this, state, nodeId, previousList)
+    }
+
+    // Pre-body keyboard shortcuts (Ctrl+A, Ctrl+C, Shift+Arrow extension) strictly when focused
+    if (isFocused(nodeId) && previousList.len > 0u64 && this.input.keyDown && !this.st.keyConsumed) {
+      when (selAreaHandleShortcut(this, state)) {
+        SelKeyOutcome.Ignored -> selAreaHandleArrow(this, state, previousList)
+        SelKeyOutcome.Handled -> {}
+        SelKeyOutcome.Copied -> copiedThisFrame = true
+      }
+    }
+
+    // Run child layout & painting inside a column container
+    column(columnStyle) {
+      markArenaNodeFlags(currentArenaParent(), NODE_FLAG_SELECTION_AREA)
+      body(this, state)
+    }
+
+    // Frame-1 fallback: handle Ctrl+A / Ctrl+C if previousList was empty on the very first frame
+    if (previousList.len == 0u64 && isFocused(nodeId) && this.input.keyDown && !this.st.keyConsumed) {
+      if (selAreaHandleShortcut(this, state) == SelKeyOutcome.Copied) { copiedThisFrame = true }
+    }
+
+    if (selFollowParticipants(state, previousList)) { markChanged() }
+
+    // Snapshot participants & derive focus strictly from `isFocused(nodeId)`
+    state = state.copy(
+      previousParticipants = state.participants.share(),
+      focused = isFocused(nodeId)
+    )
+    copiedThisFrame
+  }
+
+  /// Excludes any paragraphs/participants rendered inside `body` from the enclosing `SelectionArea`.
+  fun selectionExcluded(
+    &mut this,
+    state: &mut SelectionAreaState,
+    body: (&mut Ui).(&mut SelectionAreaState) -> Unit
+  ) {
+    state = state.copy(excludeDepth = state.excludeDepth +% 1u32)
+    body(this, state)
+    val nextDepth = if (state.excludeDepth > 0u32) { state.excludeDepth -% 1u32 } else { 0u32 }
+    state = state.copy(excludeDepth = nextDepth)
+  }
+}

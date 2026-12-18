@@ -1,0 +1,593 @@
+package cuju.wayland.clever
+
+// PopupSide wire values matching cuju_platform::PopupSide (#[repr(u8)]).
+const POPUP_SIDE_BELOW: U32 = 0u32
+const POPUP_SIDE_ABOVE: U32 = 1u32
+const POPUP_SIDE_LEFT: U32 = 2u32
+const POPUP_SIDE_RIGHT: U32 = 3u32
+
+// PopupAlignment wire values matching cuju_platform::PopupAlignment (#[repr(u8)]).
+const POPUP_ALIGN_LEADING: U32 = 0u32
+const POPUP_ALIGN_CENTER: U32 = 1u32
+const POPUP_ALIGN_TRAILING: U32 = 2u32
+
+// PopupAdjustments bitflags matching cuju_platform::PopupAdjustments.
+const POPUP_ADJ_FLIP: U32 = 1u32
+const POPUP_ADJ_SLIDE: U32 = 2u32
+const POPUP_ADJ_SHRINK: U32 = 4u32
+
+// Wayland xdg_positioner anchor enum values.
+const XDG_POSITIONER_ANCHOR_NONE: U32 = 0u32
+const XDG_POSITIONER_ANCHOR_TOP: U32 = 1u32
+const XDG_POSITIONER_ANCHOR_BOTTOM: U32 = 2u32
+const XDG_POSITIONER_ANCHOR_LEFT: U32 = 3u32
+const XDG_POSITIONER_ANCHOR_RIGHT: U32 = 4u32
+const XDG_POSITIONER_ANCHOR_TOP_LEFT: U32 = 5u32
+const XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: U32 = 6u32
+const XDG_POSITIONER_ANCHOR_TOP_RIGHT: U32 = 7u32
+const XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: U32 = 8u32
+
+// Wayland xdg_positioner gravity enum values.
+const XDG_POSITIONER_GRAVITY_NONE: U32 = 0u32
+const XDG_POSITIONER_GRAVITY_TOP: U32 = 1u32
+const XDG_POSITIONER_GRAVITY_BOTTOM: U32 = 2u32
+const XDG_POSITIONER_GRAVITY_LEFT: U32 = 3u32
+const XDG_POSITIONER_GRAVITY_RIGHT: U32 = 4u32
+const XDG_POSITIONER_GRAVITY_TOP_LEFT: U32 = 5u32
+const XDG_POSITIONER_GRAVITY_BOTTOM_LEFT: U32 = 6u32
+const XDG_POSITIONER_GRAVITY_TOP_RIGHT: U32 = 7u32
+const XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: U32 = 8u32
+
+// Wayland xdg_positioner constraint_adjustment bitflags.
+const XDG_POSITIONER_CA_NONE: U32 = 0u32
+const XDG_POSITIONER_CA_SLIDE_X: U32 = 1u32
+const XDG_POSITIONER_CA_SLIDE_Y: U32 = 2u32
+const XDG_POSITIONER_CA_FLIP_X: U32 = 4u32
+const XDG_POSITIONER_CA_FLIP_Y: U32 = 8u32
+const XDG_POSITIONER_CA_RESIZE_X: U32 = 16u32
+const XDG_POSITIONER_CA_RESIZE_Y: U32 = 32u32
+
+const I32_MAX_VAL: I32 = 2147483647i32
+const I32_MIN_VAL: I32 = -2147483648i32
+
+// NaN-aware max matching Rust f32::max (IEEE 754 maxNum).
+internal fun f32MaxNum(first: F32, second: F32): F32 =
+  if (first != first) { second } else if (second != second) { first } else if (first > second) { first } else { second }
+
+// Bit-exact IEEE 754 floor for F32 with zero runtime trap sites.
+internal fun f32Floor(value: F32): F32 {
+  val bits = value.toBits()
+  val sign = bits & 0x8000_0000u32
+  val absoluteBits = bits & 0x7fff_ffffu32
+  val exponent = absoluteBits >> 23u32
+  if (exponent >= 150u32 || absoluteBits == 0u32) {
+    return value
+  }
+  if (exponent < 127u32) {
+    return if (sign == 0u32) { 0.0f32 } else { -1.0f32 }
+  }
+  val fractionBits = 150u32 -% exponent
+  val unit = 1u32 << (fractionBits & 31u32)
+  val mask = unit -% 1u32
+  if ((bits & mask) == 0u32) {
+    return value
+  }
+  val truncatedBits = bits & (~mask)
+  if (sign == 0u32) { F32.fromBits(truncatedBits) } else { F32.fromBits(truncatedBits +% unit) }
+}
+
+// Bit-exact IEEE 754 ceil for F32 with zero runtime trap sites.
+internal fun f32Ceil(value: F32): F32 {
+  val bits = value.toBits()
+  val sign = bits & 0x8000_0000u32
+  val absoluteBits = bits & 0x7fff_ffffu32
+  val exponent = absoluteBits >> 23u32
+  if (exponent >= 150u32 || absoluteBits == 0u32) {
+    return value
+  }
+  if (exponent < 127u32) {
+    return if (sign == 0u32) { 1.0f32 } else { F32.fromBits(0x8000_0000u32) }
+  }
+  val fractionBits = 150u32 -% exponent
+  val unit = 1u32 << (fractionBits & 31u32)
+  val mask = unit -% 1u32
+  if ((bits & mask) == 0u32) {
+    return value
+  }
+  val truncatedBits = bits & (~mask)
+  if (sign == 0u32) { F32.fromBits(truncatedBits +% unit) } else { F32.fromBits(truncatedBits) }
+}
+
+// Bit-exact IEEE 754 round-half-away-from-zero for F32 (matching Rust f32::round) with zero traps.
+internal fun f32Round(value: F32): F32 {
+  val bits = value.toBits()
+  val sign = bits & 0x8000_0000u32
+  val absoluteBits = bits & 0x7fff_ffffu32
+  val exponent = absoluteBits >> 23u32
+  if (exponent >= 150u32 || absoluteBits == 0u32) {
+    return value
+  }
+  if (exponent < 126u32) {
+    return F32.fromBits(sign)
+  }
+  if (exponent == 126u32) {
+    return F32.fromBits(sign | 0x3f80_0000u32)
+  }
+  val fractionBits = 150u32 -% exponent
+  val halfBit = 1u32 << ((fractionBits -% 1u32) & 31u32)
+  val mask = (1u32 << (fractionBits & 31u32)) -% 1u32
+  F32.fromBits((bits +% halfBit) & (~mask))
+}
+
+// Saturating float-to-I32 conversion matching Rust `value as i32` with zero runtime trap sites.
+internal fun f32SatI32(value: F32): I32 {
+  val bits = value.toBits()
+  val sign = bits & 0x8000_0000u32
+  val absoluteBits = bits & 0x7fff_ffffu32
+  if (absoluteBits > 0x7f80_0000u32) {
+    return 0i32
+  }
+  val exponent = absoluteBits >> 23u32
+  if (exponent < 127u32) {
+    return 0i32
+  }
+  if (exponent >= 158u32) {
+    return if (sign == 0u32) { I32_MAX_VAL } else { I32_MIN_VAL }
+  }
+  val significand = (absoluteBits & 0x007f_ffffu32) | 0x0080_0000u32
+  val magnitude =
+    if (exponent >= 150u32) {
+      significand << ((exponent -% 150u32) & 31u32)
+    } else {
+      significand >> ((150u32 -% exponent) & 31u32)
+    }
+  if (sign == 0u32) { magnitude.truncI32() } else { (0u32 -% magnitude).truncI32() }
+}
+
+internal fun i32Max(first: I32, second: I32): I32 = if (first > second) { first } else { second }
+
+// Maps (PopupSide, PopupAlignment) to (xdg_positioner::anchor, xdg_positioner::gravity).
+fun anchor_and_gravity(side: U32, alignment: U32): AnchorGravity {
+  when (side) {
+    POPUP_SIDE_BELOW -> when (alignment) {
+      POPUP_ALIGN_LEADING -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_BOTTOM_LEFT,
+        XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT
+      )
+      POPUP_ALIGN_CENTER -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_BOTTOM,
+        XDG_POSITIONER_GRAVITY_BOTTOM
+      )
+      else -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT,
+        XDG_POSITIONER_GRAVITY_BOTTOM_LEFT
+      )
+    }
+    POPUP_SIDE_ABOVE -> when (alignment) {
+      POPUP_ALIGN_LEADING -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_TOP_LEFT,
+        XDG_POSITIONER_GRAVITY_TOP_RIGHT
+      )
+      POPUP_ALIGN_CENTER -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_TOP,
+        XDG_POSITIONER_GRAVITY_TOP
+      )
+      else -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_TOP_RIGHT,
+        XDG_POSITIONER_GRAVITY_TOP_LEFT
+      )
+    }
+    POPUP_SIDE_RIGHT -> when (alignment) {
+      POPUP_ALIGN_LEADING -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_TOP_RIGHT,
+        XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT
+      )
+      POPUP_ALIGN_CENTER -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_RIGHT,
+        XDG_POSITIONER_GRAVITY_RIGHT
+      )
+      else -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT,
+        XDG_POSITIONER_GRAVITY_TOP_RIGHT
+      )
+    }
+    else -> when (alignment) {
+      POPUP_ALIGN_LEADING -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_TOP_LEFT,
+        XDG_POSITIONER_GRAVITY_BOTTOM_LEFT
+      )
+      POPUP_ALIGN_CENTER -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_LEFT,
+        XDG_POSITIONER_GRAVITY_LEFT
+      )
+      else -> AnchorGravity(
+        XDG_POSITIONER_ANCHOR_BOTTOM_LEFT,
+        XDG_POSITIONER_GRAVITY_TOP_LEFT
+      )
+    }
+  }
+}
+
+// Maps (PopupSide, PopupAdjustments) to the xdg_positioner::constraint_adjustment bitmask.
+fun constraint_adjustment(side: U32, adjustments: U32): U32 {
+  val vertical = side == POPUP_SIDE_BELOW || side == POPUP_SIDE_ABOVE
+  var mask = XDG_POSITIONER_CA_NONE
+  if ((adjustments & POPUP_ADJ_FLIP) != 0u32) {
+    mask = mask | (if (vertical) { XDG_POSITIONER_CA_FLIP_Y } else { XDG_POSITIONER_CA_FLIP_X })
+  }
+  if ((adjustments & POPUP_ADJ_SLIDE) != 0u32) {
+    mask = mask | XDG_POSITIONER_CA_SLIDE_X | XDG_POSITIONER_CA_SLIDE_Y
+  }
+  if ((adjustments & POPUP_ADJ_SHRINK) != 0u32) {
+    mask = mask | XDG_POSITIONER_CA_RESIZE_X | XDG_POSITIONER_CA_RESIZE_Y
+  }
+  mask
+}
+
+// Computes the exact xdg_positioner specification for a PopupRequest given owner_geometry_origin.
+fun compute_positioner_spec(input: PositionerInput): PositionerSpecOut {
+  val margin = f32SatI32(f32MaxNum(f32Ceil(F32.fromBits(input.marginBits)), 0.0f32))
+  val contentWidth = i32Max(f32SatI32(f32Ceil(F32.fromBits(input.sizeWidthBits))), 1i32)
+  val contentHeight = i32Max(f32SatI32(f32Ceil(F32.fromBits(input.sizeHeightBits))), 1i32)
+
+  val anchorX = F32.fromBits(input.anchorXBits) - F32.fromBits(input.originXBits)
+  val anchorY = F32.fromBits(input.anchorYBits) - F32.fromBits(input.originYBits)
+  val anchorWidth = f32MaxNum(F32.fromBits(input.anchorWidthBits), 0.0f32)
+  val anchorHeight = f32MaxNum(F32.fromBits(input.anchorHeightBits), 0.0f32)
+
+  var left = f32SatI32(f32Floor(anchorX))
+  var top = f32SatI32(f32Floor(anchorY))
+  var right = f32SatI32(f32Ceil(anchorX + anchorWidth))
+  var bottom = f32SatI32(f32Ceil(anchorY + anchorHeight))
+
+  val gap = f32SatI32(f32MaxNum(f32Round(F32.fromBits(input.gapBits)), 0.0f32))
+  val vertical = input.side == POPUP_SIDE_BELOW || input.side == POPUP_SIDE_ABOVE
+  if (vertical) {
+    top = top -% gap
+    bottom = bottom +% gap
+  } else {
+    left = left -% gap
+    right = right +% gap
+  }
+
+  val trailing = input.alignment == POPUP_ALIGN_TRAILING
+  if (right <= left) {
+    if (input.side == POPUP_SIDE_RIGHT || (vertical && trailing)) {
+      left = right -% 1i32
+    } else {
+      right = left +% 1i32
+    }
+  }
+  if (bottom <= top) {
+    if (input.side == POPUP_SIDE_BELOW || (!vertical && trailing)) {
+      top = bottom -% 1i32
+    } else {
+      bottom = top +% 1i32
+    }
+  }
+
+  val anchorGravity = anchor_and_gravity(input.side, input.alignment)
+  val adjustment = constraint_adjustment(input.side, input.adjustments)
+
+  PositionerSpecOut(
+    contentWidth,
+    contentHeight,
+    margin,
+    left,
+    top,
+    i32Max(right -% left, 1i32),
+    i32Max(bottom -% top, 1i32),
+    anchorGravity.anchor,
+    anchorGravity.gravity,
+    f32SatI32(f32Round(F32.fromBits(input.offsetXBits))),
+    f32SatI32(f32Round(F32.fromBits(input.offsetYBits))),
+    adjustment
+  )
+}
+
+// Computes an unadjusted provisional PopupPlacement before the compositor's first configure.
+fun provisional_placement(input: ProvisionalInput): ProvisionalPlacementOut {
+  val anchorX = F32.fromBits(input.anchorXBits)
+  val anchorY = F32.fromBits(input.anchorYBits)
+  val anchorWidth = F32.fromBits(input.anchorWidthBits)
+  val anchorHeight = F32.fromBits(input.anchorHeightBits)
+  val width = f32MaxNum(f32Ceil(F32.fromBits(input.sizeWidthBits)), 1.0f32)
+  val height = f32MaxNum(f32Ceil(F32.fromBits(input.sizeHeightBits)), 1.0f32)
+  val gap = f32MaxNum(F32.fromBits(input.gapBits), 0.0f32)
+
+  var x = 0.0f32
+  var y = 0.0f32
+  when (input.side) {
+    POPUP_SIDE_BELOW -> {
+      x = when (input.alignment) {
+        POPUP_ALIGN_LEADING -> anchorX
+        POPUP_ALIGN_CENTER -> anchorX + (anchorWidth - width) * 0.5f32
+        else -> anchorX + anchorWidth - width
+      }
+      y = anchorY + anchorHeight + gap
+    }
+    POPUP_SIDE_ABOVE -> {
+      x = when (input.alignment) {
+        POPUP_ALIGN_LEADING -> anchorX
+        POPUP_ALIGN_CENTER -> anchorX + (anchorWidth - width) * 0.5f32
+        else -> anchorX + anchorWidth - width
+      }
+      y = anchorY - gap - height
+    }
+    POPUP_SIDE_RIGHT -> {
+      y = when (input.alignment) {
+        POPUP_ALIGN_LEADING -> anchorY
+        POPUP_ALIGN_CENTER -> anchorY + (anchorHeight - height) * 0.5f32
+        else -> anchorY + anchorHeight - height
+      }
+      x = anchorX + anchorWidth + gap
+    }
+    else -> {
+      y = when (input.alignment) {
+        POPUP_ALIGN_LEADING -> anchorY
+        POPUP_ALIGN_CENTER -> anchorY + (anchorHeight - height) * 0.5f32
+        else -> anchorY + anchorHeight - height
+      }
+      x = anchorX - gap - width
+    }
+  }
+
+  x = x + F32.fromBits(input.offsetXBits)
+  y = y + F32.fromBits(input.offsetYBits)
+
+  ProvisionalPlacementOut(x.toBits(), y.toBits(), width.toBits(), height.toBits(), input.side)
+}
+
+// Infers which side of request.anchor the compositor placed the popup on.
+fun infer_popup_side(input: InferSideInput): U32 {
+  val anchorX = F32.fromBits(input.anchorXBits)
+  val anchorY = F32.fromBits(input.anchorYBits)
+  val anchorWidth = F32.fromBits(input.anchorWidthBits)
+  val anchorHeight = F32.fromBits(input.anchorHeightBits)
+  val boundsX = F32.fromBits(input.boundsXBits)
+  val boundsY = F32.fromBits(input.boundsYBits)
+  val boundsWidth = F32.fromBits(input.boundsWidthBits)
+  val boundsHeight = F32.fromBits(input.boundsHeightBits)
+
+  if (input.requestedSide == POPUP_SIDE_BELOW || input.requestedSide == POPUP_SIDE_ABOVE) {
+    if (boundsY + boundsHeight * 0.5f32 < anchorY + anchorHeight * 0.5f32) {
+      POPUP_SIDE_ABOVE
+    } else {
+      POPUP_SIDE_BELOW
+    }
+  } else {
+    if (boundsX + boundsWidth * 0.5f32 < anchorX + anchorWidth * 0.5f32) {
+      POPUP_SIDE_LEFT
+    } else {
+      POPUP_SIDE_RIGHT
+    }
+  }
+}
+
+test "f32Floor, f32Ceil, f32Round, and f32SatI32 match IEEE 754 and Rust semantics" {
+  checkEq(f32Floor(0.0f32).toBits(), 0.0f32.toBits())
+  checkEq(f32Floor(0.5f32), 0.0f32)
+  checkEq(f32Floor(-0.5f32), -1.0f32)
+  checkEq(f32Floor(-1.5f32), -2.0f32)
+  checkEq(f32Floor(-2.0f32), -2.0f32)
+  checkEq(f32Floor(-3.5f32), -4.0f32)
+  checkEq(f32Floor(42.9f32), 42.0f32)
+
+  checkEq(f32Ceil(0.0f32).toBits(), 0.0f32.toBits())
+  checkEq(f32Ceil(0.1f32), 1.0f32)
+  checkEq(f32Ceil(-0.5f32).toBits(), 0x8000_0000u32)
+  checkEq(f32Ceil(1.5f32), 2.0f32)
+  checkEq(f32Ceil(3.5f32), 4.0f32)
+  checkEq(f32Ceil(-3.5f32), -3.0f32)
+
+  checkEq(f32Round(0.4f32), 0.0f32)
+  checkEq(f32Round(0.5f32), 1.0f32)
+  checkEq(f32Round(-0.5f32), -1.0f32)
+  checkEq(f32Round(1.5f32), 2.0f32)
+  checkEq(f32Round(2.5f32), 3.0f32)
+  checkEq(f32Round(-2.5f32), -3.0f32)
+  checkEq(f32Round(3.75f32), 4.0f32)
+  checkEq(f32Round(-3.75f32), -4.0f32)
+
+  checkEq(f32SatI32(0.0f32), 0i32)
+  checkEq(f32SatI32(-0.9f32), 0i32)
+  checkEq(f32SatI32(181.0f32), 181i32)
+  checkEq(f32SatI32(-42.9f32), -42i32)
+  checkEq(f32SatI32(F32.fromBits(0x7fc0_0000u32)), 0i32)
+  checkEq(f32SatI32(F32.fromBits(0x7f80_0000u32)), I32_MAX_VAL)
+  checkEq(f32SatI32(F32.fromBits(0xff80_0000u32)), I32_MIN_VAL)
+  checkEq(f32SatI32(2147483648.0f32), I32_MAX_VAL)
+  checkEq(f32SatI32(-2147483648.0f32), I32_MIN_VAL)
+}
+
+test "anchor_and_gravity covers all 12 side and alignment combinations" {
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_BELOW, POPUP_ALIGN_LEADING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_BOTTOM_LEFT, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_BELOW, POPUP_ALIGN_CENTER),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_BOTTOM, XDG_POSITIONER_GRAVITY_BOTTOM)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_BELOW, POPUP_ALIGN_TRAILING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_ABOVE, POPUP_ALIGN_LEADING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_TOP_LEFT, XDG_POSITIONER_GRAVITY_TOP_RIGHT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_ABOVE, POPUP_ALIGN_CENTER),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_TOP, XDG_POSITIONER_GRAVITY_TOP)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_ABOVE, POPUP_ALIGN_TRAILING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_TOP_RIGHT, XDG_POSITIONER_GRAVITY_TOP_LEFT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_RIGHT, POPUP_ALIGN_LEADING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_TOP_RIGHT, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_RIGHT, POPUP_ALIGN_CENTER),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_RIGHT, XDG_POSITIONER_GRAVITY_RIGHT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_RIGHT, POPUP_ALIGN_TRAILING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT, XDG_POSITIONER_GRAVITY_TOP_RIGHT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_LEFT, POPUP_ALIGN_LEADING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_TOP_LEFT, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_LEFT, POPUP_ALIGN_CENTER),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_LEFT, XDG_POSITIONER_GRAVITY_LEFT)
+  )
+  checkEq(
+    anchor_and_gravity(POPUP_SIDE_LEFT, POPUP_ALIGN_TRAILING),
+    AnchorGravity(XDG_POSITIONER_ANCHOR_BOTTOM_LEFT, XDG_POSITIONER_GRAVITY_TOP_LEFT)
+  )
+}
+
+test "constraint_adjustment maps vertical and horizontal flip, slide, and shrink flags" {
+  val allAdjustments = POPUP_ADJ_FLIP | POPUP_ADJ_SLIDE | POPUP_ADJ_SHRINK
+  checkEq(constraint_adjustment(POPUP_SIDE_BELOW, 0u32), XDG_POSITIONER_CA_NONE)
+  checkEq(constraint_adjustment(POPUP_SIDE_BELOW, POPUP_ADJ_FLIP), XDG_POSITIONER_CA_FLIP_Y)
+  checkEq(constraint_adjustment(POPUP_SIDE_ABOVE, POPUP_ADJ_FLIP), XDG_POSITIONER_CA_FLIP_Y)
+  checkEq(constraint_adjustment(POPUP_SIDE_RIGHT, POPUP_ADJ_FLIP), XDG_POSITIONER_CA_FLIP_X)
+  checkEq(constraint_adjustment(POPUP_SIDE_LEFT, POPUP_ADJ_FLIP), XDG_POSITIONER_CA_FLIP_X)
+  checkEq(
+    constraint_adjustment(POPUP_SIDE_BELOW, allAdjustments),
+    XDG_POSITIONER_CA_FLIP_Y | XDG_POSITIONER_CA_SLIDE_X | XDG_POSITIONER_CA_SLIDE_Y |
+      XDG_POSITIONER_CA_RESIZE_X | XDG_POSITIONER_CA_RESIZE_Y
+  )
+}
+
+test "compute_positioner_spec computes geometry, gap expansion, origin offset, and 1x1 anchor clamp" {
+  val allAdjustments = POPUP_ADJ_FLIP | POPUP_ADJ_SLIDE | POPUP_ADJ_SHRINK
+  val specification = compute_positioner_spec(
+    PositionerInput(
+      100.0f32.toBits(),
+      40.0f32.toBits(),
+      80.0f32.toBits(),
+      24.0f32.toBits(),
+      180.5f32.toBits(),
+      220.2f32.toBits(),
+      POPUP_SIDE_BELOW,
+      POPUP_ALIGN_LEADING,
+      6.0f32.toBits(),
+      4.0f32.toBits(),
+      (-2.0f32).toBits(),
+      8.0f32.toBits(),
+      allAdjustments,
+      0.0f32.toBits(),
+      0.0f32.toBits()
+    )
+  )
+  checkEq(specification.contentWidth, 181i32)
+  checkEq(specification.contentHeight, 221i32)
+  checkEq(specification.margin, 8i32)
+  checkEq(specification.anchorX, 100i32)
+  checkEq(specification.anchorY, 34i32)
+  checkEq(specification.anchorWidth, 80i32)
+  checkEq(specification.anchorHeight, 36i32)
+  checkEq(specification.anchor, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT)
+  checkEq(specification.gravity, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)
+  checkEq(specification.offsetX, 4i32)
+  checkEq(specification.offsetY, -2i32)
+
+  // Zero-sized anchor on Below + Trailing expands left backward and top backward.
+  val zeroSpecification = compute_positioner_spec(
+    PositionerInput(
+      50.0f32.toBits(),
+      50.0f32.toBits(),
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      100.0f32.toBits(),
+      40.0f32.toBits(),
+      POPUP_SIDE_BELOW,
+      POPUP_ALIGN_TRAILING,
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      allAdjustments,
+      10.0f32.toBits(),
+      5.0f32.toBits()
+    )
+  )
+  checkEq(zeroSpecification.anchorX, 39i32)
+  checkEq(zeroSpecification.anchorY, 44i32)
+  checkEq(zeroSpecification.anchorWidth, 1i32)
+  checkEq(zeroSpecification.anchorHeight, 1i32)
+}
+
+test "provisional_placement and infer_popup_side match Wayland popup geometry" {
+  val provisional = provisional_placement(
+    ProvisionalInput(
+      100.0f32.toBits(),
+      40.0f32.toBits(),
+      80.0f32.toBits(),
+      24.0f32.toBits(),
+      180.5f32.toBits(),
+      220.2f32.toBits(),
+      POPUP_SIDE_BELOW,
+      POPUP_ALIGN_LEADING,
+      6.0f32.toBits(),
+      4.0f32.toBits(),
+      (-2.0f32).toBits()
+    )
+  )
+  checkEq(provisional.side, POPUP_SIDE_BELOW)
+  checkEq(F32.fromBits(provisional.xBits), 104.0f32)
+  checkEq(F32.fromBits(provisional.yBits), 68.0f32)
+  checkEq(F32.fromBits(provisional.widthBits), 181.0f32)
+  checkEq(F32.fromBits(provisional.heightBits), 221.0f32)
+
+  val above = infer_popup_side(
+    InferSideInput(
+      POPUP_SIDE_BELOW,
+      100.0f32.toBits(),
+      40.0f32.toBits(),
+      80.0f32.toBits(),
+      24.0f32.toBits(),
+      100.0f32.toBits(),
+      0.0f32.toBits(),
+      180.0f32.toBits(),
+      20.0f32.toBits()
+    )
+  )
+  checkEq(above, POPUP_SIDE_ABOVE)
+
+  val below = infer_popup_side(
+    InferSideInput(
+      POPUP_SIDE_BELOW,
+      100.0f32.toBits(),
+      40.0f32.toBits(),
+      80.0f32.toBits(),
+      24.0f32.toBits(),
+      100.0f32.toBits(),
+      80.0f32.toBits(),
+      180.0f32.toBits(),
+      20.0f32.toBits()
+    )
+  )
+  checkEq(below, POPUP_SIDE_BELOW)
+
+  val left = infer_popup_side(
+    InferSideInput(
+      POPUP_SIDE_RIGHT,
+      100.0f32.toBits(),
+      40.0f32.toBits(),
+      80.0f32.toBits(),
+      24.0f32.toBits(),
+      10.0f32.toBits(),
+      40.0f32.toBits(),
+      50.0f32.toBits(),
+      24.0f32.toBits()
+    )
+  )
+  checkEq(left, POPUP_SIDE_LEFT)
+}

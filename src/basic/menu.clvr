@@ -1,0 +1,148 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Flyout, menu and menu item.
+
+impl Ui {
+  // menu / flyout / menuItem
+  fun flyout(
+    &mut this,
+    id: String,
+    open: Bool,
+    anchor: Rect,
+    width: F32 = 220.0f32,
+    height: F32 = 160.0f32,
+    body: once(&mut Ui).() -> Unit
+  ): Bool {
+    val palette = theme()
+    popup(
+      id,
+      open,
+      anchor,
+      width,
+      height,
+      PopupPlacement.Below,
+      Style(
+        pad = 6.0f32,
+        gap = 4.0f32,
+        bg = palette.surfaceSecondary,
+        border = palette.borderStrong,
+        borderWidth = palette.borderWidth,
+        radius = palette.radiusOverlay,
+        shadowSigma = 8.0f32
+      ),
+      body
+    )
+  }
+
+  fun menu(
+    &mut this,
+    id: String,
+    open: Bool,
+    anchor: Rect,
+    width: F32 = 220.0f32,
+    height: F32 = 160.0f32,
+    body: once(&mut Ui).() -> Unit
+  ): Bool {
+    val nodeId = childId(id)
+    val menuLabel = id.share()
+    val dismissed = flyout(id, open, anchor, width, height, body)
+    if (open && !dismissed) {
+      val rawBounds =
+        Rect(
+          f32Max(0.0f32, anchor.x),
+          f32Max(0.0f32, anchor.y + anchor.height + 2.0f32),
+          width,
+          height
+        )
+      val a11yBounds = this.snapRect(rawBounds)
+      pushA11yNode(
+        nodeId,
+        A11yRole.Menu,
+        A11Y_FLAG_EXPANDED,
+        a11yBounds,
+        menuLabel,
+        ""
+      )
+    }
+    dismissed
+  }
+
+  fun menuItem(
+    &mut this,
+    id: String,
+    label: String,
+    enabled: Bool = true,
+    onSelect: once() -> Unit
+  ): Bool {
+    val disabled = !enabled
+    val nodeId = childId(id)
+    val itemWidth = f32Max(80.0f32, availableWidth())
+    val itemHeight = 28.0f32
+    val bounds = allocRect(itemWidth, itemHeight)
+    val focused = isFocused(nodeId) && !disabled
+    val press = ctrlPress(this, nodeId, enterActivates = true, disabled = disabled)
+    if (press.clicked) {
+      onSelect()
+      markChanged()
+    }
+
+    val palette = theme()
+    val background = if (disabled) {
+      0u32
+    } else if (press.visualState == INTERACTION_PRESSED) {
+      palette.controlPressed
+    } else if (press.hovered || focused) {
+      palette.controlHover
+    } else {
+      0u32
+    }
+    val textColor = if (disabled) { palette.textDisabled } else { palette.textPrimary }
+    val fontSize = palette.fontSizeBody
+
+    val propertiesHash = ctrlHashStr(
+      ctrlHash2(nodeId, if (disabled) { 1u64 } else { 0u64 }),
+      label
+    )
+    val appearanceHash =
+      ctrlHash2(FNV1A_OFFSET_64, background.toU64() | (textColor.toU64() << 32u64))
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    if (background != 0u32) {
+      val _ = paintQuad(bounds, background, 0u32, 0.0f32, 4.0f32)
+    }
+    paintText(
+      bounds.x + 8.0f32,
+      bounds.y + (bounds.height - fontSize) * 0.5f32,
+      label,
+      fontSize,
+      textColor,
+      false
+    )
+    if (opened) { endPaintNode() }
+    val finalSpan = endSceneSpan(spanStart)
+    markFullRebuild()
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, finalSpan)
+
+    var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE
+    if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Button,
+      nodeFlags,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      NODE_NONE
+    )
+    recordChildMeta(arenaIndex, finalSpan)
+
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    pushA11yNode(nodeId, A11yRole.MenuItem, a11yFlags, bounds, label, "")
+    press.clicked
+  }
+}

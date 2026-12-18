@@ -1,0 +1,976 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.scene.*
+
+// Sound, conservative per-frame partial damage via tile-hashed scene diffing.
+// Hashes every layer-0 primitive (plus offscreen layer contents and clip geometry, excluding volatile
+// draw-order indices and clip-table indices) in true global `(layer, order)` draw order into 64x64
+// physical pixel tiles, then diffs against the previous frame's tile hashes.
+
+data SceneTileGrid(val columns: I32, val rows: I32, val hashes: Buf<U64>)
+
+@noabort
+private fun sdMixU64(hash: U64, value: U64): U64 = damageMixHash(hash, value)
+
+@noabort
+private fun sdMixU32(hash: U64, value: U32): U64 = sdMixU64(hash, value.toU64())
+
+@noabort
+private fun sdMixU32x2(hash: U64, low: U32, high: U32): U64 =
+  sdMixU64(hash, low.toU64() | (high.toU64() << 32u64))
+
+private fun sdHashClip(clip: &ClipCmd): U64 {
+  var hash = DAMAGE_HASH_SEED
+  hash = sdMixU32x2(hash, clip.boundsX, clip.boundsY)
+  hash = sdMixU32x2(hash, clip.boundsWidth, clip.boundsHeight)
+  hash = sdMixU32x2(hash, clip.radiusTopLeft, clip.radiusTopRight)
+  hash = sdMixU32x2(hash, clip.radiusBottomRight, clip.radiusBottomLeft)
+  hash = sdMixU32x2(hash, clip.transformScale, clip.transformTranslateX)
+  hash = sdMixU32x2(hash, clip.transformTranslateY, clip.clipFlags)
+  hash
+}
+
+private data CachedClip(
+  val hash: U64,
+  val scale: F32,
+  val translateX: F32,
+  val translateY: F32,
+  val clipRectangle: IntRect,
+  val valid: Bool
+)
+
+private fun sdBuildClipCache(
+  scene: &GpuScene,
+  widthPixels: I32,
+  heightPixels: I32
+): Buf<CachedClip> {
+  var output = Buf<CachedClip>.withCapacity(scene.clips.len)
+  for (i in 0u64 until scene.clips.len) {
+    val clip = scene.clips[i]
+    val hash = sdHashClip(clip)
+    val clipBounds = clipCmdBounds(clip)
+    val rawScale = bitsToF32(clip.transformScale)
+    val translateX = bitsToF32(clip.transformTranslateX)
+    val translateY = bitsToF32(clip.transformTranslateY)
+    val effectiveScale =
+      if (rawScale == 0.0f32 && translateX == 0.0f32 && translateY == 0.0f32) {
+        1.0f32
+      } else {
+        rawScale
+      }
+    val valid =
+      rectIsFinite(clipBounds) && f32IsFinite(effectiveScale) && effectiveScale > 0.0f32 &&
+      f32IsFinite(translateX) && f32IsFinite(translateY)
+    val clipIntegerRectangle =
+      if (valid) {
+        intRectClip(
+          damageRectInflate(sdRectToIntRect(clipBounds), 1i32),
+          widthPixels,
+          heightPixels
+        )
+      } else {
+        IntRect(0i32, 0i32, 0i32, 0i32)
+      }
+    output.push(
+      CachedClip(
+        hash,
+        if (valid) { effectiveScale } else { scene.scale },
+        translateX,
+        translateY,
+        clipIntegerRectangle,
+        valid
+      )
+    )
+  }
+  output
+}
+
+private fun sdCachedClipHash(cache: &Buf<CachedClip>, clipId: U32): U64 {
+  val clipIndex = clipId.toU64()
+  if (clipIndex < cache.len) { cache[clipIndex].hash } else { DAMAGE_HASH_SEED }
+}
+
+private fun sdCachedClipScale(cache: &Buf<CachedClip>, fallbackScale: F32, clipId: U32): F32 {
+  val clipIndex = clipId.toU64()
+  if (clipIndex < cache.len) { cache[clipIndex].scale } else { fallbackScale }
+}
+
+private fun sdMappedClippedRectFast(
+  cache: &Buf<CachedClip>,
+  fallbackScale: F32,
+  clipId: U32,
+  localBounds: Rect,
+  paddingPixels: I32,
+  widthPixels: I32,
+  heightPixels: I32
+): IntRect {
+  if (!rectIsFinite(localBounds) || localBounds.width <= 0.0f32 || localBounds.height <= 0.0f32) {
+    return IntRect(0i32, 0i32, 0i32, 0i32)
+  }
+  val clipIndex = clipId.toU64()
+  if (clipIndex < cache.len) {
+    val cachedClip = cache[clipIndex]
+    if (!cachedClip.valid || intRectIsEmpty(cachedClip.clipRectangle)) {
+      return IntRect(0i32, 0i32, 0i32, 0i32)
+    }
+    val mapped = Rect(
+      localBounds.x * cachedClip.scale + cachedClip.translateX,
+      localBounds.y * cachedClip.scale + cachedClip.translateY,
+      localBounds.width * cachedClip.scale,
+      localBounds.height * cachedClip.scale
+    )
+    val mappedInteger = damageRectInflate(sdRectToIntRect(mapped), paddingPixels)
+    intRectIntersect(mappedInteger, cachedClip.clipRectangle)
+  } else {
+    val scale = validScale(fallbackScale)
+    val scaled = Rect(
+      localBounds.x * scale,
+      localBounds.y * scale,
+      localBounds.width * scale,
+      localBounds.height * scale
+    )
+    damageRectInflateClipped(sdRectToIntRect(scaled), paddingPixels, widthPixels, heightPixels)
+  }
+}
+
+private fun sdRectToIntRect(rectangle: Rect): IntRect {
+  if (!rectIsFinite(rectangle) || rectangle.width <= 0.0f32 || rectangle.height <= 0.0f32) {
+    return IntRect(0i32, 0i32, 0i32, 0i32)
+  }
+  val floorLeft = clampF32(f32Floor(rectangle.x), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val floorTop = clampF32(f32Floor(rectangle.y), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val ceilingRight =
+    clampF32(f32Ceil(rectangle.x + rectangle.width), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val ceilingBottom =
+    clampF32(f32Ceil(rectangle.y + rectangle.height), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val left = floorLeft.truncI32()
+  val top = floorTop.truncI32()
+  val right = ceilingRight.truncI32()
+  val bottom = ceilingBottom.truncI32()
+  if (right <= left || bottom <= top) {
+    IntRect(0i32, 0i32, 0i32, 0i32)
+  } else {
+    IntRect(left, top, right -% left, bottom -% top)
+  }
+}
+
+private fun sdStampTiles(
+  hashes: &mut Buf<U64>,
+  columns: I32,
+  rows: I32,
+  rectangle: IntRect,
+  primitiveHash: U64
+) {
+  if (columns <= 0i32 || rows <= 0i32 || intRectIsEmpty(rectangle)) { return }
+  val startTileX = damageTileIndex(rectangle.x, columns)
+  val startTileY = damageTileIndex(rectangle.y, rows)
+  val endTileX = damageTileIndex(rectangle.x +% rectangle.width -% 1i32, columns)
+  val endTileY = damageTileIndex(rectangle.y +% rectangle.height -% 1i32, rows)
+  val columnsU64 = columns.toI64().truncU64()
+  var tileY = startTileY
+  while (tileY <= endTileY) decreases ((endTileY.toI64() -% tileY.toI64() +% 1i64).truncU64()) {
+    val rowBase = tileY.toI64().truncU64() *% columnsU64
+    var tileX = startTileX
+    while (tileX <= endTileX) decreases ((endTileX.toI64() -% tileX.toI64() +% 1i64).truncU64()) {
+      val index = rowBase +% tileX.toI64().truncU64()
+      if (index < hashes.len) {
+        hashes[index] = sdMixU64(hashes[index], primitiveHash)
+      }
+      tileX = tileX +% 1i32
+    }
+    tileY = tileY +% 1i32
+  }
+}
+
+private fun sdHashQuad(quad: &QuadCmd, clipHash: U64): U64 {
+  var hash = sdMixU64(0x5155_4144_0000_0001u64, clipHash)
+  hash = sdMixU32x2(hash, quad.boundsX, quad.boundsY)
+  hash = sdMixU32x2(hash, quad.boundsWidth, quad.boundsHeight)
+  hash = sdMixU32x2(hash, quad.backgroundRed, quad.backgroundGreen)
+  hash = sdMixU32x2(hash, quad.backgroundBlue, quad.backgroundAlpha)
+  hash = sdMixU32x2(hash, quad.borderColorRed, quad.borderColorGreen)
+  hash = sdMixU32x2(hash, quad.borderColorBlue, quad.borderColorAlpha)
+  hash = sdMixU32x2(hash, quad.radiusTopLeft, quad.radiusTopRight)
+  hash = sdMixU32x2(hash, quad.radiusBottomRight, quad.radiusBottomLeft)
+  hash = sdMixU32x2(hash, quad.borderWidthLeft, quad.borderWidthTop)
+  sdMixU32x2(hash, quad.borderWidthRight, quad.borderWidthBottom)
+}
+
+private fun sdHashShadow(shadow: &ShadowCmd, clipHash: U64): U64 {
+  var hash = sdMixU64(0x5348_4144_0000_0002u64, clipHash)
+  hash = sdMixU32x2(hash, shadow.inset, shadow.sigma)
+  hash = sdMixU32x2(hash, shadow.boundsX, shadow.boundsY)
+  hash = sdMixU32x2(hash, shadow.boundsWidth, shadow.boundsHeight)
+  hash = sdMixU32x2(hash, shadow.radiusTopLeft, shadow.radiusTopRight)
+  hash = sdMixU32x2(hash, shadow.radiusBottomRight, shadow.radiusBottomLeft)
+  hash = sdMixU32x2(hash, shadow.shadowX, shadow.shadowY)
+  hash = sdMixU32x2(hash, shadow.shadowWidth, shadow.shadowHeight)
+  hash = sdMixU32x2(hash, shadow.shadowRadiusTopLeft, shadow.shadowRadiusTopRight)
+  hash = sdMixU32x2(hash, shadow.shadowRadiusBottomRight, shadow.shadowRadiusBottomLeft)
+  hash = sdMixU32x2(hash, shadow.colorRed, shadow.colorGreen)
+  sdMixU32x2(hash, shadow.colorBlue, shadow.colorAlpha)
+}
+
+private fun sdHashUnderline(underline: &UnderlineCmd, clipHash: U64): U64 {
+  var hash = sdMixU64(0x554e_4445_0000_0003u64, clipHash)
+  hash = sdMixU32x2(hash, underline.wavy, underline.thickness)
+  hash = sdMixU32x2(hash, underline.boundsX, underline.boundsY)
+  hash = sdMixU32x2(hash, underline.boundsWidth, underline.boundsHeight)
+  hash = sdMixU32x2(hash, underline.colorRed, underline.colorGreen)
+  hash = sdMixU32x2(hash, underline.colorBlue, underline.colorAlpha)
+  sdMixU32x2(hash, underline.amplitude, underline.wavelength)
+}
+
+private fun sdHashMono(monochromeSprite: &MonoSpriteCmd, clipHash: U64): U64 {
+  var hash = sdMixU64(0x4d4f_4e4f_0000_0004u64, clipHash)
+  hash = sdMixU32(hash, monochromeSprite.textureId)
+  hash = sdMixU32x2(hash, monochromeSprite.boundsX, monochromeSprite.boundsY)
+  hash = sdMixU32x2(hash, monochromeSprite.boundsWidth, monochromeSprite.boundsHeight)
+  hash = sdMixU32x2(hash, monochromeSprite.colorRed, monochromeSprite.colorGreen)
+  hash = sdMixU32x2(hash, monochromeSprite.colorBlue, monochromeSprite.colorAlpha)
+  hash = sdMixU32x2(hash, monochromeSprite.sourceX, monochromeSprite.sourceY)
+  sdMixU32x2(hash, monochromeSprite.sourceWidth, monochromeSprite.sourceHeight)
+}
+
+private fun sdHashPoly(polychromeSprite: &PolySpriteCmd, clipHash: U64): U64 {
+  var hash = sdMixU64(0x504f_4c59_0000_0005u64, clipHash)
+  hash = sdMixU32x2(hash, polychromeSprite.textureId, polychromeSprite.nearest)
+  hash = sdMixU32x2(hash, polychromeSprite.boundsX, polychromeSprite.boundsY)
+  hash = sdMixU32x2(hash, polychromeSprite.boundsWidth, polychromeSprite.boundsHeight)
+  hash = sdMixU32x2(hash, polychromeSprite.sourceX, polychromeSprite.sourceY)
+  hash = sdMixU32x2(hash, polychromeSprite.sourceWidth, polychromeSprite.sourceHeight)
+  hash = sdMixU32x2(hash, polychromeSprite.radiusTopLeft, polychromeSprite.radiusTopRight)
+  hash = sdMixU32x2(hash, polychromeSprite.radiusBottomRight, polychromeSprite.radiusBottomLeft)
+  hash = sdMixU32x2(hash, polychromeSprite.tintRed, polychromeSprite.tintGreen)
+  sdMixU32x2(hash, polychromeSprite.tintBlue, polychromeSprite.tintAlpha)
+}
+
+private fun sdHashLayer(layer: &LayerCmd, clipHash: U64, sourceContentHash: U64): U64 {
+  var hash = sdMixU64(0x4c41_5952_0000_0006u64, clipHash)
+  hash = sdMixU64(hash, sourceContentHash)
+  hash = sdMixU32x2(hash, layer.flags, layer.opacity)
+  hash = sdMixU32x2(hash, layer.backdropSigma, layer.source)
+  hash = sdMixU32x2(hash, layer.boundsX, layer.boundsY)
+  hash = sdMixU32x2(hash, layer.boundsWidth, layer.boundsHeight)
+  hash = sdMixU32x2(hash, layer.radiusTopLeft, layer.radiusTopRight)
+  hash = sdMixU32x2(hash, layer.radiusBottomRight, layer.radiusBottomLeft)
+  hash = sdMixU32x2(hash, layer.contentBoundsX, layer.contentBoundsY)
+  sdMixU32x2(hash, layer.contentBoundsWidth, layer.contentBoundsHeight)
+}
+
+private fun sdHashPathFill(
+  pathFill: &PathFillCmd,
+  vertices: &Buf<PathVertexCmd>,
+  clipHash: U64
+): U64 {
+  var hash = sdMixU64(0x5041_5448_0000_0007u64, clipHash)
+  hash = sdMixU32x2(hash, pathFill.vertexCount, pathFill.fillRule)
+  hash = sdMixU32x2(hash, pathFill.boundsX, pathFill.boundsY)
+  hash = sdMixU32x2(hash, pathFill.boundsWidth, pathFill.boundsHeight)
+  hash = sdMixU32x2(hash, pathFill.colorRed, pathFill.colorGreen)
+  hash = sdMixU32x2(hash, pathFill.colorBlue, pathFill.colorAlpha)
+  val start = pathFill.vertexStart.toU64()
+  val count = pathFill.vertexCount.toU64()
+  for (i in 0u64 until count) {
+    val vertexIndex = start +% i
+    if (vertexIndex < vertices.len) {
+      val vertex = vertices[vertexIndex]
+      hash = sdMixU32x2(hash, vertex.x, vertex.y)
+      hash = sdMixU32x2(hash, vertex.u, vertex.v)
+    }
+  }
+  hash
+}
+
+private fun sdMixOffscreen(layerHashes: &mut Buf<U64>, layerId: U32, primitiveHash: U64) {
+  val layerIndex = layerId.toU64()
+  if (layerIndex < layerHashes.len) {
+    layerHashes[layerIndex] = sdMixU64(layerHashes[layerIndex], primitiveHash)
+  }
+}
+
+private fun sdComputeOffscreenLayerHashes(
+  scene: &GpuScene,
+  clipCache: &Buf<CachedClip>,
+  quadEnd: U64,
+  shadowEnd: U64,
+  underlineEnd: U64,
+  monochromeEnd: U64,
+  polychromeEnd: U64,
+  layerEnd: U64,
+  pathFillEnd: U64
+): Buf<U64> {
+  var layerHashes = Buf<U64>()
+  if (scene.layers.len == 0u64) { return layerHashes }
+  val count = scene.nextLayerId.toU64() +% 1u64
+  for (_ in 0u64 until count) {
+    layerHashes.push(DAMAGE_HASH_SEED)
+  }
+  var quadHigh = scene.quads.len
+  var shadowHigh = scene.shadows.len
+  var underlineHigh = scene.underlines.len
+  var monochromeHigh = scene.monoSprites.len
+  var polychromeHigh = scene.polySprites.len
+  var layerHigh = scene.layers.len
+  var pathFillHigh = scene.pathFills.len
+  var totalRemaining =
+    (if (quadHigh > quadEnd) { quadHigh - quadEnd } else { 0u64 }) +%
+    (if (shadowHigh > shadowEnd) { shadowHigh - shadowEnd } else { 0u64 }) +%
+    (if (underlineHigh > underlineEnd) { underlineHigh - underlineEnd } else { 0u64 }) +%
+    (if (monochromeHigh > monochromeEnd) { monochromeHigh - monochromeEnd } else { 0u64 }) +%
+    (if (polychromeHigh > polychromeEnd) { polychromeHigh - polychromeEnd } else { 0u64 }) +%
+    (if (layerHigh > layerEnd) { layerHigh - layerEnd } else { 0u64 }) +%
+    (if (pathFillHigh > pathFillEnd) { pathFillHigh - pathFillEnd } else { 0u64 })
+  // Process offscreen layers in strictly descending `layer` id and ascending `order` within each
+  // layer via a unified 7-way merge. Descending layer order ensures nested child layers
+  // (`layer.source > layer.layer`) finish hashing before their parent `LayerCmd` reads `layerHashes[layer.source]`.
+  while (totalRemaining > 0u64) decreases (totalRemaining) {
+    var currentLayer = 0u32
+    if (
+      quadHigh > quadEnd && quadHigh <= scene.quads.len &&
+        scene.quads[quadHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.quads[quadHigh - 1u64].layer
+    }
+    if (
+      shadowHigh > shadowEnd && shadowHigh <= scene.shadows.len &&
+        scene.shadows[shadowHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.shadows[shadowHigh - 1u64].layer
+    }
+    if (
+      underlineHigh > underlineEnd && underlineHigh <= scene.underlines.len &&
+        scene.underlines[underlineHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.underlines[underlineHigh - 1u64].layer
+    }
+    if (
+      monochromeHigh > monochromeEnd && monochromeHigh <= scene.monoSprites.len &&
+        scene.monoSprites[monochromeHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.monoSprites[monochromeHigh - 1u64].layer
+    }
+    if (
+      polychromeHigh > polychromeEnd && polychromeHigh <= scene.polySprites.len &&
+        scene.polySprites[polychromeHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.polySprites[polychromeHigh - 1u64].layer
+    }
+    if (
+      layerHigh > layerEnd && layerHigh <= scene.layers.len &&
+        scene.layers[layerHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.layers[layerHigh - 1u64].layer
+    }
+    if (
+      pathFillHigh > pathFillEnd && pathFillHigh <= scene.pathFills.len &&
+        scene.pathFills[pathFillHigh - 1u64].layer > currentLayer
+    ) {
+      currentLayer = scene.pathFills[pathFillHigh - 1u64].layer
+    }
+    if (currentLayer == 0u32) { break }
+
+    var quadLow = quadHigh
+    while (
+      quadLow > quadEnd && quadLow <= scene.quads.len &&
+        scene.quads[quadLow - 1u64].layer == currentLayer
+    ) decreases (quadLow) {
+      quadLow = quadLow - 1u64
+    }
+    var shadowLow = shadowHigh
+    while (
+      shadowLow > shadowEnd && shadowLow <= scene.shadows.len &&
+        scene.shadows[shadowLow - 1u64].layer == currentLayer
+    ) decreases (shadowLow) {
+      shadowLow = shadowLow - 1u64
+    }
+    var underlineLow = underlineHigh
+    while (
+      underlineLow > underlineEnd && underlineLow <= scene.underlines.len &&
+        scene.underlines[underlineLow - 1u64].layer == currentLayer
+    ) decreases (underlineLow) {
+      underlineLow = underlineLow - 1u64
+    }
+    var monochromeLow = monochromeHigh
+    while (
+      monochromeLow > monochromeEnd && monochromeLow <= scene.monoSprites.len &&
+        scene.monoSprites[monochromeLow - 1u64].layer == currentLayer
+    ) decreases (monochromeLow) {
+      monochromeLow = monochromeLow - 1u64
+    }
+    var polychromeLow = polychromeHigh
+    while (
+      polychromeLow > polychromeEnd && polychromeLow <= scene.polySprites.len &&
+        scene.polySprites[polychromeLow - 1u64].layer == currentLayer
+    ) decreases (polychromeLow) {
+      polychromeLow = polychromeLow - 1u64
+    }
+    var layerLow = layerHigh
+    while (
+      layerLow > layerEnd && layerLow <= scene.layers.len &&
+        scene.layers[layerLow - 1u64].layer == currentLayer
+    ) decreases (layerLow) {
+      layerLow = layerLow - 1u64
+    }
+    var pathFillLow = pathFillHigh
+    while (
+      pathFillLow > pathFillEnd && pathFillLow <= scene.pathFills.len &&
+        scene.pathFills[pathFillLow - 1u64].layer == currentLayer
+    ) decreases (pathFillLow) {
+      pathFillLow = pathFillLow - 1u64
+    }
+
+    val consumed =
+      (if (quadHigh > quadLow) { quadHigh - quadLow } else { 0u64 }) +%
+      (if (shadowHigh > shadowLow) { shadowHigh - shadowLow } else { 0u64 }) +%
+      (if (underlineHigh > underlineLow) { underlineHigh - underlineLow } else { 0u64 }) +%
+      (if (monochromeHigh > monochromeLow) { monochromeHigh - monochromeLow } else { 0u64 }) +%
+      (if (polychromeHigh > polychromeLow) { polychromeHigh - polychromeLow } else { 0u64 }) +%
+      (if (layerHigh > layerLow) { layerHigh - layerLow } else { 0u64 }) +%
+      (if (pathFillHigh > pathFillLow) { pathFillHigh - pathFillLow } else { 0u64 })
+    if (consumed == 0u64) { break }
+
+    var quadIndex = quadLow
+    var shadowIndex = shadowLow
+    var underlineIndex = underlineLow
+    var monochromeIndex = monochromeLow
+    var polychromeIndex = polychromeLow
+    var layerIndex = layerLow
+    var pathFillIndex = pathFillLow
+    var layerRemaining = consumed
+    while (layerRemaining > 0u64) decreases (layerRemaining) {
+      var bestKind = 0u32
+      var bestOrder = 0xffff_ffffu32
+      if (quadIndex < quadHigh && quadIndex < scene.quads.len) {
+        bestOrder = scene.quads[quadIndex].order
+        bestKind = 1u32
+      }
+      if (
+        shadowIndex < shadowHigh && shadowIndex < scene.shadows.len &&
+          (bestKind == 0u32 || scene.shadows[shadowIndex].order < bestOrder)
+      ) {
+        bestOrder = scene.shadows[shadowIndex].order
+        bestKind = 2u32
+      }
+      if (
+        underlineIndex < underlineHigh && underlineIndex < scene.underlines.len &&
+          (bestKind == 0u32 || scene.underlines[underlineIndex].order < bestOrder)
+      ) {
+        bestOrder = scene.underlines[underlineIndex].order
+        bestKind = 3u32
+      }
+      if (
+        monochromeIndex < monochromeHigh && monochromeIndex < scene.monoSprites.len &&
+          (bestKind == 0u32 || scene.monoSprites[monochromeIndex].order < bestOrder)
+      ) {
+        bestOrder = scene.monoSprites[monochromeIndex].order
+        bestKind = 4u32
+      }
+      if (
+        polychromeIndex < polychromeHigh && polychromeIndex < scene.polySprites.len &&
+          (bestKind == 0u32 || scene.polySprites[polychromeIndex].order < bestOrder)
+      ) {
+        bestOrder = scene.polySprites[polychromeIndex].order
+        bestKind = 5u32
+      }
+      if (
+        layerIndex < layerHigh && layerIndex < scene.layers.len &&
+          (bestKind == 0u32 || scene.layers[layerIndex].order < bestOrder)
+      ) {
+        bestOrder = scene.layers[layerIndex].order
+        bestKind = 6u32
+      }
+      if (
+        pathFillIndex < pathFillHigh && pathFillIndex < scene.pathFills.len &&
+          (bestKind == 0u32 || scene.pathFills[pathFillIndex].order < bestOrder)
+      ) {
+        bestOrder = scene.pathFills[pathFillIndex].order
+        bestKind = 7u32
+      }
+
+      if (bestKind == 1u32 && quadIndex < quadHigh && quadIndex < scene.quads.len) {
+        val quad = scene.quads[quadIndex]
+        quadIndex = quadIndex +% 1u64
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashQuad(quad, sdCachedClipHash(clipCache, quad.clip))
+        )
+      } else if (bestKind == 2u32 && shadowIndex < shadowHigh && shadowIndex < scene.shadows.len) {
+        val shadow = scene.shadows[shadowIndex]
+        shadowIndex = shadowIndex +% 1u64
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashShadow(shadow, sdCachedClipHash(clipCache, shadow.clip))
+        )
+      } else if (
+        bestKind == 3u32 && underlineIndex < underlineHigh && underlineIndex < scene.underlines.len
+      ) {
+        val underline = scene.underlines[underlineIndex]
+        underlineIndex = underlineIndex +% 1u64
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashUnderline(underline, sdCachedClipHash(clipCache, underline.clip))
+        )
+      } else if (
+        bestKind == 4u32 && monochromeIndex < monochromeHigh &&
+          monochromeIndex < scene.monoSprites.len
+      ) {
+        val monochromeSprite = scene.monoSprites[monochromeIndex]
+        monochromeIndex = monochromeIndex +% 1u64
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashMono(monochromeSprite, sdCachedClipHash(clipCache, monochromeSprite.clip))
+        )
+      } else if (
+        bestKind == 5u32 && polychromeIndex < polychromeHigh &&
+          polychromeIndex < scene.polySprites.len
+      ) {
+        val polychromeSprite = scene.polySprites[polychromeIndex]
+        polychromeIndex = polychromeIndex +% 1u64
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashPoly(polychromeSprite, sdCachedClipHash(clipCache, polychromeSprite.clip))
+        )
+      } else if (bestKind == 6u32 && layerIndex < layerHigh && layerIndex < scene.layers.len) {
+        val layer = scene.layers[layerIndex]
+        layerIndex = layerIndex +% 1u64
+        val sourceHash =
+          if (layer.source.toU64() < layerHashes.len) {
+            layerHashes[layer.source.toU64()]
+          } else {
+            DAMAGE_HASH_SEED
+          }
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashLayer(layer, sdCachedClipHash(clipCache, layer.clip), sourceHash)
+        )
+      } else if (
+        bestKind == 7u32 && pathFillIndex < pathFillHigh && pathFillIndex < scene.pathFills.len
+      ) {
+        val pathFill = scene.pathFills[pathFillIndex]
+        pathFillIndex = pathFillIndex +% 1u64
+        sdMixOffscreen(
+          layerHashes,
+          currentLayer,
+          sdHashPathFill(pathFill, scene.pathVertices, sdCachedClipHash(clipCache, pathFill.clip))
+        )
+      } else {
+        break
+      }
+      layerRemaining = layerRemaining - 1u64
+    }
+
+    quadHigh = quadLow
+    shadowHigh = shadowLow
+    underlineHigh = underlineLow
+    monochromeHigh = monochromeLow
+    polychromeHigh = polychromeLow
+    layerHigh = layerLow
+    pathFillHigh = pathFillLow
+    if (consumed > totalRemaining) { break }
+    totalRemaining = totalRemaining - consumed
+  }
+  layerHashes
+}
+
+private fun sdGlyphOverhangPad(monochromeSprite: &MonoSpriteCmd, clipScale: F32): I32 {
+  val height = bitsToF32(monochromeSprite.boundsHeight) * clipScale
+  if (!f32IsFinite(height) || height <= 0.0f32) { return 4i32 }
+  val raw = f32Ceil(height * 0.35f32)
+  val clamped = clampF32(raw, 4.0f32, 32.0f32)
+  clamped.truncI32()
+}
+
+private fun sdUnderlinePad(underline: &UnderlineCmd, clipScale: F32): I32 {
+  val thickness = bitsToF32(underline.thickness)
+  val amplitude = if (underline.wavy != 0u32) { bitsToF32(underline.amplitude) } else { 0.0f32 }
+  val total = (if (f32IsFinite(thickness) && thickness > 0.0f32) { thickness } else { 0.0f32 }) +
+    (if (f32IsFinite(amplitude) && amplitude > 0.0f32) { amplitude } else { 0.0f32 })
+  val pixels = clampF32(f32Ceil(total * clipScale), 0.0f32, 64.0f32)
+  pixels.truncI32() +% 2i32
+}
+
+/// Computes a 64x64 tile-hash grid for `scene` (which must already be sorted by `(layer, order)`).
+fun sceneComputeTileHashes(scene: &GpuScene, widthPixels: I32, heightPixels: I32): SceneTileGrid {
+  val width = if (widthPixels > 0i32) { widthPixels } else { 0i32 }
+  val height = if (heightPixels > 0i32) { heightPixels } else { 0i32 }
+  val columns = damageTileCount(width)
+  val rows = damageTileCount(height)
+  val tileCount = (columns.toI64() *% rows.toI64()).truncU64()
+  var hashes = Buf<U64>.withCapacity(tileCount)
+  for (_ in 0u64 until tileCount) {
+    hashes.push(DAMAGE_HASH_SEED)
+  }
+  if (tileCount == 0u64) {
+    return SceneTileGrid(columns, rows, hashes)
+  }
+
+  val clipCache = sdBuildClipCache(scene, width, height)
+
+  // Prefix lengths of layer-0 primitives in each already-sorted buffer.
+  var quadEnd = 0u64
+  while (quadEnd < scene.quads.len && scene.quads[quadEnd].layer == 0u32)
+    decreases (scene.quads.len - quadEnd)
+  {
+    quadEnd = quadEnd +% 1u64
+  }
+  var shadowEnd = 0u64
+  while (shadowEnd < scene.shadows.len && scene.shadows[shadowEnd].layer == 0u32)
+    decreases (scene.shadows.len - shadowEnd)
+  {
+    shadowEnd = shadowEnd +% 1u64
+  }
+  var underlineEnd = 0u64
+  while (underlineEnd < scene.underlines.len && scene.underlines[underlineEnd].layer == 0u32)
+    decreases (scene.underlines.len - underlineEnd)
+  {
+    underlineEnd = underlineEnd +% 1u64
+  }
+  var monochromeEnd = 0u64
+  while (monochromeEnd < scene.monoSprites.len && scene.monoSprites[monochromeEnd].layer == 0u32)
+    decreases (scene.monoSprites.len - monochromeEnd)
+  {
+    monochromeEnd = monochromeEnd +% 1u64
+  }
+  var polychromeEnd = 0u64
+  while (polychromeEnd < scene.polySprites.len && scene.polySprites[polychromeEnd].layer == 0u32)
+    decreases (scene.polySprites.len - polychromeEnd)
+  {
+    polychromeEnd = polychromeEnd +% 1u64
+  }
+  var layerEnd = 0u64
+  while (layerEnd < scene.layers.len && scene.layers[layerEnd].layer == 0u32)
+    decreases (scene.layers.len - layerEnd)
+  {
+    layerEnd = layerEnd +% 1u64
+  }
+  var pathFillEnd = 0u64
+  while (pathFillEnd < scene.pathFills.len && scene.pathFills[pathFillEnd].layer == 0u32)
+    decreases (scene.pathFills.len - pathFillEnd)
+  {
+    pathFillEnd = pathFillEnd +% 1u64
+  }
+
+  val layerHashes = sdComputeOffscreenLayerHashes(
+    scene,
+    clipCache,
+    quadEnd,
+    shadowEnd,
+    underlineEnd,
+    monochromeEnd,
+    polychromeEnd,
+    layerEnd,
+    pathFillEnd
+  )
+
+  // 7-way merge in ascending global `order` across all layer-0 primitive streams.
+  var quadIndex = 0u64
+  var shadowIndex = 0u64
+  var underlineIndex = 0u64
+  var monochromeIndex = 0u64
+  var polychromeIndex = 0u64
+  var layerIndex = 0u64
+  var pathFillIndex = 0u64
+  var remaining =
+    quadEnd +% shadowEnd +% underlineEnd +% monochromeEnd +% polychromeEnd +% layerEnd +%
+    pathFillEnd
+  while (remaining > 0u64) decreases (remaining) {
+    var bestKind = 0u32
+    var bestOrder = 0xffff_ffffu32
+    if (quadIndex < quadEnd) {
+      bestOrder = scene.quads[quadIndex].order
+      bestKind = 1u32
+    }
+    if (shadowIndex < shadowEnd && (bestKind == 0u32 || scene.shadows[shadowIndex].order < bestOrder)) {
+      bestOrder = scene.shadows[shadowIndex].order
+      bestKind = 2u32
+    }
+    if (
+      underlineIndex < underlineEnd &&
+        (bestKind == 0u32 || scene.underlines[underlineIndex].order < bestOrder)
+    ) {
+      bestOrder = scene.underlines[underlineIndex].order
+      bestKind = 3u32
+    }
+    if (
+      monochromeIndex < monochromeEnd &&
+        (bestKind == 0u32 || scene.monoSprites[monochromeIndex].order < bestOrder)
+    ) {
+      bestOrder = scene.monoSprites[monochromeIndex].order
+      bestKind = 4u32
+    }
+    if (
+      polychromeIndex < polychromeEnd &&
+        (bestKind == 0u32 || scene.polySprites[polychromeIndex].order < bestOrder)
+    ) {
+      bestOrder = scene.polySprites[polychromeIndex].order
+      bestKind = 5u32
+    }
+    if (layerIndex < layerEnd && (bestKind == 0u32 || scene.layers[layerIndex].order < bestOrder)) {
+      bestOrder = scene.layers[layerIndex].order
+      bestKind = 6u32
+    }
+    if (
+      pathFillIndex < pathFillEnd &&
+        (bestKind == 0u32 || scene.pathFills[pathFillIndex].order < bestOrder)
+    ) {
+      bestOrder = scene.pathFills[pathFillIndex].order
+      bestKind = 7u32
+    }
+
+    if (bestKind == 1u32 && quadIndex < quadEnd) {
+      val quad = scene.quads[quadIndex]
+      quadIndex = quadIndex +% 1u64
+      val rectangle = Rect(
+        bitsToF32(quad.boundsX),
+        bitsToF32(quad.boundsY),
+        bitsToF32(quad.boundsWidth),
+        bitsToF32(quad.boundsHeight)
+      )
+      val physicalBounds =
+        sdMappedClippedRectFast(clipCache, scene.scale, quad.clip, rectangle, 1i32, width, height)
+      if (!intRectIsEmpty(physicalBounds)) {
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashQuad(quad, sdCachedClipHash(clipCache, quad.clip))
+        )
+      }
+    } else if (bestKind == 2u32 && shadowIndex < shadowEnd) {
+      val shadow = scene.shadows[shadowIndex]
+      shadowIndex = shadowIndex +% 1u64
+      val boxRectangle = Rect(
+        bitsToF32(shadow.boundsX),
+        bitsToF32(shadow.boundsY),
+        bitsToF32(shadow.boundsWidth),
+        bitsToF32(shadow.boundsHeight)
+      )
+      val shapeRectangle = Rect(
+        bitsToF32(shadow.shadowX),
+        bitsToF32(shadow.shadowY),
+        bitsToF32(shadow.shadowWidth),
+        bitsToF32(shadow.shadowHeight)
+      )
+      val combined = rectUnion(boxRectangle, shapeRectangle)
+      val scale = sdCachedClipScale(clipCache, scene.scale, shadow.clip)
+      val padding = damageBlurPadPx(bitsToF32(shadow.sigma) * scale) +% 2i32
+      val physicalBounds =
+        sdMappedClippedRectFast(
+          clipCache,
+          scene.scale,
+          shadow.clip,
+          combined,
+          padding,
+          width,
+          height
+        )
+      if (!intRectIsEmpty(physicalBounds)) {
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashShadow(shadow, sdCachedClipHash(clipCache, shadow.clip))
+        )
+      }
+    } else if (bestKind == 3u32 && underlineIndex < underlineEnd) {
+      val underline = scene.underlines[underlineIndex]
+      underlineIndex = underlineIndex +% 1u64
+      val rectangle = Rect(
+        bitsToF32(underline.boundsX),
+        bitsToF32(underline.boundsY),
+        bitsToF32(underline.boundsWidth),
+        bitsToF32(underline.boundsHeight)
+      )
+      val scale = sdCachedClipScale(clipCache, scene.scale, underline.clip)
+      val physicalBounds = sdMappedClippedRectFast(
+        clipCache,
+        scene.scale,
+        underline.clip,
+        rectangle,
+        sdUnderlinePad(underline, scale),
+        width,
+        height
+      )
+      if (!intRectIsEmpty(physicalBounds)) {
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashUnderline(underline, sdCachedClipHash(clipCache, underline.clip))
+        )
+      }
+    } else if (bestKind == 4u32 && monochromeIndex < monochromeEnd) {
+      val monochromeSprite = scene.monoSprites[monochromeIndex]
+      monochromeIndex = monochromeIndex +% 1u64
+      val rectangle = Rect(
+        bitsToF32(monochromeSprite.boundsX),
+        bitsToF32(monochromeSprite.boundsY),
+        bitsToF32(monochromeSprite.boundsWidth),
+        bitsToF32(monochromeSprite.boundsHeight)
+      )
+      val scale = sdCachedClipScale(clipCache, scene.scale, monochromeSprite.clip)
+      val physicalBounds = sdMappedClippedRectFast(
+        clipCache,
+        scene.scale,
+        monochromeSprite.clip,
+        rectangle,
+        sdGlyphOverhangPad(monochromeSprite, scale),
+        width,
+        height
+      )
+      if (!intRectIsEmpty(physicalBounds)) {
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashMono(monochromeSprite, sdCachedClipHash(clipCache, monochromeSprite.clip))
+        )
+      }
+    } else if (bestKind == 5u32 && polychromeIndex < polychromeEnd) {
+      val polychromeSprite = scene.polySprites[polychromeIndex]
+      polychromeIndex = polychromeIndex +% 1u64
+      val rectangle = Rect(
+        bitsToF32(polychromeSprite.boundsX),
+        bitsToF32(polychromeSprite.boundsY),
+        bitsToF32(polychromeSprite.boundsWidth),
+        bitsToF32(polychromeSprite.boundsHeight)
+      )
+      val physicalBounds = sdMappedClippedRectFast(
+        clipCache,
+        scene.scale,
+        polychromeSprite.clip,
+        rectangle,
+        1i32,
+        width,
+        height
+      )
+      if (!intRectIsEmpty(physicalBounds)) {
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashPoly(polychromeSprite, sdCachedClipHash(clipCache, polychromeSprite.clip))
+        )
+      }
+    } else if (bestKind == 6u32 && layerIndex < layerEnd) {
+      val layer = scene.layers[layerIndex]
+      layerIndex = layerIndex +% 1u64
+      val rectangle = Rect(
+        bitsToF32(layer.boundsX),
+        bitsToF32(layer.boundsY),
+        bitsToF32(layer.boundsWidth),
+        bitsToF32(layer.boundsHeight)
+      )
+      val scale = sdCachedClipScale(clipCache, scene.scale, layer.clip)
+      val padding = damageBlurPadPx(bitsToF32(layer.backdropSigma) * scale) +% 2i32
+      val physicalBounds = sdMappedClippedRectFast(
+        clipCache,
+        scene.scale,
+        layer.clip,
+        rectangle,
+        padding,
+        width,
+        height
+      )
+      if (!intRectIsEmpty(physicalBounds)) {
+        val sourceHash =
+          if (layer.source.toU64() < layerHashes.len) {
+            layerHashes[layer.source.toU64()]
+          } else {
+            DAMAGE_HASH_SEED
+          }
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashLayer(layer, sdCachedClipHash(clipCache, layer.clip), sourceHash)
+        )
+      }
+    } else if (bestKind == 7u32 && pathFillIndex < pathFillEnd) {
+      val pathFill = scene.pathFills[pathFillIndex]
+      pathFillIndex = pathFillIndex +% 1u64
+      val rectangle = Rect(
+        bitsToF32(pathFill.boundsX),
+        bitsToF32(pathFill.boundsY),
+        bitsToF32(pathFill.boundsWidth),
+        bitsToF32(pathFill.boundsHeight)
+      )
+      val physicalBounds = sdMappedClippedRectFast(
+        clipCache,
+        scene.scale,
+        pathFill.clip,
+        rectangle,
+        1i32,
+        width,
+        height
+      )
+      if (!intRectIsEmpty(physicalBounds)) {
+        sdStampTiles(
+          hashes,
+          columns,
+          rows,
+          physicalBounds,
+          sdHashPathFill(pathFill, scene.pathVertices, sdCachedClipHash(clipCache, pathFill.clip))
+        )
+      }
+    } else {
+      break
+    }
+    remaining = remaining - 1u64
+  }
+
+  SceneTileGrid(columns, rows, hashes)
+}
+
+/// Diffs `previousHashes` and `currentGrid` into `DamageKind.None`, `Partial` (<= 16 disjoint rects,
+/// <= 85% viewport area), or `Full`.
+fun sceneDiffTileHashes(
+  previousColumns: I32,
+  previousRows: I32,
+  previousHashes: &Buf<U64>,
+  currentGrid: &SceneTileGrid,
+  widthPixels: I32,
+  heightPixels: I32
+): DamageResult {
+  if (widthPixels <= 0i32 || heightPixels <= 0i32) {
+    return DamageResult(DamageKind.None, Buf<IntRect>())
+  }
+  val tileCount = currentGrid.hashes.len
+  if (
+    previousColumns != currentGrid.columns || previousRows != currentGrid.rows ||
+      previousHashes.len != tileCount || tileCount == 0u64
+  ) {
+    var fullRectangles = Buf<IntRect>()
+    fullRectangles.push(IntRect(0i32, 0i32, widthPixels, heightPixels))
+    return DamageResult(DamageKind.Full, fullRectangles)
+  }
+  var dirty = Buf<U8>.withCapacity(tileCount)
+  var anyDirty = false
+  for (i in 0u64 until tileCount) {
+    if (previousHashes[i] != currentGrid.hashes[i]) {
+      dirty.push(1u8)
+      anyDirty = true
+    } else {
+      dirty.push(0u8)
+    }
+  }
+  if (!anyDirty) {
+    return DamageResult(DamageKind.None, Buf<IntRect>())
+  }
+  tilesToDamageResult(dirty, currentGrid.columns, currentGrid.rows, widthPixels, heightPixels)
+}

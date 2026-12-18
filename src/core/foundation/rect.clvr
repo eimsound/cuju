@@ -1,0 +1,291 @@
+package cuju
+
+// Rect and IntRect algebra: inset, containment, intersection, union, clipping and area.
+
+fun rectInset(rectangle: Rect, edges: Edges): Rect {
+  val width = f32Max(0.0f32, rectangle.width - (edges.left + edges.right))
+  val height = f32Max(0.0f32, rectangle.height - (edges.top + edges.bottom))
+  Rect(rectangle.x + edges.left, rectangle.y + edges.top, width, height)
+}
+
+fun rectContains(rectangle: Rect, pointX: F32, pointY: F32): Bool =
+  rectangle.width > 0.0f32 && rectangle.height > 0.0f32 && pointX >= rectangle.x &&
+  pointY >= rectangle.y && pointX < rectangle.x + rectangle.width &&
+  pointY < rectangle.y + rectangle.height
+
+fun rectIntersect(first: Rect, second: Rect): Rect {
+  if (
+    first.width <= 0.0f32 || first.height <= 0.0f32 || second.width <= 0.0f32 ||
+      second.height <= 0.0f32
+  ) {
+    return rectZero()
+  }
+  val left = f32Max(first.x, second.x)
+  val top = f32Max(first.y, second.y)
+  val right = f32Min(first.x + first.width, second.x + second.width)
+  val bottom = f32Min(first.y + first.height, second.y + second.height)
+  if (right <= left || bottom <= top) { return rectZero() }
+  Rect(left, top, right - left, bottom - top)
+}
+
+fun rectUnion(first: Rect, second: Rect): Rect {
+  val firstEmpty = first.width <= 0.0f32 || first.height <= 0.0f32
+  val secondEmpty = second.width <= 0.0f32 || second.height <= 0.0f32
+  if (firstEmpty && secondEmpty) { return rectZero() }
+  if (firstEmpty) { return second }
+  if (secondEmpty) { return first }
+  val left = f32Min(first.x, second.x)
+  val top = f32Min(first.y, second.y)
+  val right = f32Max(first.x + first.width, second.x + second.width)
+  val bottom = f32Max(first.y + first.height, second.y + second.height)
+  Rect(left, top, right - left, bottom - top)
+}
+
+fun intRectIntersect(first: IntRect, second: IntRect): IntRect {
+  if (
+    first.width <= 0i32 || first.height <= 0i32 || second.width <= 0i32 || second.height <= 0i32
+  ) {
+    return IntRect(0i32, 0i32, 0i32, 0i32)
+  }
+  val firstLeft = first.x.toI64()
+  val firstTop = first.y.toI64()
+  val firstRight = firstLeft +% first.width.toI64()
+  val firstBottom = firstTop +% first.height.toI64()
+  val secondLeft = second.x.toI64()
+  val secondTop = second.y.toI64()
+  val secondRight = secondLeft +% second.width.toI64()
+  val secondBottom = secondTop +% second.height.toI64()
+  val left = maxI64(firstLeft, secondLeft)
+  val top = maxI64(firstTop, secondTop)
+  val right = minI64(firstRight, secondRight)
+  val bottom = minI64(firstBottom, secondBottom)
+  if (right <= left || bottom <= top) {
+    return IntRect(0i32, 0i32, 0i32, 0i32)
+  }
+  IntRect(left.truncI32(), top.truncI32(), (right -% left).truncI32(), (bottom -% top).truncI32())
+}
+
+fun intRectUnion(first: IntRect, second: IntRect): IntRect {
+  val firstEmpty = first.width <= 0i32 || first.height <= 0i32
+  val secondEmpty = second.width <= 0i32 || second.height <= 0i32
+  if (firstEmpty && secondEmpty) { return IntRect(0i32, 0i32, 0i32, 0i32) }
+  if (firstEmpty) { return second }
+  if (secondEmpty) { return first }
+  val firstLeft = first.x.toI64()
+  val firstTop = first.y.toI64()
+  val firstRight = firstLeft +% first.width.toI64()
+  val firstBottom = firstTop +% first.height.toI64()
+  val secondLeft = second.x.toI64()
+  val secondTop = second.y.toI64()
+  val secondRight = secondLeft +% second.width.toI64()
+  val secondBottom = secondTop +% second.height.toI64()
+  val left = minI64(firstLeft, secondLeft)
+  val top = minI64(firstTop, secondTop)
+  val right = maxI64(firstRight, secondRight)
+  val bottom = maxI64(firstBottom, secondBottom)
+  val width = minI64(right -% left, 2147483647i64)
+  val height = minI64(bottom -% top, 2147483647i64)
+  IntRect(left.truncI32(), top.truncI32(), width.truncI32(), height.truncI32())
+}
+
+@noabort
+fun intRectIsEmpty(rectangle: IntRect): Bool = rectangle.width <= 0i32 || rectangle.height <= 0i32
+
+@noabort
+fun intRectContains(outer: IntRect, inner: IntRect): Bool =
+  if (intRectIsEmpty(inner)) {
+    true
+  } else if (intRectIsEmpty(outer)) {
+    false
+  } else {
+    val outerLeft = outer.x.toI64()
+    val outerTop = outer.y.toI64()
+    val outerRight = outerLeft +% outer.width.toI64()
+    val outerBottom = outerTop +% outer.height.toI64()
+    val innerLeft = inner.x.toI64()
+    val innerTop = inner.y.toI64()
+    val innerRight = innerLeft +% inner.width.toI64()
+    val innerBottom = innerTop +% inner.height.toI64()
+    outerLeft <= innerLeft && outerTop <= innerTop && outerRight >= innerRight &&
+      outerBottom >= innerBottom
+  }
+
+@noabort
+fun intRectDisjoint(first: IntRect, second: IntRect): Bool =
+  if (intRectIsEmpty(first) || intRectIsEmpty(second)) {
+    true
+  } else {
+    val firstLeft = first.x.toI64()
+    val firstTop = first.y.toI64()
+    val firstRight = firstLeft +% first.width.toI64()
+    val firstBottom = firstTop +% first.height.toI64()
+    val secondLeft = second.x.toI64()
+    val secondTop = second.y.toI64()
+    val secondRight = secondLeft +% second.width.toI64()
+    val secondBottom = secondTop +% second.height.toI64()
+    firstRight <= secondLeft || secondRight <= firstLeft || firstBottom <= secondTop ||
+      secondBottom <= firstTop
+  }
+
+@noabort
+fun intRectAreaI64(rectangle: IntRect): I64 =
+  if (intRectIsEmpty(rectangle)) { 0i64 } else {
+    rectangle.width.toI64() *% rectangle.height.toI64()
+  }
+
+@noabort
+fun intRectClip(rectangle: IntRect, viewportWidth: I32, viewportHeight: I32): IntRect =
+  if (viewportWidth <= 0i32 || viewportHeight <= 0i32 || intRectIsEmpty(rectangle)) {
+    IntRect(0i32, 0i32, 0i32, 0i32)
+  } else {
+    val rectangleLeft = rectangle.x.toI64()
+    val rectangleTop = rectangle.y.toI64()
+    val rectangleRight = rectangleLeft +% rectangle.width.toI64()
+    val rectangleBottom = rectangleTop +% rectangle.height.toI64()
+    val viewportWidth64 = viewportWidth.toI64()
+    val viewportHeight64 = viewportHeight.toI64()
+    val left = if (rectangleLeft > 0i64) { rectangleLeft } else { 0i64 }
+    val top = if (rectangleTop > 0i64) { rectangleTop } else { 0i64 }
+    val right = if (rectangleRight < viewportWidth64) { rectangleRight } else { viewportWidth64 }
+    val bottom =
+      if (rectangleBottom < viewportHeight64) { rectangleBottom } else { viewportHeight64 }
+    if (right <= left || bottom <= top) {
+      IntRect(0i32, 0i32, 0i32, 0i32)
+    } else {
+      IntRect(
+        left.truncI32(),
+        top.truncI32(),
+        (right -% left).truncI32(),
+        (bottom -% top).truncI32()
+      )
+    }
+  }
+
+law intRectIntersect_comm(
+  firstX: I32,
+  firstY: I32,
+  firstWidth: I32,
+  firstHeight: I32,
+  secondX: I32,
+  secondY: I32,
+  secondWidth: I32,
+  secondHeight: I32
+):
+  intRectEq(
+    intRectIntersect(
+      IntRect(firstX, firstY, firstWidth, firstHeight),
+      IntRect(secondX, secondY, secondWidth, secondHeight)
+    ),
+    intRectIntersect(
+      IntRect(secondX, secondY, secondWidth, secondHeight),
+      IntRect(firstX, firstY, firstWidth, firstHeight)
+    )
+  )
+  proof by simp
+
+law intRectIntersect_idempotent(firstX: I32, firstY: I32, firstWidth: I32, firstHeight: I32):
+  (firstWidth <= 0i32 || firstHeight <= 0i32) ||
+  intRectEq(
+    intRectIntersect(
+      IntRect(firstX, firstY, firstWidth, firstHeight),
+      IntRect(firstX, firstY, firstWidth, firstHeight)
+    ),
+    IntRect(firstX, firstY, firstWidth, firstHeight)
+  )
+  proof by simp
+
+law intRectUnion_comm(
+  firstX: I32,
+  firstY: I32,
+  firstWidth: I32,
+  firstHeight: I32,
+  secondX: I32,
+  secondY: I32,
+  secondWidth: I32,
+  secondHeight: I32
+):
+  intRectEq(
+    intRectUnion(
+      IntRect(firstX, firstY, firstWidth, firstHeight),
+      IntRect(secondX, secondY, secondWidth, secondHeight)
+    ),
+    intRectUnion(
+      IntRect(secondX, secondY, secondWidth, secondHeight),
+      IntRect(firstX, firstY, firstWidth, firstHeight)
+    )
+  )
+  proof by simp
+
+law intRectUnion_contains_both(
+  firstX: I32,
+  firstY: I32,
+  firstWidth: I32,
+  firstHeight: I32,
+  secondX: I32,
+  secondY: I32,
+  secondWidth: I32,
+  secondHeight: I32
+):
+  !(
+    firstX >= -500_000_000i32 && firstY >= -500_000_000i32 &&
+      firstWidth > 0i32 && firstHeight > 0i32 && firstWidth <= 500_000_000i32 &&
+      firstHeight <= 500_000_000i32 &&
+      secondX >= -500_000_000i32 && secondY >= -500_000_000i32 &&
+      secondWidth > 0i32 && secondHeight > 0i32 && secondWidth <= 500_000_000i32 &&
+      secondHeight <= 500_000_000i32 &&
+      firstX <= 500_000_000i32 && firstY <= 500_000_000i32 &&
+      secondX <= 500_000_000i32 && secondY <= 500_000_000i32
+  ) ||
+  (
+    intRectContains(
+      intRectUnion(
+        IntRect(firstX, firstY, firstWidth, firstHeight),
+        IntRect(secondX, secondY, secondWidth, secondHeight)
+      ),
+      IntRect(firstX, firstY, firstWidth, firstHeight)
+    ) &&
+      intRectContains(
+        intRectUnion(
+          IntRect(firstX, firstY, firstWidth, firstHeight),
+          IntRect(secondX, secondY, secondWidth, secondHeight)
+        ),
+        IntRect(secondX, secondY, secondWidth, secondHeight)
+      )
+  )
+  proof by simp
+
+law intRectClip_within_viewport(
+  x: I32,
+  y: I32,
+  width: I32,
+  height: I32,
+  viewportWidth: I32,
+  viewportHeight: I32
+):
+  viewportWidth < 0i32 || viewportHeight < 0i32 ||
+  intRectIsEmpty(intRectClip(IntRect(x, y, width, height), viewportWidth, viewportHeight)) ||
+  intRectContains(
+    IntRect(0i32, 0i32, viewportWidth, viewportHeight),
+    intRectClip(IntRect(x, y, width, height), viewportWidth, viewportHeight)
+  )
+  proof by simp
+
+law intRectDisjoint_sym(
+  firstX: I32,
+  firstY: I32,
+  firstWidth: I32,
+  firstHeight: I32,
+  secondX: I32,
+  secondY: I32,
+  secondWidth: I32,
+  secondHeight: I32
+):
+  intRectDisjoint(
+    IntRect(firstX, firstY, firstWidth, firstHeight),
+    IntRect(secondX, secondY, secondWidth, secondHeight)
+  ) ==
+  intRectDisjoint(
+    IntRect(secondX, secondY, secondWidth, secondHeight),
+    IntRect(firstX, firstY, firstWidth, firstHeight)
+  )
+  proof by simp

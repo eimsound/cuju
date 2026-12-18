@@ -1,0 +1,334 @@
+package cuju.testing.clever
+
+// Canonical indented text tree dump for `PaintSinkRecorder::describe()`.
+
+const PS_MAX_TRAVERSAL_STEPS: U64 = 16_000_000u64
+
+@noabort
+private fun psSatAddCap(left: U64, right: U64, limit: U64): U64 {
+  val sum = left +% right
+  if (sum < left || sum > limit) { limit } else { sum }
+}
+
+@noabort
+private fun psSetU64(buffer: &mut Buf<U64>, index: U64, value: U64) {
+  if (index < buffer.len) {
+    buffer[index] = value
+  }
+}
+
+/// Computes the exact iterative DFS expansion step count per node slot in O(|V| + |E|) via
+/// Kahn's reverse-topological pass (saturating at `limit`, and falling back to `limit` on cycles).
+@noabort
+private fun psComputeExpansionSteps(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<PsNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  limit: U64
+): Buf<U64> {
+  val nodeCount = nodes.len
+  var steps = Buf<U64>()
+  var outDegree = Buf<U64>()
+  var reverseHead = Buf<U32>()
+  for (_index in 0u64 until nodeCount) {
+    steps.push(2u64)
+    outDegree.push(0u64)
+    reverseHead.push(PS_NONE)
+  }
+  var reverseParent = Buf<U32>()
+  var reverseNext = Buf<U32>()
+
+  for (nodeSlot in 0u64 until nodeCount) {
+    val node = psNodeAt(nodes, nodeSlot)
+    if (!node.alive) {
+      psSetU64(steps, nodeSlot, 1u64)
+    } else {
+      val children = psListU64ToBuf(u64Values, u64NextLinks, node.childHead)
+      var degree: U64 = 0u64
+      var baseSteps: U64 = 2u64
+      for (childIndex in 0u64 until children.len) {
+        val childId = psU64ValAt(children, childIndex)
+        val maybeChildSlot = nodeIndex.get(childId)
+        if (maybeChildSlot == null) {
+          baseSteps = psSatAddCap(baseSteps, 1u64, limit)
+        } else {
+          val childSlot = maybeChildSlot
+          if (!psNodeAt(nodes, childSlot).alive) {
+            baseSteps = psSatAddCap(baseSteps, 1u64, limit)
+          } else {
+            val edgeIndex = reverseParent.len.truncU32()
+            reverseParent.push(nodeSlot.truncU32())
+            reverseNext.push(psU32ValAt(reverseHead, childSlot))
+            psSetU32(reverseHead, childSlot, edgeIndex)
+            degree = degree +% 1u64
+          }
+        }
+      }
+      psSetU64(steps, nodeSlot, baseSteps)
+      psSetU64(outDegree, nodeSlot, degree)
+    }
+  }
+
+  var queue = Buf<U64>()
+  for (nodeSlot in 0u64 until nodeCount) {
+    if (psU64ValAt(outDegree, nodeSlot) == 0u64) {
+      queue.push(nodeSlot)
+    }
+  }
+
+  var queueHead: U64 = 0u64
+  for (_step in 0u64 until nodeCount) {
+    if (queueHead >= queue.len) { break }
+    val nodeSlot = psU64ValAt(queue, queueHead)
+    queueHead = queueHead +% 1u64
+    val nodeSteps = psU64ValAt(steps, nodeSlot)
+    var current = psU32ValAt(reverseHead, nodeSlot)
+    for (_edge in 0u64 until reverseParent.len) {
+      if (current == PS_NONE) { break }
+      val currentU64 = current.toU64()
+      if (currentU64 >= reverseParent.len) { break }
+      val parentSlot = psU32ValAt(reverseParent, currentU64).toU64()
+      val nextSteps = psSatAddCap(psU64ValAt(steps, parentSlot), nodeSteps, limit)
+      psSetU64(steps, parentSlot, nextSteps)
+      val degree = psU64ValAt(outDegree, parentSlot)
+      if (degree > 0u64) {
+        val nextDegree = degree -% 1u64
+        psSetU64(outDegree, parentSlot, nextDegree)
+        if (nextDegree == 0u64) {
+          queue.push(parentSlot)
+        }
+      }
+      current = psU32ValAt(reverseNext, currentU64)
+    }
+  }
+
+  for (nodeSlot in 0u64 until nodeCount) {
+    if (psU64ValAt(outDegree, nodeSlot) > 0u64) {
+      psSetU64(steps, nodeSlot, limit)
+    }
+  }
+  steps
+}
+
+@noabort
+private fun psWriteIndent(output: &mut Buf<U8>, depth: U64) {
+  for (_index in 0u64 until depth) {
+    output.push(0x20u8)
+    output.push(0x20u8)
+  }
+}
+
+/// Returns `true` if the full subtree was written without hitting `budget`, `false` on truncation.
+@noabort
+private fun psWriteNodeDump(
+  output: &mut Buf<U8>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<PsNode>,
+  stringPool: &Bytes,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  budget: U64
+): Bool {
+  var stackId = Buf<U64>()
+  var stackDepth = Buf<U64>()
+  var stackExit = Bytes()
+  var active = Set<U64>()
+
+  stackId.push(rootId)
+  stackDepth.push(1u64)
+  stackExit.push(0u8)
+
+  for (_step in 0u64 until budget) {
+    val maybeId = stackId.pop()
+    val maybeDepth = stackDepth.pop()
+    val maybeExit = stackExit.pop()
+    if (maybeId == null || maybeDepth == null || maybeExit == null) { break }
+    val nodeId = maybeId
+    val depth = maybeDepth
+    val isExit = maybeExit
+
+    if (isExit != 0u8) {
+      active.remove(nodeId)
+    } else {
+      val maybeSlot = nodeIndex.get(nodeId)
+      if (maybeSlot != null) {
+        val node = psNodeAt(nodes, maybeSlot)
+        if (node.alive && !active.contains(nodeId)) {
+          active.add(nodeId)
+
+          psWriteIndent(output, depth)
+          psPushAscii(output, "Node#")
+          psPushU64Dec(output, node.nodeId)
+          psPushAscii(output, " (")
+          psPushPoolSpan(output, stringPool, node.testIdOffset, node.testIdLength)
+          psPushAscii(output, ") @ (")
+          psPushF32Fixed(output, F32.fromBits(node.xBits), 1u32)
+          output.push(0x2Cu8) // ','
+          psPushF32Fixed(output, F32.fromBits(node.yBits), 1u32)
+          psPushAscii(output, ") size=(")
+          psPushF32Fixed(output, F32.fromBits(node.widthBits), 1u32)
+          output.push(0x78u8) // 'x'
+          psPushF32Fixed(output, F32.fromBits(node.heightBits), 1u32)
+          psPushAscii(output, ") ops=")
+          psPushU64Dec(output, node.operationCount.toU64())
+          output.push(0x0Au8)
+
+          stackId.push(nodeId)
+          stackDepth.push(depth)
+          stackExit.push(1u8)
+
+          val children = psListU64ToBuf(u64Values, u64NextLinks, node.childHead)
+          var childIndex = children.len
+          for (_child in 0u64 until children.len) {
+            if (childIndex == 0u64) { break }
+            childIndex = childIndex -% 1u64
+            stackId.push(psU64ValAt(children, childIndex))
+            stackDepth.push(depth +% 1u64)
+            stackExit.push(0u8)
+          }
+        }
+      }
+    }
+  }
+  stackId.len == 0u64
+}
+
+@noabort
+fun describeRecorderImpl(stateWire: &Slice<U8>): Bytes {
+  var rootChildren = Buf<U64>()
+  var rootPreviousChildren = Buf<U64>()
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<PsNode>()
+  var stringPool = Bytes()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+
+  val (stateOk, header) = psDecodeState(
+    stateWire,
+    rootChildren,
+    rootPreviousChildren,
+    nodeIndex,
+    nodes,
+    stringPool,
+    u64Values,
+    u64NextLinks
+  )
+  if (!stateOk) {
+    var error = Bytes()
+    psPushAscii(error, "malformed recorder state wire")
+    return psEncodeError(error)
+  }
+  val stepBounds = psComputeExpansionSteps(
+    nodeIndex,
+    nodes,
+    u64Values,
+    u64NextLinks,
+    PS_MAX_TRAVERSAL_STEPS
+  )
+
+  var output = Bytes()
+  output.push(0u8) // status = OK
+  if (header.hasLastClear) {
+    psPushAscii(output, "Frame ")
+    psPushU64Dec(output, header.lastClear.widthPixels.toU64())
+    output.push(0x78u8) // 'x'
+    psPushU64Dec(output, header.lastClear.heightPixels.toU64())
+    psPushAscii(output, " scale=")
+    psPushF32Fixed(output, F32.fromBits(header.lastClear.scaleBits), 2u32)
+    psPushAscii(output, " clear=0x")
+    psPushHex8Lower(output, header.lastClear.rgba8)
+    output.push(0x0Au8)
+  } else {
+    psPushAscii(output, "Frame <no clear>\n")
+  }
+  for (i in 0u64 until rootChildren.len) {
+    val rootId = psU64ValAt(rootChildren, i)
+    val maybeSlot = nodeIndex.get(rootId)
+    val exactSteps = if (maybeSlot != null) {
+      psU64ValAt(stepBounds, maybeSlot)
+    } else {
+      1u64
+    }
+    val budget = psSatAddCap(exactSteps, 1u64, PS_MAX_TRAVERSAL_STEPS)
+    val completed = psWriteNodeDump(
+      output,
+      nodeIndex,
+      nodes,
+      stringPool,
+      u64Values,
+      u64NextLinks,
+      rootId,
+      budget
+    )
+    if (!completed) {
+      var error = Bytes()
+      psPushAscii(error, "paint_sink_recorder::describe exceeded traversal step limit")
+      return psEncodeError(error)
+    }
+  }
+  output
+}
+
+test "paint_sink_recorder applyBatchImpl lifecycle, LIFO validation, and describe" {
+  var initialState = Bytes()
+  psPushLe64(initialState, 0u64) // frameCount
+  psPushLe64(initialState, 0u64) // resetCount
+  psPushLe64(initialState, 0u64) // totalBegin
+  psPushLe64(initialState, 0u64) // totalRetain
+  psPushLe64(initialState, 0u64) // totalDrop
+  initialState.push(0u8) // no clear
+  psPushLe32(initialState, 0u32) // rootChildren
+  psPushLe32(initialState, 0u32) // rootPreviousChildren
+  psPushLe32(initialState, 0u32) // nodes
+
+  var firstBatch = Bytes()
+  psPushLe32(firstBatch, 5u32)
+  firstBatch.push(PS_OP_FRAME_CLEAR)
+  psPushLe32(firstBatch, 0x1018_20FFu32)
+  psPushLe32(firstBatch, (2.0f32).toBits())
+  psPushLe32(firstBatch, 800u32)
+  psPushLe32(firstBatch, 600u32)
+  firstBatch.push(PS_OP_BEGIN_NODE)
+  psPushLe64(firstBatch, 10u64)
+  psPushLe32(firstBatch, (0.0f32).toBits())
+  psPushLe32(firstBatch, (0.0f32).toBits())
+  psPushLe32(firstBatch, (800.0f32).toBits())
+  psPushLe32(firstBatch, (600.0f32).toBits())
+  psPushLpBytes(firstBatch, b"root")
+  firstBatch.push(PS_OP_BEGIN_NODE)
+  psPushLe64(firstBatch, 20u64)
+  psPushLe32(firstBatch, (16.0f32).toBits())
+  psPushLe32(firstBatch, (16.0f32).toBits())
+  psPushLe32(firstBatch, (300.0f32).toBits())
+  psPushLe32(firstBatch, (120.0f32).toBits())
+  psPushLpBytes(firstBatch, b"child")
+  firstBatch.push(PS_OP_END_NODE)
+  firstBatch.push(PS_OP_END_NODE)
+
+  val firstResult = applyBatchImpl(
+    initialState.sub(0u64, initialState.len),
+    firstBatch.sub(0u64, firstBatch.len)
+  )
+  check(firstResult.len > 0u64 && firstResult[0u64] == 0u8)
+
+  var badBatch = Bytes()
+  psPushLe32(badBatch, 1u32)
+  badBatch.push(PS_OP_END_NODE)
+  val badResult =
+    applyBatchImpl(initialState.sub(0u64, initialState.len), badBatch.sub(0u64, badBatch.len))
+  check(badResult.len > 0u64 && badResult[0u64] == 1u8)
+
+  val description = describeRecorderImpl(initialState.sub(0u64, initialState.len))
+  check(description.len == 18u64 && description[0u64] == 0u8)
+
+  // Large finite float formatting matches exact Rust {:.1} up to f32::MAX
+  var largeFloatBytes = Bytes()
+  psPushF32Fixed(largeFloatBytes, 3.4e38f32, 1u32)
+  val expectedLarge = b"339999995214436424907732413799364296704.0"
+  check(largeFloatBytes.len == expectedLarge.len)
+  for (i in 0u64 until expectedLarge.len) {
+    check(largeFloatBytes[i] == expectedLarge[i])
+  }
+}

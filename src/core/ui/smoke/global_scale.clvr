@@ -1,0 +1,539 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Global UI scale (zoom) smoke tests: sanitization, frame lifecycle, pointer/scroll mapping,
+// OS DPI resize composition, host PlatformCmd scaling, and runtime codec persistence.
+
+private fun gsNear(first: F32, second: F32): Bool = (first - second).abs() < 1.0e-3f32
+
+internal fun gsWriteU32LeAt(buffer: &mut Buf<U8>, offset: U64, value: U32) {
+  if (offset > buffer.len || 4u64 > buffer.len - offset) { return }
+  buffer[offset] = (value & 0xffu32).truncU8()
+  buffer[offset + 1u64] = ((value >> 8u32) & 0xffu32).truncU8()
+  buffer[offset + 2u64] = ((value >> 16u32) & 0xffu32).truncU8()
+  buffer[offset + 3u64] = ((value >> 24u32) & 0xffu32).truncU8()
+}
+
+private fun uiSmokeGlobalScaleSanitize(): U32 {
+  val notANumber = bitsToF32(0x7fc0_0000u32)
+  val positiveInfinity = bitsToF32(0x7f80_0000u32)
+  val negativeInfinity = bitsToF32(0xff80_0000u32)
+  if (validUserScale(notANumber) != 1.0f32) { return 201u32 }
+  if (validUserScale(positiveInfinity) != 1.0f32) { return 202u32 }
+  if (validUserScale(negativeInfinity) != 1.0f32) { return 203u32 }
+  if (validUserScale(0.0f32) != 1.0f32) { return 204u32 }
+  if (validUserScale(-1.0f32) != 1.0f32) { return 205u32 }
+  if (validUserScale(0.25f32) != 0.5f32) { return 206u32 }
+  if (validUserScale(100.0f32) != 3.0f32) { return 207u32 }
+  if (validUserScale(0.75f32) != 0.75f32) { return 208u32 }
+  if (validUserScale(1.5f32) != 1.5f32) { return 209u32 }
+  1u32
+}
+
+private fun uiSmokeGlobalScaleLifecycle(): U32 {
+  var runtime = uiRuntimeNew(1200u32, 900u32, 2.0f32, ThemeMode.Light)
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+
+  var firstGlobal = 0.0f32
+  var firstGlobalAfterSet = 0.0f32
+  var firstEffective = 0.0f32
+  var firstAvailableWidth = 0.0f32
+  var firstAvailableHeight = 0.0f32
+  var memoBuilds = 0u32
+
+  // Frame 1: active scale is 1.0, effective is 2.0; request setGlobalScale(1.5)
+  val firstResult = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    firstGlobal = globalScale()
+    firstEffective = effectiveScale()
+    firstAvailableWidth = remainingWidth()
+    firstAvailableHeight = remainingHeight()
+    setGlobalScale(1.5f32)
+    firstGlobalAfterSet = globalScale()
+    memo("gs_memo", true, 7u64) {
+      memoBuilds = memoBuilds +% 1u32
+      val rectangle = allocRect(120.0f32, 30.0f32)
+      paintText(rectangle.x, rectangle.y, "Hi", 14.0f32, 0x1111_11ffu32)
+    }
+  }
+  if (
+    !gsNear(firstGlobal, 1.0f32) || !gsNear(firstGlobalAfterSet, 1.0f32) ||
+      !gsNear(firstEffective, 2.0f32) || !gsNear(firstAvailableWidth, 600.0f32) ||
+      !gsNear(firstAvailableHeight, 450.0f32) ||
+      firstResult.header.nextFrameDelayMs != 0u64 || runtime.scaleBits != f32ToBits(2.0f32) ||
+      runtime.userScaleBits != f32ToBits(1.5f32)
+  ) {
+    return 210u32
+  }
+
+  // Frame 2: globalScale=1.5 takes effect cleanly -> effScale=3.0, viewport=400x300, boundary rebuild
+  var secondGlobal = 0.0f32
+  var secondEffective = 0.0f32
+  var secondAvailableWidth = 0.0f32
+  var secondAvailableHeight = 0.0f32
+  var secondSceneScale = 0.0f32
+  val secondResult = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    secondGlobal = globalScale()
+    secondEffective = effectiveScale()
+    secondSceneScale = this.scene.scale
+    secondAvailableWidth = remainingWidth()
+    secondAvailableHeight = remainingHeight()
+    memo("gs_memo", true, 7u64) {
+      memoBuilds = memoBuilds +% 1u32
+      val rectangle = allocRect(120.0f32, 30.0f32)
+      paintText(rectangle.x, rectangle.y, "Hi", 14.0f32, 0x1111_11ffu32)
+    }
+  }
+  if (
+    !secondResult.isBoundary || !gsNear(secondGlobal, 1.5f32) ||
+      !gsNear(secondEffective, 3.0f32) || !gsNear(secondSceneScale, 3.0f32) ||
+      !gsNear(secondAvailableWidth, 400.0f32) || !gsNear(secondAvailableHeight, 300.0f32) ||
+      memoBuilds != 2u32
+  ) {
+    return 211u32
+  }
+  if (runtime.prevScene.monoSprites.len == 0u64) { return 212u32 }
+  val glyphPhysicalSize = bitsToF32(runtime.prevScene.monoSprites[0u64].sourceY)
+  if (!gsNear(glyphPhysicalSize, 42.0f32)) { return 213u32 }
+
+  // Frame 3: steady-state frame at userScale=1.5 hits memo (no perpetual rebuild)
+  val thirdResult = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    memo("gs_memo", true, 7u64) {
+      memoBuilds = memoBuilds +% 1u32
+      val rectangle = allocRect(120.0f32, 30.0f32)
+      paintText(rectangle.x, rectangle.y, "Hi", 14.0f32, 0x1111_11ffu32)
+    }
+  }
+  if (thirdResult.isBoundary || thirdResult.memoHits < 1u32 || memoBuilds != 2u32) {
+    return 214u32
+  }
+
+  // PaintSink FrameClear must emit effScaleBits (= 3.0) with physical dimensions 1200x900
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    val _ = allocRect(80.0f32, 24.0f32)
+  }
+  var sawClear = false
+  var paintSinkOffset = 0u64
+  while (paintSinkOffset < paintBytes.len) decreases (paintBytes.len - paintSinkOffset) {
+    val decoded = decodePaintOp(paintBytes, paintSinkOffset) ?: break
+    paintSinkOffset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.FrameClear -> {
+        if (
+          operation.scaleBits == f32ToBits(3.0f32) && operation.widthPixels == 1200u32 &&
+            operation.heightPixels == 900u32
+        ) {
+          sawClear = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!sawClear) { return 215u32 }
+
+  1u32
+}
+
+private fun uiSmokeGlobalScaleInputAndResize(): U32 {
+  var runtime = uiRuntimeNew(1200u32, 900u32, 2.0f32, ThemeMode.Light)
+  var buttonId = 0u64
+
+  // Frame 1: schedule globalScale = 1.5
+  {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      setGlobalScale(1.5f32)
+      column(Style(id = "root", pad = 20.0f32)) {
+        buttonId = childId("hit_btn")
+        val rectangle = allocRect(100.0f32, 40.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+      }
+    }
+  }
+  // Frame 2: layout settles at userScale=1.5 (button at UI-logical [20..120, 20..60])
+  {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      column(Style(id = "root", pad = 20.0f32)) {
+        buttonId = childId("hit_btn")
+        val rectangle = allocRect(100.0f32, 40.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+      }
+    }
+  }
+
+  // OS-logical pointer (105, 60) -> UI-logical (70, 40), inside button [20..120, 20..60]
+  var moveDownEvent = Bytes()
+  encodeInputEvent(moveDownEvent, InputEvent.PointerMove(105.0f32, 60.0f32, 0u32))
+  encodeInputEvent(
+    moveDownEvent,
+    InputEvent.PointerDown(105.0f32, 60.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  var receivedPointerX = 0.0f32
+  var receivedPointerY = 0.0f32
+  var hovered = false
+  var active = false
+  {
+    val _ = uiSmokeFrame(runtime, moveDownEvent) {
+      receivedPointerX = this.input.pointerX
+      receivedPointerY = this.input.pointerY
+      hovered = isHovered(buttonId)
+      active = isActive(buttonId)
+      column(Style(id = "root", pad = 20.0f32)) {
+        val rectangle = allocRect(100.0f32, 40.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+      }
+    }
+  }
+  if (
+    !gsNear(receivedPointerX, 70.0f32) || !gsNear(receivedPointerY, 40.0f32) || !hovered || !active
+  ) {
+    return 220u32
+  }
+
+  // OS-logical Scroll(105, 60, 15, 45) -> UI-logical (70, 40, 10, 30); also switch to 0.75x
+  var scrollEvent = Bytes()
+  encodeInputEvent(
+    scrollEvent,
+    InputEvent.PointerUp(105.0f32, 60.0f32, PointerButton.Primary, 0u32)
+  )
+  encodeInputEvent(scrollEvent, InputEvent.Scroll(105.0f32, 60.0f32, 15.0f32, 45.0f32, 0u32))
+  var scrollX = 0.0f32
+  var scrollY = 0.0f32
+  var scrollDeltaX = 0.0f32
+  var scrollDeltaY = 0.0f32
+  {
+    val _ = uiSmokeFrame(runtime, scrollEvent) {
+      scrollX = this.input.scrollX
+      scrollY = this.input.scrollY
+      scrollDeltaX = this.input.scrollDeltaX
+      scrollDeltaY = this.input.scrollDeltaY
+      setGlobalScale(0.75f32)
+      column(Style(id = "root", pad = 20.0f32)) {
+        val rectangle = allocRect(100.0f32, 40.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+      }
+    }
+  }
+  if (
+    !gsNear(scrollX, 70.0f32) || !gsNear(scrollY, 40.0f32) || !gsNear(scrollDeltaX, 10.0f32) ||
+      !gsNear(scrollDeltaY, 30.0f32)
+  ) {
+    return 221u32
+  }
+
+  // Idle frame after 1.5 -> 0.75 transition: stored pointer rescales by 1.5 / 0.75 = 2.0 -> (140, 80)
+  var idlePointerX = 0.0f32
+  var idlePointerY = 0.0f32
+  {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      idlePointerX = this.st.pointerX
+      idlePointerY = this.st.pointerY
+      column(Style(id = "root", pad = 20.0f32)) {
+        val rectangle = allocRect(100.0f32, 40.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+      }
+    }
+  }
+  if (!gsNear(idlePointerX, 140.0f32) || !gsNear(idlePointerY, 80.0f32)) { return 222u32 }
+
+  // At userScale = 0.75, OS-logical (52.5, 30) -> UI-logical (70, 40), hits button [20..120, 20..60]
+  var hitThreeQuarterEvent = Bytes()
+  encodeInputEvent(hitThreeQuarterEvent, InputEvent.PointerMove(52.5f32, 30.0f32, 0u32))
+  var hoveredThreeQuarter = false
+  var pointerXThreeQuarter = 0.0f32
+  var pointerYThreeQuarter = 0.0f32
+  {
+    val _ = uiSmokeFrame(runtime, hitThreeQuarterEvent) {
+      pointerXThreeQuarter = this.input.pointerX
+      pointerYThreeQuarter = this.input.pointerY
+      hoveredThreeQuarter = isHovered(buttonId)
+      column(Style(id = "root", pad = 20.0f32)) {
+        val rectangle = allocRect(100.0f32, 40.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          0u64,
+          rectangle,
+          NODE_NONE
+        )
+      }
+    }
+  }
+  if (
+    !gsNear(pointerXThreeQuarter, 70.0f32) || !gsNear(pointerYThreeQuarter, 40.0f32) ||
+      !hoveredThreeQuarter
+  ) {
+    return 223u32
+  }
+
+  // Resize updates osScale to 1.0 without losing or compounding userScale=0.75
+  var resizeEvent = Bytes()
+  encodeInputEvent(resizeEvent, InputEvent.Resize(1500u32, 1200u32, f32ToBits(1.0f32)))
+  var resizedGlobal = 0.0f32
+  var resizedEffective = 0.0f32
+  var resizedWidth = 0.0f32
+  var resizedHeight = 0.0f32
+  val resizeResult = uiSmokeFrame(runtime, resizeEvent) {
+    resizedGlobal = globalScale()
+    resizedEffective = effectiveScale()
+    resizedWidth = remainingWidth()
+    resizedHeight = remainingHeight()
+    val _ = allocRect(80.0f32, 24.0f32)
+  }
+  if (
+    !resizeResult.isBoundary || !gsNear(resizedGlobal, 0.75f32) ||
+      !gsNear(resizedEffective, 0.75f32) || !gsNear(resizedWidth, 2000.0f32) ||
+      !gsNear(resizedHeight, 1600.0f32) || runtime.scaleBits != f32ToBits(1.0f32) ||
+      runtime.userScaleBits != f32ToBits(0.75f32)
+  ) {
+    return 224u32
+  }
+
+  // Next idle frame: scale stays 0.75 (no compounding!) and is NOT a boundary
+  var steadyEffective = 0.0f32
+  val steadyResult = uiSmokeFrame(runtime, Bytes()) {
+    steadyEffective = effectiveScale()
+    val _ = allocRect(80.0f32, 24.0f32)
+  }
+  if (steadyResult.isBoundary || !gsNear(steadyEffective, 0.75f32)) { return 225u32 }
+
+  1u32
+}
+
+private fun uiSmokeGlobalScaleHostCoordsAndCodec(): U32 {
+  var runtime = uiRuntimeNew(1200u32, 900u32, 2.0f32, ThemeMode.Light)
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+
+  // Schedule userScale = 1.5
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      setGlobalScale(1.5f32)
+    }
+  }
+
+  // Frame 2 at userScale = 1.5: claim IME & open Popup -> coords must be multiplied by 1.5
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      claimIme(Rect(20.0f32, 30.0f32, 120.0f32, 28.0f32))
+      val _ =
+        popup("gs_pop", true, Rect(10.0f32, 40.0f32, 80.0f32, 30.0f32), 200.0f32, 160.0f32) {
+          val _ = allocRect(100.0f32, 24.0f32)
+        }
+      setGlobalScale(2.0f32)
+    }
+  }
+  var sawImeOnePointFive = false
+  var sawPopupOnePointFive = false
+  var offset = 0u64
+  while (offset < platformCommands.len) decreases (platformCommands.len - offset) {
+    val decoded = decodePlatformCmd(platformCommands, offset) ?: break
+    offset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (
+          command.enabled == 1u32 && gsNear(command.x, 30.0f32) && gsNear(command.y, 45.0f32) &&
+            gsNear(command.width, 180.0f32) && gsNear(command.height, 42.0f32)
+        ) {
+          sawImeOnePointFive = true
+        }
+      }
+      is PlatformCmd.OpenPopup -> {
+        if (
+          gsNear(command.anchor.x, 15.0f32) && gsNear(command.anchor.y, 60.0f32) &&
+            gsNear(command.anchor.width, 120.0f32) && gsNear(command.anchor.height, 45.0f32) &&
+            gsNear(command.width, 300.0f32) && gsNear(command.height, 240.0f32)
+        ) {
+          sawPopupOnePointFive = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!sawImeOnePointFive || !sawPopupOnePointFive) { return 230u32 }
+
+  // Frame 3 at userScale = 2.0 with SAME logical IME rect: must re-emit SetImeEnabled at 2.0x
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      claimIme(Rect(20.0f32, 30.0f32, 120.0f32, 28.0f32))
+    }
+  }
+  var sawImeTwoPointZero = false
+  offset = 0u64
+  while (offset < platformCommands.len) decreases (platformCommands.len - offset) {
+    val decoded = decodePlatformCmd(platformCommands, offset) ?: break
+    offset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (
+          command.enabled == 1u32 && gsNear(command.x, 40.0f32) && gsNear(command.y, 60.0f32) &&
+            gsNear(command.width, 240.0f32) && gsNear(command.height, 56.0f32)
+        ) {
+          sawImeTwoPointZero = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!sawImeTwoPointZero) { return 231u32 }
+
+  // Runtime codec round-trip preserves userScaleBits = 2.0 and osScaleBits = 2.0
+  var wire = Bytes()
+  encodeUiRuntime(wire, runtime)
+  val decodedRuntime = decodeUiRuntime(wire, 0u64) ?: return 232u32
+  if (
+    decodedRuntime.scaleBits != f32ToBits(2.0f32) ||
+      decodedRuntime.userScaleBits != f32ToBits(2.0f32) ||
+      decodedRuntime.prevUserScaleBits != f32ToBits(2.0f32)
+  ) {
+    return 233u32
+  }
+
+  // Backward compatibility: v2 snapshot (version=2 without trailing userScaleBits and font advances) defaults to 1.0
+  val scaleTail = 36u64
+  if (wire.len < 8u64 +% scaleTail) { return 234u32 }
+  var versionTwoWire = sliceBytes(wire, ByteSpan(0u64, wire.len - scaleTail))
+  gsWriteU32LeAt(versionTwoWire, 4u64, 2u32)
+  val decodedVersionTwo = decodeUiRuntime(versionTwoWire, 0u64) ?: return 235u32
+  if (
+    decodedVersionTwo.userScaleBits != f32ToBits(1.0f32) ||
+      decodedVersionTwo.scaleBits != f32ToBits(2.0f32)
+  ) {
+    return 236u32
+  }
+
+  // Corrupted / out-of-range userScaleBits sanitize safely
+  var corruptedNotANumberWire = sliceBytes(wire, ByteSpan(0u64, wire.len))
+  gsWriteU32LeAt(corruptedNotANumberWire, corruptedNotANumberWire.len - scaleTail, 0x7fc0_0000u32)
+  val decodedNotANumber = decodeUiRuntime(corruptedNotANumberWire, 0u64) ?: return 237u32
+  if (decodedNotANumber.userScaleBits != f32ToBits(1.0f32)) { return 238u32 }
+
+  var corruptedHugeWire = sliceBytes(wire, ByteSpan(0u64, wire.len))
+  gsWriteU32LeAt(corruptedHugeWire, corruptedHugeWire.len - scaleTail, f32ToBits(100.0f32))
+  val decodedHuge = decodeUiRuntime(corruptedHugeWire, 0u64) ?: return 239u32
+  if (decodedHuge.userScaleBits != f32ToBits(3.0f32)) { return 240u32 }
+
+  1u32
+}
+
+internal fun uiSmokeGlobalScale(): U32 {
+  val sanitizeResult = uiSmokeGlobalScaleSanitize()
+  if (sanitizeResult != 1u32) { return sanitizeResult }
+  val lifecycleResult = uiSmokeGlobalScaleLifecycle()
+  if (lifecycleResult != 1u32) { return lifecycleResult }
+  val inputAndResizeResult = uiSmokeGlobalScaleInputAndResize()
+  if (inputAndResizeResult != 1u32) { return inputAndResizeResult }
+  val hostCoordinatesAndCodecResult = uiSmokeGlobalScaleHostCoordsAndCodec()
+  if (hostCoordinatesAndCodecResult != 1u32) { return hostCoordinatesAndCodecResult }
+  1u32
+}

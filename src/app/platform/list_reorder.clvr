@@ -1,0 +1,129 @@
+package cuju
+
+import self.core.*
+
+// List drag-reordering: target clamping and the index permutation, proven bijective.
+
+@derive(Eq)
+data ListReorderState(
+  val active: Bool,
+  val sourceIndex: U32,
+  val targetIndex: U32,
+  val itemCount: U32
+)
+
+@noabort
+fun reorderClampTarget(targetIndex: U32, itemCount: U32): U32 =
+  if (itemCount == 0u32) {
+    0u32
+  } else if (targetIndex >= itemCount) {
+    itemCount -% 1u32
+  } else {
+    targetIndex
+  }
+
+/// Computes the new position of element originally at `index` when moving item
+/// `sourceIndex` to `destinationIndex` inside a list of `itemCount` elements.
+/// Proven in-bounds and bijective (inverse is moving `destinationIndex` back to `sourceIndex`).
+@noabort
+fun reorderComputeNewIndex(
+  index: U32,
+  sourceIndex: U32,
+  destinationIndex: U32,
+  itemCount: U32
+): U32 =
+  if (
+    itemCount == 0u32 || index >= itemCount || sourceIndex >= itemCount ||
+      destinationIndex >= itemCount || sourceIndex == destinationIndex
+  ) {
+    index
+  } else if (index == sourceIndex) {
+    destinationIndex
+  } else if (sourceIndex < destinationIndex) {
+    if (index > sourceIndex && index <= destinationIndex) {
+      index -% 1u32
+    } else {
+      index
+    }
+  } else if (index >= destinationIndex && index < sourceIndex) {
+    index +% 1u32
+  } else {
+    index
+  }
+
+@noabort
+fun listReorderIdle(itemCount: U32): ListReorderState =
+  ListReorderState(false, 0u32, 0u32, itemCount)
+
+@noabort
+fun listReorderBegin(sourceIndex: U32, itemCount: U32): ListReorderState =
+  if (itemCount == 0u32) {
+    listReorderIdle(0u32)
+  } else {
+    val clamped = reorderClampTarget(sourceIndex, itemCount)
+    ListReorderState(true, clamped, clamped, itemCount)
+  }
+
+@noabort
+fun listReorderUpdateTarget(state: ListReorderState, targetIndex: U32): ListReorderState =
+  if (!state.active || state.itemCount == 0u32) {
+    state
+  } else {
+    state.copy(targetIndex = reorderClampTarget(targetIndex, state.itemCount))
+  }
+
+@noabort
+fun listReorderCancel(state: ListReorderState): ListReorderState =
+  ListReorderState(false, 0u32, 0u32, state.itemCount)
+
+law reorderClampTarget_in_bounds(targetIndex: U32, itemCount: U32):
+  itemCount == 0u32 || reorderClampTarget(targetIndex, itemCount) < itemCount
+  proof by bv
+
+law reorderComputeNewIndex_in_bounds(
+  index: U32,
+  sourceIndex: U32,
+  destinationIndex: U32,
+  itemCount: U32
+):
+  (itemCount == 0u32 || index >= itemCount) ||
+  reorderComputeNewIndex(index, sourceIndex, destinationIndex, itemCount) < itemCount
+  proof by bv
+
+law reorderComputeNewIndex_moves_src_to_dst(
+  sourceIndex: U32,
+  destinationIndex: U32,
+  itemCount: U32
+):
+  (itemCount == 0u32 || sourceIndex >= itemCount || destinationIndex >= itemCount) ||
+  reorderComputeNewIndex(sourceIndex, sourceIndex, destinationIndex, itemCount) == destinationIndex
+  proof by bv
+
+law reorderComputeNewIndex_bijective_inverse(
+  index: U32,
+  sourceIndex: U32,
+  destinationIndex: U32,
+  itemCount: U32
+):
+  (itemCount == 0u32 || index >= itemCount || sourceIndex >= itemCount ||
+      destinationIndex >= itemCount) ||
+  reorderComputeNewIndex(
+    reorderComputeNewIndex(index, sourceIndex, destinationIndex, itemCount),
+    destinationIndex,
+    sourceIndex,
+    itemCount
+  ) == index
+  proof by bv
+
+law reorderComputeNewIndex_injective(
+  firstIndex: U32,
+  secondIndex: U32,
+  sourceIndex: U32,
+  destinationIndex: U32,
+  itemCount: U32
+):
+  (itemCount == 0u32 || firstIndex >= itemCount || secondIndex >= itemCount ||
+      sourceIndex >= itemCount || destinationIndex >= itemCount || firstIndex == secondIndex) ||
+  reorderComputeNewIndex(firstIndex, sourceIndex, destinationIndex, itemCount) !=
+  reorderComputeNewIndex(secondIndex, sourceIndex, destinationIndex, itemCount)
+  proof by bv

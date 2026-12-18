@@ -1,0 +1,80 @@
+package cuju
+
+import self.core.foundation.*
+
+// How an image is sized and cropped inside its box.
+
+@derive(Eq, Show)
+enum ImageFit: U8 { Fill = 0, Contain = 1, Cover = 2, None = 3 }
+
+/// Where an image is drawn (`destination`) and which part of it is shown (`source`, in its pixels).
+data ImagePlacement(val destination: Rect, val source: Rect)
+
+private data ImageAxis(
+  val destinationPosition: F32,
+  val destinationLength: F32,
+  val sourcePosition: F32,
+  val sourceLength: F32
+)
+
+private fun imageAxis(
+  boxPosition: F32,
+  boxLength: F32,
+  natural: F32,
+  scale: F32,
+  align: F32
+): ImageAxis {
+  val drawnLength = natural * scale
+  if (drawnLength <= boxLength) {
+    ImageAxis(boxPosition + (boxLength - drawnLength) * align, drawnLength, 0.0f32, natural)
+  } else {
+    val shown = boxLength / scale
+    ImageAxis(boxPosition, boxLength, (natural - shown) * align, shown)
+  }
+}
+
+private fun imageLengthOk(value: F32): Bool = f32IsFinite(value) && value > 0.0f32
+
+private fun imageAlign(value: F32): F32 =
+  if (f32IsFinite(value)) { clampF32(value, 0.0f32, 1.0f32) } else { 0.5f32 }
+
+/// Places an image of `natural` size in `box`. Alignment runs from 0 (left/top) to 1 (right/bottom)
+/// and applies to the free space of `Contain` and `None` and to the cropped part of `Cover` and
+/// `None`. Nothing of an image of unknown size is shown.
+fun imagePlacement(
+  box: Rect,
+  natural: Size,
+  fit: ImageFit,
+  alignX: F32,
+  alignY: F32
+): ImagePlacement {
+  val known = imageLengthOk(natural.width) && imageLengthOk(natural.height)
+  val drawable = imageLengthOk(box.width) && imageLengthOk(box.height)
+  if (!known || !drawable) { return ImagePlacement(box, rectZero()) }
+  if (fit == ImageFit.Fill) {
+    return ImagePlacement(box, Rect(0.0f32, 0.0f32, natural.width, natural.height))
+  }
+  val scaleX = box.width / natural.width
+  val scaleY = box.height / natural.height
+  val scale = when (fit) {
+    ImageFit.Contain -> f32Min(scaleX, scaleY)
+    ImageFit.Cover -> f32Max(scaleX, scaleY)
+    else -> 1.0f32
+  }
+  val horizontalAxis = imageAxis(box.x, box.width, natural.width, scale, imageAlign(alignX))
+  val verticalAxis = imageAxis(box.y, box.height, natural.height, scale, imageAlign(alignY))
+  ImagePlacement(
+    destination = Rect(
+      horizontalAxis.destinationPosition,
+      verticalAxis.destinationPosition,
+      horizontalAxis.destinationLength,
+      verticalAxis.destinationLength
+    ),
+    source = Rect(
+      horizontalAxis.sourcePosition,
+      verticalAxis.sourcePosition,
+      horizontalAxis.sourceLength,
+      verticalAxis.sourceLength
+    )
+  )
+}

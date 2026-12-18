@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`
+// (`composite_fragment`, `blur_fragment` and `downsample_fragment`, derived from Fuju's
+// `shaders/wgsl/Fuju.wgsl`) and ports of Fuju's backdrop blur planning and Gaussian tap generation
+// (`backdropDownsampleFactor`, `backdropReducedSigma`, `planBackdropBlurImpl`,
+// `computeBlurTapsImpl`, ported from `src/Fuju.Testing/Rendering/SoftwareRenderer.cs` and
+// `src/Shared/Wgpu/WgpuRenderer.cs` of Fuju, https://github.com/eimsound/Fuju; Fuju's NOTICE reads
+// "Fuju / Copyright 2026 Tryanks"). These translated and ported portions are modified by the Cuju
+// contributors and remain under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). Other
+// code in this file is offered under the MIT License. See `NOTICE` and sections 1.1 and 1.5 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Layer compositing, backdrop blur planning, Gaussian tap generation, downsampling, and separable blur.
+
+const MAX_BLUR_TAPS: U64 = 32u64
+
+@derive(Eq)
+data BackdropBlurPlan(
+  val visible: U32,
+  val valid: U32,
+  val factor: I32,
+  val reducedSigmaBits: U32,
+  val width: U32,
+  val height: U32,
+  val extentX: I32,
+  val extentY: I32,
+  val offsetXBits: U32,
+  val offsetYBits: U32
+)
+
+@noabort
+internal fun layerCompositeCoverSpan(
+  pass: PassInfo,
+  boundsX: F32,
+  boundsY: F32,
+  boundsWidth: F32,
+  boundsHeight: F32,
+  flags: U32,
+  clipBoundsX: F32,
+  clipBoundsY: F32,
+  clipBoundsWidth: F32,
+  clipBoundsHeight: F32
+): PixelSpan {
+  if (!allFinite4(boundsX, boundsY, boundsWidth, boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32) {
+    return PixelSpan(false, 0u32, 0u32, 0u32, 0u32)
+  }
+  val grow = if ((flags & LAYER_SHAPE_FLAG) != 0u32) { 1.0f32 } else { 0.0f32 }
+  coverSpan(
+    pass,
+    boundsX - grow,
+    boundsY - grow,
+    boundsX + boundsWidth + grow,
+    boundsY + boundsHeight + grow,
+    clipBoundsX,
+    clipBoundsY,
+    clipBoundsWidth,
+    clipBoundsHeight
+  )
+}
+
+@noabort
+internal fun backdropDownsampleFactor(sigma: F32): I32 =
+  if (sigma <= 8.0f32) {
+    1i32
+  } else if (sigma <= 16.0f32) {
+    2i32
+  } else if (sigma <= 32.0f32) {
+    4i32
+  } else {
+    8i32
+  }
+
+@noabort
+internal fun backdropReducedSigma(sigma: F32, factor: I32): F32 =
+  if (factor == 1i32) {
+    sigma
+  } else {
+    val factorFloat = factor.toF32()
+    val scaledSigma = sigma / factorFloat
+    val minSquared = 0.25f32 / (factorFloat * factorFloat)
+    f32Min(f32Max(scaledSigma * scaledSigma - 0.25f32, minSquared).sqrt(), 1.0e6f32)
+  }
+
+@noabort
+fun planBackdropBlurImpl(
+  compositeBoundsXBits: U32,
+  compositeBoundsYBits: U32,
+  compositeBoundsWidthBits: U32,
+  compositeBoundsHeightBits: U32,
+  compositeFlags: U32,
+  clipBoundsXBits: U32,
+  clipBoundsYBits: U32,
+  clipBoundsWidthBits: U32,
+  clipBoundsHeightBits: U32,
+  pass: PassInfo,
+  sigmaBits: U32,
+  maxTextureSize: U32
+): BackdropBlurPlan {
+  val boundsX = F32.fromBits(compositeBoundsXBits)
+  val boundsY = F32.fromBits(compositeBoundsYBits)
+  val boundsWidth = F32.fromBits(compositeBoundsWidthBits)
+  val boundsHeight = F32.fromBits(compositeBoundsHeightBits)
+  val clipBoundsX = F32.fromBits(clipBoundsXBits)
+  val clipBoundsY = F32.fromBits(clipBoundsYBits)
+  val clipBoundsWidth = F32.fromBits(clipBoundsWidthBits)
+  val clipBoundsHeight = F32.fromBits(clipBoundsHeightBits)
+  val span = layerCompositeCoverSpan(
+    pass,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    compositeFlags,
+    clipBoundsX,
+    clipBoundsY,
+    clipBoundsWidth,
+    clipBoundsHeight
+  )
+  if (!span.valid) {
+    return BackdropBlurPlan(0u32, 0u32, 0i32, 0u32, 0u32, 0u32, 0i32, 0i32, 0u32, 0u32)
+  }
+  val sigma = F32.fromBits(sigmaBits)
+  if (!f32IsFinite(sigma) || sigma <= 0.0f32) {
+    return BackdropBlurPlan(1u32, 0u32, 0i32, 0u32, 0u32, 0u32, 0i32, 0i32, 0u32, 0u32)
+  }
+  val compositeBounds = pxRectCover(boundsX, boundsY, boundsWidth, boundsHeight)
+  val clipBounds = pxRectCover(clipBoundsX, clipBoundsY, clipBoundsWidth, clipBoundsHeight)
+  val region =
+    pxRectIntersect(pxRectIntersect(pxRectInflate(compositeBounds, 1i32), pass.bounds), clipBounds)
+  if (pxRectIsEmpty(region)) {
+    return BackdropBlurPlan(1u32, 0u32, 0i32, 0u32, 0u32, 0u32, 0i32, 0i32, 0u32, 0u32)
+  }
+
+  val factor = backdropDownsampleFactor(sigma)
+  val reduced = backdropReducedSigma(sigma, factor)
+  val maxTapMargin = 62i32 *% factor
+  val rawMargin = f32ToI32Sat(f32Clamp(f32Ceil(3.0f32 * sigma), 0.0f32, 1.0e7f32))
+  val margin = minI32(rawMargin, maxTapMargin) +% factor
+  val extent = pxRectInflate(region, margin)
+
+  val factorSigned = factor.toI64()
+  val numeratorWidth = extent.width.toI64() +% factorSigned -% 1i64
+  val numeratorHeight = extent.height.toI64() +% factorSigned -% 1i64
+  val dividedWidth = if (numeratorWidth > 0i64 && factorSigned > 0i64) {
+    (numeratorWidth.truncU64() / factorSigned.truncU64()).truncI64()
+  } else {
+    0i64
+  }
+  val dividedHeight = if (numeratorHeight > 0i64 && factorSigned > 0i64) {
+    (numeratorHeight.truncU64() / factorSigned.truncU64()).truncI64()
+  } else {
+    0i64
+  }
+  val maxTextureSigned = maxU32(maxTextureSize, 1u32).toI64()
+  val width = clampI64(dividedWidth, 1i64, maxTextureSigned).truncU32()
+  val height = clampI64(dividedHeight, 1i64, maxTextureSigned).truncU32()
+  val offsetX = (extent.x -% pass.bounds.x).toF32()
+  val offsetY = (extent.y -% pass.bounds.y).toF32()
+
+  BackdropBlurPlan(
+    1u32,
+    1u32,
+    factor,
+    reduced.toBits(),
+    width,
+    height,
+    extent.x,
+    extent.y,
+    offsetX.toBits(),
+    offsetY.toBits()
+  )
+}
+
+/// Exact port of `compute_blur_taps` from `cuju-vulkan/src/batch.rs`.
+/// Writes `[offsetBits, weightBits]` pairs into `outputTaps` (2 `U32`s per tap) and returns tap count.
+@noabort
+fun computeBlurTapsImpl(sigmaBits: U32, outputTaps: &mut Slice<U32>): U32 {
+  val sigma = F32.fromBits(sigmaBits)
+  if (!f32IsFinite(sigma) || sigma <= 1.0e-4f32) {
+    setU32(outputTaps, 0u64, (0.0f32).toBits())
+    setU32(outputTaps, 1u64, (1.0f32).toBits())
+    return 1u32
+  }
+  val maxRadius = 2u64 *% (MAX_BLUR_TAPS -% 1u64)
+  val radius = minU64(f32NonNegToU32(f32Ceil(3.0f32 * sigma)).toU64(), maxRadius)
+  val twoSigmaSquared = 2.0f32 * sigma * sigma
+  var total = 1.0f32
+  for (i in 1u64 until radius +% 1u64) {
+    val distance = i.truncU32().toF32()
+    total = total + 2.0f32 * f32ExpNeg(-(distance * distance) / twoSigmaSquared)
+  }
+
+  setU32(outputTaps, 0u64, (0.0f32).toBits())
+  setU32(outputTaps, 1u64, (1.0f32 / total).toBits())
+  var count = 1u64
+  var i = 1u64
+  for (_step in 0u64 until MAX_BLUR_TAPS) {
+    if (i > radius || count >= MAX_BLUR_TAPS) { break }
+    val distance = i.truncU32().toF32()
+    val firstWeight = f32ExpNeg(-(distance * distance) / twoSigmaSquared) / total
+    val secondWeight = if (i < radius) {
+      val nextDistance = (i +% 1u64).truncU32().toF32()
+      f32ExpNeg(-(nextDistance * nextDistance) / twoSigmaSquared) / total
+    } else {
+      0.0f32
+    }
+    val combinedWeight = firstWeight + secondWeight
+    val offset = if (combinedWeight > 0.0f32) {
+      (distance * firstWeight + (i +% 1u64).truncU32().toF32() * secondWeight) / combinedWeight
+    } else {
+      distance
+    }
+    val base = count << 1u64
+    setU32(outputTaps, base, offset.toBits())
+    setU32(outputTaps, base +% 1u64, combinedWeight.toBits())
+    count = count +% 1u64
+    i = i +% 2u64
+  }
+  count.truncU32()
+}
+
+@noabort
+fun downsampleTargetImpl(
+  destination: &mut Slice<U8>,
+  destinationWidth: U32,
+  destinationHeight: U32,
+  source: &Slice<U8>,
+  sourceWidth: U32,
+  sourceHeight: U32,
+  offsetXBits: U32,
+  offsetYBits: U32,
+  scaleBits: U32,
+  tapCount: U32
+) {
+  val offsetX = F32.fromBits(offsetXBits)
+  val offsetY = F32.fromBits(offsetYBits)
+  val scale = F32.fromBits(scaleBits)
+  val taps = maxU32(tapCount, 1u32)
+  val first = 1.0f32 - taps.toF32()
+  val inverseTapArea = 1.0f32 / (taps *% taps).toF32()
+
+  for (y in 0u32 until destinationHeight) {
+    val centerY = (y.toF32() + 0.5f32) * scale + offsetY
+    for (x in 0u32 until destinationWidth) {
+      val centerX = (x.toF32() + 0.5f32) * scale + offsetX
+      val sampledColor = if (taps == 1u32 && scale == 1.0f32) {
+        targetSampleClamped(source, sourceWidth, sourceHeight, centerX, centerY)
+      } else {
+        var sum = rgbaZero()
+        for (j in 0u32 until taps) {
+          val sampleOffsetY = first + 2.0f32 * j.toF32()
+          for (i in 0u32 until taps) {
+            val sampleOffsetX = first + 2.0f32 * i.toF32()
+            sum = rgbaAdd(
+              sum,
+              targetSampleClamped(
+                source,
+                sourceWidth,
+                sourceHeight,
+                centerX + sampleOffsetX,
+                centerY + sampleOffsetY
+              )
+            )
+          }
+        }
+        rgbaScale(sum, inverseTapArea)
+      }
+      targetStorePixel(destination, destinationWidth, x, y, sampledColor)
+    }
+  }
+}
+
+@noabort
+fun blurTargetImpl(
+  destination: &mut Slice<U8>,
+  destinationWidth: U32,
+  destinationHeight: U32,
+  source: &Slice<U8>,
+  sourceWidth: U32,
+  sourceHeight: U32,
+  offsetXBits: U32,
+  offsetYBits: U32,
+  directionXBits: U32,
+  directionYBits: U32,
+  taps: &Slice<U32>,
+  tapCount: U32
+) {
+  val count = minU64(tapCount.toU64(), taps.len >> 1u64)
+  if (count == 0u64) { return }
+  val offsetX = F32.fromBits(offsetXBits)
+  val offsetY = F32.fromBits(offsetYBits)
+  val directionX = F32.fromBits(directionXBits)
+  val directionY = F32.fromBits(directionYBits)
+  val centerWeight = sliceF32(taps, 1u64)
+
+  for (y in 0u32 until destinationHeight) {
+    val centerY = y.toF32() + 0.5f32 + offsetY
+    for (x in 0u32 until destinationWidth) {
+      val centerX = x.toF32() + 0.5f32 + offsetX
+      var sum = rgbaScale(
+        targetSampleClamped(source, sourceWidth, sourceHeight, centerX, centerY),
+        centerWeight
+      )
+      for (tapIndex in 1u64 until count) {
+        val base = tapIndex << 1u64
+        val tapOffset = sliceF32(taps, base)
+        val tapWeight = sliceF32(taps, base +% 1u64)
+        val deltaX = directionX * tapOffset
+        val deltaY = directionY * tapOffset
+        val positiveSample = targetSampleClamped(
+          source,
+          sourceWidth,
+          sourceHeight,
+          centerX + deltaX,
+          centerY + deltaY
+        )
+        val negativeSample = targetSampleClamped(
+          source,
+          sourceWidth,
+          sourceHeight,
+          centerX - deltaX,
+          centerY - deltaY
+        )
+        sum = rgbaAdd(sum, rgbaScale(rgbaAdd(positiveSample, negativeSample), tapWeight))
+      }
+      targetStorePixel(destination, destinationWidth, x, y, sum)
+    }
+  }
+}
+
+@noabort
+fun compositeLayerImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  layers: &Slice<U32>,
+  compositeIndex: U32,
+  clips: &Slice<U32>,
+  hasFront: U32,
+  frontData: &Slice<U8>,
+  frontWidth: U32,
+  frontHeight: U32,
+  contentBounds: PxRect,
+  hasBack: U32,
+  backData: &Slice<U8>,
+  backWidth: U32,
+  backHeight: U32,
+  backOriginXBits: U32,
+  backOriginYBits: U32,
+  backScaleBits: U32
+) {
+  if (hasFront == 0u32 && hasBack == 0u32) { return }
+  val layerCount = layers.len / LAYER_COMPOSITE_STRIDE
+  val totalClips = clipCount(clips)
+  if (compositeIndex.toU64() >= layerCount || totalClips == 0u64) { return }
+
+  val base = compositeIndex.toU64() *% LAYER_COMPOSITE_STRIDE
+  val clipField = sliceU32(layers, base +% 1u64)
+  val boundsX = sliceF32(layers, base +% 4u64)
+  val boundsY = sliceF32(layers, base +% 5u64)
+  val boundsWidth = sliceF32(layers, base +% 6u64)
+  val boundsHeight = sliceF32(layers, base +% 7u64)
+  val topLeftRadius = sliceF32(layers, base +% 8u64)
+  val topRightRadius = sliceF32(layers, base +% 9u64)
+  val bottomRightRadius = sliceF32(layers, base +% 10u64)
+  val bottomLeftRadius = sliceF32(layers, base +% 11u64)
+  val opacity = sliceF32(layers, base +% 16u64)
+  val flags = sliceU32(layers, base +% 18u64)
+
+  val clipIndex = checkedClipIdx(clipField, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip) ||
+      !allFinite4(boundsX, boundsY, boundsWidth, boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32) {
+    return
+  }
+
+  val hasShape = (flags & LAYER_SHAPE_FLAG) != 0u32
+  val span = layerCompositeCoverSpan(
+    pass,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    flags,
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  val contentXFloat = contentBounds.x.toF32()
+  val contentYFloat = contentBounds.y.toF32()
+  val contentWidthFloat = contentBounds.width.toF32()
+  val contentHeightFloat = contentBounds.height.toF32()
+  val frontWidthFloat = frontWidth.toF32()
+  val frontHeightFloat = frontHeight.toF32()
+  val maxFrontX = satSubU32(frontWidth, 1u32)
+  val maxFrontY = satSubU32(frontHeight, 1u32)
+  val backOriginX = F32.fromBits(backOriginXBits)
+  val backOriginY = F32.fromBits(backOriginYBits)
+  val backScale = F32.fromBits(backScaleBits)
+
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    for (x in span.startX until span.endX) {
+      val pointX = pass.originX + x.toF32() + 0.5f32
+      var color = rgbaZero()
+
+      if (hasFront != 0u32 && frontWidth > 0u32 && frontHeight > 0u32) {
+        val localX = pointX - contentXFloat
+        val localY = pointY - contentYFloat
+        if (localX >= 0.0f32 &&
+            localY >= 0.0f32 &&
+            localX < contentWidthFloat &&
+            localY < contentHeightFloat &&
+            localX < frontWidthFloat &&
+            localY < frontHeightFloat) {
+          val sampleX = minU32(f32NonNegToU32(localX), maxFrontX)
+          val sampleY = minU32(f32NonNegToU32(localY), maxFrontY)
+          color = targetReadPixel(frontData, frontWidth, sampleX, sampleY)
+        }
+      }
+
+      if (hasBack != 0u32 && backWidth > 0u32 && backHeight > 0u32 && backScale != 0.0f32) {
+        val texelX = (pointX - backOriginX) / backScale
+        val texelY = (pointY - backOriginY) / backScale
+        val blurred = targetSampleClamped(backData, backWidth, backHeight, texelX, texelY)
+        color = rgbaAdd(color, rgbaScale(blurred, 1.0f32 - color.a))
+      }
+
+      var coverage = opacity
+      if (hasShape) {
+        coverage = coverage *
+          saturateF32(
+            ANTIALIAS_THRESHOLD -
+              roundedRectSdf(
+                pointX,
+                pointY,
+                boundsX,
+                boundsY,
+                boundsWidth,
+                boundsHeight,
+                topLeftRadius,
+                topRightRadius,
+                bottomRightRadius,
+                bottomLeftRadius
+              )
+          )
+      }
+      if (roundedClip) {
+        coverage = coverage * clipCoverage(pointX, pointY, clip)
+      }
+      targetBlendPixel(destination, pass.width, x, y, rgbaScale(color, coverage))
+    }
+  }
+}
+
+test "computeBlurTaps weights sum to 1 and blurTarget preserves solid color" {
+  var taps = Buf<U32>()
+  for (_index in 0u64 until 64u64) { taps.push(0u32) }
+  val tapCount = computeBlurTapsImpl((4.0f32).toBits(), taps.sub(0u64, 64u64))
+  check(tapCount > 1u32 && tapCount <= 32u32)
+  var sum = F32.fromBits(taps[1u64])
+  for (i in 1u64 until tapCount.toU64()) {
+    sum = sum + 2.0f32 * F32.fromBits(taps[(i << 1u64) +% 1u64])
+  }
+  check((sum - 1.0f32).abs() < 1e-4f32)
+
+  // Blurring a uniform color image preserves the exact color
+  var source = Bytes.zeros(64u64) // 4x4 RGBA8
+  var destination = Bytes.zeros(64u64)
+  targetClearAllImpl(
+    source.sub(0u64, 64u64),
+    4u32,
+    4u32,
+    (0.5f32).toBits(),
+    (0.25f32).toBits(),
+    (1.0f32).toBits(),
+    (1.0f32).toBits()
+  )
+  blurTargetImpl(
+    destination.sub(0u64, 64u64),
+    4u32,
+    4u32,
+    source.sub(0u64, 64u64),
+    4u32,
+    4u32,
+    0u32,
+    0u32,
+    (1.0f32).toBits(),
+    0u32,
+    taps.sub(0u64, 64u64),
+    tapCount
+  )
+  check(
+    destination[0u64] == source[0u64] &&
+      destination[1u64] == source[1u64] &&
+      destination[2u64] == source[2u64] &&
+      destination[3u64] == source[3u64]
+  )
+}
+
+test "planBackdropBlurImpl culls outside pass scissor and respects SHAPE_FLAG grow" {
+  val full = PxRect(0i32, 0i32, 160i32, 120i32)
+  val passMiss = PassInfo(0.0f32, 0.0f32, 160u32, 120u32, full, PxRect(0i32, 0i32, 24i32, 24i32))
+  val miss = planBackdropBlurImpl(
+    (60.0f32).toBits(),
+    (60.0f32).toBits(),
+    (30.0f32).toBits(),
+    (30.0f32).toBits(),
+    LAYER_SHAPE_FLAG | LAYER_BACKDROP_FLAG,
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    (160.0f32).toBits(),
+    (120.0f32).toBits(),
+    passMiss,
+    (4.0f32).toBits(),
+    8192u32
+  )
+  check(miss.visible == 0u32 && miss.valid == 0u32)
+
+  // Bounds start at x=24.5, just outside scissor [0..24) without SHAPE_FLAG grow,
+  // but inside [0..24) once SHAPE_FLAG grows bounds by 1.0px to x=23.5.
+  val edgeNoShape = planBackdropBlurImpl(
+    (24.5f32).toBits(),
+    (4.0f32).toBits(),
+    (20.0f32).toBits(),
+    (20.0f32).toBits(),
+    LAYER_BACKDROP_FLAG,
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    (160.0f32).toBits(),
+    (120.0f32).toBits(),
+    passMiss,
+    (4.0f32).toBits(),
+    8192u32
+  )
+  check(edgeNoShape.visible == 0u32 && edgeNoShape.valid == 0u32)
+
+  val edgeWithShape = planBackdropBlurImpl(
+    (24.5f32).toBits(),
+    (4.0f32).toBits(),
+    (20.0f32).toBits(),
+    (20.0f32).toBits(),
+    LAYER_SHAPE_FLAG | LAYER_BACKDROP_FLAG,
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    (160.0f32).toBits(),
+    (120.0f32).toBits(),
+    passMiss,
+    (4.0f32).toBits(),
+    8192u32
+  )
+  check(edgeWithShape.visible == 1u32 && edgeWithShape.valid == 1u32)
+
+  // Visible composite with zero sigma reports visible=1, valid=0 so front layer can still composite.
+  val zeroSigma = planBackdropBlurImpl(
+    (4.0f32).toBits(),
+    (4.0f32).toBits(),
+    (20.0f32).toBits(),
+    (20.0f32).toBits(),
+    LAYER_BACKDROP_FLAG,
+    (0.0f32).toBits(),
+    (0.0f32).toBits(),
+    (160.0f32).toBits(),
+    (120.0f32).toBits(),
+    passMiss,
+    (0.0f32).toBits(),
+    8192u32
+  )
+  check(zeroSigma.visible == 1u32 && zeroSigma.valid == 0u32)
+}

@@ -1,0 +1,272 @@
+package cuju.cli.clever
+
+// Desktop packaging metadata generators: Freedesktop `.desktop`, macOS `Info.plist`,
+// and Windows `.manifest` XML. Exact parity with `native/cuju-cli/src/codegen/desktop.rs`.
+
+private fun pushWindowsQuadVersion(output: &mut Buf<U8>, raw: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= raw.len) {
+    end
+  } else {
+    raw.len
+  }
+  var coreEnd = clampedEnd
+  for (i in start until clampedEnd) {
+    val byte = sliceByteAt(raw, i)
+    if (byte == 0x2Du8 || byte == 0x2Bu8) {
+      coreEnd = i
+      break
+    }
+  }
+
+  var part0 = 0u16
+  var part1 = 0u16
+  var part2 = 0u16
+  var part3 = 0u16
+  var partIndex = 0u64
+  var segmentStart = start
+
+  for (i in start until coreEnd +% 1u64) {
+    val isSeparator = i == coreEnd || sliceByteAt(raw, i) == 0x2Eu8
+    if (isSeparator) {
+      val value = parseRustU16(raw, segmentStart, i) ?: 0u16
+      if (partIndex == 0u64) {
+        part0 = value
+      } else if (partIndex == 1u64) {
+        part1 = value
+      } else if (partIndex == 2u64) {
+        part2 = value
+      } else if (partIndex == 3u64) {
+        part3 = value
+      }
+      partIndex = partIndex +% 1u64
+      segmentStart = i +% 1u64
+      if (partIndex >= 4u64) {
+        break
+      }
+    }
+  }
+
+  pushDecimalU64(output, part0.toU64())
+  output.push(0x2Eu8)
+  pushDecimalU64(output, part1.toU64())
+  output.push(0x2Eu8)
+  pushDecimalU64(output, part2.toU64())
+  output.push(0x2Eu8)
+  pushDecimalU64(output, part3.toU64())
+}
+
+// Formats Apple `CFBundleVersion` as 1..=3 dot-separated numeric segments (`major.minor.patch`)
+// with any SemVer prerelease (`-...`) or build metadata (`+...`) stripped for App Store compliance.
+// Single source of truth shared by macOS (`generateMacosInfoPlistBytes`) and iOS
+// (`normalizeAppleBundleVersionBytes`).
+private fun pushAppleBundleVersion(output: &mut Buf<U8>, raw: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= raw.len) {
+    end
+  } else {
+    raw.len
+  }
+  var coreEnd = clampedEnd
+  for (index in start until clampedEnd) {
+    val byte = sliceByteAt(raw, index)
+    if (byte == 0x2Du8 || byte == 0x2Bu8) {
+      coreEnd = index
+      break
+    }
+  }
+
+  var writtenParts = 0u64
+  var segmentStart = start
+  for (index in start until coreEnd +% 1u64) {
+    val isSeparator = index == coreEnd || sliceByteAt(raw, index) == 0x2Eu8
+    if (isSeparator) {
+      val trimmedSegment = trimSliceRange(raw, segmentStart, index)
+      val parsed = parseRustU32(raw, trimmedSegment.start, trimmedSegment.end)
+      if (parsed != null) {
+        if (writtenParts > 0u64) {
+          output.push(0x2Eu8)
+        }
+        pushDecimalU64(output, parsed.toU64())
+        writtenParts = writtenParts +% 1u64
+      }
+      segmentStart = index +% 1u64
+      if (writtenParts >= 3u64) {
+        break
+      }
+    }
+  }
+
+  if (writtenParts == 0u64) {
+    pushBytes(output, b"0.1.0")
+  }
+}
+
+internal fun normalizeAppleBundleVersionBytes(rawVersion: &Slice<U8>): Bytes {
+  var output = Bytes()
+  pushAppleBundleVersion(output, rawVersion, 0u64, rawVersion.len)
+  output
+}
+
+// Wire input: lp(title), lp(app_id), lp(version), lp(exec_path), opt_lp(icon_value), opt_lp(manifest_icon)
+internal fun generateDesktopEntryBytes(wire: &Slice<U8>): Bytes {
+  var cursor = 0u64
+  val titleSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val appIdSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val versionSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val executableSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val iconValueOption = wireReadOptLpSpan(wire, cursor) ?: return Bytes()
+  val manifestIconOption = wireReadOptLpSpan(wire, cursor) ?: return Bytes()
+
+  val iconStart = if (iconValueOption.hasValue) {
+    iconValueOption.start
+  } else if (manifestIconOption.hasValue) {
+    manifestIconOption.start
+  } else {
+    appIdSpan.start
+  }
+  val iconEnd = if (iconValueOption.hasValue) {
+    iconValueOption.end
+  } else if (manifestIconOption.hasValue) {
+    manifestIconOption.end
+  } else {
+    appIdSpan.end
+  }
+
+  var escapedAppId = Bytes()
+  pushEscapedDesktopString(escapedAppId, wire, appIdSpan.start, appIdSpan.end)
+
+  var output = Bytes()
+  pushBytes(output, b"[Desktop Entry]\nType=Application\nVersion=1.0\nName=")
+  pushEscapedDesktopString(output, wire, titleSpan.start, titleSpan.end)
+  pushBytes(output, b"\nExec=")
+  pushEscapedDesktopExecArg(output, wire, executableSpan.start, executableSpan.end)
+  pushBytes(output, b"\nIcon=")
+  pushEscapedDesktopString(output, wire, iconStart, iconEnd)
+  pushBytes(output, b"\nTerminal=false\nCategories=Utility;\nStartupWMClass=")
+  pushBytes(output, escapedAppId)
+  pushBytes(output, b"\nX-Cuju-AppId=")
+  pushBytes(output, escapedAppId)
+  pushBytes(output, b"\nX-Cuju-Version=")
+  pushEscapedDesktopString(output, wire, versionSpan.start, versionSpan.end)
+  output.push(0x0Au8)
+  output
+}
+
+// Wire input: lp(name), lp(title), lp(app_id), lp(version), lp(executable_name), opt_lp(icon)
+internal fun generateMacosInfoPlistBytes(wire: &Slice<U8>): Bytes {
+  var cursor = 0u64
+  val nameSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val titleSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val appIdSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val versionSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val executableSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val iconOption = wireReadOptLpSpan(wire, cursor) ?: return Bytes()
+
+  var escapedVersion = Bytes()
+  pushEscapedXml(escapedVersion, wire, versionSpan.start, versionSpan.end)
+
+  var output = Bytes()
+  pushBytes(
+    output,
+    b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>CFBundleName</key>\n  <string>"
+  )
+  pushEscapedXml(output, wire, nameSpan.start, nameSpan.end)
+  pushBytes(output, b"</string>\n  <key>CFBundleDisplayName</key>\n  <string>")
+  pushEscapedXml(output, wire, titleSpan.start, titleSpan.end)
+  pushBytes(output, b"</string>\n  <key>CFBundleIdentifier</key>\n  <string>")
+  pushEscapedXml(output, wire, appIdSpan.start, appIdSpan.end)
+  pushBytes(output, b"</string>\n  <key>CFBundleVersion</key>\n  <string>")
+  pushAppleBundleVersion(output, wire, versionSpan.start, versionSpan.end)
+  pushBytes(output, b"</string>\n  <key>CFBundleShortVersionString</key>\n  <string>")
+  pushBytes(output, escapedVersion)
+  pushBytes(output, b"</string>\n  <key>CFBundleExecutable</key>\n  <string>")
+  pushEscapedXml(output, wire, executableSpan.start, executableSpan.end)
+  pushBytes(output, b"</string>\n  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n")
+  if (iconOption.hasValue) {
+    pushBytes(output, b"  <key>CFBundleIconFile</key>\n  <string>")
+    pushEscapedXml(output, wire, iconOption.start, iconOption.end)
+    pushBytes(output, b"</string>\n")
+  }
+  pushBytes(
+    output,
+    b"  <key>NSHighResolutionCapable</key>\n  <true/>\n  <key>LSMinimumSystemVersion</key>\n  <string>12.0</string>\n  <key>NSSupportsAutomaticGraphicsSwitching</key>\n  <true/>\n</dict>\n</plist>\n"
+  )
+  output
+}
+
+// Wire input: lp(app_id), lp(title), lp(version)
+internal fun generateWindowsManifestBytes(wire: &Slice<U8>): Bytes {
+  var cursor = 0u64
+  val appIdSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val titleSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+  val versionSpan = wireReadLpSpan(wire, cursor) ?: return Bytes()
+
+  var output = Bytes()
+  pushBytes(
+    output,
+    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n  <assemblyIdentity version=\""
+  )
+  pushWindowsQuadVersion(output, wire, versionSpan.start, versionSpan.end)
+  pushBytes(output, b"\" processorArchitecture=\"*\" name=\"")
+  pushEscapedXml(output, wire, appIdSpan.start, appIdSpan.end)
+  pushBytes(output, b"\" type=\"win32\"/>\n  <description>")
+  pushEscapedXml(output, wire, titleSpan.start, titleSpan.end)
+  pushBytes(
+    output,
+    b"</description>\n  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\n      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n      <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>\n    </windowsSettings>\n  </application>\n  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\n    <application>\n      <!-- Windows 10 and Windows 11 -->\n      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>\n    </application>\n  </compatibility>\n</assembly>\n"
+  )
+  output
+}
+
+test "desktop entry, macOS plist, and Windows manifest generation" {
+  val prereleaseVersion = b"2.3.4-rc1"
+  var quadVersion1 = Bytes()
+  pushWindowsQuadVersion(
+    quadVersion1,
+    prereleaseVersion.sub(0u64, prereleaseVersion.len),
+    0u64,
+    prereleaseVersion.len
+  )
+  checkEq(bytesEq(quadVersion1, b"2.3.4.0"), true)
+
+  val buildMetadataVersion = b"1.2.3+build1"
+  var quadVersion2 = Bytes()
+  pushWindowsQuadVersion(
+    quadVersion2,
+    buildMetadataVersion.sub(0u64, buildMetadataVersion.len),
+    0u64,
+    buildMetadataVersion.len
+  )
+  checkEq(bytesEq(quadVersion2, b"1.2.3.0"), true)
+
+  var wireInput = Bytes()
+  pushLpBytes(wireInput, b"org.example.app")
+  pushLpBytes(wireInput, b"My & <App>")
+  pushLpBytes(wireInput, b"1.2.3+build1")
+  val windowsManifestXml = generateWindowsManifestBytes(wireInput.sub(0u64, wireInput.len))
+  checkEq(windowsManifestXml.len > 200u64, true)
+
+  val largeSegmentVersion = b"1.70000.0"
+  checkEq(
+    bytesEq(
+      normalizeAppleBundleVersionBytes(largeSegmentVersion.sub(0u64, largeSegmentVersion.len)),
+      b"1.70000.0"
+    ),
+    true
+  )
+  val semverWithMetadata = b"2.4.7-beta.1+build.9"
+  checkEq(
+    bytesEq(
+      normalizeAppleBundleVersionBytes(semverWithMetadata.sub(0u64, semverWithMetadata.len)),
+      b"2.4.7"
+    ),
+    true
+  )
+  val baselineVersion = b"0.1.0"
+  checkEq(
+    bytesEq(
+      normalizeAppleBundleVersionBytes(baselineVersion.sub(0u64, baselineVersion.len)),
+      b"0.1.0"
+    ),
+    true
+  )
+}

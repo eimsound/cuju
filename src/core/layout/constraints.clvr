@@ -1,0 +1,56 @@
+package cuju
+
+import self.core.foundation.*
+
+// Box constraints and main/cross-axis alignment.
+
+data Constraints(val minWidth: F32, val maxWidth: F32, val minHeight: F32, val maxHeight: F32)
+
+@derive(Eq)
+data IntConstraints(val minWidth: I32, val maxWidth: I32, val minHeight: I32, val maxHeight: I32)
+
+@derive(Eq)
+enum Align: U8 { Start = 0, Center = 1, End = 2, Stretch = 3 }
+
+@derive(Eq)
+enum Justify: U8 { Start = 0, Center = 1, End = 2, SpaceBetween = 3 }
+
+fun constraintsUnbounded(): Constraints = Constraints(0.0f32, f32PosInf(), 0.0f32, f32PosInf())
+
+fun constraintsTight(width: F32, height: F32): Constraints =
+  Constraints(width, width, height, height)
+
+fun constraintsLoose(maxWidth: F32, maxHeight: F32): Constraints =
+  Constraints(0.0f32, maxWidth, 0.0f32, maxHeight)
+
+fun constraintsLoosen(constraints: &Constraints): Constraints =
+  Constraints(0.0f32, constraints.maxWidth, 0.0f32, constraints.maxHeight)
+
+fun constraintsDeflate(constraints: &Constraints, edges: &Edges): Constraints {
+  val horizontal = edgesHorizontal(edges)
+  val vertical = edgesVertical(edges)
+  Constraints(
+    f32Max(0.0f32, constraints.minWidth - horizontal),
+    f32Max(0.0f32, constraints.maxWidth - horizontal),
+    f32Max(0.0f32, constraints.minHeight - vertical),
+    f32Max(0.0f32, constraints.maxHeight - vertical)
+  )
+}
+
+fun constraintsConstrain(constraints: &Constraints, size: Size): Size =
+  Size(
+    clampF32(size.width, constraints.minWidth, constraints.maxWidth),
+    clampF32(size.height, constraints.minHeight, constraints.maxHeight)
+  )
+
+fun intConstraintsConstrain(constraints: &IntConstraints, width: I32, height: I32): (I32, I32) =
+  (
+    clampI32(width, constraints.minWidth, constraints.maxWidth),
+    clampI32(height, constraints.minHeight, constraints.maxHeight)
+  )
+
+fun alignOffset(align: Align, containerSize: F32, itemSize: F32): F32 = when (align) {
+  Align.Center -> f32Max(0.0f32, containerSize - itemSize) * 0.5f32
+  Align.End -> f32Max(0.0f32, containerSize - itemSize)
+  else -> 0.0f32
+}

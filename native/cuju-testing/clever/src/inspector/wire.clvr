@@ -1,0 +1,744 @@
+package cuju.testing.clever
+
+// Bounds-safe binary wire reader/writer, IEEE-754 float utilities, and JSON/text formatters
+// for `UiInspector` (`@noabort`, 0 trap sites).
+
+@noabort
+internal fun inSliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+internal fun inBytesU8(bytes: &Bytes, index: U64): U8 =
+  if (index < bytes.len) { bytes[index] } else { 0u8 }
+
+@noabort
+internal fun inSliceU32(slice: &Slice<U32>, index: U64): U32 =
+  if (index < slice.len) { slice[index] } else { 0u32 }
+
+@noabort
+internal fun inSetSliceU32(slice: &mut Slice<U32>, index: U64, value: U32) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+internal fun inReadU8(slice: &Slice<U8>, position: &mut U64): (Bool, U8) {
+  if (position >= slice.len) { return (false, 0u8) }
+  val value = inSliceU8(slice, position)
+  position = position +% 1u64
+  (true, value)
+}
+
+@noabort
+internal fun inReadU32(slice: &Slice<U8>, position: &mut U64): (Bool, U32) {
+  if (position > slice.len || (slice.len -% position) < 4u64) { return (false, 0u32) }
+  val byte0 = inSliceU8(slice, position).toU32()
+  val byte1 = inSliceU8(slice, position +% 1u64).toU32()
+  val byte2 = inSliceU8(slice, position +% 2u64).toU32()
+  val byte3 = inSliceU8(slice, position +% 3u64).toU32()
+  position = position +% 4u64
+  (true, byte0 | (byte1 << 8u32) | (byte2 << 16u32) | (byte3 << 24u32))
+}
+
+@noabort
+internal fun inReadI32(slice: &Slice<U8>, position: &mut U64): (Bool, I32) {
+  val (readOk, value) = inReadU32(slice, position)
+  (readOk, value.truncI32())
+}
+
+@noabort
+internal fun inReadU64(slice: &Slice<U8>, position: &mut U64): (Bool, U64) {
+  val (lowOk, lowWord) = inReadU32(slice, position)
+  if (!lowOk) { return (false, 0u64) }
+  val (highOk, highWord) = inReadU32(slice, position)
+  if (!highOk) { return (false, 0u64) }
+  (true, lowWord.toU64() | (highWord.toU64() << 32u64))
+}
+
+@noabort
+internal fun inReadStrIntoPool(
+  slice: &Slice<U8>,
+  position: &mut U64,
+  pool: &mut Buf<U8>
+): (Bool, U32, U32) {
+  val (lengthOk, rawLength) = inReadU32(slice, position)
+  if (!lengthOk) { return (false, 0u32, 0u32) }
+  val length = rawLength.toU64()
+  if (position > slice.len || (slice.len -% position) < length) { return (false, 0u32, 0u32) }
+  val offset = pool.len.truncU32()
+  for (i in 0u64 until length) {
+    pool.push(inSliceU8(slice, position +% i))
+  }
+  position = position +% length
+  (true, offset, rawLength)
+}
+
+@noabort
+internal fun inPushLe32(output: &mut Buf<U8>, value: U32) {
+  output.push((value & 0xFFu32).truncU8())
+  output.push(((value >> 8u32) & 0xFFu32).truncU8())
+  output.push(((value >> 16u32) & 0xFFu32).truncU8())
+  output.push(((value >> 24u32) & 0xFFu32).truncU8())
+}
+
+@noabort
+internal fun inPushLe64(output: &mut Buf<U8>, value: U64) {
+  inPushLe32(output, (value & 0xFFFF_FFFFu64).truncU32())
+  inPushLe32(output, (value >> 32u64).truncU32())
+}
+
+@noabort
+internal fun inPushBytes(output: &mut Buf<U8>, bytes: &Bytes) {
+  for (i in 0u64 until bytes.len) {
+    output.push(inBytesU8(bytes, i))
+  }
+}
+
+@noabort
+internal fun inPushLpBytes(output: &mut Buf<U8>, bytes: &Bytes) {
+  inPushLe32(output, bytes.len.truncU32())
+  inPushBytes(output, bytes)
+}
+
+@noabort
+internal fun inPushAscii(output: &mut Buf<U8>, text: &String) {
+  val bytes = text.utf8
+  inPushBytes(output, bytes)
+}
+
+@noabort
+internal fun inPushPoolSpan(output: &mut Buf<U8>, pool: &Bytes, offset: U32, length: U32) {
+  val start = offset.toU64()
+  val end = start +% length.toU64()
+  for (i in start until end) {
+    output.push(inBytesU8(pool, i))
+  }
+}
+
+@noabort
+internal fun inPushLpPoolSpan(output: &mut Buf<U8>, pool: &Bytes, offset: U32, length: U32) {
+  inPushLe32(output, length)
+  inPushPoolSpan(output, pool, offset, length)
+}
+
+@noabort
+internal fun inPushU64List(output: &mut Buf<U8>, list: &Buf<U64>) {
+  inPushLe32(output, list.len.truncU32())
+  for (i in 0u64 until list.len) {
+    val value = if (i < list.len) { list[i] } else { 0u64 }
+    inPushLe64(output, value)
+  }
+}
+
+// ---- IEEE-754 float helpers ----------------------------------------------------------------
+
+@noabort
+internal fun inF32IsFinite(value: F32): Bool = (value.toBits() & 0x7F80_0000u32) != 0x7F80_0000u32
+
+@noabort
+internal fun inF32Min(left: F32, right: F32): F32 {
+  if (left != left) { return right }
+  if (right != right) { return left }
+  if (left < right) { left } else { right }
+}
+
+@noabort
+internal fun inF32Max(left: F32, right: F32): F32 {
+  if (left != left) { return right }
+  if (right != right) { return left }
+  if (left > right) { left } else { right }
+}
+
+@noabort
+internal fun inF32Clamp(value: F32, lower: F32, upper: F32): F32 {
+  val clampedLower = if (value < lower) { lower } else { value }
+  if (clampedLower > upper) { upper } else { clampedLower }
+}
+
+@noabort
+internal fun inF32TotalOrderKey(bits: U32): I32 =
+  if ((bits & 0x8000_0000u32) != 0u32) {
+    (bits ^ 0x7FFF_FFFFu32).truncI32()
+  } else {
+    bits.truncI32()
+  }
+
+@noabort
+internal fun inSatAddU32(left: U32, right: U32): U32 {
+  val sum = left.toU64() +% right.toU64()
+  if (sum > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { sum.truncU32() }
+}
+
+@noabort
+internal fun inSatAddU64(left: U64, right: U64): U64 {
+  val sum = left +% right
+  if (sum < left) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { sum }
+}
+
+@noabort
+internal fun inSatSubU64(left: U64, right: U64): U64 =
+  if (left > right) { left -% right } else { 0u64 }
+
+// ---- Integer, float, JSON, and Rust debug string formatters --------------------------------
+
+@noabort
+internal fun inPushU64Dec(output: &mut Buf<U8>, value: U64) {
+  if (value == 0u64) {
+    output.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var remaining = value
+  for (_step in 0u64 until 20u64) {
+    if (remaining == 0u64) { break }
+    digits.push(((remaining % 10u64).truncU8()) +% 48u8)
+    remaining = remaining / 10u64
+  }
+  var index = digits.len
+  for (_step in 0u64 until 20u64) {
+    if (index == 0u64) { break }
+    index = index -% 1u64
+    output.push(inBytesU8(digits, index))
+  }
+}
+
+@noabort
+internal fun inPushI32Dec(output: &mut Buf<U8>, value: I32) {
+  if (value < 0i32) {
+    output.push(0x2Du8) // '-'
+    val magnitude = (0i64 -% value.toI64()).truncU64()
+    inPushU64Dec(output, magnitude)
+  } else {
+    inPushU64Dec(output, value.toI64().truncU64())
+  }
+}
+
+@noabort
+internal fun inHexLowerDigit(nibble: U32): U8 {
+  val digit = nibble & 0xFu32
+  if (digit < 10u32) { (48u32 +% digit).truncU8() } else { (87u32 +% digit).truncU8() }
+}
+
+@noabort
+private fun inF64FloorToU64(value: F64): U64 {
+  val bits = value.toBits()
+  if ((bits >> 63u64) != 0u64) { return 0u64 }
+  val exponent = (bits >> 52u64) & 0x7FFu64
+  val fraction = bits & 0x000F_FFFF_FFFF_FFFFu64
+  if (exponent < 1023u64 || exponent >= 1075u64) { return 0u64 }
+  val mantissa = 0x0010_0000_0000_0000u64 | fraction
+  val shift = 1075u64 -% exponent
+  if (shift < 64u64) { mantissa >> shift } else { 0u64 }
+}
+
+@noabort
+private fun inRoundHalfEvenU64(value: F64): U64 {
+  val floorValue = inF64FloorToU64(value)
+  val difference = value - floorValue.toF64()
+  if (difference > 0.5f64) {
+    floorValue +% 1u64
+  } else if (difference < 0.5f64) {
+    floorValue
+  } else {
+    if ((floorValue & 1u64) != 0u64) { floorValue +% 1u64 } else { floorValue }
+  }
+}
+
+@noabort
+internal fun inPushU128Dec(output: &mut Buf<U8>, value: U128) {
+  if (value == 0u128) {
+    output.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var remaining = value
+  for (_step in 0u64 until 40u64) {
+    if (remaining == 0u128) { break }
+    digits.push(((remaining % 10u128).truncU8()) +% 48u8)
+    remaining = remaining / 10u128
+  }
+  var index = digits.len
+  for (_step in 0u64 until 40u64) {
+    if (index == 0u64) { break }
+    index = index -% 1u64
+    output.push(inBytesU8(digits, index))
+  }
+}
+
+/// Formats `F32` with `decimals` (1 or 2) fixed fractional digits matching Rust `{:.1}`/`{:.2}`
+/// bit-for-bit across all finite IEEE-754 `F32` values up to `f32::MAX`.
+@noabort
+internal fun inPushF32Fixed(output: &mut Buf<U8>, value: F32, decimals: U32) {
+  val bits = value.toBits()
+  val negative = (bits & 0x8000_0000u32) != 0u32
+  val exponent = (bits >> 23u32) & 0xFFu32
+  val fraction = bits & 0x007F_FFFFu32
+  if (exponent == 0xFFu32) {
+    if (fraction != 0u32) {
+      inPushAscii(output, "NaN")
+    } else if (negative) {
+      inPushAscii(output, "-inf")
+    } else {
+      inPushAscii(output, "inf")
+    }
+    return
+  }
+  if (negative) {
+    output.push(0x2Du8)
+  }
+  // Every finite F32 with exponent >= 150 (|value| >= 2^23) is an exact integer <= (2^24 - 1) * 2^104 < 2^128.
+  if (exponent >= 150u32) {
+    val shift = exponent -% 150u32
+    val mantissa = (0x0080_0000u32 | fraction).toU128()
+    val integerValue = if (shift < 128u32) { mantissa << shift.toU128() } else { 0u128 }
+    inPushU128Dec(output, integerValue)
+    output.push(0x2Eu8)
+    if (decimals == 2u32) {
+      output.push(48u8)
+      output.push(48u8)
+    } else {
+      output.push(48u8)
+    }
+    return
+  }
+  val magnitude = F32.fromBits(bits & 0x7FFF_FFFFu32).toF64()
+  val scaleFloat = if (decimals == 2u32) { 100.0f64 } else { 10.0f64 }
+  val scaleUnsigned = if (decimals == 2u32) { 100u64 } else { 10u64 }
+  val scaled = inRoundHalfEvenU64(magnitude * scaleFloat)
+  val integerPart = scaled / scaleUnsigned
+  val fractionalPart = scaled % scaleUnsigned
+  inPushU64Dec(output, integerPart)
+  output.push(0x2Eu8)
+  if (decimals == 2u32) {
+    output.push(((fractionalPart / 10u64).truncU8()) +% 48u8)
+    output.push(((fractionalPart % 10u64).truncU8()) +% 48u8)
+  } else {
+    output.push((fractionalPart.truncU8()) +% 48u8)
+  }
+}
+
+// Ryu-f32 exact shortest round-tripping decimal tables (Ulf Adams, PLDI 2018; round-half-away-from-zero
+// on exact ties to match Rust's `core::fmt::float` `Display` bit-for-bit across all 2^32 finite f32s).
+const IN_RYU_F32_POW5_INV: Array<U64, 31> = [
+  0x0800_0000_0000_0001u64,
+  0x0666_6666_6666_6667u64,
+  0x051E_B851_EB85_1EB9u64,
+  0x0418_9374_BC6A_7EFAu64,
+  0x068D_B8BA_C710_CB2Au64,
+  0x053E_2D62_38DA_3C22u64,
+  0x0431_BDE8_2D7B_634Eu64,
+  0x06B5_FCA6_AF2B_D216u64,
+  0x055E_63B8_8C23_0E78u64,
+  0x044B_82FA_09B5_A52Du64,
+  0x06DF_37F6_75EF_6EAEu64,
+  0x057F_5FF8_5E59_2558u64,
+  0x0465_E660_4B7A_8447u64,
+  0x0709_709A_125D_A071u64,
+  0x05A1_26E1_A84A_E6C1u64,
+  0x0480_EBE7_B9D5_8567u64,
+  0x0734_ACA5_F622_6F0Bu64,
+  0x05C3_BD51_91B5_25A3u64,
+  0x049C_9774_7490_EAE9u64,
+  0x0760_F253_EDB4_AB0Eu64,
+  0x05E7_2843_2490_88D8u64,
+  0x04B8_ED02_83A6_D3E0u64,
+  0x078E_4804_05D7_B966u64,
+  0x060B_6CD0_04AC_9452u64,
+  0x04D5_F0A6_6A23_A9DBu64,
+  0x07BC_B43D_769F_762Bu64,
+  0x0630_9031_2BB2_C4EFu64,
+  0x04F3_A68D_BC8F_03F3u64,
+  0x07EC_3DAF_9418_0651u64,
+  0x0656_97BF_A9AC_D1DAu64,
+  0x0512_12FF_BAF0_A7E2u64
+]
+
+const IN_RYU_F32_POW5: Array<U64, 48> = [
+  0x1000_0000_0000_0000u64,
+  0x1400_0000_0000_0000u64,
+  0x1900_0000_0000_0000u64,
+  0x1F40_0000_0000_0000u64,
+  0x1388_0000_0000_0000u64,
+  0x186A_0000_0000_0000u64,
+  0x1E84_8000_0000_0000u64,
+  0x1312_D000_0000_0000u64,
+  0x17D7_8400_0000_0000u64,
+  0x1DCD_6500_0000_0000u64,
+  0x12A0_5F20_0000_0000u64,
+  0x1748_76E8_0000_0000u64,
+  0x1D1A_94A2_0000_0000u64,
+  0x1230_9CE5_4000_0000u64,
+  0x16BC_C41E_9000_0000u64,
+  0x1C6B_F526_3400_0000u64,
+  0x11C3_7937_E080_0000u64,
+  0x1634_5785_D8A0_0000u64,
+  0x1BC1_6D67_4EC8_0000u64,
+  0x1158_E460_913D_0000u64,
+  0x15AF_1D78_B58C_4000u64,
+  0x1B1A_E4D6_E2EF_5000u64,
+  0x10F0_CF06_4DD5_9200u64,
+  0x152D_02C7_E14A_F680u64,
+  0x1A78_4379_D99D_B420u64,
+  0x108B_2A2C_2802_9094u64,
+  0x14AD_F4B7_3203_34B9u64,
+  0x19D9_71E4_FE84_01E7u64,
+  0x1027_E72F_1F12_8130u64,
+  0x1431_E0FA_E6D7_217Cu64,
+  0x193E_5939_A08C_E9DBu64,
+  0x1F8D_EF88_08B0_2452u64,
+  0x13B8_B5B5_056E_16B3u64,
+  0x18A6_E322_46C9_9C60u64,
+  0x1ED0_9BEA_D87C_0378u64,
+  0x1342_6172_C74D_822Bu64,
+  0x1812_F9CF_7920_E2B6u64,
+  0x1E17_B843_5769_1B64u64,
+  0x12CE_D32A_16A1_B11Eu64,
+  0x1782_87F4_9C4A_1D66u64,
+  0x1D63_29F1_C35C_A4BFu64,
+  0x125D_FA37_1A19_E6F7u64,
+  0x16F5_78C4_E0A0_60B5u64,
+  0x1CB2_D6F6_18C8_78E3u64,
+  0x11EF_C659_CF7D_4B8Du64,
+  0x166B_B7F0_435C_9E71u64,
+  0x1C06_A5EC_5433_C60Du64,
+  0x1184_27B3_B4A0_5BC8u64
+]
+
+@noabort
+private fun inRyuPow5Bits(exponent: I32): I32 = ((exponent *% 1217359i32) >> 19u32) +% 1i32
+
+@noabort
+private fun inRyuLog10Pow2(exponent: I32): U32 = (exponent.truncU32() *% 78913u32) >> 18u32
+
+@noabort
+private fun inRyuLog10Pow5(exponent: I32): U32 = (exponent.truncU32() *% 732923u32) >> 20u32
+
+@noabort
+private fun inRyuPow5Factor32(initialValue: U32): U32 {
+  var remaining = initialValue
+  var count: U32 = 0u32
+  for (_step in 0u64 until 14u64) {
+    if (remaining % 5u32 != 0u32) { break }
+    remaining = remaining / 5u32
+    count = count +% 1u32
+  }
+  count
+}
+
+@noabort
+private fun inRyuPow5InvAt(index: U32): U64 {
+  val indexU64 = index.toU64()
+  if (indexU64 < 31u64) { IN_RYU_F32_POW5_INV[indexU64] } else { 0u64 }
+}
+
+@noabort
+private fun inRyuPow5At(index: U32): U64 {
+  val indexU64 = index.toU64()
+  if (indexU64 < 48u64) { IN_RYU_F32_POW5[indexU64] } else { 0u64 }
+}
+
+@noabort
+private fun inRyuMulShift32(mantissa: U32, factor: U64, shift: U32): U32 {
+  if (shift < 128u32) {
+    ((mantissa.toU128() *% factor.toU128()) >> shift.toU128()).truncU32()
+  } else {
+    0u32
+  }
+}
+
+/// Computes the exact shortest round-tripping decimal `(mantissa, decimalExponent)` for a positive
+/// finite non-zero `F32` bit pattern (`0 < bits < 0x7F80_0000`), matching Rust's `Display` (`{}`).
+@noabort
+private fun inRyuF32ToDec(magnitudeBits: U32): (U32, I32) {
+  val ieeeMantissa = magnitudeBits & 0x007F_FFFFu32
+  val ieeeExponent = (magnitudeBits >> 23u32) & 0xFFu32
+  val binaryExponent: I32 = if (ieeeExponent == 0u32) {
+    -151i32
+  } else {
+    ieeeExponent.truncI32() -% 152i32
+  }
+  val binaryMantissa: U32 = if (ieeeExponent == 0u32) {
+    ieeeMantissa
+  } else {
+    0x0080_0000u32 | ieeeMantissa
+  }
+  val acceptBounds = (binaryMantissa & 1u32) == 0u32
+
+  val scaledMantissa = binaryMantissa *% 4u32
+  val upperMantissa = scaledMantissa +% 2u32
+  val lowerShift: U32 = if (ieeeMantissa != 0u32 || ieeeExponent <= 1u32) { 1u32 } else { 0u32 }
+  val lowerMantissa = scaledMantissa -% 1u32 -% lowerShift
+
+  var decimalValue: U32 = 0u32
+  var decimalUpper: U32 = 0u32
+  var decimalLower: U32 = 0u32
+  var decimalExponent: I32 = 0i32
+  var lowerIsTrailingZeros = false
+  var lastRemovedDigit: U32 = 0u32
+
+  if (binaryExponent >= 0i32) {
+    val powerIndex = inRyuLog10Pow2(binaryExponent)
+    val powerIndexSigned = powerIndex.truncI32()
+    decimalExponent = powerIndexSigned
+    val bitShift = 59i32 +% inRyuPow5Bits(powerIndexSigned) -% 1i32
+    val shift = (0i32 -% binaryExponent +% powerIndexSigned +% bitShift).truncU32()
+    val factor = inRyuPow5InvAt(powerIndex)
+    decimalValue = inRyuMulShift32(scaledMantissa, factor, shift)
+    decimalUpper = inRyuMulShift32(upperMantissa, factor, shift)
+    decimalLower = inRyuMulShift32(lowerMantissa, factor, shift)
+    if (
+      powerIndex != 0u32 &&
+        decimalUpper > 0u32 &&
+        ((decimalUpper -% 1u32) / 10u32) <= (decimalLower / 10u32)
+    ) {
+      val previousBitShift = 59i32 +% inRyuPow5Bits(powerIndexSigned -% 1i32) -% 1i32
+      val previousShift =
+        (0i32 -% binaryExponent +% powerIndexSigned -% 1i32 +% previousBitShift).truncU32()
+      lastRemovedDigit =
+        inRyuMulShift32(scaledMantissa, inRyuPow5InvAt(powerIndex -% 1u32), previousShift) % 10u32
+    }
+    if (powerIndex <= 9u32 && scaledMantissa % 5u32 != 0u32) {
+      if (acceptBounds) {
+        lowerIsTrailingZeros = inRyuPow5Factor32(lowerMantissa) >= powerIndex
+      } else if (inRyuPow5Factor32(upperMantissa) >= powerIndex) {
+        decimalUpper = decimalUpper -% 1u32
+      }
+    }
+  } else {
+    val negatedExponent = 0i32 -% binaryExponent
+    val powerIndex = inRyuLog10Pow5(negatedExponent)
+    val powerIndexSigned = powerIndex.truncI32()
+    decimalExponent = powerIndexSigned +% binaryExponent
+    val tableIndexSigned = negatedExponent -% powerIndexSigned
+    val tableIndex = tableIndexSigned.truncU32()
+    val bitShift = inRyuPow5Bits(tableIndexSigned) -% 61i32
+    val shift = (powerIndexSigned -% bitShift).truncU32()
+    val factor = inRyuPow5At(tableIndex)
+    decimalValue = inRyuMulShift32(scaledMantissa, factor, shift)
+    decimalUpper = inRyuMulShift32(upperMantissa, factor, shift)
+    decimalLower = inRyuMulShift32(lowerMantissa, factor, shift)
+    if (
+      powerIndex != 0u32 &&
+        decimalUpper > 0u32 &&
+        ((decimalUpper -% 1u32) / 10u32) <= (decimalLower / 10u32)
+    ) {
+      val previousShift =
+        (powerIndexSigned -% 1i32 -% (inRyuPow5Bits(tableIndexSigned +% 1i32) -% 61i32)).truncU32()
+      lastRemovedDigit =
+        inRyuMulShift32(scaledMantissa, inRyuPow5At(tableIndex +% 1u32), previousShift) % 10u32
+    }
+    if (powerIndex <= 1u32) {
+      if (acceptBounds) {
+        lowerIsTrailingZeros = lowerShift == 1u32
+      } else {
+        decimalUpper = decimalUpper -% 1u32
+      }
+    }
+  }
+
+  var removed: I32 = 0i32
+  var output: U32 = 0u32
+  if (lowerIsTrailingZeros) {
+    for (_step in 0u64 until 10u64) {
+      if ((decimalUpper / 10u32) <= (decimalLower / 10u32)) { break }
+      lowerIsTrailingZeros = lowerIsTrailingZeros && (decimalLower % 10u32 == 0u32)
+      lastRemovedDigit = decimalValue % 10u32
+      decimalValue = decimalValue / 10u32
+      decimalUpper = decimalUpper / 10u32
+      decimalLower = decimalLower / 10u32
+      removed = removed +% 1i32
+    }
+    if (lowerIsTrailingZeros) {
+      for (_step in 0u64 until 10u64) {
+        if (decimalLower % 10u32 != 0u32) { break }
+        lastRemovedDigit = decimalValue % 10u32
+        decimalValue = decimalValue / 10u32
+        decimalLower = decimalLower / 10u32
+        removed = removed +% 1i32
+      }
+    }
+    val roundUp =
+      (decimalValue == decimalLower && (!acceptBounds || !lowerIsTrailingZeros)) ||
+      lastRemovedDigit >= 5u32
+    output = decimalValue +% (if (roundUp) { 1u32 } else { 0u32 })
+  } else {
+    for (_step in 0u64 until 10u64) {
+      if ((decimalUpper / 10u32) <= (decimalLower / 10u32)) { break }
+      lastRemovedDigit = decimalValue % 10u32
+      decimalValue = decimalValue / 10u32
+      decimalUpper = decimalUpper / 10u32
+      decimalLower = decimalLower / 10u32
+      removed = removed +% 1i32
+    }
+    val roundUp = decimalValue == decimalLower || lastRemovedDigit >= 5u32
+    output = decimalValue +% (if (roundUp) { 1u32 } else { 0u32 })
+  }
+  (output, decimalExponent +% removed)
+}
+
+/// Formats a finite `F32` as the exact shortest round-tripping decimal without exponent,
+/// matching Rust's `format!("{value}")` bit-for-bit across all finite `F32` values (non-finite -> `"0"`).
+@noabort
+internal fun inPushJsonF32(output: &mut Buf<U8>, value: F32) {
+  if (!inF32IsFinite(value)) {
+    output.push(48u8) // '0'
+    return
+  }
+  val bits = value.toBits()
+  val magnitudeBits = bits & 0x7FFF_FFFFu32
+  if ((bits & 0x8000_0000u32) != 0u32) {
+    output.push(0x2Du8) // '-'
+  }
+  if (magnitudeBits == 0u32) {
+    output.push(48u8) // '0'
+    return
+  }
+
+  val (rawOutput, rawExponent) = inRyuF32ToDec(magnitudeBits)
+  var significand = rawOutput
+  var exponent = rawExponent
+  for (_step in 0u64 until 10u64) {
+    if (significand < 10u32 || significand % 10u32 != 0u32) { break }
+    significand = significand / 10u32
+    exponent = exponent +% 1i32
+  }
+
+  // Extract decimal digits of `significand` (1..=9 digits), MSB first.
+  var reversed = Bytes()
+  var remaining = significand
+  for (_digit in 0u64 until 10u64) {
+    if (remaining == 0u32) { break }
+    reversed.push(((remaining % 10u32).truncU8()) +% 48u8)
+    remaining = remaining / 10u32
+  }
+  val significandLength = reversed.len
+  var digits = Bytes()
+  for (i in 0u64 until significandLength) {
+    digits.push(inBytesU8(reversed, significandLength -% 1u64 -% i))
+  }
+
+  if (exponent >= 0i32) {
+    for (i in 0u64 until significandLength) {
+      output.push(inBytesU8(digits, i))
+    }
+    val zeros = exponent.toI64().truncU64()
+    for (_zero in 0u64 until zeros) {
+      output.push(48u8)
+    }
+  } else {
+    val negatedExponent = (0i32 -% exponent).toI64().truncU64()
+    if (significandLength > negatedExponent) {
+      val split = significandLength -% negatedExponent
+      for (i in 0u64 until split) {
+        output.push(inBytesU8(digits, i))
+      }
+      output.push(0x2Eu8) // '.'
+      for (i in split until significandLength) {
+        output.push(inBytesU8(digits, i))
+      }
+    } else {
+      output.push(48u8) // '0'
+      output.push(0x2Eu8) // '.'
+      val zeros = negatedExponent -% significandLength
+      for (_zero in 0u64 until zeros) {
+        output.push(48u8)
+      }
+      for (i in 0u64 until significandLength) {
+        output.push(inBytesU8(digits, i))
+      }
+    }
+  }
+}
+
+/// Writes a JSON-escaped quoted string from `pool[offset .. offset + length]`.
+@noabort
+internal fun inPushJsonEscaped(output: &mut Buf<U8>, pool: &Bytes, offset: U32, length: U32) {
+  output.push(0x22u8) // '"'
+  val start = offset.toU64()
+  val end = start +% length.toU64()
+  for (i in start until end) {
+    val byte = inBytesU8(pool, i)
+    if (byte == 0x22u8) {
+      output.push(0x5Cu8)
+      output.push(0x22u8)
+    } else if (byte == 0x5Cu8) {
+      output.push(0x5Cu8)
+      output.push(0x5Cu8)
+    } else if (byte == 0x08u8) {
+      output.push(0x5Cu8)
+      output.push(0x62u8)
+    } else if (byte == 0x0Cu8) {
+      output.push(0x5Cu8)
+      output.push(0x66u8)
+    } else if (byte == 0x0Au8) {
+      output.push(0x5Cu8)
+      output.push(0x6Eu8)
+    } else if (byte == 0x0Du8) {
+      output.push(0x5Cu8)
+      output.push(0x72u8)
+    } else if (byte == 0x09u8) {
+      output.push(0x5Cu8)
+      output.push(0x74u8)
+    } else if (byte < 0x20u8) {
+      output.push(0x5Cu8)
+      output.push(0x75u8)
+      output.push(48u8)
+      output.push(48u8)
+      output.push(inHexLowerDigit((byte >> 4u8).toU32()))
+      output.push(inHexLowerDigit((byte & 0xFu8).toU32()))
+    } else {
+      output.push(byte)
+    }
+  }
+  output.push(0x22u8) // '"'
+}
+
+/// Writes a JSON-escaped quoted string from a `String` literal.
+@noabort
+internal fun inPushJsonStr(output: &mut Buf<U8>, text: &String) {
+  val bytes = text.utf8
+  inPushJsonEscaped(output, bytes, 0u32, bytes.len.truncU32())
+}
+
+/// Writes a Rust `{:?}` debug-escaped quoted string from `pool[offset .. offset + length]`.
+@noabort
+internal fun inPushRustDebugStr(output: &mut Buf<U8>, pool: &Bytes, offset: U32, length: U32) {
+  output.push(0x22u8) // '"'
+  val start = offset.toU64()
+  val end = start +% length.toU64()
+  for (i in start until end) {
+    val byte = inBytesU8(pool, i)
+    if (byte == 0x22u8) {
+      output.push(0x5Cu8)
+      output.push(0x22u8)
+    } else if (byte == 0x5Cu8) {
+      output.push(0x5Cu8)
+      output.push(0x5Cu8)
+    } else if (byte == 0x00u8) {
+      output.push(0x5Cu8)
+      output.push(48u8)
+    } else if (byte == 0x09u8) {
+      output.push(0x5Cu8)
+      output.push(0x74u8)
+    } else if (byte == 0x0Au8) {
+      output.push(0x5Cu8)
+      output.push(0x6Eu8)
+    } else if (byte == 0x0Du8) {
+      output.push(0x5Cu8)
+      output.push(0x72u8)
+    } else if (byte < 0x20u8 || byte == 0x7Fu8) {
+      inPushAscii(output, "\\u{")
+      val highNibble = (byte >> 4u8).toU32()
+      val lowNibble = (byte & 0xFu8).toU32()
+      if (highNibble != 0u32) {
+        output.push(inHexLowerDigit(highNibble))
+      }
+      output.push(inHexLowerDigit(lowNibble))
+      output.push(0x7Du8)
+    } else {
+      output.push(byte)
+    }
+  }
+  output.push(0x22u8) // '"'
+}

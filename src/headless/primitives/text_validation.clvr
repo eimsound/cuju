@@ -1,0 +1,119 @@
+package cuju
+
+import self.core.*
+
+// Text field validators: required, length range, ASCII digits and basic e-mail.
+
+enum ValidationSeverity: U8 {
+  Valid = 0,
+  Warning = 1,
+  Error = 2
+}
+
+data TextValidationResult(val severity: ValidationSeverity, val message: String)
+
+fun validationOk(): TextValidationResult = TextValidationResult(ValidationSeverity.Valid, "")
+
+fun validationWarn(message: String): TextValidationResult =
+  TextValidationResult(ValidationSeverity.Warning, message)
+
+fun validationError(message: String): TextValidationResult =
+  TextValidationResult(ValidationSeverity.Error, message)
+
+private fun isAsciiSpace(byte: U8): Bool =
+  byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8
+
+private fun countUtf8Codepoints(bytes: &Bytes): U32 {
+  var count = 0u32
+  var i = 0u64
+  while (i < bytes.len) decreases (bytes.len -% i) {
+    val next = utf8NextChar(bytes, i)
+    count = satAddU32(count, 1u32)
+    i = if (next > i) { next } else { i +% 1u64 }
+  }
+  count
+}
+
+fun validateRequired(
+  text: &String,
+  errorMessage: String = "This field is required"
+): TextValidationResult {
+  val bytes = text.utf8
+  var hasNonSpace = false
+  for (i in 0u64 until bytes.len) {
+    if (!isAsciiSpace(bytes[i])) {
+      hasNonSpace = true
+      break
+    }
+  }
+  if (hasNonSpace) { validationOk() } else { validationError(errorMessage) }
+}
+
+fun validateLengthRange(
+  text: &String,
+  minCharacters: U32,
+  maxCharacters: U32
+): TextValidationResult {
+  val codepointCount = countUtf8Codepoints(text.utf8)
+  if (codepointCount < minCharacters) {
+    return validationError("Value is too short")
+  }
+  if (maxCharacters > 0u32 && codepointCount > maxCharacters) {
+    return validationError("Value is too long")
+  }
+  validationOk()
+}
+
+fun validateAsciiDigits(text: &String): TextValidationResult {
+  val bytes = text.utf8
+  if (bytes.len == 0u64) {
+    return validationError("Digits required")
+  }
+  for (i in 0u64 until bytes.len) {
+    val byte = bytes[i]
+    if (byte < 48u8 || byte > 57u8) {
+      return validationError("Only ASCII digits allowed")
+    }
+  }
+  validationOk()
+}
+
+fun validateEmailBasic(text: &String): TextValidationResult {
+  val bytes = text.utf8
+  if (bytes.len < 5u64) {
+    return validationError("Invalid email address")
+  }
+  var atPosition = 0u64
+  var atCount = 0u32
+  for (i in 0u64 until bytes.len) {
+    val byte = bytes[i]
+    if (isAsciiSpace(byte)) {
+      return validationError("Email cannot contain whitespace")
+    }
+    if (byte == 64u8) {
+      atPosition = i
+      atCount = atCount +% 1u32
+    }
+  }
+  if (atCount != 1u32 || atPosition == 0u64 || atPosition +% 3u64 >= bytes.len) {
+    return validationError("Invalid email address")
+  }
+  val domainStart = atPosition +% 1u64
+  var hasDot = false
+  var previousDot = false
+  for (i in domainStart until bytes.len) {
+    if (bytes[i] == 46u8) {
+      if (i == domainStart || i +% 1u64 == bytes.len || previousDot) {
+        return validationError("Invalid email domain")
+      }
+      hasDot = true
+      previousDot = true
+    } else {
+      previousDot = false
+    }
+  }
+  if (!hasDot) {
+    return validationError("Email domain must contain a dot")
+  }
+  validationOk()
+}

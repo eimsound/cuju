@@ -1,0 +1,63 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.scene.*
+
+// Pushing SVG path fills and strokes into a scene.
+
+fun scenePushSvgPathFill(
+  scene: &mut GpuScene,
+  pathData: &String,
+  originX: F32,
+  originY: F32,
+  scale: F32,
+  color: ColorF32,
+  evenOdd: Bool
+): U32 {
+  val commands = svgPathParse(pathData)
+  val contours = pathFlattenCommands(commands, originX, originY, scale, PATH_FLATTEN_TOLERANCE)
+  val triangulated = pathTriangulateFill(contours)
+  if (
+    triangulated.vertices.len == 0u64 || triangulated.bounds.width <= 0.0f32 ||
+      triangulated.bounds.height <= 0.0f32
+  ) {
+    return NODE_NONE
+  }
+  scenePushPathFill(
+    scene,
+    triangulated.bounds,
+    color,
+    pathFillRuleFlag(evenOdd),
+    triangulated.vertices
+  )
+}
+
+fun scenePushSvgPathStroke(
+  scene: &mut GpuScene,
+  pathData: &String,
+  originX: F32,
+  originY: F32,
+  scale: F32,
+  color: ColorF32,
+  strokeWidth: F32,
+  lineCap: LineCap,
+  lineJoin: LineJoin,
+  miterLimit: F32
+): U32 {
+  val commands = svgPathParse(pathData)
+  val contours = pathFlattenCommands(commands, originX, originY, scale, PATH_FLATTEN_TOLERANCE)
+  val triangulated = pathStrokeToFill(contours, strokeWidth, lineCap, lineJoin, miterLimit)
+  if (
+    triangulated.vertices.len == 0u64 || triangulated.bounds.width <= 0.0f32 ||
+      triangulated.bounds.height <= 0.0f32
+  ) {
+    return NODE_NONE
+  }
+  scenePushPathFill(
+    scene,
+    triangulated.bounds,
+    color,
+    PathFillRule.NonZero.discriminant,
+    triangulated.vertices
+  )
+}

@@ -1,0 +1,527 @@
+package cuju
+
+import self.core.foundation.*
+
+// Retained PaintSink operations streamed to non-GPU hosts.
+
+@derive(Eq, Show)
+enum PaintOpcode: U8 {
+  Reset = 1,
+  FrameClear = 2,
+  BeginNode = 3,
+  EndNode = 4,
+  RetainNode = 5,
+  DropNode = 6,
+  FillQuad = 7,
+  DrawShadow = 8,
+  DrawUnderline = 9,
+  PushClip = 10,
+  PopClip = 11,
+  PushLayer = 12,
+  PopLayer = 13,
+  PushTransform = 14,
+  PopTransform = 15,
+  DrawGlyphSpan = 16,
+  DefinePath = 17,
+  DrawPath = 18,
+  DrawImage = 19,
+  ReleaseBitmap = 20,
+  PlaceTextField = 21
+}
+
+enum PaintOp {
+  Reset,
+  FrameClear(val rgba8: U32, val scaleBits: U32, val widthPixels: U32, val heightPixels: U32),
+  BeginNode(
+    val nodeId: U64,
+    val x: F32,
+    val y: F32,
+    val width: F32,
+    val height: F32,
+    val testId: Bytes
+  ),
+  EndNode,
+  RetainNode(val nodeId: U64, val x: F32, val y: F32),
+  DropNode(val nodeId: U64),
+  FillQuad(
+    val bounds: Rect,
+    val background: ColorF32,
+    val borderColor: ColorF32,
+    val borderWidths: Edges,
+    val radii: CornerRadii
+  ),
+  DrawShadow(
+    val bounds: Rect,
+    val radii: CornerRadii,
+    val offsetX: F32,
+    val offsetY: F32,
+    val sigma: F32,
+    val spread: F32,
+    val color: ColorF32,
+    val inset: U32
+  ),
+  DrawUnderline(val bounds: Rect, val color: ColorF32, val thickness: F32, val wavy: U32),
+  PushClip(val bounds: Rect, val radii: CornerRadii),
+  PopClip,
+  PushLayer(val opacity: F32, val bounds: Rect, val radii: CornerRadii, val blurSigma: F32),
+  PopLayer,
+  PushTransform(
+    val scale: F32,
+    val translateX: F32,
+    val translateY: F32,
+    val pivotX: F32,
+    val pivotY: F32
+  ),
+  PopTransform,
+  DrawGlyphSpan(
+    val x: F32,
+    val y: F32,
+    val fontId: U32,
+    val size: F32,
+    val colorRgba8: U32,
+    val spanFlags: U32,
+    val utf8: Bytes,
+    val advances: Buf<F32>
+  ),
+  DefinePath(val pathId: U32, val fillRule: U32, val viewbox: Rect, val svg: Bytes),
+  DrawPath(
+    val pathId: U32,
+    val bounds: Rect,
+    val isStroke: U32,
+    val strokeWidth: F32,
+    val colorRgba8: U32
+  ),
+  DrawImage(
+    val bitmapId: U32,
+    val source: Rect,
+    val destination: Rect,
+    val radii: CornerRadii,
+    val tintRgba8: U32,
+    val nearest: U32
+  ),
+  ReleaseBitmap(val bitmapId: U32),
+  PlaceTextField(
+    val fieldId: U64,
+    val bounds: Rect,
+    val fieldFlags: U32,
+    val selectionStart: U32,
+    val selectionEnd: U32,
+    val fontSize: F32,
+    val textColorRgba8: U32,
+    val text: Bytes
+  )
+}
+
+data DecodedPaintOp(val operation: PaintOp, val flags: U8, val nextOffset: U64)
+
+private fun paintOpcodeOf(paintOperation: &PaintOp): PaintOpcode = when (paintOperation) {
+  PaintOp.Reset -> PaintOpcode.Reset
+  is PaintOp.FrameClear -> PaintOpcode.FrameClear
+  is PaintOp.BeginNode -> PaintOpcode.BeginNode
+  PaintOp.EndNode -> PaintOpcode.EndNode
+  is PaintOp.RetainNode -> PaintOpcode.RetainNode
+  is PaintOp.DropNode -> PaintOpcode.DropNode
+  is PaintOp.FillQuad -> PaintOpcode.FillQuad
+  is PaintOp.DrawShadow -> PaintOpcode.DrawShadow
+  is PaintOp.DrawUnderline -> PaintOpcode.DrawUnderline
+  is PaintOp.PushClip -> PaintOpcode.PushClip
+  PaintOp.PopClip -> PaintOpcode.PopClip
+  is PaintOp.PushLayer -> PaintOpcode.PushLayer
+  PaintOp.PopLayer -> PaintOpcode.PopLayer
+  is PaintOp.PushTransform -> PaintOpcode.PushTransform
+  PaintOp.PopTransform -> PaintOpcode.PopTransform
+  is PaintOp.DrawGlyphSpan -> PaintOpcode.DrawGlyphSpan
+  is PaintOp.DefinePath -> PaintOpcode.DefinePath
+  is PaintOp.DrawPath -> PaintOpcode.DrawPath
+  is PaintOp.DrawImage -> PaintOpcode.DrawImage
+  is PaintOp.ReleaseBitmap -> PaintOpcode.ReleaseBitmap
+  is PaintOp.PlaceTextField -> PaintOpcode.PlaceTextField
+}
+
+// Frame clear and node lifecycle
+private fun writeNodeOp(payload: &mut Buf<U8>, paintOperation: &PaintOp) {
+  when (paintOperation) {
+    is PaintOp.FrameClear -> {
+      writeU32Le(payload, paintOperation.rgba8)
+      writeU32Le(payload, paintOperation.scaleBits)
+      writeU32Le(payload, paintOperation.widthPixels)
+      writeU32Le(payload, paintOperation.heightPixels)
+    }
+    is PaintOp.BeginNode -> {
+      writeU64Le(payload, paintOperation.nodeId)
+      writeF32Bits(payload, paintOperation.x)
+      writeF32Bits(payload, paintOperation.y)
+      writeF32Bits(payload, paintOperation.width)
+      writeF32Bits(payload, paintOperation.height)
+      writeBytesPrefixed(payload, paintOperation.testId)
+    }
+    is PaintOp.RetainNode -> {
+      writeU64Le(payload, paintOperation.nodeId)
+      writeF32Bits(payload, paintOperation.x)
+      writeF32Bits(payload, paintOperation.y)
+    }
+    is PaintOp.DropNode -> {
+      writeU64Le(payload, paintOperation.nodeId)
+    }
+    else -> {}
+  }
+}
+
+// Clip, layer and transform scopes
+private fun writeScopeOp(payload: &mut Buf<U8>, paintOperation: &PaintOp) {
+  when (paintOperation) {
+    is PaintOp.PushClip -> {
+      writeRectBits(payload, paintOperation.bounds)
+      writeRadiiBits(payload, paintOperation.radii)
+    }
+    is PaintOp.PushLayer -> {
+      writeF32Bits(payload, paintOperation.opacity)
+      writeRectBits(payload, paintOperation.bounds)
+      writeRadiiBits(payload, paintOperation.radii)
+      writeF32Bits(payload, paintOperation.blurSigma)
+    }
+    is PaintOp.PushTransform -> {
+      writeF32Bits(payload, paintOperation.scale)
+      writeF32Bits(payload, paintOperation.translateX)
+      writeF32Bits(payload, paintOperation.translateY)
+      writeF32Bits(payload, paintOperation.pivotX)
+      writeF32Bits(payload, paintOperation.pivotY)
+    }
+    else -> {}
+  }
+}
+
+// Quads, shadows, underlines and paths
+private fun writeShapeOp(payload: &mut Buf<U8>, paintOperation: &PaintOp) {
+  when (paintOperation) {
+    is PaintOp.FillQuad -> {
+      writeRectBits(payload, paintOperation.bounds)
+      writeColorF32Bits(payload, paintOperation.background)
+      writeColorF32Bits(payload, paintOperation.borderColor)
+      writeEdgesBits(payload, paintOperation.borderWidths)
+      writeRadiiBits(payload, paintOperation.radii)
+    }
+    is PaintOp.DrawShadow -> {
+      writeRectBits(payload, paintOperation.bounds)
+      writeRadiiBits(payload, paintOperation.radii)
+      writeF32Bits(payload, paintOperation.offsetX)
+      writeF32Bits(payload, paintOperation.offsetY)
+      writeF32Bits(payload, paintOperation.sigma)
+      writeF32Bits(payload, paintOperation.spread)
+      writeColorF32Bits(payload, paintOperation.color)
+      writeU32Le(payload, paintOperation.inset)
+    }
+    is PaintOp.DrawUnderline -> {
+      writeRectBits(payload, paintOperation.bounds)
+      writeColorF32Bits(payload, paintOperation.color)
+      writeF32Bits(payload, paintOperation.thickness)
+      writeU32Le(payload, paintOperation.wavy)
+    }
+    is PaintOp.DefinePath -> {
+      writeU32Le(payload, paintOperation.pathId)
+      writeU32Le(payload, paintOperation.fillRule)
+      writeRectBits(payload, paintOperation.viewbox)
+      writeBytesPrefixed(payload, paintOperation.svg)
+    }
+    is PaintOp.DrawPath -> {
+      writeU32Le(payload, paintOperation.pathId)
+      writeRectBits(payload, paintOperation.bounds)
+      writeU32Le(payload, paintOperation.isStroke)
+      writeF32Bits(payload, paintOperation.strokeWidth)
+      writeU32Le(payload, paintOperation.colorRgba8)
+    }
+    else -> {}
+  }
+}
+
+// Glyphs, images and native text fields
+private fun writeContentOp(payload: &mut Buf<U8>, paintOperation: &PaintOp) {
+  when (paintOperation) {
+    is PaintOp.DrawGlyphSpan -> {
+      writeF32Bits(payload, paintOperation.x)
+      writeF32Bits(payload, paintOperation.y)
+      writeU32Le(payload, paintOperation.fontId)
+      writeF32Bits(payload, paintOperation.size)
+      writeU32Le(payload, paintOperation.colorRgba8)
+      writeU32Le(payload, paintOperation.spanFlags)
+      writeBytesPrefixed(payload, paintOperation.utf8)
+      writeU32Le(payload, paintOperation.advances.len.truncU32())
+      for (i in 0u64 until paintOperation.advances.len) {
+        writeF32Bits(payload, paintOperation.advances[i])
+      }
+    }
+    is PaintOp.DrawImage -> {
+      writeU32Le(payload, paintOperation.bitmapId)
+      writeRectBits(payload, paintOperation.source)
+      writeRectBits(payload, paintOperation.destination)
+      writeRadiiBits(payload, paintOperation.radii)
+      writeU32Le(payload, paintOperation.tintRgba8)
+      writeU32Le(payload, paintOperation.nearest)
+    }
+    is PaintOp.ReleaseBitmap -> {
+      writeU32Le(payload, paintOperation.bitmapId)
+    }
+    is PaintOp.PlaceTextField -> {
+      writeU64Le(payload, paintOperation.fieldId)
+      writeRectBits(payload, paintOperation.bounds)
+      writeU32Le(payload, paintOperation.fieldFlags)
+      writeU32Le(payload, paintOperation.selectionStart)
+      writeU32Le(payload, paintOperation.selectionEnd)
+      writeF32Bits(payload, paintOperation.fontSize)
+      writeU32Le(payload, paintOperation.textColorRgba8)
+      writeBytesPrefixed(payload, paintOperation.text)
+    }
+    else -> {}
+  }
+}
+
+fun encodePaintOp(output: &mut Buf<U8>, paintOperation: &PaintOp) {
+  var payload = Bytes()
+  val opcode = paintOpcodeOf(paintOperation)
+  when (opcode) {
+    PaintOpcode.Reset, PaintOpcode.EndNode, PaintOpcode.PopClip, PaintOpcode.PopLayer, PaintOpcode.PopTransform -> {}
+    PaintOpcode.FrameClear, PaintOpcode.BeginNode, PaintOpcode.RetainNode,
+    PaintOpcode.DropNode ->
+      writeNodeOp(payload, paintOperation)
+    PaintOpcode.PushClip, PaintOpcode.PushLayer, PaintOpcode.PushTransform ->
+      writeScopeOp(payload, paintOperation)
+    PaintOpcode.FillQuad, PaintOpcode.DrawShadow, PaintOpcode.DrawUnderline,
+    PaintOpcode.DefinePath, PaintOpcode.DrawPath ->
+      writeShapeOp(payload, paintOperation)
+    PaintOpcode.DrawGlyphSpan, PaintOpcode.DrawImage, PaintOpcode.ReleaseBitmap,
+    PaintOpcode.PlaceTextField ->
+      writeContentOp(payload, paintOperation)
+  }
+  writeRecord(output, opcode.discriminant, 0u8, payload)
+}
+
+// Frame clear and node lifecycle
+private fun takeNodeOp(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  opcode: PaintOpcode
+): PaintOp? =
+  when (opcode) {
+    PaintOpcode.FrameClear -> {
+      val rgba8 = takeU32(bytes, cursor, end) ?: return null
+      val scaleBits = takeU32(bytes, cursor, end) ?: return null
+      val widthPixels = takeU32(bytes, cursor, end) ?: return null
+      val heightPixels = takeU32(bytes, cursor, end) ?: return null
+      PaintOp.FrameClear(rgba8, scaleBits, widthPixels, heightPixels)
+    }
+    PaintOpcode.BeginNode -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val width = takeF32(bytes, cursor, end) ?: return null
+      val height = takeF32(bytes, cursor, end) ?: return null
+      val testId = takeBytes(bytes, cursor, end) ?: return null
+      PaintOp.BeginNode(nodeId, x, y, width, height, testId)
+    }
+    PaintOpcode.RetainNode -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      PaintOp.RetainNode(nodeId, x, y)
+    }
+    PaintOpcode.DropNode -> {
+      val nodeId = takeU64(bytes, cursor, end) ?: return null
+      PaintOp.DropNode(nodeId)
+    }
+    else -> null
+  }
+
+// Clip, layer and transform scopes
+private fun takeScopeOp(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  opcode: PaintOpcode
+): PaintOp? =
+  when (opcode) {
+    PaintOpcode.PushClip -> {
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val radii = takeRadii(bytes, cursor, end) ?: return null
+      PaintOp.PushClip(bounds, radii)
+    }
+    PaintOpcode.PushLayer -> {
+      val opacity = takeF32(bytes, cursor, end) ?: return null
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val radii = takeRadii(bytes, cursor, end) ?: return null
+      val blurSigma = takeF32(bytes, cursor, end) ?: return null
+      PaintOp.PushLayer(opacity, bounds, radii, blurSigma)
+    }
+    PaintOpcode.PushTransform -> {
+      val scale = takeF32(bytes, cursor, end) ?: return null
+      val translateX = takeF32(bytes, cursor, end) ?: return null
+      val translateY = takeF32(bytes, cursor, end) ?: return null
+      val pivotX = takeF32(bytes, cursor, end) ?: return null
+      val pivotY = takeF32(bytes, cursor, end) ?: return null
+      PaintOp.PushTransform(scale, translateX, translateY, pivotX, pivotY)
+    }
+    else -> null
+  }
+
+// Quads, shadows, underlines and paths
+private fun takeShapeOp(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  opcode: PaintOpcode
+): PaintOp? =
+  when (opcode) {
+    PaintOpcode.FillQuad -> {
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val background = takeColorF32(bytes, cursor, end) ?: return null
+      val borderColor = takeColorF32(bytes, cursor, end) ?: return null
+      val borderWidths = takeEdges(bytes, cursor, end) ?: return null
+      val radii = takeRadii(bytes, cursor, end) ?: return null
+      PaintOp.FillQuad(bounds, background, borderColor, borderWidths, radii)
+    }
+    PaintOpcode.DrawShadow -> {
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val radii = takeRadii(bytes, cursor, end) ?: return null
+      val offsetX = takeF32(bytes, cursor, end) ?: return null
+      val offsetY = takeF32(bytes, cursor, end) ?: return null
+      val sigma = takeF32(bytes, cursor, end) ?: return null
+      val spread = takeF32(bytes, cursor, end) ?: return null
+      val color = takeColorF32(bytes, cursor, end) ?: return null
+      val inset = takeU32(bytes, cursor, end) ?: return null
+      PaintOp.DrawShadow(bounds, radii, offsetX, offsetY, sigma, spread, color, inset)
+    }
+    PaintOpcode.DrawUnderline -> {
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val color = takeColorF32(bytes, cursor, end) ?: return null
+      val thickness = takeF32(bytes, cursor, end) ?: return null
+      val wavy = takeU32(bytes, cursor, end) ?: return null
+      PaintOp.DrawUnderline(bounds, color, thickness, wavy)
+    }
+    PaintOpcode.DefinePath -> {
+      val pathId = takeU32(bytes, cursor, end) ?: return null
+      val fillRule = takeU32(bytes, cursor, end) ?: return null
+      val viewbox = takeRect(bytes, cursor, end) ?: return null
+      val svg = takeBytes(bytes, cursor, end) ?: return null
+      PaintOp.DefinePath(pathId, fillRule, viewbox, svg)
+    }
+    PaintOpcode.DrawPath -> {
+      val pathId = takeU32(bytes, cursor, end) ?: return null
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val isStroke = takeU32(bytes, cursor, end) ?: return null
+      val strokeWidth = takeF32(bytes, cursor, end) ?: return null
+      val colorRgba8 = takeU32(bytes, cursor, end) ?: return null
+      PaintOp.DrawPath(pathId, bounds, isStroke, strokeWidth, colorRgba8)
+    }
+    else -> null
+  }
+
+// Glyphs, images and native text fields
+private fun takeContentOp(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  end: U64,
+  opcode: PaintOpcode
+): PaintOp? =
+  when (opcode) {
+    PaintOpcode.DrawGlyphSpan -> {
+      val x = takeF32(bytes, cursor, end) ?: return null
+      val y = takeF32(bytes, cursor, end) ?: return null
+      val fontId = takeU32(bytes, cursor, end) ?: return null
+      val size = takeF32(bytes, cursor, end) ?: return null
+      val colorRgba8 = takeU32(bytes, cursor, end) ?: return null
+      val spanFlags = takeU32(bytes, cursor, end) ?: return null
+      val utf8 = takeBytes(bytes, cursor, end) ?: return null
+      val advanceCount = (takeU32(bytes, cursor, end) ?: return null).toU64()
+      if (advanceCount > (end - cursor) / 4u64) { return null }
+      var advances = Buf<F32>.withCapacity(advanceCount)
+      for (i in 0u64 until advanceCount) {
+        val advance = takeF32(bytes, cursor, end) ?: return null
+        advances.push(advance)
+      }
+      PaintOp.DrawGlyphSpan(x, y, fontId, size, colorRgba8, spanFlags, utf8, advances)
+    }
+    PaintOpcode.DrawImage -> {
+      val bitmapId = takeU32(bytes, cursor, end) ?: return null
+      val source = takeRect(bytes, cursor, end) ?: return null
+      val destination = takeRect(bytes, cursor, end) ?: return null
+      val radii = takeRadii(bytes, cursor, end) ?: return null
+      val tintRgba8 = takeU32(bytes, cursor, end) ?: return null
+      val nearest = takeU32(bytes, cursor, end) ?: return null
+      PaintOp.DrawImage(bitmapId, source, destination, radii, tintRgba8, nearest)
+    }
+    PaintOpcode.ReleaseBitmap -> {
+      val bitmapId = takeU32(bytes, cursor, end) ?: return null
+      PaintOp.ReleaseBitmap(bitmapId)
+    }
+    PaintOpcode.PlaceTextField -> {
+      val fieldId = takeU64(bytes, cursor, end) ?: return null
+      val bounds = takeRect(bytes, cursor, end) ?: return null
+      val fieldFlags = takeU32(bytes, cursor, end) ?: return null
+      val selectionStart = takeU32(bytes, cursor, end) ?: return null
+      val selectionEnd = takeU32(bytes, cursor, end) ?: return null
+      val fontSize = takeF32(bytes, cursor, end) ?: return null
+      val textColorRgba8 = takeU32(bytes, cursor, end) ?: return null
+      val text = takeBytes(bytes, cursor, end) ?: return null
+      PaintOp.PlaceTextField(
+        fieldId,
+        bounds,
+        fieldFlags,
+        selectionStart,
+        selectionEnd,
+        fontSize,
+        textColorRgba8,
+        text
+      )
+    }
+    else -> null
+  }
+
+fun decodePaintOp(bytes: &Bytes, offset: U64): DecodedPaintOp? {
+  val header = readRecordHeader(bytes, offset) ?: return null
+  var cursor = header.payloadOffset
+  val end = header.nextOffset
+  val opcode = PaintOpcode.fromDiscriminant(header.operation) ?: return null
+  val decoded: PaintOp? = when (opcode) {
+    PaintOpcode.Reset -> PaintOp.Reset
+    PaintOpcode.EndNode -> PaintOp.EndNode
+    PaintOpcode.PopClip -> PaintOp.PopClip
+    PaintOpcode.PopLayer -> PaintOp.PopLayer
+    PaintOpcode.PopTransform -> PaintOp.PopTransform
+    PaintOpcode.FrameClear, PaintOpcode.BeginNode, PaintOpcode.RetainNode,
+    PaintOpcode.DropNode ->
+      takeNodeOp(bytes, cursor, end, opcode)
+    PaintOpcode.PushClip, PaintOpcode.PushLayer, PaintOpcode.PushTransform ->
+      takeScopeOp(bytes, cursor, end, opcode)
+    PaintOpcode.FillQuad, PaintOpcode.DrawShadow, PaintOpcode.DrawUnderline,
+    PaintOpcode.DefinePath, PaintOpcode.DrawPath ->
+      takeShapeOp(bytes, cursor, end, opcode)
+    PaintOpcode.DrawGlyphSpan, PaintOpcode.DrawImage, PaintOpcode.ReleaseBitmap,
+    PaintOpcode.PlaceTextField ->
+      takeContentOp(bytes, cursor, end, opcode)
+  }
+  val paintOperation = decoded ?: return null
+  if (cursor != end) { return null }
+  DecodedPaintOp(paintOperation, header.flags, end)
+}
+
+// Native text field flags matching protocol/schema.toml `[enums.text_field_flag]`
+const TEXT_FIELD_FLAG_MULTILINE: U32 = 1u32
+
+const TEXT_FIELD_FLAG_PASSWORD: U32 = 2u32
+
+const TEXT_FIELD_FLAG_READ_ONLY: U32 = 4u32
+
+const TEXT_FIELD_FLAG_DISABLED: U32 = 8u32
+
+const TEXT_FIELD_FLAG_FOCUSED: U32 = 16u32
+
+// DrawGlyphSpan style flags & font family ids matching protocol/schema.toml
+const GLYPH_SPAN_FLAG_BOLD: U32 = 1u32
+
+const GLYPH_SPAN_FLAG_MONOSPACE: U32 = 2u32
+
+const GLYPH_SPAN_FLAG_ITALIC: U32 = 4u32
+
+const GLYPH_FONT_ID_PROPORTIONAL: U32 = 0u32
+
+const GLYPH_FONT_ID_MONOSPACE: U32 = 1u32

@@ -1,0 +1,241 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Container smoke: HiDPI clips, RTL rows, auto-sized clipped boxes and nested receiver lambdas.
+
+// Regression MF-2: HiDPI (scale = 2.0) Pass 2 ClipCmd shift & corner_radii + shifted `memo` parity
+internal fun uiSmokeHidpiScrollClip(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var highDpiRuntime = uiRuntimeNew(1600u32, 1200u32, 2.0f32, ThemeMode.Light)
+  var scrollViewNodeId = 0u64
+  var expectedRadius = 0.0f32
+  val _ = uiStepFast(
+    highDpiRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    expectedRadius = 4.0f32
+    column(Style(pad = 10.0f32)) {
+      row(Style(gap = 8.0f32, align = Align.Center)) {
+        { val _ = allocRect(40.0f32, 100.0f32) }
+        scrollViewNodeId = childId("hidpi_sv")
+        val _ = scrollView(
+          "hidpi_sv",
+          120.0f32,
+          60.0f32,
+          4.0f32,
+          4.0f32,
+          style = Style(radius = expectedRadius)
+        ) {
+          val _ = allocRect(100.0f32, 20.0f32)
+        }
+      }
+    }
+  }
+  val scrollViewArenaIndex = arenaFindByNodeId(highDpiRuntime.prevArena, scrollViewNodeId)
+  if (scrollViewArenaIndex == NODE_NONE || highDpiRuntime.prevScene.clips.len < 2u64) {
+    return 60u32
+  }
+  val scrollViewRectangle =
+    rectFromBits(highDpiRuntime.prevArena.nodes[scrollViewArenaIndex.toU64()].boundsBits)
+  val scrollViewClip = highDpiRuntime.prevScene.clips[1u64]
+  if (
+    (bitsToF32(scrollViewClip.boundsX) - scrollViewRectangle.x * 2.0f32).abs() > 1.0e-2f32 ||
+      (bitsToF32(scrollViewClip.boundsY) - scrollViewRectangle.y * 2.0f32).abs() > 1.0e-2f32 ||
+      (bitsToF32(scrollViewClip.radiusTopLeft) - expectedRadius * 2.0f32).abs() > 1.0e-2f32
+  ) {
+    return 61u32
+  }
+
+  1u32
+}
+
+// Regression MF-5: RTL row(Align.Start, Justify.Start) keeps children inside row in both GPU & PaintSink modes
+internal fun uiSmokeRtlRow(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var rtlGpuRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var rtlPaintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(rtlGpuRuntime, true)
+  uiRuntimeSetRtl(rtlPaintSinkRuntime, true)
+  var gpuRowId = 0u64
+  var paintSinkRowId = 0u64
+  var gpuFirstChild = rectZero()
+  var gpuSecondChild = rectZero()
+  var paintSinkFirstChild = rectZero()
+  var paintSinkSecondChild = rectZero()
+  {
+    val _ = uiStepFast(
+      rtlGpuRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 12.0f32)) {
+        gpuRowId = childId("rtl_row")
+        row(Style(id = "rtl_row", gap = 8.0f32, pad = 4.0f32, align = Align.Start)) {
+          gpuFirstChild = allocRect(60.0f32, 24.0f32)
+          gpuSecondChild = allocRect(60.0f32, 24.0f32)
+        }
+      }
+    }
+  }
+  {
+    val _ = uiStepFast(
+      rtlPaintSinkRuntime,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 12.0f32)) {
+        paintSinkRowId = childId("rtl_row")
+        row(Style(id = "rtl_row", gap = 8.0f32, pad = 4.0f32, align = Align.Start)) {
+          paintSinkFirstChild = allocRect(60.0f32, 24.0f32)
+          paintSinkSecondChild = allocRect(60.0f32, 24.0f32)
+        }
+      }
+    }
+  }
+  val gpuRowIndex = arenaFindByNodeId(rtlGpuRuntime.prevArena, gpuRowId)
+  val paintSinkRowIndex = arenaFindByNodeId(rtlPaintSinkRuntime.prevArena, paintSinkRowId)
+  if (gpuRowIndex == NODE_NONE || paintSinkRowIndex == NODE_NONE) { return 80u32 }
+  val gpuRowRectangle =
+    rectFromBits(rtlGpuRuntime.prevArena.nodes[gpuRowIndex.toU64()].boundsBits)
+  val paintSinkRowRectangle =
+    rectFromBits(rtlPaintSinkRuntime.prevArena.nodes[paintSinkRowIndex.toU64()].boundsBits)
+  if (
+    !(gpuFirstChild.x > gpuSecondChild.x) || gpuSecondChild.x < gpuRowRectangle.x ||
+      gpuFirstChild.x + gpuFirstChild.width > gpuRowRectangle.x + gpuRowRectangle.width ||
+      paintSinkSecondChild.x < paintSinkRowRectangle.x ||
+      paintSinkFirstChild.x + paintSinkFirstChild.width >
+      paintSinkRowRectangle.x + paintSinkRowRectangle.width ||
+      !rectBitsEq(rectToBits(gpuRowRectangle), rectToBits(paintSinkRowRectangle)) ||
+      !rectBitsEq(rectToBits(gpuFirstChild), rectToBits(paintSinkFirstChild)) ||
+      !rectBitsEq(rectToBits(gpuSecondChild), rectToBits(paintSinkSecondChild))
+  ) {
+    return 81u32
+  }
+
+  1u32
+}
+
+// Regression R2-NIT-1: Clipped box with explicitH == 0.0f32 updates ClipCmd.bh to measured snappedRect.height * scale
+internal fun uiSmokeClippedBoxHeight(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var clippedBoxRuntime = uiRuntimeNew(1600u32, 1200u32, 2.0f32, ThemeMode.Light)
+  var clippedBoxId = 0u64
+  val _ = uiStepFast(
+    clippedBoxRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(pad = 10.0f32)) {
+      clippedBoxId = childId("clip_auto_h")
+      box(
+        "clip_auto_h",
+        Style(
+          bg = 0xffff_ffb3u32,
+          border = 0x0000_000fu32,
+          borderWidth = 1.0f32,
+          radius = 4.0f32,
+          pad = 8.0f32,
+          gap = 4.0f32,
+          width = 140.0f32,
+          clip = true
+        )
+      ) {
+        val rectangle = allocRect(100.0f32, 24.0f32)
+        val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  val clippedBoxIndex = arenaFindByNodeId(clippedBoxRuntime.prevArena, clippedBoxId)
+  if (clippedBoxIndex == NODE_NONE || clippedBoxRuntime.prevScene.clips.len < 2u64) { return 85u32 }
+  val clippedBoxRectangle =
+    rectFromBits(clippedBoxRuntime.prevArena.nodes[clippedBoxIndex.toU64()].boundsBits)
+  val clippedBoxClip = clippedBoxRuntime.prevScene.clips[1u64]
+  if (
+    (bitsToF32(clippedBoxClip.boundsWidth) - clippedBoxRectangle.width * 2.0f32).abs() >
+      1.0e-2f32 ||
+      (bitsToF32(clippedBoxClip.boundsHeight) - clippedBoxRectangle.height * 2.0f32).abs() >
+      1.0e-2f32 ||
+      !(clippedBoxRectangle.height < 100.0f32)
+  ) {
+    return 86u32
+  }
+
+  1u32
+}
+
+// DSL check: buildUi + repeat with nested 0-arg receiver lambdas (key + row + stack) preserving outer `it`
+internal fun uiSmokeNestedReceiverDsl(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var receiverRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var receiverUi =
+    uiBeginFrame(receiverRuntime, Bytes(), RenderMode.GpuScene.discriminant, true, true, true)
+  var repeatIndexSum = 0u32
+  var repeatIds = Buf<U64>()
+  buildUi(receiverUi) {
+    stack(Style(id = "dsl_stack", pad = 8.0f32)) {
+      column(Style(gap = 4.0f32)) {
+        repeat(4u32) {
+          key(it.toU64()) {
+            row(Style(gap = 4.0f32, align = Align.Center)) {
+              repeatIndexSum = repeatIndexSum +% it
+              repeatIds.push(childId("row_item"))
+              val rectangle = allocRect(40.0f32 + it.toF32() * 4.0f32, 20.0f32)
+              val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 2.0f32)
+            }
+          }
+        }
+      }
+    }
+  }
+  val _ = uiEndFrame(
+    receiverUi,
+    receiverRuntime,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  )
+  if (
+    repeatIndexSum != 6u32 || repeatIds.len != 4u64 || repeatIds[0u64] == repeatIds[1u64] ||
+      repeatIds[1u64] == repeatIds[2u64] || repeatIds[2u64] == repeatIds[3u64]
+  ) {
+    return 87u32
+  }
+
+  1u32
+}

@@ -1,0 +1,413 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.ui.*
+import self.core.ui.container.*
+import self.core.ui.scrollbar.*
+
+// Scrollbar smoke: geometry, hover, drag, paging, repeat and fade.
+
+internal fun sbSmokeTick(milliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(milliseconds))
+  bytes
+}
+
+internal fun sbSmokeMoveTick(x: F32, y: F32, milliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(milliseconds))
+  bytes
+}
+
+internal fun sbSmokeDownTick(x: F32, y: F32, milliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(milliseconds))
+  bytes
+}
+
+internal fun sbSmokeUpTick(x: F32, y: F32, milliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(milliseconds))
+  bytes
+}
+
+internal fun sbSmokeLeaveTick(milliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerLeave)
+  encodeInputEvent(bytes, InputEvent.Tick(milliseconds))
+  bytes
+}
+
+internal fun sbSmokeNear(bits: U32, expected: F32): Bool =
+  (bitsToF32(bits) - expected).abs() <= 1.0e-3f32
+
+// One frame of a 200x120 scroll view over 600px of content.
+internal fun sbSmokeView(runtime: &mut UiRuntime, id: &String, input: &Bytes): UiFrameResult =
+  uiSmokeFrame(runtime, input) {
+    val _ = scrollView(id.share(), 200.0f32, 120.0f32, 0.0f32, 0.0f32) {
+      val _ = allocRect(180.0f32, 600.0f32)
+    }
+  }
+
+// Resting thin thumb, AutoHide 2000ms idle -> 83ms fade, then container wake-up at t=4000.
+private fun sbSmokeAutoHide(runtime: &mut UiRuntime): U32 {
+  val shown = sbSmokeView(runtime, "sb_sv", sbSmokeTick(1000u64))
+  // Quads: [0] root bg, [1] resting thin 2px thumb at x = (200 - 12 - 1) + (12 - 3 - 2) = 194, radius = 1
+  if (
+    runtime.prevScene.quads.len != 2u64 || runtime.prevScene.pathFills.len != 0u64 ||
+      shown.header.nextFrameDelayMs != SCROLLBAR_HIDE_DELAY_MS
+  ) {
+    return 170u32
+  }
+  val restingQuad = runtime.prevScene.quads[1u64]
+  if (
+    !sbSmokeNear(restingQuad.boundsX, 194.0f32) || !sbSmokeNear(restingQuad.boundsWidth, 2.0f32) ||
+      !sbSmokeNear(restingQuad.radiusTopLeft, 1.0f32)
+  ) {
+    return 171u32
+  }
+  // Idle 1500ms (t=2500): still visible, remaining delay 500ms
+  val idle = sbSmokeView(runtime, "sb_sv", sbSmokeTick(2500u64))
+  if (runtime.prevScene.quads.len != 2u64 || idle.header.nextFrameDelayMs != 500u64) { return 172u32 }
+  // Mid fade-out (t=3041, 41ms into 83ms fade): thumb alpha reduced & requesting frames
+  val fading = sbSmokeView(runtime, "sb_sv", sbSmokeTick(3041u64))
+  if (runtime.prevScene.quads.len != 2u64 || fading.header.nextFrameDelayMs != 0u64) { return 173u32 }
+  val midpointFadeAlpha = bitsToF32(runtime.prevScene.quads[1u64].backgroundAlpha)
+  val fullThumbAlpha = rgba8ToF32x4(sbDefaultThumbColor(ThemeMode.Light)).a
+  if (!(midpointFadeAlpha > 0.05f32 && midpointFadeAlpha < fullThumbAlpha * 0.8f32)) {
+    return 174u32
+  }
+  // Fade finished (t=3083): hidden (only root bg quad) & idle
+  val hidden = sbSmokeView(runtime, "sb_sv", sbSmokeTick(3083u64))
+  if (
+    runtime.prevScene.quads.len != 1u64 || hidden.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 175u32
+  }
+  // Pointer moves over scrollable container (t=4000): indicator wakes immediately at full alpha
+  val woken = sbSmokeView(runtime, "sb_sv", sbSmokeMoveTick(50.0f32, 50.0f32, 4000u64))
+  if (
+    runtime.prevScene.quads.len != 2u64 ||
+      (bitsToF32(runtime.prevScene.quads[1u64].backgroundAlpha) - fullThumbAlpha).abs() > 0.02f32 ||
+      woken.header.nextFrameDelayMs != SCROLLBAR_HIDE_DELAY_MS
+  ) {
+    return 176u32
+  }
+  1u32
+}
+
+// Track, both arrows and a wide thumb are painted.
+private fun sbSmokeIsExpanded(runtime: &UiRuntime): Bool =
+  runtime.prevScene.quads.len == 3u64 && runtime.prevScene.pathFills.len == 2u64
+
+// Hover expansion: 83ms track+arrows fade, 167ms FastOutSlowIn 2px->6px thumb, pinned while hovered.
+private fun sbSmokeHoverExpand(runtime: &mut UiRuntime): U32 {
+  val entered = sbSmokeView(runtime, "sb_sv", sbSmokeMoveTick(192.0f32, 60.0f32, 4100u64))
+  if (entered.header.nextFrameDelayMs != 0u64) { return 177u32 }
+  // At +83ms (t=4183): track + 2 arrows fully visible, thumb mid-widen (>4px via FastOutSlowIn)
+  val widening = sbSmokeView(runtime, "sb_sv", sbSmokeTick(4183u64))
+  if (!sbSmokeIsExpanded(runtime) || widening.header.nextFrameDelayMs != 0u64) { return 178u32 }
+  val midpointWidth = bitsToF32(runtime.prevScene.quads[2u64].boundsWidth)
+  if (!(midpointWidth > 4.0f32 && midpointWidth < 5.95f32)) { return 179u32 }
+  // At +167ms (t=4267): fully expanded (track 12px radius 6px, thumb 6px radius 3px, x = 190)
+  val expanded = sbSmokeView(runtime, "sb_sv", sbSmokeTick(4267u64))
+  if (!sbSmokeIsExpanded(runtime) || expanded.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 180u32
+  }
+  val trackQuad = runtime.prevScene.quads[1u64]
+  val expandedQuad = runtime.prevScene.quads[2u64]
+  if (
+    !sbSmokeNear(trackQuad.boundsX, 187.0f32) || !sbSmokeNear(trackQuad.boundsWidth, 12.0f32) ||
+      !sbSmokeNear(trackQuad.radiusTopLeft, 6.0f32) ||
+      !sbSmokeNear(expandedQuad.boundsX, 190.0f32) ||
+      !sbSmokeNear(expandedQuad.boundsWidth, 6.0f32) ||
+      !sbSmokeNear(expandedQuad.radiusTopLeft, 3.0f32)
+  ) {
+    return 181u32
+  }
+  // Still pinned while pointer stays on bar even 3000ms later (t=7500)
+  val _ = sbSmokeView(runtime, "sb_sv", sbSmokeTick(7500u64))
+  if (!sbSmokeIsExpanded(runtime)) { return 182u32 }
+  1u32
+}
+
+// Leaving the bar: 500ms debounce, cancelled by brushing back, then contraction and hiding.
+private fun sbSmokeContract(runtime: &mut UiRuntime): U32 {
+  // Move off bar at t=7600 -> 500ms contract debounce keeps bar expanded without jitter
+  val left = sbSmokeView(runtime, "sb_sv", sbSmokeMoveTick(250.0f32, 250.0f32, 7600u64))
+  if (
+    !sbSmokeIsExpanded(runtime) || left.header.nextFrameDelayMs != SCROLLBAR_CONTRACT_DELAY_MS
+  ) {
+    return 201u32
+  }
+  // Brush back onto bar at t=7900 (+300ms < 500ms) -> cancels debounce, stays expanded with no jitter
+  val back = sbSmokeView(runtime, "sb_sv", sbSmokeMoveTick(192.0f32, 60.0f32, 7900u64))
+  if (!sbSmokeIsExpanded(runtime) || back.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 202u32
+  }
+  // Move off bar at t=8000, wait 300ms (still expanded, 200ms left), then 500ms -> contracts & hides
+  val leftAgain = sbSmokeView(runtime, "sb_sv", sbSmokeMoveTick(250.0f32, 250.0f32, 8000u64))
+  if (leftAgain.header.nextFrameDelayMs != SCROLLBAR_CONTRACT_DELAY_MS) { return 203u32 }
+  val waiting = sbSmokeView(runtime, "sb_sv", sbSmokeTick(8300u64))
+  if (!sbSmokeIsExpanded(runtime) || waiting.header.nextFrameDelayMs != 200u64) { return 204u32 }
+  val contracting = sbSmokeView(runtime, "sb_sv", sbSmokeTick(8500u64))
+  if (contracting.header.nextFrameDelayMs != 0u64) { return 205u32 }
+  val trackGone = sbSmokeView(runtime, "sb_sv", sbSmokeTick(8583u64))
+  if (
+    runtime.prevScene.quads.len != 2u64 || runtime.prevScene.pathFills.len != 0u64 ||
+      trackGone.header.nextFrameDelayMs != 0u64
+  ) {
+    return 206u32
+  }
+  val thin = sbSmokeView(runtime, "sb_sv", sbSmokeTick(8667u64))
+  if (runtime.prevScene.quads.len != 2u64 || thin.header.nextFrameDelayMs != 1333u64) {
+    return 207u32
+  }
+  val contractedQuad = runtime.prevScene.quads[1u64]
+  if (
+    !sbSmokeNear(contractedQuad.boundsX, 194.0f32) ||
+      !sbSmokeNear(contractedQuad.boundsWidth, 2.0f32)
+  ) {
+    return 208u32
+  }
+  val hidden = sbSmokeView(runtime, "sb_sv", sbSmokeTick(10083u64))
+  if (
+    runtime.prevScene.quads.len != 1u64 || hidden.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  ) {
+    return 209u32
+  }
+  1u32
+}
+
+// AlwaysShown mode (via ui.setScrollBarMode) + hot-reload codec round-trip
+private fun sbSmokeAlwaysShown(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Dark)
+  var queriedMode = ScrollBarMode.AutoHide
+  val shown = uiSmokeFrame(runtime, sbSmokeTick(1000u64)) {
+    setScrollBarMode(ScrollBarMode.AlwaysShown)
+    queriedMode = scrollBarMode()
+    val _ = scrollView("sb_alw", 200.0f32, 120.0f32, 0.0f32, 0.0f32) {
+      val _ = allocRect(180.0f32, 600.0f32)
+    }
+  }
+  if (
+    queriedMode != ScrollBarMode.AlwaysShown ||
+      runtime.scrollBarMode != ScrollBarMode.AlwaysShown ||
+      !sbSmokeIsExpanded(runtime) || shown.header.nextFrameDelayMs != 0u64
+  ) {
+    return 183u32
+  }
+  // Never hides even at t=10000
+  val later = sbSmokeView(runtime, "sb_alw", sbSmokeTick(10000u64))
+  if (!sbSmokeIsExpanded(runtime) || later.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) {
+    return 184u32
+  }
+  var wire = Bytes()
+  encodeUiRuntime(wire, runtime)
+  val decoded = decodeUiRuntime(wire, 0u64)
+  if (decoded == null || decoded.scrollBarMode != ScrollBarMode.AlwaysShown) { return 185u32 }
+  1u32
+}
+
+// Viewport: 200x200, Content: 1000 -> maxOffset = 800, barLen = 198, trackLen = 174,
+// thumbLen = max(30, 174 * 0.2) = 34.8, travel = 139.2, thumb starts at y = 1 + 12 = 13..47.8
+private fun sbSmokeLongView(runtime: &mut UiRuntime, input: &Bytes): F32 {
+  var scrollY = 0.0f32
+  val _ = uiSmokeFrame(runtime, input) {
+    scrollY = scrollView("sb_int", 200.0f32, 200.0f32, 0.0f32, 0.0f32) {
+      val _ = allocRect(180.0f32, 1000.0f32)
+    }
+  }
+  scrollY
+}
+
+// Thumb drag, then paging by clicking the track below and above the thumb.
+private fun sbSmokeDragAndPage(runtime: &mut UiRuntime): U32 {
+  if (sbSmokeLongView(runtime, sbSmokeTick(1000u64)) != 0.0f32) { return 186u32 }
+  // Drag thumb down by half of travel (69.6px) -> scrollY = 400.0
+  { val _ = sbSmokeLongView(runtime, sbSmokeDownTick(192.0f32, 25.0f32, 1020u64)) }
+  val dragged = sbSmokeLongView(runtime, sbSmokeMoveTick(192.0f32, 25.0f32 + 69.6f32, 1040u64))
+  if ((dragged - 400.0f32).abs() > 1.0f32) { return 187u32 }
+  { val _ = sbSmokeLongView(runtime, sbSmokeUpTick(192.0f32, 25.0f32 + 69.6f32, 1060u64)) }
+  // Track click below thumb (y=160) -> pages down by 0.875 * 200 = 175 -> 575.0
+  { val _ = sbSmokeLongView(runtime, sbSmokeDownTick(192.0f32, 160.0f32, 1100u64)) }
+  val pagedDown = sbSmokeLongView(runtime, sbSmokeUpTick(192.0f32, 160.0f32, 1110u64))
+  if ((pagedDown - 575.0f32).abs() > 1.0f32) { return 188u32 }
+  // Track click above thumb (y=30) -> pages up by -175 -> 400.0
+  val _ = sbSmokeLongView(runtime, sbSmokeDownTick(192.0f32, 30.0f32, 1150u64))
+  val pagedUp = sbSmokeLongView(runtime, sbSmokeUpTick(192.0f32, 30.0f32, 1160u64))
+  if ((pagedUp - 400.0f32).abs() > 1.0f32) { return 189u32 }
+  1u32
+}
+
+// Arrow button click + hold repeat (end arrow at y = 192: +16px immediate, pressed scale 0.875,
+// repeats after 500ms and every 50ms thereafter)
+private fun sbSmokeArrowRepeat(runtime: &mut UiRuntime): U32 {
+  val stepped = sbSmokeLongView(runtime, sbSmokeDownTick(192.0f32, 192.0f32, 2000u64))
+  if ((stepped - 416.0f32).abs() > 1.0f32 || runtime.prevScene.pathFills.len != 2u64) {
+    return 190u32
+  }
+  val endArrowPathFill = runtime.prevScene.pathFills[1u64]
+  if ((bitsToF32(endArrowPathFill.boundsWidth) - 7.0f32).abs() > 0.5f32) { return 191u32 }
+  // Before 500ms repeat delay (t=2300): still 416.0
+  val held = sbSmokeLongView(runtime, sbSmokeTick(2300u64))
+  if ((held - 416.0f32).abs() > 1.0f32) { return 192u32 }
+  // At 500ms (t=2500): repeats +16 -> 432.0
+  val repeated = sbSmokeLongView(runtime, sbSmokeTick(2500u64))
+  if ((repeated - 432.0f32).abs() > 1.0f32) { return 193u32 }
+  // At +50ms (t=2550): repeats +16 -> 448.0
+  val repeatedAgain = sbSmokeLongView(runtime, sbSmokeTick(2550u64))
+  if ((repeatedAgain - 448.0f32).abs() > 1.0f32) { return 194u32 }
+  // Release & click start (up) arrow (y=6) -> steps -16 -> 432.0
+  val _ = sbSmokeLongView(runtime, sbSmokeUpTick(192.0f32, 192.0f32, 2560u64))
+  val steppedBack = sbSmokeLongView(runtime, sbSmokeDownTick(192.0f32, 6.0f32, 2600u64))
+  if ((steppedBack - 432.0f32).abs() > 1.0f32) { return 195u32 }
+  1u32
+}
+
+// RTL vertical placement (left edge), horizontal interactiveScrollBar with a custom width, reducedMotion
+private fun sbSmokeRtlAndHorizontal(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, true)
+  var horizontalOffset = 0.0f32
+  val hovered = uiSmokeFrame(runtime, sbSmokeMoveTick(6.0f32, 40.0f32, 1000u64)) {
+    setReducedMotion(true)
+    val boxRectangle = Rect(0.0f32, 0.0f32, 200.0f32, 120.0f32)
+    val _ = interactiveScrollBar(
+      "rtl_v",
+      boxRectangle,
+      0.0f32,
+      120.0f32,
+      600.0f32,
+      ScrollBarAxis.Vertical
+    )
+    horizontalOffset = interactiveScrollBar(
+      "rtl_h",
+      boxRectangle,
+      horizontalOffset,
+      200.0f32,
+      800.0f32,
+      ScrollBarAxis.Horizontal,
+      ScrollbarStyle(
+        width = 8.0f32,
+        radius = 4.0f32,
+        modeOverride = Some(ScrollBarMode.AlwaysShown)
+      )
+    )
+  }
+  // Under reducedMotion, hovering rtl_v snaps expanded immediately; the one more frame is for the switch:
+  // Quads: [0] root, [1] rtl_v track at x=1, [2] rtl_v thumb at x=4 w=6, [3] rtl_h track at y=107, [4] rtl_h thumb h=8 r=4
+  if (
+    runtime.prevScene.quads.len != 5u64 || runtime.prevScene.pathFills.len != 4u64 ||
+      hovered.header.nextFrameDelayMs != 0u64
+  ) {
+    return 196u32
+  }
+  val rtlVerticalTrack = runtime.prevScene.quads[1u64]
+  val rtlVerticalThumb = runtime.prevScene.quads[2u64]
+  val rtlHorizontalThumb = runtime.prevScene.quads[4u64]
+  if (
+    !sbSmokeNear(rtlVerticalTrack.boundsX, 1.0f32) ||
+      !sbSmokeNear(rtlVerticalThumb.boundsX, 4.0f32) ||
+      !sbSmokeNear(rtlVerticalThumb.boundsWidth, 6.0f32) ||
+      !sbSmokeNear(rtlHorizontalThumb.boundsHeight, 8.0f32) ||
+      !sbSmokeNear(rtlHorizontalThumb.radiusTopLeft, 4.0f32)
+  ) {
+    return 197u32
+  }
+  // Click horizontal end arrow (in RTL, end arrow is at left edge x=6, y=113) -> +16px
+  val _ = uiSmokeFrame(runtime, sbSmokeDownTick(6.0f32, 113.0f32, 1050u64)) {
+    val boxRectangle = Rect(0.0f32, 0.0f32, 200.0f32, 120.0f32)
+    horizontalOffset = interactiveScrollBar(
+      "rtl_h",
+      boxRectangle,
+      horizontalOffset,
+      200.0f32,
+      800.0f32,
+      ScrollBarAxis.Horizontal,
+      ScrollbarStyle(modeOverride = Some(ScrollBarMode.AlwaysShown))
+    )
+  }
+  if ((horizontalOffset - 16.0f32).abs() > 1.0e-3f32) { return 198u32 }
+  1u32
+}
+
+// PaintSink backend emits balanced ops including FillQuad + DefinePath + DrawPath
+private fun sbSmokePaintSink(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.HighContrast)
+  var sceneBytes = Bytes()
+  var paintSinkOutput = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    sbSmokeTick(1000u64),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintSinkOutput,
+    platformCommands,
+    a11yBytes
+  ) {
+    val _ = scrollView(
+      "ps_sb",
+      200.0f32,
+      120.0f32,
+      0.0f32,
+      0.0f32,
+      true,
+      Style(),
+      ScrollbarStyle(modeOverride = Some(ScrollBarMode.AlwaysShown))
+    ) {
+      val _ = allocRect(180.0f32, 600.0f32)
+    }
+  }
+  if (!psIsBalanced(runtime.prevPaintSink)) { return 199u32 }
+  var paintSinkDrawPaths = 0u32
+  var paintSinkQuads = 0u32
+  var paintSinkOffset = 0u64
+  while (paintSinkOffset < paintSinkOutput.len) decreases (paintSinkOutput.len - paintSinkOffset) {
+    val decodedOption = decodePaintOp(paintSinkOutput, paintSinkOffset)
+    if (decodedOption == null) { break }
+    val decoded = decodedOption
+    paintSinkOffset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.DrawPath -> { paintSinkDrawPaths = paintSinkDrawPaths +% 1u32 }
+      is PaintOp.FillQuad -> { paintSinkQuads = paintSinkQuads +% 1u32 }
+      else -> {}
+    }
+  }
+  // Root bg + track + thumb = 3 FillQuads; 2 arrow triangles = 2 DrawPaths
+  if (paintSinkDrawPaths != 2u32 || paintSinkQuads != 3u32) { return 200u32 }
+  1u32
+}
+
+internal fun uiScrollBarSmoke(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val automaticHide = sbSmokeAutoHide(runtime)
+  if (automaticHide != 1u32) { return automaticHide }
+  val expand = sbSmokeHoverExpand(runtime)
+  if (expand != 1u32) { return expand }
+  val contract = sbSmokeContract(runtime)
+  if (contract != 1u32) { return contract }
+  val always = sbSmokeAlwaysShown()
+  if (always != 1u32) { return always }
+
+  var interactiveRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetScrollBarMode(interactiveRuntime, ScrollBarMode.AlwaysShown)
+  val drag = sbSmokeDragAndPage(interactiveRuntime)
+  if (drag != 1u32) { return drag }
+  val arrows = sbSmokeArrowRepeat(interactiveRuntime)
+  if (arrows != 1u32) { return arrows }
+
+  val rtl = sbSmokeRtlAndHorizontal()
+  if (rtl != 1u32) { return rtl }
+  val sink = sbSmokePaintSink()
+  if (sink != 1u32) { return sink }
+  uiScrollBarReviewSmoke()
+}

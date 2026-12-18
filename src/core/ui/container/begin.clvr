@@ -1,0 +1,448 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Opening a container: placement, clip and container-stack push.
+
+/// Opaque frame returned by `Ui.beginSurface` and passed to `Ui.endSurface`.
+data SurfaceFrame(
+  val nodeId: U64,
+  val arenaIndex: U32,
+  val spanStart: PrimitiveSpan,
+  val shadowIndex: U32,
+  val shadowSigma: F32,
+  val shadowOffsetY: F32,
+  val shadowColor: U32,
+  val hasShadow: Bool,
+  val hasBackground: Bool,
+  val background: U32,
+  val borderColor: U32,
+  val borderWidth: F32,
+  val cornerRadius: F32,
+  val clipChildren: Bool,
+  val pushId: Bool,
+  val testId: String,
+  val paintPrefixStart: U64,
+  val paintBodyStart: U64,
+  val explicitWidth: F32,
+  val explicitHeight: F32,
+  val savedContainerDepth: U64,
+  val savedA11yDepth: U64
+)
+
+// What to open. Unset `padding`, `align`, `justify` and `a11yRole` mean zero, Start, Start and Group;
+// `fixedOrigin` places the container outside its parent's flow.
+internal data ContainerSpec(
+  val kind: ContainerKind,
+  val gap: F32 = 0.0f32,
+  val lineGap: F32 = 0.0f32,
+  val gridColumnWidths: Buf<F32> = Buf<F32>(),
+  val gridColumnOffsets: Buf<F32> = Buf<F32>(),
+  val padding: Edges? = null,
+  val align: Align? = null,
+  val justify: Justify? = null,
+  val width: F32 = 0.0f32,
+  val height: F32 = 0.0f32,
+  val background: U32 = 0u32,
+  val border: U32 = 0u32,
+  val borderWidth: F32 = 0.0f32,
+  val radius: F32 = 0.0f32,
+  val shadowSigma: F32 = 0.0f32,
+  val shadowColor: U32 = 0x0000_0040u32,
+  val shadowOffsetY: F32 = 0.0f32,
+  val clip: Bool = false,
+  val scrollOffsetY: F32 = 0.0f32,
+  val scrollOffsetX: F32 = 0.0f32,
+  val fixedOrigin: Point? = null,
+  val a11yRole: A11yRole? = null,
+  val a11yLabel: String = "",
+  val limits: SizeLimits? = null,
+  val testId: String = "",
+  val pushId: Bool = true,
+  val appearanceKey: U64 = 0u64
+)
+
+// Arena, accessibility and paint nodes of a container that was just opened.
+private data OpenedNodes(
+  val nodeId: U64,
+  val arenaIndex: U32,
+  val origin: Point,
+  val bounds: Rect,
+  val available: Size,
+  val paintOpened: Bool,
+  val paintPrefixStart: U64,
+  val settleOffset: U64?
+)
+
+// Where a container lays itself out, `availableWidth` wide. One that settles when it closes starts where
+// the width it had last puts it, so that usually it need not move.
+private fun containerOrigin(
+  ui: &Ui,
+  specification: &ContainerSpec,
+  nodeId: U64,
+  availableWidth: F32
+): Point {
+  if (!uiSettlesAtClose(ui, specification.width, ui.st.isRtl)) {
+    return uiNextOrigin(ui, specification.width, availableWidth)
+  }
+  val previous = uiPrevNodeAt(ui, ui.arena.nodes.len, nodeId) ?: prevNodeRect(ui, nodeId)
+    ?: return uiNextOrigin(ui, 0.0f32, availableWidth)
+  val origin = uiNextOrigin(ui, previous.width, previous.width)
+  if (ui.st.isRtl) { Point(origin.x + previous.width - availableWidth, origin.y) } else { origin }
+}
+
+private fun openContainerNodes(
+  ui: &mut Ui,
+  id: &String,
+  specification: &ContainerSpec
+): OpenedNodes {
+  val nodeId = if (specification.pushId) { uiPushTag(ui, id) } else { ui.childId(id) }
+  val limits = specification.limits ?: SizeLimits()
+  val parentAvailableWidth = ui.availableWidth()
+  val parentAvailableHeight = ui.availableHeight()
+  val availableWidth = if (specification.width > 0.0f32) {
+    specification.width
+  } else {
+    limitWidth(limits, parentAvailableWidth)
+  }
+  val availableHeight = if (specification.height > 0.0f32) {
+    specification.height
+  } else {
+    limitHeight(limits, parentAvailableHeight)
+  }
+  val origin =
+    specification.fixedOrigin ?: containerOrigin(ui, specification, nodeId, availableWidth)
+  val initialHeight = if (specification.height > 0.0f32) {
+    specification.height
+  } else {
+    sanitizeNonNegF32(limits.minHeight)
+  }
+  val initialBounds = Rect(origin.x, origin.y, availableWidth, initialHeight)
+  val bounds = uiSnapRect(ui, initialBounds)
+
+  val settles =
+    specification.fixedOrigin == null && uiSettlesAtClose(ui, specification.width, ui.st.isRtl)
+  val flags =
+    NODE_FLAG_VISIBLE | (if (specification.clip) { NODE_FLAG_CLIP } else { 0u32 }) |
+    (if (specification.kind == ContainerKind.Popup) {
+      NODE_FLAG_INTERACTIVE | NODE_FLAG_LIGHT_DISMISS
+    } else {
+      0u32
+    }) | (if (settles) { NODE_FLAG_SETTLES } else { 0u32 })
+  val arenaAppearance =
+    if (specification.appearanceKey != 0u64) {
+      specification.appearanceKey
+    } else {
+      specification.background.toU64() | (specification.border.toU64() << 32u64)
+    }
+  val arenaIndex = ui.pushArenaNode(
+    nodeId,
+    when (specification.kind) {
+    ContainerKind.Scroll -> NodeKind.Scroll
+    ContainerKind.Popup -> NodeKind.Popup
+    ContainerKind.Box -> NodeKind.Box
+    else -> NodeKind.Container
+  },
+    flags,
+    nodeId,
+    arenaAppearance,
+    bounds,
+    NODE_NONE
+  )
+  ui.pushA11yNode(
+    nodeId,
+    specification.a11yRole ?: A11yRole.Group,
+    0u32,
+    bounds,
+    specification.a11yLabel.share(),
+    ""
+  )
+  ui.a11yParentStack.push(nodeId)
+  val settleOffset = if (settles) { uiOpenSettle(ui) } else { null }
+  val paintPrefixStart = uiCapturePaintOffset(ui)
+  val effectiveTestId = if (specification.testId.len > 0u64) {
+    specification.testId.utf8
+  } else {
+    id.utf8
+  }
+  val paintOpened = ui.beginPaintNode(nodeId, bounds, effectiveTestId)
+  OpenedNodes(
+    nodeId,
+    arenaIndex,
+    origin,
+    bounds,
+    Size(availableWidth, availableHeight),
+    paintOpened,
+    paintPrefixStart,
+    settleOffset
+  )
+}
+
+private fun hasBackground(specification: &ContainerSpec): Bool =
+  specification.background != 0u32 ||
+  (specification.border != 0u32 && specification.borderWidth > 0.0f32)
+
+private fun hasShadow(specification: &ContainerSpec): Bool =
+  specification.shadowSigma > 0.0f32 && specification.shadowColor != 0u32
+
+// Provisional shadow; returns the scene shadow index (or `NODE_NONE`), resized when the container closes.
+private fun paintContainerShadow(ui: &mut Ui, specification: &ContainerSpec, bounds: Rect): U32 {
+  if (!hasShadow(specification)) { return NODE_NONE }
+  val initialBounds = provisionalRect(bounds, 1.0f32)
+  var target = uiTakeTarget(ui)
+  val shadowIndex = targetPushShadowIndexed(
+    target,
+    initialBounds,
+    specification.radius,
+    specification.shadowSigma,
+    specification.shadowColor,
+    0.0f32,
+    specification.shadowOffsetY,
+    0.0f32
+  )
+  uiRestoreTarget(ui, target)
+  shadowIndex
+}
+
+// Provisional background quad; returns the background quad index, resized when the container closes.
+private fun paintContainerBackdrop(ui: &mut Ui, specification: &ContainerSpec, bounds: Rect): U32 {
+  if (!hasBackground(specification)) { return NODE_NONE }
+  ui.paintQuad(
+    provisionalRect(bounds, 1.0f32),
+    specification.background,
+    specification.border,
+    specification.borderWidth,
+    specification.radius
+  )
+}
+
+// While a content-sized GPU clip is open, leave its unknown axis open past the viewport so
+// the enclosing viewport clip decides culling rather than a short provisional rect from a
+// negative scroll origin. `refitContentSizedClip` tightens the clip and descendants on close.
+private const CONTENT_SIZED_PROVISIONAL_EXTENT: F32 = 1_000_000.0f32
+
+// At least 1px in both directions; a height that is not known yet becomes `fallbackHeight`.
+private fun provisionalRect(bounds: Rect, fallbackHeight: F32): Rect =
+  Rect(
+    bounds.x,
+    bounds.y,
+    f32Max(1.0f32, bounds.width),
+    f32Max(1.0f32, if (bounds.height > 0.0f32) { bounds.height } else { fallbackHeight })
+  )
+
+private fun provisionalSceneClipRect(
+  specification: &ContainerSpec,
+  bounds: Rect,
+  availableHeight: F32
+): Rect {
+  val width =
+    if (specification.width > 0.0f32) {
+      f32Max(1.0f32, bounds.width)
+    } else {
+      val negativeX =
+        if (f32IsFinite(bounds.x) && bounds.x < 0.0f32) { -bounds.x } else { 0.0f32 }
+      f32Max(f32Max(1.0f32, bounds.width), CONTENT_SIZED_PROVISIONAL_EXTENT) + negativeX
+    }
+  val height =
+    if (specification.height > 0.0f32) {
+      f32Max(1.0f32, bounds.height)
+    } else {
+      val negativeY =
+        if (f32IsFinite(bounds.y) && bounds.y < 0.0f32) { -bounds.y } else { 0.0f32 }
+      f32Max(f32Max(1.0f32, availableHeight), CONTENT_SIZED_PROVISIONAL_EXTENT) + negativeY
+    }
+  Rect(bounds.x, bounds.y, width, height)
+}
+
+private fun openContainerClip(
+  ui: &mut Ui,
+  specification: &ContainerSpec,
+  bounds: Rect,
+  availableHeight: F32
+): PresentationClipHandle {
+  val isViewbox = specification.kind == ContainerKind.Viewbox
+  val sceneClipRectangle = provisionalSceneClipRect(specification, bounds, availableHeight)
+  val paintClipRectangle = provisionalRect(bounds, availableHeight)
+  var target = uiTakeTarget(ui)
+  val handle = targetOpenContainerClip(
+    target,
+    isViewbox,
+    specification.clip,
+    sceneClipRectangle,
+    paintClipRectangle,
+    bounds,
+    specification.radius
+  )
+  uiRestoreTarget(ui, target)
+  handle
+}
+
+private fun initialViewboxData(
+  available: Size,
+  clip: PresentationClipHandle
+): ViewboxContainerData =
+  ViewboxContainerData(
+    stretch = StretchMode.Uniform,
+    direction = StretchDirection.Both,
+    alignX = 0.5f32,
+    alignY = 0.5f32,
+    availableWidth = available.width,
+    availableHeight = available.height,
+    paintTransformOffset = clip.paintTransformOffset,
+    paintTransformOpened = clip.paintTransformOpened,
+    paintClipOffset = clip.paintClipOffset
+  )
+
+private fun containerAppearanceHash(specification: &ContainerSpec): U64 {
+  var hash = widgetIdMixU64(
+    widgetIdMixU64(
+      specification.background.toU64() | (specification.border.toU64() << 32u64),
+      f32ToBits(specification.borderWidth).toU64() |
+        (f32ToBits(specification.shadowSigma).toU64() << 32u64)
+    ),
+    f32ToBits(specification.radius).toU64() |
+      (if (specification.clip) { 1u64 << 32u64 } else { 0u64 })
+  )
+  hash = widgetIdMixU64(
+    hash,
+    specification.shadowColor.toU64() | (f32ToBits(specification.shadowOffsetY).toU64() << 32u64)
+  )
+  hash = widgetIdMixU64(hash, specification.appearanceKey)
+  if (specification.testId.len > 0u64) {
+    hash = widgetIdMixBytes(hash, specification.testId.utf8)
+  }
+  hash
+}
+
+private fun initialAbsoluteData(kind: ContainerKind): AbsoluteContainerData? =
+  if (kind == ContainerKind.Absolute) {
+    Some(AbsoluteContainerData(Buf<AbsolutePlacement>(), Buf<U64>(), Buf<U64>()))
+  } else {
+    null
+  }
+
+private fun initialRelativeData(kind: ContainerKind): RelativeContainerData? =
+  if (kind == ContainerKind.RelativePanel) {
+    Some(RelativeContainerData(Buf<String>(), Buf<RelativePlacement>()))
+  } else {
+    null
+  }
+
+internal fun uiBeginContainerWithSurface(
+  ui: &mut Ui,
+  id: &String,
+  specification: ContainerSpec
+): SurfaceFrame {
+  val savedContainerDepth = ui.containerStack.len
+  val savedA11yDepth = ui.a11yParentStack.len
+  val outerSpanStart = ui.beginSpan()
+  val nodes = openContainerNodes(ui, id, specification)
+  val spanStart = sceneBeginSpan(ui.scene)
+  val isViewbox = specification.kind == ContainerKind.Viewbox
+  val shadowPresent = hasShadow(specification)
+  val backgroundPresent = hasBackground(specification)
+  val selfPainted = backgroundPresent || shadowPresent || specification.clip || isViewbox
+  val shadowIndex = paintContainerShadow(ui, specification, nodes.bounds)
+  val backgroundQuadIndex = paintContainerBackdrop(ui, specification, nodes.bounds)
+  val clip = openContainerClip(ui, specification, nodes.bounds, nodes.available.height)
+  val paintBodyStart = uiCapturePaintOffset(ui)
+  val rtl = ui.st.isRtl
+  val padding = specification.padding ?: edgesZero()
+  val originX = if (rtl) {
+    nodes.bounds.x + nodes.bounds.width - nodes.available.width
+  } else {
+    nodes.bounds.x
+  }
+  val cursorX = if (specification.kind == ContainerKind.Row && rtl) {
+    originX + nodes.available.width - padding.right
+  } else {
+    nodes.origin.x + padding.left
+  }
+  ui.containerStack.push(
+    ContainerFrame(
+      kind = specification.kind,
+      arenaIndex = nodes.arenaIndex,
+      nodeId = nodes.nodeId,
+      originX = originX,
+      originY = nodes.bounds.y,
+      availableWidth = nodes.available.width,
+      availableHeight = nodes.available.height,
+      cursorX = cursorX,
+      cursorY = nodes.origin.y + padding.top,
+      contentWidth = 0.0f32,
+      contentHeight = 0.0f32,
+      gap = sanitizeNonNegF32(specification.gap),
+      lineGap = sanitizeNonNegF32(specification.lineGap),
+      lineWidth = 0.0f32,
+      lineHeight = 0.0f32,
+      lineCount = 0u32,
+      gridColumnWidths = specification.gridColumnWidths.share(),
+      gridColumnOffsets = specification.gridColumnOffsets.share(),
+      padding = padding,
+      align = specification.align ?: Align.Start,
+      justify = specification.justify ?: Justify.Start,
+      rtl = rtl,
+      childCount = 0u32,
+      backgroundQuadIndex = backgroundQuadIndex,
+      clip = specification.clip,
+      clipIndex = clip.clipIndex,
+      parentClipIndex = clip.parentClipIndex,
+      selfPainted = selfPainted,
+      appearanceHash = containerAppearanceHash(specification),
+      spanStart = spanStart,
+      paintSinkOpened = nodes.paintOpened,
+      paintClipOpened = clip.paintClipOpened,
+      scrollOffsetY = specification.scrollOffsetY,
+      scrollOffsetX = specification.scrollOffsetX,
+      explicitWidth = specification.width,
+      explicitHeight = specification.height,
+      childArenaIndices = Buf<U32>(),
+      childSizes = Buf<Size>(),
+      childSpans = Buf<PrimitiveSpan>(),
+      absoluteData = initialAbsoluteData(specification.kind),
+      relativeData = initialRelativeData(specification.kind),
+      viewboxData =
+        if (isViewbox) { Some(initialViewboxData(nodes.available, clip)) } else { null },
+      limits = specification.limits,
+      settleOffset = nodes.settleOffset
+    )
+  )
+  if (specification.clip && !isViewbox) { beginClippedInput(ui, nodes.nodeId, nodes.arenaIndex) }
+  val resolvedTestId = if (specification.testId.len > 0u64) {
+    specification.testId.share()
+  } else {
+    id.share()
+  }
+  SurfaceFrame(
+    nodeId = nodes.nodeId,
+    arenaIndex = nodes.arenaIndex,
+    spanStart = outerSpanStart,
+    shadowIndex = shadowIndex,
+    shadowSigma = specification.shadowSigma,
+    shadowOffsetY = specification.shadowOffsetY,
+    shadowColor = specification.shadowColor,
+    hasShadow = shadowPresent,
+    hasBackground = backgroundPresent,
+    background = specification.background,
+    borderColor = specification.border,
+    borderWidth = specification.borderWidth,
+    cornerRadius = specification.radius,
+    clipChildren = specification.clip,
+    pushId = specification.pushId,
+    testId = resolvedTestId,
+    paintPrefixStart = nodes.paintPrefixStart,
+    paintBodyStart = paintBodyStart,
+    explicitWidth = specification.width,
+    explicitHeight = specification.height,
+    savedContainerDepth = savedContainerDepth,
+    savedA11yDepth = savedA11yDepth
+  )
+}
+
+internal fun uiBeginContainer(ui: &mut Ui, id: &String, specification: ContainerSpec): U64 =
+  uiBeginContainerWithSurface(ui, id, specification).nodeId

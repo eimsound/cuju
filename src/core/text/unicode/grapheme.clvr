@@ -1,0 +1,159 @@
+package cuju
+
+// Extended grapheme cluster segmentation (UAX #29).
+
+@noabort
+fun graphemeStepNextClamp(position: U64, candidate: U64, length: U64): U64 =
+  if (position >= length) {
+    length
+  } else if (candidate > position && candidate <= length) {
+    candidate
+  } else {
+    position +% 1u64
+  }
+
+@noabort
+private fun graphemeIsExtend(breakClass: GcbClass): Bool =
+  breakClass == GcbClass.Extend || breakClass == GcbClass.Linker || breakClass == GcbClass.Zwnj
+
+@noabort
+fun graphemeShouldBreak(
+  previousClass: GcbClass,
+  oddRegionalIndicator: Bool,
+  joinState: U8,
+  nextClass: GcbClass,
+  nextExtendedPictographic: Bool
+): Bool =
+// GB3: CR x LF
+  if (previousClass == GcbClass.Cr && nextClass == GcbClass.Lf) {
+    false
+  } else if (previousClass == GcbClass.Control || previousClass == GcbClass.Cr || previousClass == GcbClass.Lf) {
+    // GB4: (Control | CR | LF) /
+    true
+  } else if (nextClass == GcbClass.Control || nextClass == GcbClass.Cr || nextClass == GcbClass.Lf) {
+    // GB5: / (Control | CR | LF)
+    true
+  } else if (
+    previousClass == GcbClass.L &&
+      (nextClass == GcbClass.L || nextClass == GcbClass.V || nextClass == GcbClass.Lv || nextClass == GcbClass.Lvt)
+  ) {
+    // GB6: L x (L | V | LV | LVT)
+    false
+  } else if (
+    (previousClass == GcbClass.Lv || previousClass == GcbClass.V) &&
+      (nextClass == GcbClass.V || nextClass == GcbClass.T)
+  ) {
+    // GB7: (LV | V) x (V | T)
+    false
+  } else if ((previousClass == GcbClass.Lvt || previousClass == GcbClass.T) && nextClass == GcbClass.T) {
+    // GB8: (LVT | T) x T
+    false
+  } else if (graphemeIsExtend(nextClass) || nextClass == GcbClass.Zwj) {
+    // GB9: x (Extend | ZWJ)
+    false
+  } else if (nextClass == GcbClass.SpacingMark) {
+    // GB9a: x SpacingMark
+    false
+  } else if (previousClass == GcbClass.Prepend) {
+    // GB9b: Prepend x
+    false
+  } else if (joinState == 4u8 && nextClass == GcbClass.Consonant) {
+    // GB9c: Consonant (Extend | ZWJ)* Linker (Extend | ZWJ)* x Consonant
+    false
+  } else if (joinState == 2u8 && nextExtendedPictographic) {
+    // GB11: \p{Extended_Pictographic} Extend* ZWJ x \p{Extended_Pictographic}
+    false
+  } else if (previousClass == GcbClass.Ri && nextClass == GcbClass.Ri && oddRegionalIndicator) {
+    // GB12, GB13: sot (RI RI)* RI x RI
+    false
+  } else {
+    // GB999: Any / Any
+    true
+  }
+
+/// State of a sequence that may join its next character (GB9c, GB11): 1 after a pictograph, 2 after
+/// its ZWJ, 3 after a consonant, 4 after its linker, 0 for anything else.
+@noabort
+fun graphemeNextJoinState(
+  currentState: U8,
+  nextClass: GcbClass,
+  nextExtendedPictographic: Bool
+): U8 {
+  if (nextExtendedPictographic) { return 1u8 }
+  if (nextClass == GcbClass.Consonant) { return 3u8 }
+  if (currentState == 1u8 && graphemeIsExtend(nextClass)) { return 1u8 }
+  if (currentState == 1u8 && nextClass == GcbClass.Zwj) { return 2u8 }
+  if (currentState == 3u8 || currentState == 4u8) {
+    if (nextClass == GcbClass.Linker) { return 4u8 }
+    if (nextClass == GcbClass.Extend || nextClass == GcbClass.Zwj) { return currentState }
+  }
+  0u8
+}
+
+@noabort
+fun graphemeNextOddRi(currentOddRegionalIndicator: Bool, nextClass: GcbClass, broke: Bool): Bool {
+  if (nextClass != GcbClass.Ri) { return false }
+  if (broke) { true } else { !currentOddRegionalIndicator }
+}
+
+fun graphemeFindBoundaries(bytes: &Bytes): Buf<U64> {
+  var boundaries = Buf<U64>()
+  boundaries.push(0u64)
+  if (bytes.len == 0u64) {
+    return boundaries
+  }
+  val first = unicodeDecodeUtf8At(bytes, 0u64)
+  var previousClass = unicodeGraphemeBreakClass(first.codepoint)
+  var oddRegionalIndicator = previousClass == GcbClass.Ri
+  var joinState =
+    graphemeNextJoinState(0u8, previousClass, unicodeIsExtendedPictographic(first.codepoint))
+  var position = graphemeStepNextClamp(0u64, first.nextPosition, bytes.len)
+
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val nextClass = unicodeGraphemeBreakClass(decoded.codepoint)
+    val nextExtendedPictographic = unicodeIsExtendedPictographic(decoded.codepoint)
+    val broke = graphemeShouldBreak(
+      previousClass,
+      oddRegionalIndicator,
+      joinState,
+      nextClass,
+      nextExtendedPictographic
+    )
+    if (broke) {
+      boundaries.push(position)
+    }
+    oddRegionalIndicator = graphemeNextOddRi(oddRegionalIndicator, nextClass, broke)
+    joinState = graphemeNextJoinState(
+      if (broke) { 0u8 } else { joinState },
+      nextClass,
+      nextExtendedPictographic
+    )
+    previousClass = nextClass
+    position = graphemeStepNextClamp(position, decoded.nextPosition, bytes.len)
+  }
+  boundaries.push(bytes.len)
+  boundaries
+}
+
+law graphemeStepNextClamp_bounds_and_progress(position: U64, candidate: U64, length: U64):
+  graphemeStepNextClamp(position, candidate, length) <= length &&
+  (position >= length || (graphemeStepNextClamp(position, candidate, length) > position))
+  proof by bv
+
+law graphemeShouldBreak_crlf(oddRegionalIndicator: Bool, joinState: U8):
+  !graphemeShouldBreak(GcbClass.Cr, oddRegionalIndicator, joinState, GcbClass.Lf, false)
+  proof by simp
+
+law graphemeShouldBreak_ri_parity(joinState: U8):
+  !graphemeShouldBreak(GcbClass.Ri, true, joinState, GcbClass.Ri, false) &&
+  graphemeShouldBreak(GcbClass.Ri, false, joinState, GcbClass.Ri, false)
+  proof by simp
+
+law graphemeShouldBreak_zwj_emoji(oddRegionalIndicator: Bool):
+  !graphemeShouldBreak(GcbClass.Zwj, oddRegionalIndicator, 2u8, GcbClass.Other, true)
+  proof by simp
+
+law graphemeShouldBreak_conjunct(oddRegionalIndicator: Bool):
+  !graphemeShouldBreak(GcbClass.Linker, oddRegionalIndicator, 4u8, GcbClass.Consonant, false)
+  proof by simp

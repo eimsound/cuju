@@ -1,0 +1,127 @@
+package cuju
+
+import self.core.*
+
+// Cross-platform key chords: `Primary` resolves to Cmd on macOS and Ctrl elsewhere.
+
+// Target platform kind enum (for cross-platform shortcut mapping)
+@derive(Eq, Show)
+enum HostPlatform: U32 {
+  Linux = 0,
+  MacOS = 1,
+  Windows = 2,
+  Web = 3
+}
+
+// Abstract shortcut modifier bits (`Primary` -> Meta on macOS, Ctrl elsewhere)
+const SHORTCUT_PRIMARY: U32 = 1u32
+const SHORTCUT_SHIFT: U32 = 2u32
+const SHORTCUT_ALT: U32 = 4u32
+const SHORTCUT_CTRL: U32 = 8u32
+const SHORTCUT_META: U32 = 16u32
+internal const SHORTCUT_MOD_EVENT_MASK: U32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_META
+
+@derive(Eq)
+data KeyChord(val keyCode: U32, val abstractModifiers: U32)
+
+@noabort
+fun shortcutResolveModMask(abstractModifiers: U32, platformKind: HostPlatform): U32 {
+  var mask = 0u32
+  if ((abstractModifiers & SHORTCUT_PRIMARY) != 0u32) {
+    if (platformKind == HostPlatform.MacOS) {
+      mask = mask | MOD_META
+    } else {
+      mask = mask | MOD_CONTROL
+    }
+  }
+  if ((abstractModifiers & SHORTCUT_SHIFT) != 0u32) {
+    mask = mask | MOD_SHIFT
+  }
+  if ((abstractModifiers & SHORTCUT_ALT) != 0u32) {
+    mask = mask | MOD_ALT
+  }
+  if ((abstractModifiers & SHORTCUT_CTRL) != 0u32) {
+    mask = mask | MOD_CONTROL
+  }
+  if ((abstractModifiers & SHORTCUT_META) != 0u32) {
+    mask = mask | MOD_META
+  }
+  mask
+}
+
+@noabort
+fun shortcutMatches(
+  chordKeyCode: U32,
+  chordAbstractModifiers: U32,
+  eventKeyCode: U32,
+  eventModifiers: U32,
+  platformKind: HostPlatform
+): Bool =
+  chordKeyCode != 0u32 && eventKeyCode == chordKeyCode &&
+  (eventModifiers & SHORTCUT_MOD_EVENT_MASK) ==
+  shortcutResolveModMask(chordAbstractModifiers, platformKind)
+
+@noabort
+fun keyChordMatches(
+  chord: KeyChord,
+  eventKeyCode: U32,
+  eventModifiers: U32,
+  platformKind: HostPlatform
+): Bool =
+  shortcutMatches(
+    chord.keyCode,
+    chord.abstractModifiers,
+    eventKeyCode,
+    eventModifiers,
+    platformKind
+  )
+
+law shortcutResolveModMask_primary_macos():
+  shortcutResolveModMask(SHORTCUT_PRIMARY, HostPlatform.MacOS) == MOD_META
+  proof by
+    simp
+    bv
+
+law shortcutResolveModMask_primary_non_macos():
+  shortcutResolveModMask(SHORTCUT_PRIMARY, HostPlatform.Linux) == MOD_CONTROL &&
+  shortcutResolveModMask(SHORTCUT_PRIMARY, HostPlatform.Windows) == MOD_CONTROL &&
+  shortcutResolveModMask(SHORTCUT_PRIMARY, HostPlatform.Web) == MOD_CONTROL
+  proof by
+    simp
+    bv
+
+law shortcutResolveModMask_only_valid_bits(abstractModifiers: U32, platformKind: HostPlatform):
+  (shortcutResolveModMask(abstractModifiers, platformKind) & ~SHORTCUT_MOD_EVENT_MASK) == 0u32
+  proof by
+    cases platformKind
+    simp
+    bv
+
+law shortcutMatches_ignores_lock_modifiers(
+  key: U32,
+  abstractModifiers: U32,
+  eventModifiers: U32,
+  platformKind: HostPlatform
+):
+  shortcutMatches(key, abstractModifiers, key, eventModifiers, platformKind) ==
+  shortcutMatches(
+    key,
+    abstractModifiers,
+    key,
+    eventModifiers | MOD_CAPS_LOCK | MOD_NUM_LOCK,
+    platformKind
+  )
+  proof by
+    cases platformKind
+    simp
+    bv
+
+law shortcutMatches_primary_platform_separation(key: U32):
+  key == 0u32 ||
+  (shortcutMatches(key, SHORTCUT_PRIMARY, key, MOD_META, HostPlatform.MacOS) &&
+      !shortcutMatches(key, SHORTCUT_PRIMARY, key, MOD_CONTROL, HostPlatform.MacOS) &&
+      shortcutMatches(key, SHORTCUT_PRIMARY, key, MOD_CONTROL, HostPlatform.Linux) &&
+      !shortcutMatches(key, SHORTCUT_PRIMARY, key, MOD_META, HostPlatform.Linux))
+  proof by
+    simp
+    bv

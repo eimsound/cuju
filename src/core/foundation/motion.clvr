@@ -1,0 +1,270 @@
+package cuju
+
+import std.*
+
+// Time-based motion maths: easing curves, cubic Beziers, spring integration and frame-timing helpers.
+
+data SpringState(val value: F32, val velocity: F32)
+
+private fun clampUnitF32(t: F32): F32 =
+  if (!(t > 0.0f32)) { 0.0f32 } else if (t >= 1.0f32) { 1.0f32 } else { t }
+
+fun easeLinear(t: F32): F32 = clampUnitF32(t)
+
+fun easeInCubic(t: F32): F32 {
+  val clamped = clampUnitF32(t)
+  clamped * clamped * clamped
+}
+
+fun easeOutCubic(t: F32): F32 {
+  val inverse = 1.0f32 - clampUnitF32(t)
+  1.0f32 - (inverse * inverse * inverse)
+}
+
+fun easeInOutCubic(t: F32): F32 {
+  val clamped = clampUnitF32(t)
+  if (clamped < 0.5f32) {
+    4.0f32 * clamped * clamped * clamped
+  } else {
+    val factor = -2.0f32 * clamped + 2.0f32
+    1.0f32 - (factor * factor * factor) * 0.5f32
+  }
+}
+
+private fun bezierEval(t: F32, control1: F32, control2: F32): F32 {
+  val complement = 1.0f32 - t
+  3.0f32 * complement * complement * t * control1 +
+    3.0f32 * complement * t * t * control2 +
+    t * t * t
+}
+
+private fun bezierDeriv(t: F32, control1: F32, control2: F32): F32 {
+  val complement = 1.0f32 - t
+  3.0f32 * complement * complement * control1 +
+    6.0f32 * complement * t * (control2 - control1) +
+    3.0f32 * t * t * (1.0f32 - control2)
+}
+
+fun cubicBezier(x1: F32, y1: F32, x2: F32, y2: F32, fraction: F32): F32 {
+  if (!(fraction > 0.0f32)) { return 0.0f32 }
+  if (fraction >= 1.0f32) { return 1.0f32 }
+  val clampedX1 = clampUnitF32(x1)
+  val clampedX2 = clampUnitF32(x2)
+  var t = fraction
+  for (i in 0u32 until 8u32) {
+    val error = bezierEval(t, clampedX1, clampedX2) - fraction
+    if (error.abs() < 1.0e-6f32) {
+      return bezierEval(t, y1, y2)
+    }
+    val derivative = bezierDeriv(t, clampedX1, clampedX2)
+    if (derivative.abs() < 1.0e-6f32) {
+      break
+    }
+    t = t - error / derivative
+    if (t < 0.0f32 || t > 1.0f32) {
+      break
+    }
+  }
+  var low = 0.0f32
+  var high = 1.0f32
+  t = fraction
+  for (i in 0u32 until 40u32) {
+    val x = bezierEval(t, clampedX1, clampedX2)
+    if ((x - fraction).abs() < 1.0e-7f32) {
+      break
+    }
+    if (x < fraction) {
+      low = t
+    } else {
+      high = t
+    }
+    t = (low + high) * 0.5f32
+  }
+  bezierEval(t, y1, y2)
+}
+
+fun springStep(
+  value: F32,
+  velocity: F32,
+  target: F32,
+  stiffness: F32,
+  dampingRatio: F32,
+  deltaSeconds: F32
+): SpringState {
+  if (
+    !(deltaSeconds > 0.0f32) || !f32IsFinite(deltaSeconds) || !(stiffness > 0.0f32) ||
+      !f32IsFinite(stiffness) || !(dampingRatio > 0.0f32) || !f32IsFinite(dampingRatio)
+  ) {
+    return SpringState(value, velocity)
+  }
+  val initialDisplacement = value - target
+  val naturalFrequency = stiffness.sqrt()
+  if (dampingRatio < 1.0f32) {
+    val dampedFrequency = naturalFrequency * (1.0f32 - dampingRatio * dampingRatio).sqrt()
+    if (dampedFrequency > 1.0e-6f32) {
+      val decay = (-dampingRatio * naturalFrequency * deltaSeconds).exp()
+      val cosineCoefficient = initialDisplacement
+      val sineCoefficient =
+        (velocity + dampingRatio * naturalFrequency * initialDisplacement) / dampedFrequency
+      val angle = dampedFrequency * deltaSeconds
+      val cosineValue = angle.cos()
+      val sineValue = angle.sin()
+      val displacement = decay * (cosineCoefficient * cosineValue + sineCoefficient * sineValue)
+      val nextVelocity = decay * (
+        (sineCoefficient * dampedFrequency - dampingRatio * naturalFrequency * cosineCoefficient) *
+          cosineValue -
+          (cosineCoefficient * dampedFrequency + dampingRatio * naturalFrequency * sineCoefficient) *
+          sineValue
+      )
+      return SpringState(target + displacement, nextVelocity)
+    }
+  }
+  if (dampingRatio > 1.0f32) {
+    val root = (dampingRatio * dampingRatio - 1.0f32).sqrt()
+    val root1 = -naturalFrequency * (dampingRatio - root)
+    val root2 = -naturalFrequency * (dampingRatio + root)
+    val denominator = root1 - root2
+    if (denominator.abs() > 1.0e-6f32) {
+      val coefficient1 = (velocity - root2 * initialDisplacement) / denominator
+      val coefficient2 = initialDisplacement - coefficient1
+      val exponential1 = (root1 * deltaSeconds).exp()
+      val exponential2 = (root2 * deltaSeconds).exp()
+      val displacement = coefficient1 * exponential1 + coefficient2 * exponential2
+      val nextVelocity = coefficient1 * root1 * exponential1 + coefficient2 * root2 * exponential2
+      return SpringState(target + displacement, nextVelocity)
+    }
+  }
+  val decay = (-naturalFrequency * deltaSeconds).exp()
+  val initialSlope = velocity + naturalFrequency * initialDisplacement
+  val displacement = decay * (initialDisplacement + initialSlope * deltaSeconds)
+  val nextVelocity =
+    decay * (initialSlope - naturalFrequency * (initialDisplacement + initialSlope * deltaSeconds))
+  SpringState(target + displacement, nextVelocity)
+}
+
+// Easing curve IDs
+@derive(Eq, Show)
+enum EaseCurve: U8 {
+  Linear = 0,
+  FastOutSlowIn = 1,
+  SlowOutFastIn = 2,
+  PointToPoint = 3,
+  EasyEase = 4,
+  Reposition = 5,
+  Indeterminate = 6
+}
+
+// Spring presets
+const SPRING_DEFAULT_STIFFNESS: F32 = 380.0f32
+
+const SPRING_DEFAULT_DAMPING: F32 = 1.0f32
+
+const SPRING_BOUNCY_STIFFNESS: F32 = 380.0f32
+
+const SPRING_BOUNCY_DAMPING: F32 = 0.6f32
+
+// Frame timing defaults
+const ANIM_DEFAULT_DT_MS: U64 = 16u64
+
+const ANIM_MAX_DT_MS: U64 = 100u64
+
+@noabort
+fun animClampDtMs(
+  previousMilliseconds: U64,
+  currentMilliseconds: U64,
+  maxDeltaMilliseconds: U64
+): U64 =
+  if (currentMilliseconds == 0u64) {
+    0u64
+  } else if (previousMilliseconds > 0u64 && currentMilliseconds >= previousMilliseconds) {
+    val elapsed = currentMilliseconds -% previousMilliseconds
+    if (elapsed > maxDeltaMilliseconds) { maxDeltaMilliseconds } else { elapsed }
+  } else if (ANIM_DEFAULT_DT_MS > maxDeltaMilliseconds) {
+    maxDeltaMilliseconds
+  } else {
+    ANIM_DEFAULT_DT_MS
+  }
+
+@noabort
+fun animElapsedMs(nowMilliseconds: U64, startMilliseconds: U64): U64 =
+  if (nowMilliseconds >= startMilliseconds) { nowMilliseconds -% startMilliseconds } else { 0u64 }
+
+@noabort
+fun animDelayRemainingMs(
+  nowMilliseconds: U64,
+  startMilliseconds: U64,
+  delayMilliseconds: U64
+): U64 {
+  val elapsed = animElapsedMs(nowMilliseconds, startMilliseconds)
+  if (elapsed >= delayMilliseconds) { 0u64 } else { delayMilliseconds -% elapsed }
+}
+
+@noabort
+fun animLoopRemainderMs(
+  nowMilliseconds: U64,
+  originMilliseconds: U64,
+  periodMilliseconds: U32
+): U32 {
+  if (periodMilliseconds == 0u32) { return 0u32 }
+  val elapsed = animElapsedMs(nowMilliseconds, originMilliseconds)
+  val period64 = periodMilliseconds.toU64()
+  val remainder = (elapsed % period64).truncU32()
+  if (remainder < periodMilliseconds) { remainder } else { 0u32 }
+}
+
+fun evalEase(ease: EaseCurve, t: F32): F32 {
+  if (!(t > 0.0f32)) { return 0.0f32 }
+  if (t >= 1.0f32) { return 1.0f32 }
+  when (ease) {
+    EaseCurve.Linear -> t
+    EaseCurve.FastOutSlowIn -> cubicBezier(0.0f32, 0.0f32, 0.0f32, 1.0f32, t)
+    EaseCurve.SlowOutFastIn -> cubicBezier(1.0f32, 0.0f32, 1.0f32, 1.0f32, t)
+    EaseCurve.PointToPoint -> cubicBezier(0.55f32, 0.55f32, 0.0f32, 1.0f32, t)
+    EaseCurve.EasyEase -> cubicBezier(0.33f32, 0.0f32, 0.67f32, 1.0f32, t)
+    EaseCurve.Reposition -> cubicBezier(0.1f32, 0.9f32, 0.2f32, 1.0f32, t)
+    EaseCurve.Indeterminate -> cubicBezier(0.4f32, 0.0f32, 0.6f32, 1.0f32, t)
+  }
+}
+
+law animClampDtMs_bounded(
+  previousMilliseconds: U64,
+  currentMilliseconds: U64,
+  maxDeltaMilliseconds: U64
+):
+  animClampDtMs(previousMilliseconds, currentMilliseconds, maxDeltaMilliseconds) <=
+  maxDeltaMilliseconds
+  proof by bv
+
+law animClampDtMs_zero_curr(previousMilliseconds: U64, maxDeltaMilliseconds: U64):
+  animClampDtMs(previousMilliseconds, 0u64, maxDeltaMilliseconds) == 0u64
+  proof by bv
+
+law animElapsedMs_monotone(startMilliseconds: U64, deltaMilliseconds: U64):
+  startMilliseconds > 0xffff_ffff_ffff_ffffu64 -% deltaMilliseconds ||
+  animElapsedMs(startMilliseconds +% deltaMilliseconds, startMilliseconds) == deltaMilliseconds
+  proof by bv
+
+law animElapsedMs_backwards_zero(nowMilliseconds: U64, startMilliseconds: U64):
+  nowMilliseconds >= startMilliseconds || animElapsedMs(nowMilliseconds, startMilliseconds) == 0u64
+  proof by bv
+
+law animDelayRemainingMs_bounded(
+  nowMilliseconds: U64,
+  startMilliseconds: U64,
+  delayMilliseconds: U64
+):
+  animDelayRemainingMs(nowMilliseconds, startMilliseconds, delayMilliseconds) <= delayMilliseconds
+  proof by bv
+
+law animLoopRemainderMs_in_range(
+  nowMilliseconds: U64,
+  originMilliseconds: U64,
+  periodMilliseconds: U32
+):
+  periodMilliseconds == 0u32 ||
+  animLoopRemainderMs(nowMilliseconds, originMilliseconds, periodMilliseconds) < periodMilliseconds
+  proof by simp
+
+law animLoopRemainderMs_zero_period(nowMilliseconds: U64, originMilliseconds: U64):
+  animLoopRemainderMs(nowMilliseconds, originMilliseconds, 0u32) == 0u32
+  proof by simp

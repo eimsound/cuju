@@ -1,0 +1,52 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.ui.*
+
+// Explicit size, size limits and aspect ratio of a container's Style.
+
+private fun limitExtent(extent: F32, low: F32, high: F32): F32 {
+  val capped = if (high > 0.0f32) { f32Min(extent, high) } else { extent }
+  f32Max(capped, sanitizeNonNegF32(low))
+}
+
+internal fun limitWidth(limits: SizeLimits, width: F32): F32 =
+  limitExtent(width, limits.minWidth, limits.maxWidth)
+
+internal fun limitHeight(limits: SizeLimits, height: F32): F32 =
+  limitExtent(height, limits.minHeight, limits.maxHeight)
+
+internal fun styleLimits(style: &Style): SizeLimits =
+  SizeLimits(style.minWidth, style.maxWidth, style.minHeight, style.maxHeight)
+
+// The available width by the ratio, each side within its limits and the other following it.
+private fun ratioSize(ui: &Ui, limits: SizeLimits, ratio: F32): Size {
+  val width = limitWidth(limits, ui.availableWidth())
+  val wanted = sanitizeNonNegF32(width / ratio)
+  val height = limitHeight(limits, wanted)
+  if (height == wanted) {
+    Size(width, height)
+  } else {
+    Size(limitWidth(limits, sanitizeNonNegF32(height * ratio)), height)
+  }
+}
+
+// The size a style fixes; 0 in a direction that sizes to the content. An aspect ratio fixes the
+// missing side, taking the available width when neither side is given.
+internal fun styleSize(ui: &Ui, style: &Style): Size {
+  val limits = styleLimits(style)
+  val ratio = sanitizeNonNegF32(style.aspectRatio)
+  val askedWidth = sanitizeNonNegF32(style.width)
+  val askedHeight = sanitizeNonNegF32(style.height)
+  val width = if (askedWidth > 0.0f32) { limitWidth(limits, askedWidth) } else { 0.0f32 }
+  val height = if (askedHeight > 0.0f32) { limitHeight(limits, askedHeight) } else { 0.0f32 }
+  if (ratio == 0.0f32 || (width > 0.0f32 && height > 0.0f32)) {
+    Size(width, height)
+  } else if (width > 0.0f32) {
+    Size(width, limitHeight(limits, sanitizeNonNegF32(width / ratio)))
+  } else if (height > 0.0f32) {
+    Size(limitWidth(limits, sanitizeNonNegF32(height * ratio)), height)
+  } else {
+    ratioSize(ui, limits, ratio)
+  }
+}

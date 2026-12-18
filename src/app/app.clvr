@@ -1,0 +1,5 @@
+package cuju
+
+public import self.app.desktop.*
+public import self.app.effect.*
+public import self.app.platform.*

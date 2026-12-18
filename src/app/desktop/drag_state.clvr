@@ -1,0 +1,361 @@
+package cuju
+
+import self.app.effect.*
+import self.core.*
+
+// Drag session state: threshold, phase transitions, per-frame target resolution, external file
+// drops and the drag ghost.
+
+const DRAG_THRESHOLD_PX: F32 = 4.0f32
+
+/// Exact integer Euclidean drag threshold test: `dx^2 + dy^2 >= threshold^2`.
+@noabort
+fun dragThresholdExceededSq(deltaXPixels: I32, deltaYPixels: I32, thresholdPixels: U32): Bool =
+  if (thresholdPixels == 0u32) {
+    true
+  } else {
+    val absoluteX = uabs(deltaXPixels).toU64()
+    val absoluteY = uabs(deltaYPixels).toU64()
+    if (absoluteX == 0u64 && absoluteY == 0u64) {
+      false
+    } else {
+      val threshold = thresholdPixels.toU64()
+      (absoluteX *% absoluteX +% absoluteY *% absoluteY) >= (threshold *% threshold)
+    }
+  }
+
+@derive(Eq, Show)
+enum DragPhase: U8 {
+  Idle = 0,
+  PendingThreshold = 1,
+  Dragging = 2
+}
+
+internal const DSK_DRAG_SOURCE_NODE_TAG: U64 = 0x4452_4147_5352_4331u64
+internal const DSK_DROP_TARGET_NODE_TAG: U64 = 0x4452_4f50_5447_5431u64
+
+internal fun dskArenaIsSelfOrDescendant(
+  arena: &UiArena,
+  ancestorIndex: U32,
+  hitIndex: U32
+): Bool {
+  if (ancestorIndex == NODE_NONE || hitIndex == NODE_NONE) { return false }
+  var current = hitIndex
+  var steps = 128u32
+  while (current != NODE_NONE && steps > 0u32) decreases (steps) {
+    if (current == ancestorIndex) { return true }
+    val nodeOption = arena.nodes.get(current.toU64())
+    if (nodeOption == null) { break }
+    val parent = nodeOption.parent
+    if (parent == current) { break }
+    current = parent
+    steps = steps -% 1u32
+  }
+  false
+}
+
+internal fun dskArenaFindDeepestDropTarget(arena: &UiArena, hitIndex: U32): U32 {
+  if (hitIndex == NODE_NONE) { return NODE_NONE }
+  var current = hitIndex
+  var steps = 128u32
+  while (current != NODE_NONE && steps > 0u32) decreases (steps) {
+    val nodeOption = arena.nodes.get(current.toU64())
+    if (nodeOption == null) { break }
+    if (nodeOption.propsHash == DSK_DROP_TARGET_NODE_TAG) { return current }
+    val parent = nodeOption.parent
+    if (parent == current) { break }
+    current = parent
+    steps = steps -% 1u32
+  }
+  NODE_NONE
+}
+
+data DragDropState(
+  val phase: DragPhase,
+  val sourceId: U64,
+  val allowedEffects: U32,
+  val activeEffect: U32,
+  val pressX: F32,
+  val pressY: F32,
+  val pointerX: F32,
+  val pointerY: F32,
+  val payload: DragDropPayload?,
+  val previousHoveredTargetId: U64,
+  val hoveredTargetId: U64,
+  val dropRequestedThisFrame: Bool,
+  val dropConsumedThisFrame: Bool,
+  val completedSourceId: U64,
+  val completedEffect: U32,
+  val completedCancelled: Bool,
+  val completedPending: Bool,
+  val externalFilesPending: Bool
+)
+
+fun dragDropStateNew(): DragDropState = DragDropState(
+  phase = DragPhase.Idle,
+  sourceId = 0u64,
+  allowedEffects = DRAG_EFFECT_NONE,
+  activeEffect = DRAG_EFFECT_NONE,
+  pressX = 0.0f32,
+  pressY = 0.0f32,
+  pointerX = 0.0f32,
+  pointerY = 0.0f32,
+  payload = null,
+  previousHoveredTargetId = 0u64,
+  hoveredTargetId = 0u64,
+  dropRequestedThisFrame = false,
+  dropConsumedThisFrame = false,
+  completedSourceId = 0u64,
+  completedEffect = DRAG_EFFECT_NONE,
+  completedCancelled = false,
+  completedPending = false,
+  externalFilesPending = false
+)
+
+internal fun dragDropCopyPayloadOpt(payloadOption: &DragDropPayload?): DragDropPayload? {
+  val payload = payloadOption.share()
+  if (payload != null) {
+    Some(dragPayloadCopy(payload))
+  } else {
+    null
+  }
+}
+
+/// Bridges an external OS `EffectEventKind.FilesDropped` event into `DragDropState`
+/// at `(dropX, dropY)`, so any matching `Ui.dropTarget` accepting `DRAG_KIND_FILES`
+/// receives a `DropTargetEventKind.Drop` with `DragDropPayload.Files(paths)` on this frame.
+fun dragDropBridgeEffectEvent(
+  state: &mut DragDropState,
+  event: &EffectEvent,
+  dropX: F32,
+  dropY: F32
+): Bool {
+  if (event.kind != EffectEventKind.FilesDropped) { return false }
+  val paths = effectSplitDroppedPaths(event)
+  if (paths.len == 0u64) { return false }
+  state = DragDropState(
+    phase = DragPhase.Dragging,
+    sourceId = 0u64,
+    allowedEffects = DRAG_EFFECT_COPY,
+    activeEffect = DRAG_EFFECT_COPY,
+    pressX = dropX,
+    pressY = dropY,
+    pointerX = dropX,
+    pointerY = dropY,
+    payload = Some(DragDropPayload.Files(paths)),
+    previousHoveredTargetId = state.hoveredTargetId,
+    hoveredTargetId = 0u64,
+    dropRequestedThisFrame = true,
+    dropConsumedThisFrame = false,
+    completedSourceId = 0u64,
+    completedEffect = DRAG_EFFECT_NONE,
+    completedCancelled = false,
+    completedPending = false,
+    externalFilesPending = true
+  )
+  true
+}
+
+/// Advances drag-and-drop state from the current frame's pointer input.
+/// Call once at the start of a frame before `Ui.dragSource` / `Ui.dropTarget`.
+fun dragDropBeginFrame(state: &mut DragDropState, ui: &mut Ui) {
+  // If an external OS drop was bridged into this frame before build, disable memo & keep it live
+  if (state.externalFilesPending) {
+    dskDisableMemoThisFrame(ui)
+    return
+  }
+
+  val previousHoveredTargetId = state.hoveredTargetId
+  val wasActive = state.phase != DragPhase.Idle
+  var phase = state.phase
+  var sourceId = state.sourceId
+  var allowed = state.allowedEffects
+  var activeEffect = DRAG_EFFECT_NONE
+  ui.beginPopupInput()
+  var pointerX = ui.pointerX()
+  var pointerY = ui.pointerY()
+  ui.endPopupInput()
+  var payloadOption = dragDropCopyPayloadOpt(state.payload)
+  var dropRequested = false
+  var completedSourceId = if (state.completedPending) { state.completedSourceId } else { 0u64 }
+  var completedEffect =
+    if (state.completedPending) { state.completedEffect } else { DRAG_EFFECT_NONE }
+  var completedCancelled =
+    if (state.completedPending) { state.completedCancelled } else { false }
+  var completedPending = state.completedPending
+
+  if (
+    ui.input.pointerCancel ||
+      (ui.input.keyDown && ui.input.keyDownCode == KEY_ESCAPE && phase != DragPhase.Idle)
+  ) {
+    if (phase == DragPhase.Dragging) {
+      completedSourceId = sourceId
+      completedEffect = DRAG_EFFECT_NONE
+      completedCancelled = true
+      completedPending = sourceId != 0u64
+    }
+    phase = DragPhase.Idle
+    sourceId = 0u64
+    allowed = DRAG_EFFECT_NONE
+    payloadOption = null
+  } else if (phase == DragPhase.PendingThreshold) {
+    if (ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary) {
+      phase = DragPhase.Idle
+      sourceId = 0u64
+      allowed = DRAG_EFFECT_NONE
+      payloadOption = null
+    } else {
+      val dx = pointerX - state.pressX
+      val dy = pointerY - state.pressY
+      if (dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) {
+        phase = DragPhase.Dragging
+      }
+    }
+  } else if (phase == DragPhase.Dragging) {
+    if (ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary) {
+      dropRequested = true
+    }
+  }
+
+  if (wasActive || phase != DragPhase.Idle || completedPending || previousHoveredTargetId != 0u64) {
+    dskDisableMemoThisFrame(ui)
+  }
+
+  state = DragDropState(
+    phase = phase,
+    sourceId = sourceId,
+    allowedEffects = allowed,
+    activeEffect = activeEffect,
+    pressX = state.pressX,
+    pressY = state.pressY,
+    pointerX = pointerX,
+    pointerY = pointerY,
+    payload = payloadOption,
+    previousHoveredTargetId = previousHoveredTargetId,
+    hoveredTargetId = 0u64,
+    dropRequestedThisFrame = dropRequested,
+    dropConsumedThisFrame = false,
+    completedSourceId = completedSourceId,
+    completedEffect = completedEffect,
+    completedCancelled = completedCancelled,
+    completedPending = completedPending,
+    externalFilesPending = false
+  )
+}
+
+/// Finalizes drag-and-drop state after all `Ui.dropTarget` calls have run,
+/// clearing finished drags and optionally painting the floating drag ghost badge.
+fun dragDropEndFrame(state: &mut DragDropState, ui: &mut Ui, paintGhost: Bool = true) {
+  if (paintGhost && state.phase == DragPhase.Dragging && !state.dropRequestedThisFrame) {
+    dragDropPaintGhost(ui, state)
+  }
+  if (state.dropRequestedThisFrame || state.externalFilesPending) {
+    val wasHandled = state.dropConsumedThisFrame
+    val hasSource = state.sourceId != 0u64
+    state = DragDropState(
+      phase = DragPhase.Idle,
+      sourceId = 0u64,
+      allowedEffects = DRAG_EFFECT_NONE,
+      activeEffect = DRAG_EFFECT_NONE,
+      pressX = 0.0f32,
+      pressY = 0.0f32,
+      pointerX = state.pointerX,
+      pointerY = state.pointerY,
+      payload = null,
+      previousHoveredTargetId = 0u64,
+      hoveredTargetId = 0u64,
+      dropRequestedThisFrame = false,
+      dropConsumedThisFrame = false,
+      completedSourceId = if (hasSource) { state.sourceId } else { 0u64 },
+      completedEffect = if (hasSource && wasHandled) {
+      state.activeEffect
+    } else {
+      DRAG_EFFECT_NONE
+    },
+      completedCancelled = hasSource && !wasHandled,
+      completedPending = hasSource,
+      externalFilesPending = false
+    )
+    if (hasSource) {
+      ui.markChanged()
+      ui.requestNextFrame(0u64)
+    }
+  } else if (state.completedPending) {
+    state = state.copy(
+      payload = dragDropCopyPayloadOpt(state.payload),
+      completedSourceId = 0u64,
+      completedEffect = DRAG_EFFECT_NONE,
+      completedCancelled = false,
+      completedPending = false
+    )
+  }
+}
+
+/// Paints the floating drag ghost / badge indicator near the pointer in both `GpuScene` & `PaintSink`.
+fun dragDropPaintGhost(ui: &mut Ui, state: &DragDropState) {
+  val payloadOption = dragDropCopyPayloadOpt(state.payload)
+  if (payloadOption == null) { return }
+  val summary = dragPayloadSummary(payloadOption)
+  val effectTag = if (state.activeEffect == DRAG_EFFECT_COPY) {
+    "+ Copy"
+  } else if (state.activeEffect == DRAG_EFFECT_MOVE) {
+    "-> Move"
+  } else if (state.activeEffect == DRAG_EFFECT_LINK) {
+    "@ Link"
+  } else {
+    "Drag"
+  }
+  val label = if (summary.len > 0u64) { "$effectTag: $summary" } else { effectTag }
+  val dark = ui.themeMode() == ThemeMode.Dark
+  val background = if (dark) { 0x2c2c_2ce6u32 } else { 0xffff_ffe6u32 }
+  val border = if (state.activeEffect != DRAG_EFFECT_NONE) {
+    if (ui.accentRgba8() != 0u32) {
+      ui.accentRgba8()
+    } else if (dark) {
+      0x60cd_ffffu32
+    } else {
+      0x005f_b8ffu32
+    }
+  } else if (dark) {
+    0xffff_ff33u32
+  } else {
+    0x0000_0033u32
+  }
+  val foreground = if (dark) { 0xffff_ffffu32 } else { 0x1a1a_1affu32 }
+  val ghostX = state.pointerX + 12.0f32
+  val ghostY = state.pointerY + 12.0f32
+  val ghostWidth = clampF32(label.len.toF32() * 7.5f32 + 20.0f32, 88.0f32, 260.0f32)
+  val ghostHeight = 28.0f32
+  val ghostRectangle = Rect(ghostX, ghostY, ghostWidth, ghostHeight)
+
+  ui.beginOverlay()
+  val snapped = ui.snapRect(ghostRectangle)
+  val _ = ui.paintQuad(snapped, background, border, 1.5f32, 6.0f32)
+  ui.paintTextClipped(
+    snapped.x + 10.0f32,
+    snapped.y + 6.0f32,
+    f32Max(1.0f32, snapped.width - 20.0f32),
+    18.0f32,
+    label,
+    12.0f32,
+    foreground,
+    false
+  )
+  ui.endOverlay()
+}
+
+law dragThresholdExceededSq_zero_threshold(dx: I32, dy: I32):
+  dragThresholdExceededSq(dx, dy, 0u32)
+  proof by simp
+
+law dragThresholdExceededSq_origin_blocked(threshold: U32):
+  threshold == 0u32 || !dragThresholdExceededSq(0i32, 0i32, threshold)
+  proof by simp
+
+law dragThresholdExceededSq_4px_boundary():
+  dragThresholdExceededSq(4i32, 0i32, 4u32) &&
+  !dragThresholdExceededSq(3i32, 0i32, 4u32) &&
+  dragThresholdExceededSq(3i32, 3i32, 4u32) &&
+  !dragThresholdExceededSq(2i32, 2i32, 4u32) &&
+  dragThresholdExceededSq(-4i32, 0i32, 4u32)
+  proof by simp

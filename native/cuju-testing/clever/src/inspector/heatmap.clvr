@@ -1,0 +1,209 @@
+package cuju.testing.clever
+
+// Rolling, decaying damage heatmap (`DamageHeatmap`) logic.
+
+const DEFAULT_HEATMAP_DECAY: F32 = 0.82f32
+const DEFAULT_HEATMAP_STEP: F32 = 0.35f32
+
+@noabort
+internal fun inSanitizeHeatmapDecay(decayBits: U32): U32 {
+  val decay = F32.fromBits(decayBits)
+  if (inF32IsFinite(decay)) {
+    inF32Clamp(decay, 0.01f32, 0.999f32).toBits()
+  } else {
+    DEFAULT_HEATMAP_DECAY.toBits()
+  }
+}
+
+@noabort
+internal fun inSanitizeHeatmapStep(stepBits: U32): U32 {
+  val step = F32.fromBits(stepBits)
+  if (inF32IsFinite(step)) {
+    inF32Clamp(step, 0.01f32, 1.0f32).toBits()
+  } else {
+    DEFAULT_HEATMAP_STEP.toBits()
+  }
+}
+
+/// Returns `true` if `left` should appear before `right` in descending `(heat total_cmp, lastFrameId)` order.
+@noabort
+private fun inHeatBefore(left: &InHeatEntry, right: &InHeatEntry): Bool {
+  val leftKey = inF32TotalOrderKey(left.heatBits)
+  val rightKey = inF32TotalOrderKey(right.heatBits)
+  if (leftKey != rightKey) {
+    leftKey > rightKey
+  } else {
+    left.lastFrameId > right.lastFrameId
+  }
+}
+
+@noabort
+internal fun inHeatmapRecordFrame(
+  decayBits: U32,
+  stepBits: U32,
+  minimumHeatBits: U32,
+  maximumEntries: U32,
+  frameId: U64,
+  entries: &mut Buf<InHeatEntry>,
+  damageRectangles: &Buf<InDamageRect>
+) {
+  val decay = F32.fromBits(decayBits)
+  val step = F32.fromBits(stepBits)
+  val minimumHeat = F32.fromBits(minimumHeatBits)
+
+  // 1. Decay and prune entries below `minimumHeat`.
+  var kept = Buf<InHeatEntry>()
+  for (i in 0u64 until entries.len) {
+    val entry = inHeatAt(entries, i)
+    val nextHeat = F32.fromBits(entry.heatBits) * decay
+    if (nextHeat >= minimumHeat) {
+      kept.push(entry.copy(heatBits = nextHeat.toBits()))
+    }
+  }
+
+  // 2. Accumulate new non-empty damage rectangles.
+  for (i in 0u64 until damageRectangles.len) {
+    val rectangle = inDmgAt(damageRectangles, i)
+    if (rectangle.width != 0u32 && rectangle.height != 0u32) {
+      var found = false
+      for (j in 0u64 until kept.len) {
+        val entry = inHeatAt(kept, j)
+        if (
+          entry.x == rectangle.x &&
+            entry.y == rectangle.y &&
+            entry.width == rectangle.width &&
+            entry.height == rectangle.height
+        ) {
+          val updatedHeat = inF32Min(F32.fromBits(entry.heatBits) + step, 1.0f32)
+          inSetHeat(
+            kept,
+            j,
+            entry.copy(
+              heatBits = updatedHeat.toBits(),
+              hits = inSatAddU32(entry.hits, 1u32),
+              lastFrameId = frameId
+            )
+          )
+          found = true
+          break
+        }
+      }
+      if (!found) {
+        kept.push(
+          InHeatEntry(
+            rectangle.x,
+            rectangle.y,
+            rectangle.width,
+            rectangle.height,
+            inF32Min(step, 1.0f32).toBits(),
+            1u32,
+            frameId
+          )
+        )
+      }
+    }
+  }
+
+  // 3. Evict coldest entries when exceeding `maximumEntries` (insertion sort; capped small count).
+  val maxEntryCount = maximumEntries.toU64()
+  if (kept.len > maxEntryCount) {
+    for (i in 1u64 until kept.len) {
+      val key = inHeatAt(kept, i)
+      var j = i
+      for (_shift in 0u64 until i) {
+        if (j == 0u64) { break }
+        val previous = inHeatAt(kept, j -% 1u64)
+        if (inHeatBefore(key, previous)) {
+          inSetHeat(kept, j, previous)
+          j = j -% 1u64
+        } else {
+          break
+        }
+      }
+      inSetHeat(kept, j, key)
+    }
+    kept.truncate(maxEntryCount)
+  }
+
+  entries = kept
+}
+
+@noabort
+fun heatmapSanitizeParamsImpl(decayBits: U32, stepBits: U32): (U32, U32) =
+  (inSanitizeHeatmapDecay(decayBits), inSanitizeHeatmapStep(stepBits))
+
+@noabort
+fun heatmapRecordFrameImpl(
+  decayBits: U32,
+  stepBits: U32,
+  minimumHeatBits: U32,
+  maximumEntries: U32,
+  frameId: U64,
+  entriesWire: &Slice<U8>,
+  damageWire: &Slice<U8>
+): Bytes {
+  var position: U64 = 0u64
+  val (entriesOk, entryCount) = inReadU32(entriesWire, position)
+  var entries = Buf<InHeatEntry>()
+  if (
+    entriesOk &&
+      position <= entriesWire.len &&
+      (entriesWire.len -% position) >= entryCount.toU64() *% 32u64
+  ) {
+    for (_index in 0u64 until entryCount.toU64()) {
+      val (xOk, x) = inReadI32(entriesWire, position)
+      val (yOk, y) = inReadI32(entriesWire, position)
+      val (widthOk, width) = inReadU32(entriesWire, position)
+      val (heightOk, height) = inReadU32(entriesWire, position)
+      val (heatBitsOk, heatBits) = inReadU32(entriesWire, position)
+      val (hitsOk, hits) = inReadU32(entriesWire, position)
+      val (lastFrameIdOk, lastFrameId) = inReadU64(entriesWire, position)
+      if (xOk && yOk && widthOk && heightOk && heatBitsOk && hitsOk && lastFrameIdOk) {
+        entries.push(InHeatEntry(x, y, width, height, heatBits, hits, lastFrameId))
+      }
+    }
+  }
+
+  var damagePosition: U64 = 0u64
+  val (damageOk, damageCount) = inReadU32(damageWire, damagePosition)
+  var damageRectangles = Buf<InDamageRect>()
+  if (
+    damageOk &&
+      damagePosition <= damageWire.len &&
+      (damageWire.len -% damagePosition) >= damageCount.toU64() *% 16u64
+  ) {
+    for (_index in 0u64 until damageCount.toU64()) {
+      val (xOk, x) = inReadI32(damageWire, damagePosition)
+      val (yOk, y) = inReadI32(damageWire, damagePosition)
+      val (widthOk, width) = inReadU32(damageWire, damagePosition)
+      val (heightOk, height) = inReadU32(damageWire, damagePosition)
+      if (xOk && yOk && widthOk && heightOk) {
+        damageRectangles.push(InDamageRect(x, y, width, height))
+      }
+    }
+  }
+
+  inHeatmapRecordFrame(
+    decayBits,
+    stepBits,
+    minimumHeatBits,
+    maximumEntries,
+    frameId,
+    entries,
+    damageRectangles
+  )
+
+  var output = Bytes()
+  inPushLe32(output, entries.len.truncU32())
+  for (i in 0u64 until entries.len) {
+    val entry = inHeatAt(entries, i)
+    inPushLe32(output, entry.x.truncU32())
+    inPushLe32(output, entry.y.truncU32())
+    inPushLe32(output, entry.width)
+    inPushLe32(output, entry.height)
+    inPushLe32(output, entry.heatBits)
+    inPushLe32(output, entry.hits)
+    inPushLe64(output, entry.lastFrameId)
+  }
+  output
+}

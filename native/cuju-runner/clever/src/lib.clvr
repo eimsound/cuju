@@ -1,0 +1,141 @@
+package cuju.runner.clever
+
+// Exported C/Rust FFI boundary for `cuju-runner`'s pure overlay rendering & CLI parsing.
+// All `F32` values cross the ABI as `U32` IEEE-754 bit patterns, and all FFI records are
+// declared locally in this entry file with `U32`-only fields (zero padding) so
+// `clever rust --trap=return` emits unqualified `pub struct ...` definitions directly.
+
+/// Plain U32-only rolling statistics snapshot for `PerfHudState` (zero-padding C ABI).
+/// `frameCount` is split into `(frameCountLow, frameCountHigh)`; all floats are IEEE-754 `U32` bits.
+data PerfHudStatsPod(
+  val frameCountLow: U32,
+  val frameCountHigh: U32,
+  val lastFrameMillisecondsBits: U32,
+  val exponentialMovingAverageFrameMillisecondsBits: U32,
+  val peakFrameMillisecondsBits: U32,
+  val memoHits: U32,
+  val patchHits: U32,
+  val fullRebuilds: U32,
+  val damageRatioBits: U32,
+  val historyLength: U32
+)
+
+/// Plain U32-only mirror of `cuju_platform::DamageRect` (`x`/`y` stored as two's-complement `U32` bits).
+data DamageRectBits(val xBits: U32, val yBits: U32, val width: U32, val height: U32)
+
+// --- Performance HUD stats & composition ---
+
+export fun cuju_runner_perf_hud_record_frame(
+  state: PerfHudStatsPod,
+  historyBits: &mut Slice<U32>,
+  frameMillisecondsBits: U32,
+  memoHits: U32,
+  patchHits: U32,
+  fullRebuilds: U32,
+  damageRatioBits: U32
+): PerfHudStatsPod =
+  perfHudRecordFrameImpl(
+    state,
+    historyBits,
+    frameMillisecondsBits,
+    memoHits,
+    patchHits,
+    fullRebuilds,
+    damageRatioBits
+  )
+
+export fun cuju_runner_perf_hud_estimated_fps(
+  exponentialMovingAverageFrameMillisecondsBits: U32
+): U32 = perfHudEstimatedFpsImpl(exponentialMovingAverageFrameMillisecondsBits)
+
+export fun cuju_runner_perf_hud_compute_damage_ratio(
+  rectangles: &Slice<DamageRectBits>,
+  width: U32,
+  height: U32,
+  fullRedraw: U32
+): U32 = perfHudComputeDamageRatioImpl(rectangles, width, height, fullRedraw)
+
+export fun cuju_runner_compose_perf_hud(
+  width: U32,
+  height: U32,
+  scaleBits: U32,
+  clipIndex: U32,
+  startOrder: U32,
+  hasExistingDamage: U32,
+  enabled: U32,
+  state: PerfHudStatsPod,
+  historyBits: &Slice<U32>
+): Bytes =
+  composePerfHudWireImpl(
+    width,
+    height,
+    scaleBits,
+    clipIndex,
+    startOrder,
+    hasExistingDamage,
+    enabled,
+    state,
+    historyBits
+  )
+
+// --- Error overlay composition ---
+
+export fun cuju_runner_compose_error_overlay(
+  width: U32,
+  height: U32,
+  scaleBits: U32,
+  clipIndex: U32,
+  startOrder: U32,
+  hasExistingDamage: U32,
+  title: &Slice<U8>,
+  message: &Slice<U8>,
+  hint: &Slice<U8>
+): Bytes =
+  composeErrorOverlayWireImpl(
+    width,
+    height,
+    scaleBits,
+    clipIndex,
+    startOrder,
+    hasExistingDamage,
+    title,
+    message,
+    hint
+  )
+
+// --- CLI help, version & parsing ---
+
+export fun cuju_runner_cli_help_text(version: &Slice<U8>): Bytes = renderHelpTextImpl(version)
+
+export fun cuju_runner_cli_version_text(version: &Slice<U8>): Bytes = renderVersionTextImpl(version)
+
+export fun cuju_runner_cli_parse(wire: &Slice<U8>): Bytes = parseCliWireImpl(wire)
+
+test "cuju-runner FFI exports smoke" {
+  val reset = PerfHudStatsPod(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  check(reset.frameCountLow == 0u32 && reset.historyLength == 0u32)
+
+  var history = Buf<U32>.withCapacity(60u64)
+  for (_ in 0u64 until 60u64) {
+    history.push(0u32)
+  }
+  val state = cuju_runner_perf_hud_record_frame(
+    reset,
+    history.sub(0u64, history.len),
+    (10.0f32).toBits(),
+    1u32,
+    2u32,
+    3u32,
+    (0.5f32).toBits()
+  )
+  check(state.frameCountLow == 1u32 && state.historyLength == 1u32)
+  val framesPerSecond =
+    F32.fromBits(
+      cuju_runner_perf_hud_estimated_fps(state.exponentialMovingAverageFrameMillisecondsBits)
+    )
+  check(framesPerSecond > 99.9f32 && framesPerSecond < 100.1f32)
+
+  val version = b"0.1.0"
+  check(cuju_runner_cli_version_text(version.sub(0u64, version.len)) == b"cuju-runner 0.1.0")
+  check(cuju_runner_cli_help_text(version.sub(0u64, version.len)).len > 500u64)
+}

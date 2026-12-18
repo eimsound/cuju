@@ -1,0 +1,164 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Input scope smoke: a drag that began in a clipping container goes on when the container moves away.
+
+@derive(Eq)
+private enum HpKind {
+  Box,
+  Viewbox,
+  // Two boxes of the same id, one below the other.
+  Twice,
+  Memo,
+  Scrolled
+}
+
+// The container, the place of which a memo around it knows, is 40px high, `at` below the top, and not built when that is negative.
+private data HpRun(val runtime: UiRuntime, val kind: HpKind, val sees: Bool = false)
+
+private fun hpSees(ui: &Ui): Bool = ui.st.pointerX > -1.0e6f32
+
+private fun hpBox(ui: &mut Ui, sees: &mut Bool) {
+  ui.box("clip", Style(width = 100.0f32, height = 40.0f32, clip = true)) { sees = hpSees(this) }
+}
+
+private fun hpBuild(ui: &mut Ui, kind: HpKind, at: F32): Bool {
+  var sees = false
+  if (at < 0.0f32) { return false }
+  when (kind) {
+    HpKind.Box -> {
+      val _ = ui.allocRect(100.0f32, at)
+      hpBox(ui, sees)
+    }
+    HpKind.Viewbox -> {
+      val _ = ui.allocRect(100.0f32, at)
+      ui.viewbox("clip", 100.0f32, 40.0f32) {
+        val _ = allocRect(50.0f32, 20.0f32)
+        sees = hpSees(this)
+      }
+    }
+    HpKind.Twice -> {
+      var other = false
+      val _ = ui.allocRect(100.0f32, at)
+      hpBox(ui, sees)
+      hpBox(ui, other)
+    }
+    HpKind.Memo -> {
+      var seen = false
+      ui.memo("memo", true, f32ToBits(at).toU64()) {
+        val _ = allocRect(100.0f32, at)
+        hpBox(this, seen)
+      }
+      sees = seen
+    }
+    HpKind.Scrolled -> {
+      var seen = false
+      val _ = ui.scrollView("view", 100.0f32, 300.0f32) {
+        val _ = allocRect(100.0f32, at)
+        hpBox(this, seen)
+      }
+      sees = seen
+    }
+  }
+  sees
+}
+
+private fun hpStep(run: &mut HpRun, at: F32, input: &Bytes) {
+  var runtime = run.runtime.share()
+  val kind = run.kind
+  var sees = false
+  val _ = uiSmokeFrame(runtime, input) { sees = hpBuild(this, kind, at) }
+  run = HpRun(runtime, kind, sees)
+}
+
+private fun hpMove(x: F32): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, InputEvent.PointerMove(x, 20.0f32, 0u32))
+  output
+}
+
+private fun hpPress(): Bytes {
+  var output = Bytes()
+  encodeInputEvent(
+    output,
+    InputEvent.PointerDown(20.0f32, 20.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  output
+}
+
+private fun hpRelease(): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, InputEvent.PointerUp(20.0f32, 20.0f32, PointerButton.Primary, 0u32))
+  output
+}
+
+private fun hpCheck(kind: HpKind): U32 {
+  var run = HpRun(uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light), kind)
+  hpStep(run, 0.0f32, Bytes())
+  hpStep(run, 0.0f32, hpPress())
+  if (!run.sees) { return 1u32 }
+  for (frame in 0u32 until 4u32) {
+    hpStep(run, 100.0f32 + frame.toF32(), hpMove(21.0f32 + frame.toF32()))
+    if (!run.sees) { return 2u32 }
+  }
+  // Away for a while, and back elsewhere.
+  hpStep(run, -1.0f32, hpMove(30.0f32))
+  hpStep(run, -1.0f32, hpMove(31.0f32))
+  for (frame in 0u32 until 3u32) {
+    hpStep(run, 200.0f32 + frame.toF32(), hpMove(32.0f32 + frame.toF32()))
+    if (!run.sees) { return 3u32 }
+  }
+  hpStep(run, 210.0f32, hpRelease())
+  if (!run.sees) { return 4u32 }
+  hpStep(run, 200.0f32, hpMove(20.0f32))
+  if (run.sees) { return 5u32 }
+
+  // Pressed elsewhere: it sees the pointer only while that is inside.
+  hpStep(run, 201.0f32, hpPress())
+  if (run.sees) { return 6u32 }
+  hpStep(run, 0.0f32, hpMove(21.0f32))
+  hpStep(run, 1.0f32, hpMove(22.0f32))
+  if (!run.sees) { return 7u32 }
+  hpStep(run, 100.0f32, hpMove(23.0f32))
+  hpStep(run, 101.0f32, hpMove(24.0f32))
+  if (run.sees) { return 8u32 }
+  0u32
+}
+
+// The wheel scrolls the view around the container while the button is held.
+private fun hpCheckWheel(): U32 {
+  var run =
+    HpRun(uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light), HpKind.Scrolled)
+  var runtime = run.runtime.share()
+  var sees = false
+  for (frame in 0u32 until 6u32) {
+    var input = Bytes()
+    if (frame == 1u32) { input = hpPress() }
+    if (frame >= 2u32) {
+      encodeInputEvent(input, InputEvent.Scroll(20.0f32, 20.0f32, 0.0f32, 30.0f32, 0u32))
+    }
+    val _ = uiSmokeFrame(runtime, input) {
+      val _ = scrollView("view", 100.0f32, 200.0f32) {
+        hpBox(this, sees)
+        val _ = allocRect(100.0f32, 1000.0f32)
+      }
+    }
+    if (frame >= 1u32 && !sees) { return frame }
+  }
+  0u32
+}
+
+internal fun uiSmokeHeldPointer(): U32 {
+  val kinds = [HpKind.Box, HpKind.Viewbox, HpKind.Twice, HpKind.Memo, HpKind.Scrolled]
+  for (i in 0u32 until 5u32) {
+    val failed = hpCheck(kinds[i.toU64()])
+    if (failed != 0u32) { return 2800u32 + i * 10u32 + failed }
+  }
+  val wheel = hpCheckWheel()
+  if (wheel != 0u32) { return 2850u32 + wheel }
+  1u32
+}

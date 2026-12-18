@@ -1,0 +1,17 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.ui.*
+
+// Delegates Viewbox transform relocation to the authoritative SubtreeRelocator in `relocate.clvr`.
+
+internal fun uiApplyViewboxTransform(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  bounds: Rect,
+  boxX: F32,
+  transform: ViewboxTransform
+) {
+  uiRelocateTransform(ui, frame, bounds, boxX, transform)
+}

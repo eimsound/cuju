@@ -1,0 +1,229 @@
+package cuju
+
+import self.core.*
+
+// EffectSession: gives every command sent to the host exactly one result, across frames,
+// cancellation and hot reload.
+
+/// `errorCode` of the `TaskError` sent for a task that a hot reload stopped and that is not safe to
+/// run again. Whether its change took effect is unknown.
+const EFFECT_ERROR_INTERRUPTED: U32 = 499u32
+
+private const EFFECT_SNAPSHOT_MAGIC: U32 = 0x434a_4553u32 // "CJES"
+private const EFFECT_SNAPSHOT_VERSION: U32 = 1u32
+private const EFFECT_SNAPSHOT_HEADER_BYTES: U64 = 16u64
+
+data EffectSession(
+  val queue: EffectQueue,
+  val inFlight: Buf<EffectCmd>,
+  val ready: Buf<EffectEvent>
+)
+
+fun effectSessionNew(): EffectSession =
+  EffectSession(effectQueueNew(), Buf<EffectCmd>(), Buf<EffectEvent>())
+
+private fun effRemoveTask(commands: &mut Buf<EffectCmd>, taskId: U64): Bool {
+  var kept = Buf<EffectCmd>.withCapacity(commands.len)
+  for (i in 0u64 until commands.len) {
+    val command = commands.get(i)
+    if (command != null && command.taskId != taskId) { kept.push(command) }
+  }
+  val removed = kept.len != commands.len
+  commands = kept
+  removed
+}
+
+/// Moves every queued command into `output` as one wire batch; `output` is left empty when there is none.
+internal fun effectSessionFlush(session: &mut EffectSession, output: &mut Buf<U8>) {
+  output.clear()
+  var queue = session.queue.share()
+  val commands = drainEffectList(queue)
+  if (commands.len == 0u64) { return }
+  encodeEffectBatch(output, commands)
+  var inFlight = session.inFlight.share()
+  for (i in 0u64 until commands.len) {
+    val command = commands.get(i)
+    if (command != null) {
+      if (command.kind == EffectCmdKind.CancelTask) {
+        val _ = effRemoveTask(inFlight, command.targetTaskId)
+      } else {
+        inFlight.push(command)
+      }
+    }
+  }
+  session = EffectSession(queue, inFlight, session.ready.share())
+}
+
+/// Whether `event` is not the result of a task in progress: news of the host's own, or of a notification
+/// that is already shown.
+private fun effUnsolicited(event: &EffectEvent): Bool =
+  event.taskId == TASK_ID_INVALID || event.kind == EffectEventKind.Notification
+
+/// The events of one host frame. The result of a task that was cancelled or already finished is
+/// dropped. `null` means the wire batch is malformed.
+internal fun effectSessionTakeEvents(
+  session: &mut EffectSession,
+  wire: &Bytes
+): Buf<EffectEvent>? {
+  var output = session.ready.share()
+  var inFlight = session.inFlight.share()
+  if (wire.len > 0u64) {
+    val events = decodeEffectEventBatch(wire, 0u64) ?: return null
+    for (i in 0u64 until events.len) {
+      val event = events.get(i)
+      if (event != null) {
+        val finished = effRemoveTask(inFlight, event.taskId)
+        if (finished || effUnsolicited(event)) { output.push(event) }
+      }
+    }
+  }
+  session = EffectSession(session.queue.share(), inFlight, Buf<EffectEvent>())
+  Some(output)
+}
+
+/// Whether a command that is still queued cancels `taskId`.
+private fun effCancelQueued(queue: &EffectQueue, taskId: U64): Bool {
+  for (i in 0u64 until queue.pending.len) {
+    val command = queue.pending.get(i)
+    if (
+      command != null && command.kind == EffectCmdKind.CancelTask &&
+        command.targetTaskId == taskId
+    ) {
+      return true
+    }
+  }
+  false
+}
+
+/// Hands the events of one host frame to `onEffect`, except those of tasks that an earlier call in
+/// the same batch cancelled. `false` means the wire batch is malformed.
+internal fun <M> effectSessionDeliver(
+  session: &mut EffectSession,
+  wire: &Bytes,
+  model: &mut M,
+  onEffect: (&mut M, &EffectEvent, &mut EffectQueue) -> Unit
+): Bool {
+  val events = effectSessionTakeEvents(session, wire) ?: return false
+  var queue = session.queue.share()
+  for (i in 0u64 until events.len) {
+    val event = events.get(i)
+    if (
+      event != null &&
+        (event.taskId == TASK_ID_INVALID || !effCancelQueued(queue, event.taskId))
+    ) {
+      onEffect(model, event, queue)
+    }
+  }
+  session = EffectSession(queue, session.inFlight.share(), session.ready.share())
+  true
+}
+
+/// Runs `view`, and asks for another frame if it queued anything: the code that queues an effect
+/// also changes state that this frame may have drawn already.
+internal fun effectRunView(
+  ui: &mut Ui,
+  queue: &mut EffectQueue,
+  view: once(&mut Ui).(&mut EffectQueue) -> Unit
+) {
+  val queuedBefore = effectQueueLen(queue)
+  view(ui, queue)
+  if (effectQueueLen(queue) != queuedBefore) { ui.requestNextFrame(0u64) }
+}
+
+/// Whether running `command` twice changes nothing outside the app.
+private fun effCmdRepeatable(command: &EffectCmd): Bool = when (command.kind) {
+  EffectCmdKind.Delay -> true
+  EffectCmdKind.ReadFile -> true
+  EffectCmdKind.StorageGet -> true
+  EffectCmdKind.HttpRequest -> command.method == "GET" || command.method == "HEAD"
+  else -> false
+}
+
+/// Writes the hot-reload snapshot of the app: `appState`, and the unfinished tasks if it has used
+/// any effect. The next session runs repeatable tasks again under the same id and reports the rest
+/// as `EFFECT_ERROR_INTERRUPTED`.
+internal fun effectSessionSave(session: &EffectSession, appState: &Bytes, output: &mut Buf<U8>) {
+  output.clear()
+  if (session.queue.nextTaskId == TASK_ID_FIRST) {
+    output.append(appState)
+    return
+  }
+  var again = Buf<EffectCmd>()
+  var ready = session.ready.share()
+  for (i in 0u64 until session.inFlight.len) {
+    val command = session.inFlight.get(i)
+    if (command != null) {
+      if (effCmdRepeatable(command)) {
+        again.push(command)
+      } else {
+        ready.push(
+          effectEventTaskError(
+            command.taskId,
+            EFFECT_ERROR_INTERRUPTED,
+            "Interrupted by a reload"
+          )
+        )
+      }
+    }
+  }
+  for (i in 0u64 until session.queue.pending.len) {
+    val command = session.queue.pending.get(i)
+    if (command != null) { again.push(command) }
+  }
+  var commandWire = Bytes()
+  encodeEffectBatch(commandWire, again)
+  var eventWire = Bytes()
+  encodeEffectEventBatch(eventWire, ready)
+  writeU32Le(output, EFFECT_SNAPSHOT_MAGIC)
+  writeU32Le(output, EFFECT_SNAPSHOT_VERSION)
+  writeU64Le(output, session.queue.nextTaskId)
+  writeBytesPrefixed(output, commandWire)
+  writeBytesPrefixed(output, eventWire)
+  writeBytesPrefixed(output, appState)
+}
+
+internal data RestoredSession(val session: EffectSession, val appState: Bytes)
+
+/// Whether a session that assigns `nextTaskId` next can have written these commands and events.
+private fun effSnapshotIdsValid(
+  nextTaskId: U64,
+  commands: &Buf<EffectCmd>,
+  ready: &Buf<EffectEvent>
+): Bool {
+  if (nextTaskId < TASK_ID_FIRST) { return false }
+  for (i in 0u64 until commands.len) {
+    val command = commands.get(i)
+    if (command != null && (command.taskId == TASK_ID_INVALID || command.taskId >= nextTaskId)) {
+      return false
+    }
+  }
+  for (i in 0u64 until ready.len) {
+    val event = ready.get(i)
+    if (event != null && event.taskId >= nextTaskId) { return false }
+  }
+  true
+}
+
+/// Reads what `effectSessionSave` wrote; bytes without its header are an app state with no tasks.
+internal fun effectSessionLoad(bytes: &Bytes): RestoredSession? {
+  if (
+    bytes.len < EFFECT_SNAPSHOT_HEADER_BYTES || readU32Le(bytes, 0u64) != EFFECT_SNAPSHOT_MAGIC
+  ) {
+    return Some(RestoredSession(effectSessionNew(), effCopyBytes(bytes)))
+  }
+  if (readU32Le(bytes, 4u64) != EFFECT_SNAPSHOT_VERSION) { return null }
+  val nextTaskId = readU64Le(bytes, 8u64) ?: return null
+  val commandSpan = readBytesPrefixed(bytes, EFFECT_SNAPSHOT_HEADER_BYTES) ?: return null
+  val eventSpan = readBytesPrefixed(bytes, commandSpan.offset + commandSpan.length) ?: return null
+  val appSpan = readBytesPrefixed(bytes, eventSpan.offset + eventSpan.length) ?: return null
+  if (appSpan.offset + appSpan.length != bytes.len) { return null }
+  val commands = decodeEffectBatch(sliceBytes(bytes, commandSpan), 0u64) ?: return null
+  val ready = decodeEffectEventBatch(sliceBytes(bytes, eventSpan), 0u64) ?: return null
+  if (!effSnapshotIdsValid(nextTaskId, commands, ready)) { return null }
+  Some(
+    RestoredSession(
+      EffectSession(EffectQueue(nextTaskId, commands), Buf<EffectCmd>(), ready),
+      sliceBytes(bytes, appSpan)
+    )
+  )
+}

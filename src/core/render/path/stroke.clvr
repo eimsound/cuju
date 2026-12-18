@@ -1,0 +1,362 @@
+package cuju
+
+import self.core.foundation.*
+
+// Stroke outlines: caps, joins and stroke-to-fill conversion.
+
+private fun emitPositivePoly(output: &mut PathContours, polygon: &Buf<Point>) {
+  val count = polygon.len
+  if (count < 3u64) { return }
+  var doubleArea = 0.0f32
+  for (i in 0u64 until count) {
+    val j = if (i +% 1u64 < count) { i +% 1u64 } else { 0u64 }
+    doubleArea = doubleArea + polygon[i].x * polygon[j].y - polygon[j].x * polygon[i].y
+  }
+  if (!f32IsFinite(doubleArea) || doubleArea == 0.0f32) { return }
+  val start = output.points.len
+  if (doubleArea > 0.0f32) {
+    for (i in 0u64 until count) {
+      pushContourPoint(output.points, polygon[i].x, polygon[i].y)
+    }
+  } else {
+    for (k in 0u64 until count) {
+      val index = count -% 1u64 -% k
+      pushContourPoint(output.points, polygon[index].x, polygon[index].y)
+    }
+  }
+  val pushedCount = output.points.len -% start
+  if (pushedCount >= 3u64) {
+    output.contourStarts.push(start)
+    output.contourCounts.push(pushedCount)
+    output.contourClosed.push(1u8)
+  }
+}
+
+private fun roundStepCount(sweepRadians: F64, radius: F32): U32 {
+  val radiusDouble = radius.toF64()
+  if (radiusDouble <= 1.0e-4f64 || sweepRadians <= 1.0e-5f64) { return 2u32 }
+  // Chord error <= tolerance: step <= 2 * sqrt(2 * tolerance / radius)
+  val maxStep = 2.0f64 * (2.0f64 * PATH_FLATTEN_TOLERANCE.toF64() / radiusDouble).sqrt()
+  val raw = if (maxStep <= 1.0e-5f64) { 32.0f64 } else { (sweepRadians / maxStep).ceil() }
+  val clamped = if (raw < 2.0f64) { 2u32 } else if (raw > 48.0f64) { 48u32 } else { raw.truncU32() }
+  arcSegmentCount(clamped, 48u32)
+}
+
+private fun emitDisc(output: &mut PathContours, centerX: F32, centerY: F32, radius: F32) {
+  val steps = roundStepCount(2.0f64 * PATH_PI_F64, radius)
+  val count = if (steps < 6u32) { 6u32 } else { steps }
+  var polygon = Buf<Point>()
+  val step = (2.0f64 * PATH_PI_F64) / count.toF64()
+  for (i in 0u32 until count) {
+    val angle = i.toF64() * step
+    polygon.push(
+      Point(
+        centerX + (radius.toF64() * angle.cos()).toF32(),
+        centerY + (radius.toF64() * angle.sin()).toF32()
+      )
+    )
+  }
+  emitPositivePoly(output, polygon)
+}
+
+private fun emitArcWedge(
+  output: &mut PathContours,
+  centerX: F32,
+  centerY: F32,
+  firstNormalX: F32,
+  firstNormalY: F32,
+  secondNormalX: F32,
+  secondNormalY: F32,
+  radius: F32
+) {
+  val startAngle = firstNormalY.toF64().atan2(firstNormalX.toF64())
+  var sweep = f64AngleBetween(
+    firstNormalX.toF64(),
+    firstNormalY.toF64(),
+    secondNormalX.toF64(),
+    secondNormalY.toF64()
+  )
+  if (sweep.abs() < 1.0e-5f64) { return }
+  val steps = roundStepCount(sweep.abs(), radius)
+  var polygon = Buf<Point>()
+  polygon.push(Point(centerX, centerY))
+  polygon.push(Point(centerX + firstNormalX, centerY + firstNormalY))
+  for (i in 1u32 until steps) {
+    val angle = startAngle + sweep * (i.toF64() / steps.toF64())
+    polygon.push(
+      Point(
+        centerX + (radius.toF64() * angle.cos()).toF32(),
+        centerY + (radius.toF64() * angle.sin()).toF32()
+      )
+    )
+  }
+  polygon.push(Point(centerX + secondNormalX, centerY + secondNormalY))
+  emitPositivePoly(output, polygon)
+}
+
+// Stroke parameters; `halfWidth` is half the stroke width.
+private data StrokePen(
+  val halfWidth: F32,
+  val lineCap: LineCap,
+  val lineJoin: LineJoin,
+  val miterLimit: F32
+)
+
+private fun emitCap(output: &mut PathContours, tip: Point, direction: Point, pen: StrokePen) {
+  val halfWidth = pen.halfWidth
+  if (pen.lineCap == LineCap.Butt) { return }
+  val normalX = -direction.y * halfWidth
+  val normalY = direction.x * halfWidth
+  if (pen.lineCap == LineCap.Square) {
+    val extensionX = direction.x * halfWidth
+    val extensionY = direction.y * halfWidth
+    var polygon = Buf<Point>()
+    polygon.push(Point(tip.x - normalX, tip.y - normalY))
+    polygon.push(Point(tip.x + normalX, tip.y + normalY))
+    polygon.push(Point(tip.x + normalX + extensionX, tip.y + normalY + extensionY))
+    polygon.push(Point(tip.x - normalX + extensionX, tip.y - normalY + extensionY))
+    emitPositivePoly(output, polygon)
+  } else if (pen.lineCap == LineCap.Round) {
+    emitDisc(output, tip.x, tip.y, halfWidth)
+  }
+}
+
+// Join at `vertex` between the unit directions `incomingDirection` and `outgoingDirection`.
+private fun emitJoin(
+  output: &mut PathContours,
+  vertex: Point,
+  incomingDirection: Point,
+  outgoingDirection: Point,
+  pen: StrokePen
+) {
+  val halfWidth = pen.halfWidth
+  val cross =
+    incomingDirection.x * outgoingDirection.y - incomingDirection.y * outgoingDirection.x
+  val dot = incomingDirection.x * outgoingDirection.x + incomingDirection.y * outgoingDirection.y
+  if (cross.abs() < 1.0e-5f32 && dot > 0.0f32) { return }
+
+  val side = if (cross > 0.0f32) { -halfWidth } else { halfWidth }
+  val firstNormalX = -incomingDirection.y * side
+  val firstNormalY = incomingDirection.x * side
+  val secondNormalX = -outgoingDirection.y * side
+  val secondNormalY = outgoingDirection.x * side
+
+  if (pen.lineJoin == LineJoin.Round) {
+    if (dot < -0.99f32) {
+      emitDisc(output, vertex.x, vertex.y, halfWidth)
+    } else {
+      emitArcWedge(
+        output,
+        vertex.x,
+        vertex.y,
+        firstNormalX,
+        firstNormalY,
+        secondNormalX,
+        secondNormalY,
+        halfWidth
+      )
+    }
+    return
+  }
+
+  val miterLimit =
+    if (f32IsFinite(pen.miterLimit) && pen.miterLimit >= 1.0f32) { pen.miterLimit } else { 4.0f32 }
+  if (
+    pen.lineJoin == LineJoin.Miter && (1.0f32 + dot) > 1.0e-5f32 &&
+      2.0f32 / (1.0f32 + dot) <= miterLimit * miterLimit
+  ) {
+    val scaleFactor = 1.0f32 / (1.0f32 + dot)
+    var polygon = Buf<Point>()
+    polygon.push(Point(vertex.x, vertex.y))
+    polygon.push(Point(vertex.x + firstNormalX, vertex.y + firstNormalY))
+    polygon.push(
+      Point(
+        vertex.x + (firstNormalX + secondNormalX) * scaleFactor,
+        vertex.y + (firstNormalY + secondNormalY) * scaleFactor
+      )
+    )
+    polygon.push(Point(vertex.x + secondNormalX, vertex.y + secondNormalY))
+    emitPositivePoly(output, polygon)
+    return
+  }
+
+  // Bevel join (and miter-limit fallback)
+  var bevel = Buf<Point>()
+  bevel.push(Point(vertex.x, vertex.y))
+  bevel.push(Point(vertex.x + firstNormalX, vertex.y + firstNormalY))
+  bevel.push(Point(vertex.x + secondNormalX, vertex.y + secondNormalY))
+  emitPositivePoly(output, bevel)
+}
+
+// Points of one contour without consecutive duplicates (including last == first when closed).
+private fun strokeDistinctPoints(
+  points: &Buf<Point>,
+  start: U64,
+  count: U64,
+  isClosed: Bool
+): Buf<Point> {
+  var distinctPoints = Buf<Point>()
+  for (k in 0u64 until count) {
+    val point = points[start +% k]
+    if (distinctPoints.len == 0u64) {
+      distinctPoints.push(point)
+    } else {
+      val previous = distinctPoints[distinctPoints.len -% 1u64]
+      val dx = point.x - previous.x
+      val dy = point.y - previous.y
+      if (dx * dx + dy * dy > 1.0e-10f32) {
+        distinctPoints.push(point)
+      }
+    }
+  }
+  if (isClosed && distinctPoints.len > 1u64) {
+    val first = distinctPoints[0u64]
+    val last = distinctPoints[distinctPoints.len -% 1u64]
+    val dx = last.x - first.x
+    val dy = last.y - first.y
+    if (dx * dx + dy * dy <= 1.0e-10f32) {
+      distinctPoints.truncate(distinctPoints.len -% 1u64)
+    }
+  }
+  distinctPoints
+}
+
+// Zero-length subpath with L or Z (e.g. M 10 10 L 10 10 or M 10 10 Z): emit cap polygon for Round/Square
+private fun emitDot(output: &mut PathContours, point: Point, pen: StrokePen) {
+  val halfWidth = pen.halfWidth
+  if (pen.lineCap == LineCap.Round) {
+    emitDisc(output, point.x, point.y, halfWidth)
+  } else if (pen.lineCap == LineCap.Square) {
+    var square = Buf<Point>()
+    square.push(Point(point.x - halfWidth, point.y - halfWidth))
+    square.push(Point(point.x + halfWidth, point.y - halfWidth))
+    square.push(Point(point.x + halfWidth, point.y + halfWidth))
+    square.push(Point(point.x - halfWidth, point.y + halfWidth))
+    emitPositivePoly(output, square)
+  }
+}
+
+// Emit a swept rectangle per segment and return the unit direction of each.
+private fun emitSegments(
+  output: &mut PathContours,
+  points: &Buf<Point>,
+  segmentCount: U64,
+  halfWidth: F32
+): Buf<Point> {
+  val count = points.len
+  var directions = Buf<Point>()
+  for (i in 0u64 until segmentCount) {
+    val j = if (i +% 1u64 < count) { i +% 1u64 } else { 0u64 }
+    val startPoint = points[i]
+    val endPoint = points[j]
+    val dx = endPoint.x - startPoint.x
+    val dy = endPoint.y - startPoint.y
+    val length = (dx * dx + dy * dy).sqrt()
+    if (length > 1.0e-6f32) {
+      val unitX = dx / length
+      val unitY = dy / length
+      directions.push(Point(unitX, unitY))
+      val normalX = -unitY * halfWidth
+      val normalY = unitX * halfWidth
+      var rectanglePolygon = Buf<Point>()
+      rectanglePolygon.push(Point(startPoint.x - normalX, startPoint.y - normalY))
+      rectanglePolygon.push(Point(endPoint.x - normalX, endPoint.y - normalY))
+      rectanglePolygon.push(Point(endPoint.x + normalX, endPoint.y + normalY))
+      rectanglePolygon.push(Point(startPoint.x + normalX, startPoint.y + normalY))
+      emitPositivePoly(output, rectanglePolygon)
+    } else {
+      directions.push(Point(1.0f32, 0.0f32))
+    }
+  }
+  directions
+}
+
+// Emit joins at vertices connecting two segments
+private fun emitJoins(
+  output: &mut PathContours,
+  points: &Buf<Point>,
+  directions: &Buf<Point>,
+  isClosed: Bool,
+  pen: StrokePen
+) {
+  val segmentCount = directions.len
+  val firstJoin = if (isClosed) { 0u64 } else { 1u64 }
+  val endJoin = if (isClosed) { points.len } else { points.len -% 1u64 }
+  for (vertexIndex in firstJoin until endJoin) {
+    val previousSegment =
+      if (vertexIndex == 0u64) { segmentCount -% 1u64 } else { vertexIndex -% 1u64 }
+    val nextSegment = if (vertexIndex < segmentCount) { vertexIndex } else { 0u64 }
+    if (previousSegment < segmentCount && nextSegment < segmentCount) {
+      emitJoin(
+        output,
+        points[vertexIndex],
+        directions[previousSegment],
+        directions[nextSegment],
+        pen
+      )
+    }
+  }
+}
+
+private fun strokeContour(
+  output: &mut PathContours,
+  points: &Buf<Point>,
+  start: U64,
+  count: U64,
+  isClosed: Bool,
+  pen: StrokePen
+) {
+  if (count == 0u64 || start > points.len || count > points.len -% start) { return }
+  val distinctPoints = strokeDistinctPoints(points, start, count, isClosed)
+  val pointCount = distinctPoints.len
+  if (pointCount == 1u64 && (count >= 2u64 || isClosed)) {
+    emitDot(output, distinctPoints[0u64], pen)
+  } else if (pointCount >= 2u64) {
+    val segmentCount = if (isClosed) { pointCount } else { pointCount -% 1u64 }
+    val directions = emitSegments(output, distinctPoints, segmentCount, pen.halfWidth)
+    emitJoins(output, distinctPoints, directions, isClosed, pen)
+    if (!isClosed && directions.len > 0u64) {
+      val first = directions[0u64]
+      emitCap(output, distinctPoints[0u64], Point(-first.x, -first.y), pen)
+      emitCap(output, distinctPoints[pointCount -% 1u64], directions[directions.len -% 1u64], pen)
+    }
+  }
+}
+
+fun pathStrokeToContours(
+  contours: &PathContours,
+  strokeWidth: F32,
+  lineCap: LineCap,
+  lineJoin: LineJoin,
+  miterLimit: F32
+): PathContours {
+  var output = PathContours(Buf<Point>(), Buf<U64>(), Buf<U64>(), Buf<U8>())
+  val halfWidth = strokeHalfWidth(strokeWidth)
+  if (halfWidth <= 0.0f32) { return output }
+  val pen = StrokePen(halfWidth, lineCap, lineJoin, miterLimit)
+  for (contourIndex in 0u64 until contours.contourStarts.len) {
+    if (contourIndex >= contours.contourCounts.len || contourIndex >= contours.contourClosed.len) {
+      break
+    }
+    strokeContour(
+      output,
+      contours.points,
+      contours.contourStarts[contourIndex],
+      contours.contourCounts[contourIndex],
+      contours.contourClosed[contourIndex] != 0u8,
+      pen
+    )
+  }
+  output
+}
+
+fun pathStrokeToFill(
+  contours: &PathContours,
+  strokeWidth: F32,
+  lineCap: LineCap,
+  lineJoin: LineJoin,
+  miterLimit: F32
+): TriangulatedPath {
+  val strokeContours = pathStrokeToContours(contours, strokeWidth, lineCap, lineJoin, miterLimit)
+  pathTriangulateFill(strokeContours)
+}

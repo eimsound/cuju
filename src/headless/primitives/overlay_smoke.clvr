@@ -1,0 +1,224 @@
+package cuju
+
+import self.core.*
+
+// Overlay smoke: focus between overlays, and context menus of nodes in a memo.
+
+private fun hlOverlayFrame(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  build: once(&mut Ui).() -> Unit
+) {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes,
+    build
+  )
+}
+
+// An overlay with one control, which gets the focus when the overlay opens. Returns its id.
+private fun hlFocusOverlay(ui: &mut Ui, id: String, isOpen: Bool, isNew: Bool): U64 {
+  var inside = 0u64
+  val _ =
+    ui.headlessOverlayScope(
+      id,
+      isOpen,
+      Rect(100.0f32, 100.0f32, 10.0f32, 10.0f32),
+      80.0f32,
+      40.0f32
+    ) {
+      inside =
+        headlessClickable("in", Rect(100.0f32, 112.0f32, 40.0f32, 20.0f32)).nodeId
+      if (isNew) { requestFocus(inside) }
+    }
+  inside
+}
+
+// An overlay that another one replaces leaves the focus to it, whether the app closes the first or not.
+private fun hlSmokeReplacedOverlay(closes: Bool): Bool {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var second = 0u64
+  for (frame in 0u32 until 3u32) {
+    hlOverlayFrame(runtime, Bytes()) {
+      val main = headlessClickable("main", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32))
+      if (frame == 0u32) { requestFocus(main.nodeId) }
+      second = hlFocusOverlay(this, "two", frame == 2u32, frame == 2u32)
+      val firstOpen = frame == 1u32 || (frame == 2u32 && !closes)
+      val _ = hlFocusOverlay(this, "one", firstOpen, frame == 1u32)
+    }
+  }
+  runtime.focusedId == second && second != 0u64
+}
+
+// A context area in a memo, beside the box of the memo.
+private fun hlAreaFrame(runtime: &mut UiRuntime, input: &Bytes): Bool {
+  var asked = false
+  hlOverlayFrame(runtime, input) {
+    memo("memo", true, 1u64) {
+      { val _ = allocRect(50.0f32, 50.0f32) }
+      val areaId = childId("area")
+      val bounds = Rect(200.0f32, 0.0f32, 100.0f32, 50.0f32)
+      {
+        val _ =
+          pushArenaNode(areaId, NodeKind.Box, NODE_FLAG_VISIBLE, areaId, 0u64, bounds, NODE_NONE)
+      }
+      pushA11yNode(areaId, A11yRole.Group, 0u32, bounds, "area", "")
+      asked = headlessContextTrigger(areaId) != null
+    }
+    val columnId = childId("column")
+    column(Some(Style(id = "column", width = 100.0f32, height = 40.0f32))) {
+      val _ = headlessClickable("in", Rect(10.0f32, 60.0f32, 20.0f32, 20.0f32), a11yLabel = "in")
+    }
+    { val _ = headlessContextTrigger(columnId) }
+    {
+      val _ =
+        headlessClickable("out", Rect(10.0f32, 100.0f32, 20.0f32, 20.0f32), a11yLabel = "out")
+    }
+  }
+  asked
+}
+
+private fun hlHasMenu(runtime: &UiRuntime, label: String): Bool {
+  for (i in 0u64 until runtime.prevA11y.nodes.len) {
+    val node = runtime.prevA11y.nodes[i].share()
+    if (node.label == label) { return (node.flags & A11Y_FLAG_CONTEXT_MENU) != 0u32 }
+  }
+  false
+}
+
+// The menu of an area opens outside the memo's box, and assistive technology knows of it, also in
+// frames that replay the memo.
+private fun hlSmokeMemoArea(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var move = Bytes()
+  encodeInputEvent(move, InputEvent.PointerMove(280.0f32, 40.0f32, 0u32))
+  for (frame in 0u32 until 3u32) {
+    val _ = hlAreaFrame(runtime, move)
+    if (!hlHasMenu(runtime, "area") || !hlHasMenu(runtime, "in") || hlHasMenu(runtime, "out")) {
+      return 2u32
+    }
+  }
+  var press = Bytes()
+  encodeInputEvent(
+    press,
+    InputEvent.PointerDown(280.0f32, 40.0f32, PointerButton.Secondary, 1u32, 0u32)
+  )
+  if (!hlAreaFrame(runtime, press)) { return 3u32 }
+  1u32
+}
+
+// An overlay at (100, 112), and one that opens from inside it, at (100, 162) and reaching out of it.
+private data HlNested(val outer: Bool, val inner: Bool)
+
+private fun hlNestedFrame(runtime: &mut UiRuntime, input: &Bytes, nested: &mut HlNested) {
+  var outer = nested.outer
+  var inner = nested.inner
+  hlOverlayFrame(runtime, input) {
+    val anchor = Rect(100.0f32, 100.0f32, 10.0f32, 10.0f32)
+    val outerOverlay = headlessOverlayScope("outer", outer, anchor, 80.0f32, 60.0f32) {
+      val innerOverlay = headlessOverlayScope(
+        "inner",
+        inner,
+        Rect(100.0f32, 150.0f32, 10.0f32, 10.0f32),
+        80.0f32,
+        60.0f32
+      ) {}
+      if (innerOverlay.dismissed) { inner = false }
+    }
+    if (outerOverlay.dismissed) { outer = false }
+  }
+  nested = HlNested(outer, inner)
+}
+
+// What is open after `input`, with both open before.
+private fun hlNestedAfter(input: &Bytes): HlNested {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var nested = HlNested(true, true)
+  for (_ in 0u32 until 3u32) {
+    hlNestedFrame(runtime, Bytes(), nested)
+  }
+  hlNestedFrame(runtime, input, nested)
+  hlNestedFrame(runtime, Bytes(), nested)
+  nested
+}
+
+private fun hlPressAt(x: F32, y: F32): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+  output
+}
+
+private fun hlSmokeNestedOverlays(): U32 {
+  val none = hlNestedAfter(Bytes())
+  if (!none.outer || !none.inner) { return 1u32 }
+  val inInner = hlNestedAfter(hlPressAt(150.0f32, 200.0f32))
+  if (!inInner.outer || !inInner.inner) { return 2u32 }
+  val inOuter = hlNestedAfter(hlPressAt(150.0f32, 120.0f32))
+  if (!inOuter.outer || inOuter.inner) { return 3u32 }
+  val outside = hlNestedAfter(hlPressAt(400.0f32, 400.0f32))
+  if (outside.outer || outside.inner) { return 4u32 }
+  var key = Bytes()
+  encodeInputEvent(key, InputEvent.KeyDown(KEY_ESCAPE, 0u32, 0u32))
+  val escaped = hlNestedAfter(key)
+  if (!escaped.outer || escaped.inner) { return 5u32 }
+
+  // The next Escape closes the outer one.
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var nested = HlNested(true, true)
+  for (frame in 0u32 until 8u32) {
+    val input = if (frame == 3u32 || frame == 5u32) { key.share() } else { Bytes() }
+    hlNestedFrame(runtime, input, nested)
+  }
+  if (nested.outer || nested.inner) { return 6u32 }
+  0u32
+}
+
+// A menu that opens a dialog and closes after that leaves the focus in the dialog.
+private fun hlSmokeMenuOpensDialog(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var confirmButtonId = 0u64
+  for (frame in 0u32 until 6u32) {
+    hlOverlayFrame(runtime, Bytes()) {
+      val main = headlessClickable("main", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32))
+      if (frame == 0u32) { requestFocus(main.nodeId) }
+      val _ = hlFocusOverlay(this, "menu", frame >= 1u32 && frame < 4u32, frame == 1u32)
+      if (frame >= 3u32) {
+        beginOverlay()
+        val _ = pushArenaNode(
+          90u64,
+          NodeKind.Popup,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_MODAL,
+          90u64,
+          0u64,
+          Rect(200.0f32, 200.0f32, 200.0f32, 100.0f32),
+          NODE_NONE
+        )
+        confirmButtonId = headlessClickable("ok", Rect(210.0f32, 210.0f32, 60.0f32, 30.0f32)).nodeId
+        if (frame == 3u32) { requestFocus(confirmButtonId) }
+        endOverlay()
+      }
+    }
+  }
+  if (runtime.focusedId == confirmButtonId && confirmButtonId != 0u64) { 0u32 } else { 1u32 }
+}
+
+internal fun hlSmokeOverlays(): U32 {
+  if (!hlSmokeReplacedOverlay(true)) { return 261u32 }
+  if (!hlSmokeReplacedOverlay(false)) { return 262u32 }
+  val area = hlSmokeMemoArea()
+  if (area != 1u32) { return 262u32 + area }
+  val nested = hlSmokeNestedOverlays()
+  if (nested != 0u32) { return 270u32 + nested }
+  val dialog = hlSmokeMenuOpensDialog()
+  if (dialog != 0u32) { return 280u32 + dialog }
+  1u32
+}

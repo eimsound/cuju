@@ -1,0 +1,66 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Containers: the themed card and the scrollable panel with its scrollbar thumb.
+
+impl Ui {
+  // card (styled container backed by `ThemePalette`)
+  fun card(
+    &mut this,
+    id: String,
+    padding: F32 = 8.0f32,
+    gap: F32 = 8.0f32,
+    width: F32 = 0.0f32,
+    height: F32 = 0.0f32,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val palette = theme()
+    box(
+      id,
+      Style(
+        pad = padding,
+        gap = gap,
+        width = width,
+        height = height,
+        bg = palette.card,
+        border = palette.border,
+        borderWidth = palette.borderWidth,
+        radius = palette.radiusCard,
+        shadowSigma = 4.0f32
+      ),
+      body
+    )
+  }
+
+  // scrollablePanel (scrollView + auto-sized scrollbar thumb inside container span)
+  fun scrollablePanel(
+    &mut this,
+    id: String,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    gap: F32 = 6.0f32,
+    padding: F32 = 6.0f32,
+    showScrollbar: Bool = true,
+    body: once(&mut Ui).() -> Unit
+  ): F32 {
+    val palette = theme()
+    scrollView(
+      id,
+      viewportWidth,
+      viewportHeight,
+      gap,
+      padding,
+      showScrollbar,
+      Style(
+        bg = palette.surfaceSecondary,
+        border = palette.border,
+        borderWidth = palette.borderWidth,
+        radius = palette.radiusControl
+      ),
+      ScrollbarStyle(color = palette.borderStrong),
+      body = body
+    )
+  }
+}

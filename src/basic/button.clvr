@@ -1,0 +1,205 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Button with 3-tier Memo/Patch/Rebuild painting and trailing click callback.
+
+private data ButtonColors(val background: U32, val border: U32, val text: U32)
+
+private fun buttonColors(
+  palette: &ThemePalette,
+  press: CtrlPress,
+  primary: Bool,
+  disabled: Bool
+): ButtonColors {
+  val background = if (disabled) {
+    if (primary) { palette.accentDisabled } else { palette.controlDisabled }
+  } else if (press.visualState == INTERACTION_PRESSED) {
+    if (primary) { palette.accentPressed } else { palette.controlPressed }
+  } else if (press.visualState == INTERACTION_HOVER) {
+    if (primary) { palette.accentHover } else { palette.controlHover }
+  } else if (primary) {
+    palette.accent
+  } else {
+    palette.controlNormal
+  }
+  val text = if (disabled) {
+    palette.textDisabled
+  } else if (primary) {
+    palette.textOnAccent
+  } else {
+    palette.textPrimary
+  }
+  ButtonColors(background, if (press.focusVisible) { palette.accent } else { palette.border }, text)
+}
+
+// Everything needed to repaint the button without asking the theme again.
+private data ButtonFace(
+  val bounds: Rect,
+  val textX: F32,
+  val textY: F32,
+  val fontSize: F32,
+  val colors: ButtonColors,
+  val borderWidth: F32,
+  val radius: F32,
+  val focusRing: U32,
+  val focusVisible: Bool,
+  val bold: Bool
+)
+
+private fun buttonPaintFace(ui: &mut Ui, label: &String, face: &ButtonFace) {
+  val colors = face.colors
+  val _ = ui.paintQuad(face.bounds, colors.background, colors.border, face.borderWidth, face.radius)
+  if (face.focusVisible) { ui.paintFocusRing(face.bounds, face.radius, face.focusRing) }
+  ui.paintText(face.textX, face.textY, label, face.fontSize, colors.text, face.bold)
+}
+
+private fun buttonPaintNode(
+  ui: &mut Ui,
+  id: &String,
+  label: &String,
+  nodeId: U64,
+  face: &ButtonFace
+) {
+  val opened = ui.beginPaintNode(nodeId, face.bounds, id.utf8)
+  buttonPaintFace(ui, label, face)
+  if (opened) { ui.endPaintNode() }
+}
+
+private fun buttonRebuildGpu(
+  ui: &mut Ui,
+  label: &String,
+  face: &ButtonFace,
+  spanStart: PrimitiveSpan
+): PrimitiveSpan {
+  buttonPaintFace(ui, label, face)
+  val span = ui.endSceneSpan(spanStart)
+  ui.markFullRebuild()
+  span
+}
+
+// Nothing changed since the last frame: replay it, or repaint when there is nothing to replay.
+private fun buttonReuse(
+  ui: &mut Ui,
+  id: &String,
+  label: &String,
+  nodeId: U64,
+  face: &ButtonFace,
+  spanStart: PrimitiveSpan
+): PrimitiveSpan {
+  if (ui.isGpuMode()) {
+    val replayed = ui.tryReplayLeafGpu(nodeId)
+    if (replayed == null) { return buttonRebuildGpu(ui, label, face, spanStart) }
+    ui.markMemoHit()
+    return replayed
+  }
+  if (ui.tryRetainPaintNode(nodeId, face.bounds.x, face.bounds.y)) {
+    ui.markMemoHit()
+  } else {
+    buttonPaintNode(ui, id, label, nodeId, face)
+    ui.markFullRebuild()
+  }
+  primitiveSpanEmpty()
+}
+
+// 3-tier retained painting: Memo (replay) / Patch (recolor the replayed primitives) / Rebuild.
+private fun buttonPaint(
+  ui: &mut Ui,
+  id: &String,
+  label: &String,
+  leaf: CtrlLeaf,
+  face: &ButtonFace
+): PrimitiveSpan {
+  val nodeId = leaf.nodeId
+  val decision = ui.decideLeafUpdate(nodeId, leaf.propertiesHash, leaf.appearanceHash, leaf.bounds)
+  val spanStart = ui.beginSceneSpan()
+  if (decision == RetainedDecision.ReuseMemo) {
+    return buttonReuse(ui, id, label, nodeId, face, spanStart)
+  }
+  if (decision == RetainedDecision.PatchAppearance && ui.isGpuMode()) {
+    val replayed = ui.tryReplayLeafGpu(nodeId)
+    val colors = face.colors
+    if (
+      replayed != null && ui.patchLeafQuadAndTextGpu(
+        replayed,
+        colors.background,
+        colors.border,
+        face.borderWidth,
+        face.radius,
+        colors.text
+      )
+    ) {
+      ui.markPatchHit()
+      return replayed
+    }
+    return buttonRebuildGpu(ui, label, face, spanStart)
+  }
+  buttonPaintNode(ui, id, label, nodeId, face)
+  val span = ui.endSceneSpan(spanStart)
+  if (decision == RetainedDecision.PatchAppearance) {
+    ui.markPatchHit()
+  } else {
+    ui.markFullRebuild()
+  }
+  span
+}
+
+impl Ui {
+  // button (with 3-tier Memo/Patch/Rebuild + trailing click callback)
+  fun button(
+    &mut this,
+    id: String,
+    label: String,
+    primary: Bool = false,
+    enabled: Bool = true,
+    width: F32 = 0.0f32,
+    height: F32 = 32.0f32,
+    onClick: once() -> Unit
+  ): Bool {
+    val disabled = !enabled
+    val nodeId = childId(id)
+    val palette = theme()
+    val fontSize = palette.fontSizeBody
+    val textSize = measureText(label, fontSize, bold = primary)
+    val effectiveWidth =
+      if (width > 0.0f32) { width } else { f32Max(64.0f32, textSize.width + 24.0f32) }
+    val bounds = allocRect(effectiveWidth, f32Max(24.0f32, height))
+    val press = ctrlPress(this, nodeId, true, disabled)
+    if (press.clicked) { markChanged() }
+
+    val colors = buttonColors(palette, press, primary, disabled)
+    val topologyFlags =
+      (if (disabled) { 1u64 } else { 0u64 }) | (if (press.focusVisible) { 2u64 } else { 0u64 }) |
+      (if (primary) { 4u64 } else { 0u64 })
+    val leaf = CtrlLeaf(
+      nodeId,
+      NodeKind.Button,
+      bounds,
+      propertiesHash = ctrlHashStr(ctrlHash2(nodeId, topologyFlags), label),
+      appearanceHash = ctrlHashU32x3(FNV1A_OFFSET_64, colors.background, colors.border, colors.text)
+    )
+    val face = ButtonFace(
+      bounds = bounds,
+      textX = bounds.x + f32Max(4.0f32, (bounds.width - textSize.width) * 0.5f32),
+      textY = bounds.y + f32Max(2.0f32, (bounds.height - fontSize) * 0.5f32),
+      fontSize = fontSize,
+      colors = colors,
+      borderWidth = palette.borderWidth,
+      radius = palette.radiusControl,
+      focusRing = palette.focusRingOuter,
+      focusVisible = press.focusVisible,
+      bold = primary
+    )
+    val span = buttonPaint(this, id, label, leaf, face)
+    ctrlCommitLeaf(this, leaf, span, disabled)
+
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    pushA11yNode(nodeId, A11yRole.Button, a11yFlags, bounds, label, "")
+    if (press.clicked) {
+      onClick()
+    }
+    press.clicked
+  }
+}

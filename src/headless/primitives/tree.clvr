@@ -1,0 +1,136 @@
+package cuju
+
+import self.core.*
+
+// Tree view: visible-row projection, expansion toggling and keyboard navigation.
+
+const TREE_MAX_DEPTH: U32 = 64u32
+
+@derive(Eq)
+data TreeNodeSpec(
+  val id: U64,
+  val parentIndex: U32,
+  val depth: U32,
+  val hasChildren: Bool,
+  val expanded: Bool
+)
+
+@noabort
+fun treeClampDepth(depth: U32): U32 = minU32(depth, TREE_MAX_DEPTH)
+
+@noabort
+internal fun treeBoundVisibleCount(rawVisibleCount: U32, nodeCount: U32): U32 =
+  minU32(rawVisibleCount, nodeCount)
+
+@noabort
+fun treeNavRowStep(activeRow: U32, visibleCount: U32, keyCode: U32): U32 {
+  if (visibleCount == 0u32) { return INDEX_NONE }
+  if (keyCode == KEY_HOME) {
+    0u32
+  } else if (keyCode == KEY_END) {
+    visibleCount -% 1u32
+  } else if (keyCode == KEY_ARROW_DOWN) {
+    rovingTabIndexStep(activeRow, visibleCount, 1i32, false)
+  } else if (keyCode == KEY_ARROW_UP) {
+    rovingTabIndexStep(activeRow, visibleCount, -1i32, false)
+  } else if (activeRow < visibleCount) {
+    activeRow
+  } else {
+    0u32
+  }
+}
+
+fun treeProjectVisible(nodes: &Buf<TreeNodeSpec>): Buf<U32> {
+  val nodeCount = nodes.len
+  var visibleFlags = Buf<Bool>.withCapacity(nodeCount)
+  var output = Buf<U32>.withCapacity(nodeCount)
+  for (i in 0u64 until nodeCount) {
+    val node = nodes[i]
+    val isVisible = if (node.parentIndex == INDEX_NONE) {
+      true
+    } else {
+      val parentIndex = node.parentIndex.toU64()
+      parentIndex < i && parentIndex < visibleFlags.len && visibleFlags[parentIndex] &&
+        nodes[parentIndex].expanded
+    }
+    visibleFlags.push(isVisible)
+    if (isVisible) {
+      output.push(i.truncU32())
+    }
+  }
+  output
+}
+
+fun treeToggleExpanded(nodes: &mut Buf<TreeNodeSpec>, nodeIndex: U32): Bool {
+  val indexU64 = nodeIndex.toU64()
+  if (indexU64 >= nodes.len) { return false }
+  val current = nodes[indexU64]
+  if (!current.hasChildren) { return false }
+  nodes[indexU64] = current.copy(expanded = !current.expanded)
+  true
+}
+
+fun treeHandleKey(
+  nodes: &mut Buf<TreeNodeSpec>,
+  visibleRows: &Buf<U32>,
+  activeRow: U32,
+  keyCode: U32,
+  isRtl: Bool = false
+): U32 {
+  val visibleLength = visibleRows.len
+  if (visibleLength == 0u64) { return INDEX_NONE }
+  val visibleCount =
+    if (visibleLength > 0xffff_fffeu64) { 0xffff_fffeu32 } else { visibleLength.truncU32() }
+  val row = if (activeRow < visibleCount) { activeRow } else { 0u32 }
+  val currentNodeIndex = visibleRows[row.toU64()]
+  if (currentNodeIndex.toU64() >= nodes.len) { return row }
+  val currentNode = nodes[currentNodeIndex.toU64()]
+
+  if (
+    keyCode == KEY_ARROW_UP || keyCode == KEY_ARROW_DOWN || keyCode == KEY_HOME ||
+      keyCode == KEY_END
+  ) {
+    return treeNavRowStep(row, visibleCount, keyCode)
+  }
+  val expandKey = if (isRtl) { KEY_ARROW_LEFT } else { KEY_ARROW_RIGHT }
+  val collapseKey = if (isRtl) { KEY_ARROW_RIGHT } else { KEY_ARROW_LEFT }
+  if (keyCode == expandKey) {
+    if (currentNode.hasChildren && !currentNode.expanded) {
+      nodes[currentNodeIndex.toU64()] = currentNode.copy(expanded = true)
+      return row
+    }
+    val nextRow = row +% 1u32
+    if (nextRow < visibleCount) {
+      val nextNodeIndex = visibleRows[nextRow.toU64()]
+      if (
+        nextNodeIndex.toU64() < nodes.len &&
+          nodes[nextNodeIndex.toU64()].parentIndex == currentNodeIndex
+      ) {
+        return nextRow
+      }
+    }
+    return row
+  }
+  if (keyCode == collapseKey) {
+    if (currentNode.hasChildren && currentNode.expanded) {
+      nodes[currentNodeIndex.toU64()] = currentNode.copy(expanded = false)
+      return row
+    }
+    if (currentNode.parentIndex != INDEX_NONE) {
+      for (i in 0u64 until visibleLength) {
+        if (visibleRows[i] == currentNode.parentIndex) {
+          return i.truncU32()
+        }
+      }
+    }
+    return row
+  }
+  row
+}
+
+law treeClampDepth_bounds(depth: U32): treeClampDepth(depth) <= TREE_MAX_DEPTH
+  proof by bv
+
+law treeBoundVisibleCount_le_nodes(rawVisible: U32, nodeCount: U32):
+  treeBoundVisibleCount(rawVisible, nodeCount) <= nodeCount
+  proof by bv

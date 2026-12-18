@@ -1,0 +1,97 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// The press outside that closes a light-dismiss popup. Popups see it, while underlying page
+// controls do not whether built before or after the popup. A secondary (right-button) press
+// still passes through to the page so context menus can open or reposition under the pointer.
+
+// Whether (`pointerX`, `pointerY`) lies on `anchor`. A zero-sized anchor stands for its pixel.
+private fun isPointOnAnchor(anchor: Rect?, pointerX: F32, pointerY: F32): Bool {
+  val targetAnchor = anchor ?: return false
+  rectContains(
+    Rect(
+      targetAnchor.x,
+      targetAnchor.y,
+      f32Max(1.0f32, targetAnchor.width),
+      f32Max(1.0f32, targetAnchor.height)
+    ),
+    pointerX,
+    pointerY
+  )
+}
+
+private fun isLightDismissPopupNode(node: &UiNode): Bool {
+  val requiredFlags = NODE_FLAG_VISIBLE | NODE_FLAG_LIGHT_DISMISS
+  node.kind == NodeKind.Popup && (node.flags & requiredFlags) == requiredFlags
+}
+
+// Previous-frame arena indices of light-dismiss popups that a press at (`pointerX`, `pointerY`)
+// falls outside of, judged by where each popup and its anchor ended up in the previous frame.
+internal fun popupsPressedAway(runtime: &UiRuntime, pointerX: F32, pointerY: F32): Buf<U32> {
+  var awayIndices = Buf<U32>()
+  val hitIndex = arenaHitTest(runtime.prevArena, pointerX, pointerY)
+  for (nodeIndex in 0u64 until runtime.prevArena.nodes.len) {
+    val node = runtime.prevArena.nodes[nodeIndex]
+    if (
+      isLightDismissPopupNode(node) &&
+        !rectContains(rectFromBits(node.boundsBits), pointerX, pointerY) &&
+        !isPointOnAnchor(popupAnchorOf(runtime.slotTable, node.nodeId), pointerX, pointerY) &&
+        !isArenaNodeInPopup(runtime.prevArena, runtime.slotTable, hitIndex, node.nodeId)
+    ) {
+      awayIndices.push(nodeIndex.truncU32())
+    }
+  }
+  awayIndices
+}
+
+// Whether a press outside `pressedAwayPopups` acts solely as a popup-closing press, given the
+// topmost modal at `modalIndex` (or `NODE_NONE` when no modal is open).
+internal fun isClosingPress(
+  runtime: &UiRuntime,
+  modalIndex: U32,
+  pressedAwayPopups: &Buf<U32>
+): Bool {
+  for (popupIndex in pressedAwayPopups) {
+    if (modalIndex == NODE_NONE || isInFrontOfModal(runtime.prevArena, modalIndex, popupIndex)) {
+      return true
+    }
+  }
+  false
+}
+
+impl Ui {
+  /// Whether this frame's pointer press is outside the popup `popupId` (with current `bounds` and
+  /// `anchor`). Popups visible in the previous frame are judged consistently with frame-start
+  /// closing-press detection; a secondary (right-button) press that passes through to the page may
+  /// still find that the anchor moved under the pointer in this frame (as a context menu does).
+  fun isPressedOutside(&this, popupId: U64, bounds: Rect, anchor: Rect): Bool {
+    val pressed =
+      this.input.pointerDown || (this.st.closingPress && this.inputReach == InputReach.All)
+    if (!pressed) { return false }
+    val pointerX = this.input.pointerX
+    val pointerY = this.input.pointerY
+    val isSecondaryPress = this.input.pointerButton == PointerButton.Secondary
+    for (awayIndex in 0u64 until this.pressedAwayPopups.len) {
+      val arenaIndex = this.pressedAwayPopups[awayIndex].toU64()
+      val nodeOption = this.previousArena.nodes.get(arenaIndex)
+      if (nodeOption != null && nodeOption.nodeId == popupId) {
+        return !isSecondaryPress || !isPointOnAnchor(Some(anchor), pointerX, pointerY)
+      }
+    }
+    for (nodeIndex in 0u64 until this.previousArena.nodes.len) {
+      val node = this.previousArena.nodes[nodeIndex]
+      if (node.nodeId == popupId && isLightDismissPopupNode(node)) { return false }
+    }
+    !rectContains(bounds, pointerX, pointerY) &&
+      !isPointOnAnchor(Some(anchor), pointerX, pointerY) &&
+      !isArenaNodeInPopup(
+        this.previousArena,
+        this.slotTable,
+        arenaHitTest(this.previousArena, pointerX, pointerY),
+        popupId
+      )
+  }
+}

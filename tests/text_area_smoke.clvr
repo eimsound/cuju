@@ -1,0 +1,618 @@
+import cuju.*
+import cuju.basic.*
+
+// TextDocument editing and undo, interactive TextArea, and wheel yielding to an outer ScrollView.
+
+private fun encodeEv(event: InputEvent): Bytes {
+  var buffer = Bytes()
+  encodeInputEvent(buffer, event)
+  buffer
+}
+
+private fun encodeEv2(firstEvent: InputEvent, secondEvent: InputEvent): Bytes {
+  var buffer = Bytes()
+  encodeInputEvent(buffer, firstEvent)
+  encodeInputEvent(buffer, secondEvent)
+  buffer
+}
+
+private fun testTextDocumentCore(): U32 {
+  var document = textDocNew("Alpha\r\nBeta\rGamma")
+  if (textDocLineCount(document) != 3u64) { return 100u32 }
+  if (textDocGetLine(document, 0u64) != "Alpha") { return 101u32 }
+  if (textDocGetLine(document, 1u64) != "Beta") { return 102u32 }
+  if (textDocGetLine(document, 2u64) != "Gamma") { return 103u32 }
+  if (textDocToString(document) != "Alpha\nBeta\nGamma") { return 104u32 }
+  if (textDocLineStart(document, 1u64) != 6u64 || textDocLineStart(document, 2u64) != 11u64) {
+    return 105u32
+  }
+  if (
+    textDocLineOf(document, 0u64) != 0u64 || textDocLineOf(document, 6u64) != 1u64 ||
+      textDocLineOf(document, 15u64) != 2u64
+  ) {
+    return 106u32
+  }
+
+  // Coalescing typing: "h", "i" coalesce into one undo step; " " starts a new step
+  val firstChange = textDocReplaceWithHistory(
+    document,
+    5u64,
+    5u64,
+    b"!",
+    TextDocEditKind.Typing,
+    5u64,
+    5u64,
+    6u64,
+    6u64
+  )
+  if (firstChange == null) { return 107u32 }
+  val secondChange = textDocReplaceWithHistory(
+    document,
+    6u64,
+    6u64,
+    b"?",
+    TextDocEditKind.Typing,
+    6u64,
+    6u64,
+    7u64,
+    7u64
+  )
+  if (secondChange == null) { return 108u32 }
+  if (document.undoStack.len != 1u64) { return 109u32 }
+  val thirdChange = textDocReplaceWithHistory(
+    document,
+    7u64,
+    7u64,
+    b" ",
+    TextDocEditKind.Typing,
+    7u64,
+    7u64,
+    8u64,
+    8u64
+  )
+  if (thirdChange == null) { return 110u32 }
+  if (document.undoStack.len != 2u64) { return 111u32 }
+  if (textDocGetLine(document, 0u64) != "Alpha!? ") { return 112u32 }
+
+  // Undo space, then undo "!?" as one coalesced step
+  val firstUndo = textDocUndo(document)
+  if (!firstUndo.applied || textDocGetLine(document, 0u64) != "Alpha!?") { return 113u32 }
+  val secondUndo = textDocUndo(document)
+  if (
+    !secondUndo.applied || secondUndo.cursor != 5u64 || textDocGetLine(document, 0u64) != "Alpha"
+  ) {
+    return 114u32
+  }
+  if (textDocCanUndo(document)) { return 115u32 }
+  if (!textDocCanRedo(document)) { return 116u32 }
+
+  // Redo restores "!?"
+  val firstRedo = textDocRedo(document)
+  if (
+    !firstRedo.applied || firstRedo.cursor != 7u64 || textDocGetLine(document, 0u64) != "Alpha!?"
+  ) {
+    return 117u32
+  }
+
+  // Multi-line insert & delete + undo/redo
+  if (!textDocInsert(document, 0u64, "Top1\nTop2\n")) { return 118u32 }
+  if (textDocLineCount(document) != 5u64 || textDocGetLine(document, 0u64) != "Top1") {
+    return 119u32
+  }
+  // Redo stack must be cleared after new edit
+  if (textDocCanRedo(document)) { return 120u32 }
+  val thirdUndo = textDocUndo(document)
+  if (!thirdUndo.applied || textDocLineCount(document) != 3u64) { return 121u32 }
+  if (!textDocDelete(document, 5u64, 7u64)) { return 122u32 }
+  if (textDocGetLine(document, 0u64) != "Alpha") { return 123u32 }
+
+  // Read-only guard
+  textDocSetReadOnly(document, true)
+  if (textDocInsert(document, 0u64, "Nope")) { return 124u32 }
+  if (textDocDelete(document, 0u64, 2u64)) { return 125u32 }
+  if (textDocSetText(document, "Replaced")) { return 126u32 }
+  if (textDocUndo(document).applied) { return 127u32 }
+  if (textDocGetLine(document, 0u64) != "Alpha") { return 128u32 }
+
+  // Large document (100,000 lines) virtualized window test
+  var hugeDocument = textDocRepeatLine("Line of the large document.", 100_000u64)
+  if (textDocLineCount(hugeDocument) != 100_000u64) { return 129u32 }
+  if (textDocGetLine(hugeDocument, 50_000u64) != "Line of the large document.") { return 130u32 }
+  // Single-line edit at line 50,000 must stay fast and accurate
+  val lineStartOffset = textDocLineStart(hugeDocument, 50_000u64)
+  if (!textDocInsert(hugeDocument, lineStartOffset, "[EDITED] ")) { return 131u32 }
+  if (textDocGetLine(hugeDocument, 50_000u64) != "[EDITED] Line of the large document.") {
+    return 132u32
+  }
+  if (textDocGetLine(hugeDocument, 50_001u64) != "Line of the large document.") { return 133u32 }
+
+  // Render huge 100,000-line doc in TextAreaDoc: only visible window (~7-10 lines) should be laid out!
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var textAreaResult = TextAreaResult(false, false, 0u64, 0u64, 0.0f32, 0.0f32, 0u64, 0u64, 0u64)
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    textAreaResult = textAreaDoc("huge_ta", hugeDocument, 400.0f32, 160.0f32, false)
+  }
+  if (textAreaResult.lineCount != 100_000u64) { return 134u32 }
+  if (textAreaResult.visibleFirstLine != 0u64 || textAreaResult.visibleLastLine > 15u64) {
+    return 135u32
+  }
+  // Scene must remain compact (only visible lines painted, NOT 100,000 lines!)
+  if (outputScene.len > 65536u64) { return 136u32 }
+  0u32
+}
+
+// Which TextArea a frame builds.
+private data AreaSpec(val id: String, val width: F32, val height: F32, val wrap: Bool)
+
+private fun clickAt(x: F32, y: F32): Bytes =
+  encodeEv2(
+    InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32),
+    InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32)
+  )
+
+// One GPU-scene frame holding a single document-backed TextArea. `runtime` and `document` carry the state
+// across frames; every step clears its output buffers, so fresh ones are equivalent.
+private fun textAreaFrame(
+  runtime: &mut UiRuntime,
+  specification: &AreaSpec,
+  document: &mut TextDocument,
+  input: &Bytes
+): TextAreaResult {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var result = TextAreaResult(false, false, 0u64, 0u64, 0.0f32, 0.0f32, 0u64, 0u64, 0u64)
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    result = textAreaDoc(
+      specification.id.share(),
+      document,
+      specification.width,
+      specification.height,
+      specification.wrap
+    )
+  }
+  result
+}
+
+private fun testTextAreaEditing(): U32 {
+  var document = textDocNew("Hello world\nSecond line here\nThird line")
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  val editorSpecification = AreaSpec("ed", 260.0f32, 80.0f32, true)
+
+  // Frame 1: initial layout
+  val initialResult = textAreaFrame(runtime, editorSpecification, document, Bytes())
+  if (initialResult.lineCount != 3u64) { return 200u32 }
+
+  // Frame 2: click inside TextArea to focus at start of line 0
+  val focusResult = textAreaFrame(runtime, editorSpecification, document, clickAt(12.0f32, 14.0f32))
+  if (!focusResult.focused || focusResult.cursor != 0u64) { return 201u32 }
+
+  // Frame 3: type "Hi " + press Enter
+  val typeEvent = encodeEv2(
+    InputEvent.TextInput(b"Hi "),
+    InputEvent.KeyDown(KEY_ENTER, 0u32, 0u32)
+  )
+  val typeResult = textAreaFrame(runtime, editorSpecification, document, typeEvent)
+  if (
+    !typeResult.changed || textDocLineCount(document) != 4u64 ||
+      textDocGetLine(document, 0u64) != "Hi "
+  ) {
+    return 202u32
+  }
+  if (textDocGetLine(document, 1u64) != "Hello world") { return 203u32 }
+
+  // Frame 4: Shift+End selects "Hello world", then Ctrl+C copies it
+  val selectResult = textAreaFrame(
+    runtime,
+    editorSpecification,
+    document,
+    encodeEv(InputEvent.KeyDown(KEY_END, MOD_SHIFT, 0u32))
+  )
+  if (selectResult.anchor != 4u64 || selectResult.cursor != 15u64) { return 204u32 }
+
+  {
+    val _ = textAreaFrame(
+      runtime,
+      editorSpecification,
+      document,
+      encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+    )
+  }
+  if (runtime.clipboardText != "Hello world") { return 205u32 }
+
+  // Frame 6: Backspace deletes selection, then Ctrl+Z undoes, then Ctrl+Y redoes
+  {
+    val _ = textAreaFrame(
+      runtime,
+      editorSpecification,
+      document,
+      encodeEv(InputEvent.KeyDown(KEY_BACKSPACE, 0u32, 0u32))
+    )
+  }
+  if (textDocGetLine(document, 1u64) != "") { return 206u32 }
+
+  {
+    val _ = textAreaFrame(
+      runtime,
+      editorSpecification,
+      document,
+      encodeEv(InputEvent.KeyDown(KEY_Z, MOD_CONTROL, 0u32))
+    )
+  }
+  if (textDocGetLine(document, 1u64) != "Hello world") { return 207u32 }
+
+  {
+    val _ = textAreaFrame(
+      runtime,
+      editorSpecification,
+      document,
+      encodeEv(InputEvent.KeyDown(KEY_Y, MOD_CONTROL, 0u32))
+    )
+  }
+  if (textDocGetLine(document, 1u64) != "") { return 208u32 }
+  0u32
+}
+
+private fun testUnwrappedWheelScroll(): U32 {
+  // Unwrapped TextArea with vertical & horizontal wheel scrolling + scrollbar
+  var wideDocument = textDocNew(
+    "2026-12-08 INFO A very long unwrapped log line that extends well past the horizontal viewport width.\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10"
+  )
+  var wideRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Dark)
+  val wideSpecification = AreaSpec("wide", 220.0f32, 80.0f32, false)
+  val _ = textAreaFrame(wideRuntime, wideSpecification, wideDocument, Bytes())
+  val scrollEvent = encodeEv(InputEvent.Scroll(50.0f32, 40.0f32, 45.0f32, 60.0f32, 0u32))
+  val scrolledResult = textAreaFrame(wideRuntime, wideSpecification, wideDocument, scrollEvent)
+  if (!(scrolledResult.scrollY > 0.0f32) || !(scrolledResult.scrollX > 0.0f32)) { return 209u32 }
+  0u32
+}
+
+// One frame of `ui.textArea` bound to `text`; returns its `changed` flag.
+private fun boundTextAreaFrame(
+  runtime: &mut UiRuntime,
+  text: &mut String,
+  input: &Bytes
+): Bool {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var changed = false
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    changed = textArea("bound", text, 200.0f32, 60.0f32)
+  }
+  changed
+}
+
+private fun testBoundStringTextArea(): U32 {
+  // Convenience `ui.textArea` bound to `&mut String`
+  var boundText = "Initial"
+  var boundRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  { val _ = boundTextAreaFrame(boundRuntime, boundText, Bytes()) }
+  { val _ = boundTextAreaFrame(boundRuntime, boundText, clickAt(150.0f32, 16.0f32)) }
+  val typedChanged =
+    boundTextAreaFrame(boundRuntime, boundText, encodeEv(InputEvent.TextInput(b"!")))
+  if (!typedChanged || boundText != "Initial!") { return 210u32 }
+
+  // Persisted SlotTable undo/redo on Ui.textArea(&mut String) across frames
+  val undoEvent = encodeEv(InputEvent.KeyDown(KEY_Z, MOD_CONTROL, 0u32))
+  val undoChanged = boundTextAreaFrame(boundRuntime, boundText, undoEvent)
+  if (!undoChanged || boundText != "Initial") { return 211u32 }
+
+  val redoEvent = encodeEv(InputEvent.KeyDown(KEY_Y, MOD_CONTROL, 0u32))
+  val redoChanged = boundTextAreaFrame(boundRuntime, boundText, redoEvent)
+  if (!redoChanged || boundText != "Initial!") { return 212u32 }
+  0u32
+}
+
+private fun testScrollBarTrackClick(): U32 {
+  // Fix #1: TextArea vertical scrollbar click & drag on Frame 2+ (must NOT be occluded or move caret)
+  var scrollBarDocument = textDocRepeatLine("Scrollable line entry", 30u64)
+  var scrollBarRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  val scrollBarSpecification = AreaSpec("sb_ta", 260.0f32, 80.0f32, true)
+  val _ = textAreaFrame(scrollBarRuntime, scrollBarSpecification, scrollBarDocument, Bytes())
+  // Frame 2: Focus TextArea at start (cursor == 0)
+  val focusedResult = textAreaFrame(
+    scrollBarRuntime,
+    scrollBarSpecification,
+    scrollBarDocument,
+    clickAt(12.0f32, 14.0f32)
+  )
+  if (!focusedResult.focused || focusedResult.cursor != 0u64 || focusedResult.scrollY != 0.0f32) {
+    return 213u32
+  }
+
+  // Frame 3: Click lower track of vertical scrollbar (x = 254 inside 12px right bar, y = 56)
+  val trackClickResult = textAreaFrame(
+    scrollBarRuntime,
+    scrollBarSpecification,
+    scrollBarDocument,
+    clickAt(254.0f32, 56.0f32)
+  )
+  if (!(trackClickResult.scrollY > 0.0f32)) { return 214u32 }
+  if (trackClickResult.cursor != 0u64 || trackClickResult.anchor != 0u64) { return 215u32 }
+  0u32
+}
+
+private fun testFirstFrameHorizontalScrollBar(): U32 {
+  // Fix #8: Unwrapped TextArea Frame-1 horizontal scrollbar appears with zero frame lag
+  var horizontalRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var horizontalDocument = textDocNew(
+    "This is an extraordinarily long single line of unwrapped text designed to overflow horizontally on Frame 1."
+  )
+  val horizontalSpecification = AreaSpec("h1_ta", 180.0f32, 60.0f32, false)
+  val _ = textAreaFrame(
+    horizontalRuntime,
+    horizontalSpecification,
+    horizontalDocument,
+    Bytes()
+  )
+  // Arena must contain the TextArea Input node AND the horizontal scrollbar Custom node on Frame 1
+  var foundHorizontalBar = false
+  for (i in 0u64 until horizontalRuntime.prevArena.nodes.len) {
+    if (horizontalRuntime.prevArena.nodes[i].kind == NodeKind.Custom) {
+      foundHorizontalBar = true
+      break
+    }
+  }
+  if (!foundHorizontalBar) { return 216u32 }
+  0u32
+}
+
+private fun testWrappedHitTestPast512Lines(): U32 {
+  // Fix #5: Wrapped TextArea hit-testing on > 512-line document matches painted wrapped rows
+  var bigWrappedDocument = textDocRepeatLine("Short", 520u64)
+  {
+    val _ = textDocReplace(
+      bigWrappedDocument,
+      0u64,
+      5u64,
+      "Alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+    )
+  }
+  var bigRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  val bigWrapSpecification = AreaSpec("big_wrap", 140.0f32, 120.0f32, true)
+  { val _ = textAreaFrame(bigRuntime, bigWrapSpecification, bigWrappedDocument, Bytes()) }
+  // Click on 2nd visual row (y = padY(8) + lineH(20) + 6 = 34, x = padX(10) + 12 = 22)
+  val clickResult = textAreaFrame(
+    bigRuntime,
+    bigWrapSpecification,
+    bigWrappedDocument,
+    clickAt(22.0f32, 34.0f32)
+  )
+  val clickPosition = textDocPosOf(bigWrappedDocument, clickResult.cursor)
+  if (clickPosition.line != 0u64 || clickPosition.column == 0u64) { return 217u32 }
+  0u32
+}
+
+private fun testTextAreaInteractive(): U32 {
+  val editing = testTextAreaEditing()
+  if (editing != 0u32) { return editing }
+  val wheel = testUnwrappedWheelScroll()
+  if (wheel != 0u32) { return wheel }
+  val bound = testBoundStringTextArea()
+  if (bound != 0u32) { return bound }
+  val track = testScrollBarTrackClick()
+  if (track != 0u32) { return track }
+  val horizontalBar = testFirstFrameHorizontalScrollBar()
+  if (horizontalBar != 0u32) { return horizontalBar }
+  testWrappedHitTestPast512Lines()
+}
+
+private fun testNestedTextAreaScrollYield(): U32 {
+  var shortDocument = textDocNew("Short non-overflowing note")
+  var longDocument =
+    textDocRepeatLine("Scrollable multiline entry inside outer scroll view.", 24u64)
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+
+  var outerScrollY = 0.0f32
+  var shortResult = TextAreaResult(false, false, 0u64, 0u64, 0.0f32, 0.0f32, 0u64, 0u64, 0u64)
+  var longResult = TextAreaResult(false, false, 0u64, 0u64, 0.0f32, 0.0f32, 0u64, 0u64, 0u64)
+
+  // Frame 1: Initial layout
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      outerScrollY = scrollView(
+        "outer_sv",
+        320.0f32,
+        220.0f32,
+        8.0f32,
+        8.0f32,
+        true,
+        Style(),
+        ScrollbarStyle()
+      ) {
+        { val _ = textField("tf_nested", "single line", width = 240.0f32, height = 32.0f32) }
+        shortResult = textAreaDoc("ta_short", shortDocument, 240.0f32, 60.0f32, true)
+        longResult = textAreaDoc("ta_overflow", longDocument, 240.0f32, 80.0f32, true)
+        { val _ = allocRect(240.0f32, 240.0f32) }
+      }
+    }
+  }
+  if (outerScrollY != 0.0f32 || longResult.scrollY != 0.0f32 || shortResult.scrollY != 0.0f32) {
+    return 1000u32
+  }
+
+  // Frame 2: Wheel scroll over overflowing multiline TextArea (y = 8 + 32 + 8 + 60 + 8 + 40 = 156)
+  // Outer scrollView MUST yield to the overflowing TextArea!
+  val scrollOverTextAreaEvent =
+    encodeEv(InputEvent.Scroll(60.0f32, 156.0f32, 0.0f32, 40.0f32, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      scrollOverTextAreaEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      outerScrollY = scrollView(
+        "outer_sv",
+        320.0f32,
+        220.0f32,
+        8.0f32,
+        8.0f32,
+        true,
+        Style(),
+        ScrollbarStyle()
+      ) {
+        { val _ = textField("tf_nested", "single line", width = 240.0f32, height = 32.0f32) }
+        shortResult = textAreaDoc("ta_short", shortDocument, 240.0f32, 60.0f32, true)
+        longResult = textAreaDoc("ta_overflow", longDocument, 240.0f32, 80.0f32, true)
+        { val _ = allocRect(240.0f32, 240.0f32) }
+      }
+    }
+  }
+  if (!(longResult.scrollY > 0.0f32)) { return 1001u32 }
+  if (outerScrollY != 0.0f32) { return 1002u32 }
+  val textAreaScrollAfterSecondFrame = longResult.scrollY
+
+  // Frame 3: Wheel scroll over single-line textField (y = 8 + 16 = 24)
+  // Single-line textField MUST NOT steal vertical wheel scroll from outer scrollView!
+  val scrollOverTextFieldEvent =
+    encodeEv(InputEvent.Scroll(60.0f32, 24.0f32, 0.0f32, 25.0f32, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      scrollOverTextFieldEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      outerScrollY = scrollView(
+        "outer_sv",
+        320.0f32,
+        220.0f32,
+        8.0f32,
+        8.0f32,
+        true,
+        Style(),
+        ScrollbarStyle()
+      ) {
+        { val _ = textField("tf_nested", "single line", width = 240.0f32, height = 32.0f32) }
+        shortResult = textAreaDoc("ta_short", shortDocument, 240.0f32, 60.0f32, true)
+        longResult = textAreaDoc("ta_overflow", longDocument, 240.0f32, 80.0f32, true)
+        { val _ = allocRect(240.0f32, 240.0f32) }
+      }
+    }
+  }
+  if (!(outerScrollY > 0.0f32)) { return 1003u32 }
+  if (longResult.scrollY != textAreaScrollAfterSecondFrame) { return 1004u32 }
+  val outerAfterTextField = outerScrollY
+
+  // Frame 4: Wheel scroll over non-overflowing multiline TextArea (was y = 48..108, shifted up by 25px -> y = 53)
+  // Non-overflowing TextArea MUST NOT steal vertical wheel scroll from outer scrollView!
+  val scrollOverShortEvent = encodeEv(InputEvent.Scroll(60.0f32, 53.0f32, 0.0f32, 25.0f32, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      scrollOverShortEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      outerScrollY = scrollView(
+        "outer_sv",
+        320.0f32,
+        220.0f32,
+        8.0f32,
+        8.0f32,
+        true,
+        Style(),
+        ScrollbarStyle()
+      ) {
+        { val _ = textField("tf_nested", "single line", width = 240.0f32, height = 32.0f32) }
+        shortResult = textAreaDoc("ta_short", shortDocument, 240.0f32, 60.0f32, true)
+        longResult = textAreaDoc("ta_overflow", longDocument, 240.0f32, 80.0f32, true)
+        { val _ = allocRect(240.0f32, 240.0f32) }
+      }
+    }
+  }
+  if (!(outerScrollY > outerAfterTextField)) { return 1005u32 }
+  if (shortResult.scrollY != 0.0f32) { return 1006u32 }
+  0u32
+}
+
+// At its end, a text area leaves the wheel to the scroll view around it.
+private fun testWheelAtEdge(): U32 {
+  var document = textDocRepeatLine("line", 24u64)
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var pageY = 0.0f32
+  var areaY = 0.0f32
+  val wheels = [0.0f32, 5000.0f32, 30.0f32, 0.0f32]
+  for (k in 0u64 until 4u64) {
+    val event = encodeEv(InputEvent.Scroll(60.0f32, 40.0f32, 0.0f32, wheels[k], 0u32))
+    val _ =
+      uiStepFast(runtime, event, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+        pageY = scrollView("page", 320.0f32, 220.0f32) {
+          areaY = textAreaDoc("ta", document, 240.0f32, 80.0f32, true).scrollY
+          val _ = allocRect(240.0f32, 400.0f32)
+        }
+      }
+    if (k == 1u64 && (areaY <= 0.0f32 || pageY != 0.0f32)) { return 1010u32 }
+  }
+  if (pageY <= 0.0f32) { return 1011u32 }
+  0u32
+}
+
+export fun textAreaSmoke(): U32 {
+  val coreResult = testTextDocumentCore()
+  if (coreResult != 0u32) { return coreResult }
+  val interactiveResult = testTextAreaInteractive()
+  if (interactiveResult != 0u32) { return interactiveResult }
+  val nestedScrollResult = testNestedTextAreaScrollYield()
+  if (nestedScrollResult != 0u32) { return nestedScrollResult }
+  val wheelEdgeResult = testWheelAtEdge()
+  if (wheelEdgeResult != 0u32) { return wheelEdgeResult }
+  1u32
+}

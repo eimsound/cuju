@@ -1,0 +1,162 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.tree.arena.*
+
+// Parent-chain focus, focus-scope, pointer-subtree, and clipped previous-bounds queries on `Ui`.
+
+/// Marks the start of a focusable region in `Ui.focusOrder` for scope-local Tab wrapping and
+/// focus-order reordering.
+@derive(Eq)
+data FocusScopeMark(val focusOrderStart: U64)
+
+private fun arenaNodeIsAncestor(
+  arena: &UiArena,
+  ancestorNodeId: U64,
+  descendantNodeId: U64
+): Bool {
+  if (ancestorNodeId == 0u64 || descendantNodeId == 0u64) { return false }
+  val total = arena.nodes.len
+  var currentIndex = arenaFindByNodeId(arena, descendantNodeId)
+  var remaining = total
+  while (currentIndex != NODE_NONE && currentIndex.toU64() < total && remaining > 0u64)
+    decreases (remaining) {
+      val node = arena.nodes[currentIndex.toU64()]
+      if (node.nodeId == ancestorNodeId) { return true }
+      val parentIndex = node.parent
+      if (parentIndex == currentIndex) { return false }
+      currentIndex = parentIndex
+      remaining = remaining - 1u64
+    }
+  false
+}
+
+private fun reorderFocusOrderSlice(
+  focusOrder: &mut Buf<U64>,
+  start: U64,
+  orderedIds: &Buf<U64>
+): Bool {
+  val total = focusOrder.len
+  if (start >= total || orderedIds.len == 0u64) { return false }
+  var writeIndex = start
+  var changed = false
+  for (orderIndex in 0u64 until orderedIds.len) {
+    if (writeIndex >= total) { break }
+    val targetId = orderedIds[orderIndex]
+    for (scanIndex in writeIndex until total) {
+      if (focusOrder[scanIndex] == targetId) {
+        if (scanIndex > writeIndex) {
+          var shiftIndex = scanIndex
+          while (shiftIndex > writeIndex) decreases (shiftIndex) {
+            val previousIndex = shiftIndex - 1u64
+            focusOrder[shiftIndex] = focusOrder[previousIndex]
+            shiftIndex = previousIndex
+          }
+          focusOrder[writeIndex] = targetId
+          changed = true
+        }
+        writeIndex = writeIndex + 1u64
+      }
+    }
+  }
+  changed
+}
+
+impl Ui {
+  /// Whether the currently focused node is `nodeId` or a descendant of `nodeId` in the current
+  /// frame's arena, determined by walking the parent chain.
+  fun isFocusWithin(&this, nodeId: U64): Bool =
+    arenaNodeIsAncestor(this.arena, nodeId, this.st.focusedId)
+
+  /// Whether the currently focused node is `nodeId` or a descendant of `nodeId` in the previous
+  /// frame's arena, determined by walking the parent chain.
+  fun isPrevFocusWithin(&this, nodeId: U64): Bool =
+    arenaNodeIsAncestor(this.previousArena, nodeId, this.st.focusedId)
+
+  /// Records the current length of the focus order so `wrapFocusScopeTab` and `reorderFocusScope`
+  /// can operate on the controls built after this mark.
+  fun beginFocusScope(&this): FocusScopeMark = FocusScopeMark(this.focusOrder.len)
+
+  /// Wraps Tab (`reverse == false`) or Shift+Tab (`reverse == true`) to the first or last
+  /// focusable control registered since `scope`. Returns `false` if no focusable controls were
+  /// registered inside `scope`.
+  fun wrapFocusScopeTab(&mut this, scope: FocusScopeMark, reverse: Bool): Bool {
+    val count = this.focusOrder.len
+    if (count <= scope.focusOrderStart) { return false }
+    val targetIndex = if (reverse) { count - 1u64 } else { scope.focusOrderStart }
+    val targetFocusId = this.focusOrder[targetIndex]
+    requestFocusVisible(targetFocusId)
+    requestAnimationFrame()
+    true
+  }
+
+  /// Reorders the focusable IDs registered within `scope` (`[scope.focusOrderStart, focusOrder.len)`)
+  /// so that any IDs listed in `orderedIds` that exist in that slice appear first in `orderedIds`
+  /// order (ignoring unknown IDs and repeated entries in `orderedIds`), followed by all remaining
+  /// entries from the slice in their original relative order. If `focusOrder` itself contains
+  /// duplicate occurrences of a requested ID within the scope, all occurrences of that ID are
+  /// grouped to the front in order while preserving the exact length and multiset of entries in
+  /// the scope without dropping or fabricating IDs.
+  ///
+  /// Reordering an outer scope invalidates any `FocusScopeMark` captured for an inner scope
+  /// inside it, because entries inside the outer scope may shift across the inner mark index.
+  ///
+  /// Returns `true` if the order of entries in the scope actually changed, or `false` if `scope`
+  /// is empty/out-of-range, `orderedIds` is empty, or the slice was already in the requested order.
+  fun reorderFocusScope(&mut this, scope: FocusScopeMark, orderedIds: &Buf<U64>): Bool =
+    reorderFocusOrderSlice(this.focusOrder, scope.focusOrderStart, orderedIds)
+
+  /// Whether the topmost node under the current pointer in the previous frame's arena is `nodeId`,
+  /// `extraNodeId` (when non-zero), or a descendant of either.
+  fun isSubtreeUnderPointer(&this, nodeId: U64, extraNodeId: U64 = 0u64): Bool {
+    if (nodeId == 0u64 && extraNodeId == 0u64) { return false }
+    val total = this.previousArena.nodes.len
+    var currentIndex = arenaHitTest(this.previousArena, this.st.pointerX, this.st.pointerY)
+    var remaining = total
+    while (currentIndex != NODE_NONE && currentIndex.toU64() < total && remaining > 0u64)
+      decreases (remaining) {
+        val node = this.previousArena.nodes[currentIndex.toU64()]
+        if (
+          (nodeId != 0u64 && node.nodeId == nodeId) ||
+            (extraNodeId != 0u64 && node.nodeId == extraNodeId)
+        ) {
+          return true
+        }
+        val parentIndex = node.parent
+        if (parentIndex == currentIndex) { return false }
+        currentIndex = parentIndex
+        remaining = remaining - 1u64
+      }
+    false
+  }
+
+  /// Previous-frame bounds of `nodeId` intersected with ancestor clipping containers in the same
+  /// layer, or `null` if `nodeId` is absent or clipped completely out of sight.
+  fun clippedPrevNodeBounds(&this, nodeId: U64): Rect? {
+    val total = this.previousArena.nodes.len
+    val anchorIndex = arenaFindByNodeId(this.previousArena, nodeId)
+    if (anchorIndex == NODE_NONE || anchorIndex.toU64() >= total) { return null }
+    var currentIndex = anchorIndex
+    var node = this.previousArena.nodes[anchorIndex.toU64()]
+    var bounds = rectFromBits(node.boundsBits)
+    var remaining = total
+    while (
+      node.parent != NODE_NONE && node.parent.toU64() < total && node.parent != currentIndex &&
+        remaining > 0u64
+    ) decreases (remaining) {
+      val parentIndex = node.parent
+      val parent = this.previousArena.nodes[parentIndex.toU64()]
+      val ownLayer = node.kind == NodeKind.Popup ||
+        ((node.flags & NODE_FLAG_OVERLAY) != 0u32 && (parent.flags & NODE_FLAG_OVERLAY) == 0u32)
+      if (ownLayer || (parent.flags & NODE_FLAG_TRANSFORM) != 0u32) { break }
+      if ((parent.flags & NODE_FLAG_CLIP) != 0u32) {
+        bounds = rectIntersect(bounds, rectFromBits(parent.boundsBits))
+        if (bounds.width <= 0.0f32 || bounds.height <= 0.0f32) { return null }
+      }
+      currentIndex = parentIndex
+      node = parent
+      remaining = remaining - 1u64
+    }
+    Some(bounds)
+  }
+}

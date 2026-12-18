@@ -1,0 +1,925 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Paint smoke: remaining space, text truncation/clipping and per-edge quads.
+
+// Layout remainingHeight/remainingWidth + truncateText + paintTextClipped (GPU & PaintSink)
+internal fun uiSmokeRemainingSpaceAndText(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var remainingSpaceRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var initialColumnHeight = 0.0f32
+  var afterChildColumnHeight = 0.0f32
+  var remainingColumnWidth = 0.0f32
+  var initialRowWidth = 0.0f32
+  var afterChildRowWidth = 0.0f32
+  var remainingRowHeight = 0.0f32
+  var truncatedLatin = ""
+  var truncatedChinese = ""
+  var truncatedZero = ""
+  var truncatedWhole = true
+  var truncatedFit = ""
+  var truncatedLatinWidth = 999.0f32
+  var truncatedChineseWidth = 999.0f32
+  var clipStackBalanced = false
+  val _ = uiStepFast(
+    remainingSpaceRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 8.0f32, pad = 10.0f32, width = 300.0f32, height = 200.0f32)) {
+      initialColumnHeight = remainingHeight()
+      remainingColumnWidth = remainingWidth()
+      val _ = allocRect(100.0f32, 40.0f32)
+      afterChildColumnHeight = remainingHeight()
+      row(Style(gap = 10.0f32, pad = 5.0f32, width = 200.0f32, height = 50.0f32)) {
+        initialRowWidth = remainingWidth()
+        remainingRowHeight = remainingHeight()
+        val _ = allocRect(60.0f32, 20.0f32)
+        afterChildRowWidth = remainingWidth()
+      }
+      truncatedLatin = truncateText("Hello World Long Text", 14.0f32, 80.0f32)
+      truncatedLatinWidth = measureText(truncatedLatin, 14.0f32).width
+      truncatedChinese = truncateText("你好世界测试字符串", 14.0f32, 60.0f32)
+      truncatedChineseWidth = measureText(truncatedChinese, 14.0f32).width
+      truncatedZero = truncateText("abc", 14.0f32, 0.0f32)
+      truncatedFit = truncateText("ok", 14.0f32, 100.0f32)
+      for (width in 1u32 until 100u32) {
+        // Three thumbs with a skin tone, eight bytes each, before the dots
+        val cut = truncateText("👍🏽👍🏽👍🏽", 14.0f32, width.toF32())
+        if (cut.len % 8u64 != 0u64 && cut.len % 8u64 != 3u64) { truncatedWhole = false }
+      }
+      val clipsBefore = this.scene.clipStack.len
+      paintTextClipped(
+        12.0f32,
+        12.0f32,
+        80.0f32,
+        20.0f32,
+        "Hello World Clipped Text",
+        14.0f32,
+        0x1111_11ffu32,
+        false
+      )
+      clipStackBalanced = this.scene.clipStack.len == clipsBefore && this.scene.clips.len >= 2u64
+    }
+  }
+  if (
+    (initialColumnHeight - 180.0f32).abs() > 1.0e-3f32 ||
+      (afterChildColumnHeight - 132.0f32).abs() > 1.0e-3f32 ||
+      (remainingColumnWidth - 280.0f32).abs() > 1.0e-3f32 ||
+      (initialRowWidth - 190.0f32).abs() > 1.0e-3f32 ||
+      (afterChildRowWidth - 120.0f32).abs() > 1.0e-3f32 ||
+      (remainingRowHeight - 40.0f32).abs() > 1.0e-3f32
+  ) {
+    return 107u32
+  }
+  if (
+    truncatedLatinWidth > 80.0f32 || truncatedLatin.len == 0u64 ||
+      truncatedChineseWidth > 60.0f32 || truncatedChinese.len == 0u64 ||
+      !isValidUtf8(truncatedChinese.utf8) || truncatedZero.len != 0u64 ||
+      truncatedFit.utf8 != b"ok" || !truncatedWhole || !clipStackBalanced
+  ) {
+    return 108u32
+  }
+
+  1u32
+}
+
+// paintTextClipped in PaintSink mode keeps clip stack balanced
+internal fun uiSmokeClippedTextPaintSink(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var clippedPaintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    clippedPaintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    paintTextClipped(
+      10.0f32,
+      10.0f32,
+      70.0f32,
+      20.0f32,
+      "Very Long PaintSink Label",
+      14.0f32,
+      0x2222_22ffu32,
+      true
+    )
+  }
+  if (!psIsBalanced(clippedPaintSinkRuntime.prevPaintSink)) { return 109u32 }
+
+  1u32
+}
+
+// Quad indices of one `uiSmokePaintEdgeQuads` frame; `memoized` is `NODE_NONE` when its memo was replayed.
+private data EdgeQuads(
+  val normal: U32,
+  val sanitized: U32,
+  val clipped: U32,
+  val memoized: U32,
+  val overlay: U32
+)
+
+private fun uiSmokePaintEdgeQuads(ui: &mut Ui): EdgeQuads {
+  var clipped = NODE_NONE
+  var memoized = NODE_NONE
+  val normal = ui.paintQuadEdges(
+    Rect(10.0f32, 20.0f32, 100.0f32, 40.0f32),
+    0x1122_33ffu32,
+    0x4455_66ffu32,
+    Edges(1.0f32, 2.0f32, 3.0f32, 4.0f32),
+    CornerRadii(4.0f32, 6.0f32, 8.0f32, 10.0f32)
+  )
+  val sanitized = ui.paintQuadEdges(
+    Rect(10.0f32, 70.0f32, 80.0f32, 30.0f32),
+    0x0000_0000u32,
+    0x0067_c0ffu32,
+    Edges(-1.0f32, f32PosInf(), F32.fromBits(0x7fc0_0000u32), 2.0f32),
+    CornerRadii(-4.0f32, f32PosInf(), F32.fromBits(0x7fc0_0000u32), 4.0f32)
+  )
+  ui.box("pq_clip_box", Style(width = 120.0f32, height = 60.0f32, clip = true)) {
+    clipped = paintQuadEdges(
+      Rect(14.0f32, 10.0f32, 90.0f32, 32.0f32),
+      0u32,
+      0x8888_88ffu32,
+      Edges(1.0f32, 1.0f32, 1.0f32, 0.0f32),
+      CornerRadii(4.0f32, 4.0f32, 4.0f32, 4.0f32)
+    )
+  }
+  ui.memo("pq_memo_card", true, 0xabcd_1234u64) {
+    val rectangle = allocRect(100.0f32, 36.0f32)
+    memoized = paintQuadEdges(
+      rectangle,
+      0u32,
+      0x0067_c0ffu32,
+      Edges(0.0f32, 0.0f32, 0.0f32, 2.0f32),
+      CornerRadii(4.0f32, 4.0f32, 4.0f32, 4.0f32)
+    )
+  }
+  ui.beginOverlay()
+  val overlay = ui.paintQuadEdges(
+    Rect(30.0f32, 30.0f32, 60.0f32, 30.0f32),
+    0xffff_ffffu32,
+    0x0000_00ffu32,
+    Edges(1.0f32, 0.0f32, 1.0f32, 2.0f32),
+    CornerRadii(0.0f32, 0.0f32, 4.0f32, 4.0f32)
+  )
+  ui.endOverlay()
+  EdgeQuads(normal, sanitized, clipped, memoized, overlay)
+}
+
+// paintQuadEdges: per-edge borderWidths & per-corner radii, sanitization, overlays, clips, memo, PaintSink
+internal fun uiSmokeQuadEdgesGpu(): U32 {
+  var quadEdgesRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var quads = EdgeQuads(NODE_NONE, NODE_NONE, NODE_NONE, NODE_NONE, NODE_NONE)
+  val firstFrame = uiSmokeFrame(quadEdgesRuntime, Bytes()) { quads = uiSmokePaintEdgeQuads(this) }
+  if (
+    firstFrame.header.quadCount < 5u32 || quads.normal == NODE_NONE ||
+      quads.sanitized == NODE_NONE || quads.clipped == NODE_NONE || quads.overlay == NODE_NONE ||
+      quads.memoized == NODE_NONE
+  ) {
+    return 110u32
+  }
+  val normalQuad = quadEdgesRuntime.prevScene.quads[quads.normal.toU64()]
+  if (
+    bitsToF32(normalQuad.borderWidthLeft) != 1.0f32 ||
+      bitsToF32(normalQuad.borderWidthTop) != 2.0f32 ||
+      bitsToF32(normalQuad.borderWidthRight) != 3.0f32 ||
+      bitsToF32(normalQuad.borderWidthBottom) != 4.0f32 ||
+      bitsToF32(normalQuad.radiusTopLeft) != 4.0f32 ||
+      bitsToF32(normalQuad.radiusTopRight) != 6.0f32 ||
+      bitsToF32(normalQuad.radiusBottomRight) != 8.0f32 ||
+      bitsToF32(normalQuad.radiusBottomLeft) != 10.0f32
+  ) {
+    return 111u32
+  }
+  val sanitizedQuad = quadEdgesRuntime.prevScene.quads[quads.sanitized.toU64()]
+  if (
+    bitsToF32(sanitizedQuad.borderWidthLeft) != 0.0f32 ||
+      bitsToF32(sanitizedQuad.borderWidthTop) != 0.0f32 ||
+      bitsToF32(sanitizedQuad.borderWidthRight) != 0.0f32 ||
+      bitsToF32(sanitizedQuad.borderWidthBottom) != 2.0f32 ||
+      bitsToF32(sanitizedQuad.radiusTopLeft) != 0.0f32 ||
+      bitsToF32(sanitizedQuad.radiusTopRight) != 0.0f32 ||
+      bitsToF32(sanitizedQuad.radiusBottomRight) != 0.0f32 ||
+      bitsToF32(sanitizedQuad.radiusBottomLeft) != 4.0f32
+  ) {
+    return 112u32
+  }
+  val clippedQuad = quadEdgesRuntime.prevScene.quads[quads.clipped.toU64()]
+  val overlayQuad = quadEdgesRuntime.prevScene.quads[quads.overlay.toU64()]
+  if (clippedQuad.clip == SCENE_CLIP_ROOT || !(overlayQuad.order > normalQuad.order)) {
+    return 113u32
+  }
+
+  // Frame 2: memoized region must hit and replay exact per-edge widths & per-corner radii
+  val secondFrame = uiSmokeFrame(quadEdgesRuntime, Bytes()) {
+    val _ = uiSmokePaintEdgeQuads(this)
+  }
+  var foundMemoAccent = false
+  for (quadIndex in 0u64 until quadEdgesRuntime.prevScene.quads.len) {
+    val quad = quadEdgesRuntime.prevScene.quads[quadIndex]
+    if (
+      bitsToF32(quad.borderWidthLeft) == 0.0f32 && bitsToF32(quad.borderWidthTop) == 0.0f32 &&
+        bitsToF32(quad.borderWidthRight) == 0.0f32 && bitsToF32(quad.borderWidthBottom) == 2.0f32 &&
+        bitsToF32(quad.radiusTopLeft) == 4.0f32 && bitsToF32(quad.radiusTopRight) == 4.0f32 &&
+        bitsToF32(quad.radiusBottomRight) == 4.0f32 && bitsToF32(quad.radiusBottomLeft) == 4.0f32
+    ) {
+      foundMemoAccent = true
+    }
+  }
+  if (secondFrame.memoHits < 1u32 || !foundMemoAccent) { return 114u32 }
+
+  1u32
+}
+
+// paintQuadEdges in PaintSink mode encodes exact per-edge widths & per-corner radii
+internal fun uiSmokeQuadEdgesPaintSink(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var paintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    paintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    val _ = paintQuadEdges(
+      Rect(12.0f32, 16.0f32, 140.0f32, 32.0f32),
+      0u32,
+      0x0067_c0ffu32,
+      Edges(1.0f32, 1.0f32, 1.0f32, 0.0f32),
+      CornerRadii(4.0f32, 4.0f32, 4.0f32, 4.0f32)
+    )
+  }
+  var foundPaintSinkSplitQuad = false
+  var paintSinkOffset = 0u64
+  while (paintSinkOffset < paintBytes.len) decreases (paintBytes.len - paintSinkOffset) {
+    val decodedOption = decodePaintOp(paintBytes, paintSinkOffset)
+    if (decodedOption == null) { break }
+    val decoded = decodedOption
+    paintSinkOffset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.FillQuad -> {
+        if (
+          operation.borderWidths.left == 1.0f32 && operation.borderWidths.top == 1.0f32 &&
+            operation.borderWidths.right == 1.0f32 && operation.borderWidths.bottom == 0.0f32 &&
+            operation.radii.topLeft == 4.0f32 && operation.radii.bottomRight == 4.0f32
+        ) {
+          foundPaintSinkSplitQuad = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!psIsBalanced(paintSinkRuntime.prevPaintSink) || !foundPaintSinkSplitQuad) { return 115u32 }
+
+  1u32
+}
+
+// A host's font metrics rebuild the frame that receives them and drive every monospace width
+internal fun uiSmokeFontMetrics(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val mode = RenderMode.GpuScene.discriminant
+  val cells = MonoAdvances(500u32, 1000u32, 700u32, 1100u32, 1245u32)
+  var metrics = Bytes()
+  encodeInputEvent(metrics, InputEvent.FontMetrics(500u32, 1000u32, 700u32, 1100u32, 1245u32))
+  var zero = Bytes()
+  encodeInputEvent(zero, InputEvent.FontMetrics(0u32, 1000u32, 700u32, 1100u32, 1245u32))
+  var builds = 0u32
+  var regularWidth = 0.0f32
+  var boldWidth = 0.0f32
+  var codepointWidth = 0.0f32
+  var fits = ""
+
+  for (frame in 0u32 until 6u32) {
+    val input = if (frame == 2u32 || frame == 4u32) {
+      metrics.share()
+    } else if (frame == 5u32) {
+      zero.share()
+    } else {
+      Bytes()
+    }
+    val result =
+      uiStepFast(runtime, input, mode, sceneBytes, paintBytes, platformCommands, a11yBytes) {
+        memo("metrics_memo", true, 1u64) {
+          builds = builds +% 1u32
+          val _ = allocRect(100.0f32, 24.0f32)
+        }
+        regularWidth = measureText("abcd", 10.0f32, true).width
+        boldWidth = measureText("abcd", 10.0f32, true, true).width
+        codepointWidth = measureCodepoint(0x4e2du32, 10.0f32, true)
+        fits = truncateText("abcdefghij", 10.0f32, 35.5f32, true)
+        paintText(0.0f32, 0.0f32, "ab", 10.0f32, 0x1111_11ffu32, false, true)
+      }
+    val reported = frame >= 2u32
+    val expectedWidth = if (reported) { 20.0f32 } else { 24.0f32 }
+    val expectedBoldWidth = if (reported) { 28.0f32 } else { 24.0f32 }
+    val expectedCodepointWidth = if (reported) { 10.0f32 } else { 12.0f32 }
+    if (
+      (regularWidth - expectedWidth).abs() > 1.0e-3f32 ||
+        (boldWidth - expectedBoldWidth).abs() > 1.0e-3f32 ||
+        (codepointWidth - expectedCodepointWidth).abs() > 1.0e-3f32
+    ) {
+      return 130u32
+    }
+    val expectedFits = if (reported) { b"abcd..." } else { b"ab..." }
+    if (fits.utf8 != expectedFits) { return 131u32 }
+    val sprites = runtime.prevScene.monoSprites.share()
+    if (
+      sprites.len != 2u64 ||
+        bitsToF32(sprites[1u64].boundsX) != (if (reported) { 5.0f32 } else { 6.0f32 })
+    ) {
+      return 132u32
+    }
+    // Only the first frame and the one with new widths rebuild
+    if (result.isBoundary != (frame == 0u32 || frame == 2u32)) { return 133u32 }
+  }
+  if (builds < 2u32) { return 134u32 }
+
+  var wire = Bytes()
+  encodeUiRuntime(wire, runtime)
+  val decoded = decodeUiRuntime(wire, 0u64) ?: return 135u32
+  if (decoded.monoAdvances != cells) { return 136u32 }
+  uiSmokeFontMetricsCodec(wire)
+}
+
+// A version 3 snapshot ends before the widths; a later one needs all of them
+private fun uiSmokeFontMetricsCodec(wire: &Bytes): U32 {
+  val widthsLength = 32u64
+  if (wire.len < widthsLength) { return 137u32 }
+  val withoutWidths = sliceBytes(wire, ByteSpan(0u64, wire.len - widthsLength))
+  if (decodeUiRuntime(withoutWidths, 0u64) != null) { return 138u32 }
+
+  var versionThreeWire = withoutWidths.share()
+  gsWriteU32LeAt(versionThreeWire, 4u64, 3u32)
+  val old = decodeUiRuntime(versionThreeWire, 0u64) ?: return 139u32
+  if (old.monoAdvances != monoAdvancesDefault()) { return 140u32 }
+  val current = decodeUiRuntime(wire, 0u64) ?: return 141u32
+  if (
+    old.userScaleBits != current.userScaleBits || old.fontEpoch != current.fontEpoch ||
+      old.widthPx != current.widthPx || old.themeMode != current.themeMode
+  ) {
+    return 142u32
+  }
+
+  var badWidth = sliceBytes(wire, ByteSpan(0u64, wire.len))
+  gsWriteU32LeAt(badWidth, wire.len - widthsLength, 0u32)
+  val sanitized = decodeUiRuntime(badWidth, 0u64) ?: return 143u32
+  if (sanitized.monoAdvances != monoAdvancesDefault()) { return 144u32 }
+  1u32
+}
+
+// Bold proportional text is measured, truncated and placed by the advances the host reports, and
+// by an estimate wider than the regular face before that
+internal fun uiSmokeBoldAdvances(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var bold = Buf<U32>()
+  for (i in 0u64 until BOLD_ADVANCE_COUNT) {
+    bold.push(900u32)
+  }
+  var metrics = Bytes()
+  encodeInputEvent(metrics, InputEvent.BoldAdvances(bold.share()))
+  var tooFew = Bytes()
+  encodeInputEvent(tooFew, InputEvent.BoldAdvances(Buf<U32>()))
+  var regularWidth = 0.0f32
+  var boldWidth = 0.0f32
+  var fits = ""
+  for (frame in 0u32 until 4u32) {
+    val input = if (frame == 1u32) {
+      metrics.share()
+    } else if (frame == 2u32) {
+      tooFew.share()
+    } else {
+      Bytes()
+    }
+    val result = uiSmokeFrame(runtime, input) {
+      regularWidth = measureText("aaaa", 10.0f32).width
+      boldWidth = measureText("aaaa", 10.0f32, bold = true).width
+      fits = truncateText("aaaaaa", 10.0f32, 45.0f32, bold = true)
+      paintText(0.0f32, 0.0f32, "ab", 10.0f32, 0x1111_11ffu32, true)
+    }
+    if ((regularWidth - 22.52f32).abs() > 1.0e-3f32) { return 226u32 }
+    if (frame == 0u32) {
+      if (boldWidth < regularWidth * 1.05f32 || boldWidth > regularWidth * 1.1f32) { return 227u32 }
+    } else {
+      if ((boldWidth - 36.0f32).abs() > 1.0e-3f32 || fits.utf8 != b"aa...") { return 228u32 }
+      val sprites = runtime.prevScene.monoSprites.share()
+      if (sprites.len != 2u64 || bitsToF32(sprites[1u64].boundsX) != 9.0f32) { return 229u32 }
+    }
+    if (result.isBoundary != (frame <= 1u32)) { return 230u32 }
+  }
+
+  var wire = Bytes()
+  encodeUiRuntime(wire, runtime)
+  val decoded = decodeUiRuntime(wire, 0u64) ?: return 231u32
+  if (decoded.boldAdvances != bold) { return 232u32 }
+  uiSmokeRegularAdvances()
+}
+
+// Exact Noto Sans Regular 1/1000 em advances for ASCII 32..=126 + [–, —, •, …, 中, é].
+private fun smokeNotoSansRegularAdvances(): Buf<U32> {
+  val raw: Array<U32, 101> = [
+    260u32, 269u32, 408u32, 646u32, 572u32, 831u32, 732u32, 225u32, 300u32, 300u32,
+    551u32, 572u32, 268u32, 322u32, 268u32, 372u32, 572u32, 572u32, 572u32, 572u32,
+    572u32, 572u32, 572u32, 572u32, 572u32, 572u32, 268u32, 268u32, 572u32, 572u32,
+    572u32, 434u32, 899u32, 639u32, 650u32, 632u32, 730u32, 556u32, 519u32, 728u32,
+    741u32, 339u32, 273u32, 619u32, 524u32, 907u32, 760u32, 781u32, 605u32, 781u32,
+    622u32, 549u32, 556u32, 731u32, 600u32, 930u32, 586u32, 566u32, 572u32, 329u32,
+    372u32, 329u32, 572u32, 444u32, 281u32, 561u32, 615u32, 480u32, 615u32, 564u32,
+    344u32, 615u32, 618u32, 258u32, 258u32, 534u32, 258u32, 935u32, 618u32, 605u32,
+    615u32, 615u32, 413u32, 479u32, 361u32, 618u32, 508u32, 786u32, 529u32, 510u32,
+    470u32, 380u32, 551u32, 380u32, 572u32, 500u32, 1000u32, 376u32, 791u32, 600u32,
+    564u32
+  ]
+  var table = Buf<U32>.withCapacity(101u64)
+  for (i in 0u64 until 101u64) {
+    table.push(raw[i])
+  }
+  table
+}
+
+// Regular proportional text uses host-reported `RegularAdvances` across measureText,
+// measureBytesPrefix, textEditHitTestX, and UiRuntime v7 codec (with v6 backward compatibility).
+fun uiSmokeRegularAdvances(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val sampleText = "Action RPG - Dodge-Cancel & Burst"
+  val sampleBytes = sampleText.utf8
+  val regular = smokeNotoSansRegularAdvances()
+  var bold = Buf<U32>()
+  for (_ in 0u64 until BOLD_ADVANCE_COUNT) {
+    bold.push(850u32)
+  }
+
+  var metricsInput = Bytes()
+  encodeInputEvent(metricsInput, InputEvent.BoldAdvances(bold.share()))
+  encodeInputEvent(metricsInput, InputEvent.RegularAdvances(regular.share()))
+  var invalidInput = Bytes()
+  encodeInputEvent(invalidInput, InputEvent.RegularAdvances(Buf<U32>()))
+
+  var measuredWidth = 0.0f32
+  var prefixWidth = 0.0f32
+  var hitAtEnd = 0u64
+  for (frame in 0u32 until 4u32) {
+    val input = if (frame == 1u32) {
+      metricsInput.share()
+    } else if (frame == 2u32) {
+      invalidInput.share()
+    } else {
+      Bytes()
+    }
+    val result = uiSmokeFrame(runtime, input) {
+      measuredWidth = measureText(sampleText, 14.0f32).width
+      prefixWidth = measureBytesPrefix(sampleBytes, sampleBytes.len, 14.0f32)
+      hitAtEnd = textEditHitTestX(sampleBytes, 227.5f32, 14.0f32, 0u32, textFace())
+      paintText(0.0f32, 0.0f32, sampleText, 14.0f32, 0x1111_11ffu32, false)
+    }
+    if (frame == 0u32) {
+      if ((measuredWidth - 225.750f32).abs() > 1.0e-3f32) { return 233u32 }
+      if ((prefixWidth - 225.750f32).abs() > 1.0e-3f32) { return 234u32 }
+      if (hitAtEnd != sampleBytes.len) { return 235u32 }
+    } else {
+      if ((measuredWidth - 228.970f32).abs() > 1.0e-3f32) { return 236u32 }
+      if ((prefixWidth - 228.970f32).abs() > 1.0e-3f32) { return 237u32 }
+      // With Noto Sans Regular (228.970 px total, 't' = 361 milli -> 5.054 px, midpoint 226.443 px),
+      // 227.5 px still resolves to end, whereas 225.0 px lands before final 't' (len - 1).
+      if (hitAtEnd != sampleBytes.len) { return 238u32 }
+      val hitBeforeLast =
+        textEditHitTestX(
+          sampleBytes,
+          225.0f32,
+          14.0f32,
+          0u32,
+          TextFace(false, bold.share(), regular.share())
+        )
+      if (hitBeforeLast != sampleBytes.len -% 1u64) { return 239u32 }
+    }
+    if (result.isBoundary != (frame <= 1u32)) { return 240u32 }
+  }
+
+  // UiRuntime v7 round-trip preserves both boldAdvances and regularAdvances
+  var wireV7 = Bytes()
+  encodeUiRuntime(wireV7, runtime)
+  val decodedV7 = decodeUiRuntime(wireV7, 0u64) ?: return 241u32
+  if (decodedV7.boldAdvances != bold || decodedV7.regularAdvances != regular) { return 242u32 }
+
+  // Backward compatibility: v6 wire (without trailing regularAdvances count + 101 * 4 bytes)
+  val regularTailBytes = 4u64 +% BOLD_ADVANCE_COUNT *% 4u64
+  if (wireV7.len < regularTailBytes) { return 243u32 }
+  var wireV6 = sliceBytes(wireV7, ByteSpan(0u64, wireV7.len -% regularTailBytes))
+  // v7 wire truncated before regularAdvances must fail
+  if (decodeUiRuntime(wireV6, 0u64) != null) { return 244u32 }
+  gsWriteU32LeAt(wireV6, 4u64, 6u32)
+  val decodedV6 = decodeUiRuntime(wireV6, 0u64) ?: return 245u32
+  if (decodedV6.boldAdvances != bold || decodedV6.regularAdvances.len != 0u64) { return 246u32 }
+  1u32
+}
+
+// Combining marks take no room, yet are drawn with their base: up to the edge of the clip, and
+// not outside it
+internal fun uiSmokeCombiningMarks(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val marked = String.fromUtf8(x"6165cc81") ?: return 220u32
+  for (frame in 0u32 until 2u32) {
+    val _ = uiSmokeFrame(runtime, Bytes()) {
+      val width = measureText(marked, 10.0f32, true).width
+      paintText(5.0f32, 10.0f32, marked, 10.0f32, 0x1111_11ffu32, false, true)
+      paintTextClipped(
+        5.0f32,
+        30.0f32,
+        width,
+        20.0f32,
+        marked,
+        10.0f32,
+        0x1111_11ffu32,
+        false,
+        true
+      )
+      paintText(900.0f32, 50.0f32, marked, 10.0f32, 0x1111_11ffu32, false, true)
+    }
+    val sprites = runtime.prevScene.monoSprites.share()
+    if (sprites.len != 6u64) { return 221u32 }
+    for (line in 0u64 until 2u64) {
+      val mark = sprites[line *% 3u64 +% 2u64]
+      if (bitsToF32(mark.sourceX) != (0x0301u32).toF32() || bitsToF32(mark.boundsX) != 17.0f32) {
+        return 222u32
+      }
+      if (bitsToF32(mark.sourceHeight) == 0.0f32) { return 223u32 }
+    }
+  }
+  1u32
+}
+
+// Monospace text measurement/painting (GPU & PaintSink), setFontConfig, fontScale & runtime codec
+internal fun uiSmokeMonospaceAndFontConfig(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+
+  // Frame 1 (GPU): default fontScale == 1.0, compare proportional vs monospace widths & sentinels
+  var narrowLatinWidth = 0.0f32
+  var wideLatinWidth = 0.0f32
+  var chineseWidth = 0.0f32
+  var combiningWidth = 0.0f32
+  var truncatedMonospace = ""
+  var truncatedMonospaceWidth = 999.0f32
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      narrowLatinWidth = measureText("iiii", 10.0f32, true).width
+      wideLatinWidth = measureText("MMMM", 10.0f32, true).width
+      chineseWidth = measureText("你好", 10.0f32, true).width
+      val combiningText = String.fromUtf8(x"61cc81") ?: "a"
+      combiningWidth = measureText(combiningText, 10.0f32, true).width
+      truncatedMonospace = truncateText("abcdefghij", 10.0f32, 36.0f32, true)
+      truncatedMonospaceWidth = measureText(truncatedMonospace, 10.0f32, true).width
+      paintText(10.0f32, 10.0f32, "ab", 14.0f32, 0x1111_11ffu32, false, true)
+      paintText(10.0f32, 30.0f32, "cd", 14.0f32, 0x1111_11ffu32, true, true)
+      paintTextClipped(
+        10.0f32,
+        50.0f32,
+        50.0f32,
+        20.0f32,
+        "abcdefghij",
+        14.0f32,
+        0x1111_11ffu32,
+        false,
+        true
+      )
+    }
+  }
+  if (
+    (narrowLatinWidth - 24.0f32).abs() > 1.0e-3f32 ||
+      (wideLatinWidth - 24.0f32).abs() > 1.0e-3f32 ||
+      (chineseWidth - 24.0f32).abs() > 1.0e-3f32 ||
+      (combiningWidth - 6.0f32).abs() > 1.0e-3f32 ||
+      truncatedMonospaceWidth > 36.0f32 || truncatedMonospace.utf8 != b"abc..."
+  ) {
+    return 116u32
+  }
+  var sawMonospaceRegular = false
+  var sawMonospaceBold = false
+  for (i in 0u64 until runtime.prevScene.monoSprites.len) {
+    val textureId = runtime.prevScene.monoSprites[i].textureId
+    if (textureId == VIRTUAL_FONT_TEX_MONO_REGULAR) { sawMonospaceRegular = true }
+    if (textureId == VIRTUAL_FONT_TEX_MONO_BOLD) { sawMonospaceBold = true }
+  }
+  if (!sawMonospaceRegular || !sawMonospaceBold) { return 117u32 }
+
+  // Frame 2 (PaintSink): verify fontId == 1 and spanFlags bits (2 = mono, 3 = mono+bold)
+  var paintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = uiStepFast(
+      paintSinkRuntime,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      paintText(10.0f32, 10.0f32, "prop", 14.0f32, 0x1111_11ffu32, false, false)
+      paintText(10.0f32, 30.0f32, "mono", 14.0f32, 0x1111_11ffu32, false, true)
+      paintText(10.0f32, 50.0f32, "mbold", 14.0f32, 0x1111_11ffu32, true, true)
+    }
+  }
+  var sawProportionalOperation = false
+  var sawMonospaceOperation = false
+  var sawMonospaceBoldOperation = false
+  var paintSinkOffset = 0u64
+  while (paintSinkOffset < paintBytes.len) decreases (paintBytes.len - paintSinkOffset) {
+    val decoded = decodePaintOp(paintBytes, paintSinkOffset) ?: break
+    paintSinkOffset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.DrawGlyphSpan -> {
+        if (operation.fontId == 0u32 && operation.spanFlags == 0u32 && operation.utf8 == b"prop") {
+          sawProportionalOperation = true
+        }
+        if (operation.fontId == 1u32 && operation.spanFlags == 2u32 && operation.utf8 == b"mono") {
+          sawMonospaceOperation = true
+        }
+        if (operation.fontId == 1u32 && operation.spanFlags == 3u32 && operation.utf8 == b"mbold") {
+          sawMonospaceBoldOperation = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (
+    !sawProportionalOperation || !sawMonospaceOperation || !sawMonospaceBoldOperation ||
+      !psIsBalanced(paintSinkRuntime.prevPaintSink)
+  ) {
+    return 118u32
+  }
+
+  // Frame 3 & 4: setFontConfig updates state, scales text, emits PlatformCmd.SetFontConfig, invalidates memo
+  var fontConfigurationRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var memoBuilds = 0u32
+  var scaledSize = 0.0f32
+  var scaledWidth = 0.0f32
+  var gotFamily = ""
+  var gotMonospace = ""
+  var gotScale = 0.0f32
+  // Prime memo on frame 1
+  {
+    val _ = uiStepFast(
+      fontConfigurationRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      memo("fc_memo", true, 42u64) {
+        memoBuilds = memoBuilds +% 1u32
+        val _ = allocRect(100.0f32, 24.0f32)
+        paintText(0.0f32, 0.0f32, "hello", 10.0f32, 0x1111_11ffu32, false, true)
+      }
+    }
+  }
+  // Frame 2: call setFontConfig -> emits SetFontConfig, invalidates memo immediately, scales measurement
+  val secondFrame = uiStepFast(
+    fontConfigurationRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setFontConfig("Inter", "JetBrains Mono", 1.5f32)
+    gotFamily = fontFamily()
+    gotMonospace = monoFontFamily()
+    gotScale = fontScale()
+    scaledSize = scaledFontSize(10.0f32)
+    scaledWidth = measureText("ab", 10.0f32, true).width
+    memo("fc_memo", true, 42u64) {
+      memoBuilds = memoBuilds +% 1u32
+      val _ = allocRect(100.0f32, 24.0f32)
+      paintText(0.0f32, 0.0f32, "hello", 10.0f32, 0x1111_11ffu32, false, true)
+    }
+  }
+  var sawSetFontCommand = false
+  var commandOffset = 0u64
+  while (commandOffset < platformCommands.len) decreases (platformCommands.len - commandOffset) {
+    val decoded = decodePlatformCmd(platformCommands, commandOffset) ?: break
+    commandOffset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetFontConfig -> {
+        if (command.family == b"Inter" && command.monospaceFamily == b"JetBrains Mono") {
+          sawSetFontCommand = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (
+    !sawSetFontCommand || !secondFrame.isBoundary || secondFrame.header.nextFrameDelayMs != 0u64 ||
+      gotFamily.utf8 != b"Inter" || gotMonospace.utf8 != b"JetBrains Mono" ||
+      (gotScale - 1.5f32).abs() > 1.0e-3f32 || (scaledSize - 15.0f32).abs() > 1.0e-3f32 ||
+      (scaledWidth - 18.0f32).abs() > 1.0e-3f32 || memoBuilds != 2u32
+  ) {
+    return 119u32
+  }
+
+  // Frame 3: same setFontConfig is a no-op (no duplicate PlatformCmd), envBoundary catches prevFontEpoch != fontEpoch
+  val thirdFrame = uiStepFast(
+    fontConfigurationRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setFontConfig("Inter", "JetBrains Mono", 1.5f32)
+    memo("fc_memo", true, 42u64) {
+      memoBuilds = memoBuilds +% 1u32
+      val _ = allocRect(100.0f32, 24.0f32)
+    }
+  }
+  if (!thirdFrame.isBoundary || platformCommands.len != 0u64 || memoBuilds != 3u32) {
+    return 120u32
+  }
+
+  // Frame 4: steady state -> memo hits cleanly!
+  val fourthFrame = uiStepFast(
+    fontConfigurationRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    setFontConfig("Inter", "JetBrains Mono", 1.5f32)
+    memo("fc_memo", true, 42u64) {
+      memoBuilds = memoBuilds +% 1u32
+      val _ = allocRect(100.0f32, 24.0f32)
+    }
+  }
+  if (fourthFrame.isBoundary || fourthFrame.memoHits < 1u32 || memoBuilds != 3u32) {
+    return 121u32
+  }
+
+  // Runtime codec roundtrip preserves fontFamily, monoFontFamily, fontScaleBits, fontEpoch
+  var wire = Bytes()
+  encodeUiRuntime(wire, fontConfigurationRuntime)
+  var decodedRuntime = decodeUiRuntime(wire, 0u64) ?: return 122u32
+  if (
+    decodedRuntime.fontFamily.utf8 != b"Inter" ||
+      decodedRuntime.monoFontFamily.utf8 != b"JetBrains Mono" ||
+      decodedRuntime.fontScaleBits != f32ToBits(1.5f32) ||
+      decodedRuntime.fontEpoch != fontConfigurationRuntime.fontEpoch ||
+      decodedRuntime.fontConfigSynced
+  ) {
+    return 123u32
+  }
+
+  // Restored runtime + same setFontConfig re-emits PlatformCmd.SetFontConfig once, then stays silent
+  {
+    val _ = uiStepFast(
+      decodedRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      setFontConfig("Inter", "JetBrains Mono", 1.5f32)
+    }
+  }
+  var sawRestoredCommand = false
+  var restoredOffset = 0u64
+  while (restoredOffset < platformCommands.len) decreases (platformCommands.len - restoredOffset) {
+    val decoded = decodePlatformCmd(platformCommands, restoredOffset) ?: break
+    restoredOffset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetFontConfig -> {
+        if (command.family == b"Inter" && command.monospaceFamily == b"JetBrains Mono") {
+          sawRestoredCommand = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!sawRestoredCommand || !decodedRuntime.fontConfigSynced) { return 125u32 }
+  {
+    val _ = uiStepFast(
+      decodedRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      setFontConfig("Inter", "JetBrains Mono", 1.5f32)
+    }
+  }
+  if (platformCommands.len != 0u64) { return 126u32 }
+
+  // Restored runtime without calling setFontConfig still re-syncs custom families on next frame, once
+  var decodedRuntimeWithoutCall = decodeUiRuntime(wire, 0u64) ?: return 127u32
+  {
+    val _ = uiStepFast(
+      decodedRuntimeWithoutCall,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      paintText(0.0f32, 0.0f32, "hi", 14.0f32, 0x1111_11ffu32, false, true)
+    }
+  }
+  var sawAutomaticSynchronization = false
+  var automaticSynchronizationOffset = 0u64
+  while (automaticSynchronizationOffset < platformCommands.len) decreases (
+    platformCommands.len - automaticSynchronizationOffset
+  ) {
+    val decoded = decodePlatformCmd(platformCommands, automaticSynchronizationOffset) ?: break
+    automaticSynchronizationOffset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetFontConfig -> {
+        if (command.family == b"Inter" && command.monospaceFamily == b"JetBrains Mono") {
+          sawAutomaticSynchronization = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!sawAutomaticSynchronization || !decodedRuntimeWithoutCall.fontConfigSynced) {
+    return 128u32
+  }
+  val _ = uiStepFast(
+    decodedRuntimeWithoutCall,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    paintText(0.0f32, 0.0f32, "hi", 14.0f32, 0x1111_11ffu32, false, true)
+  }
+  if (platformCommands.len != 0u64) { return 129u32 }
+
+  // Font scale clamping to [0.5, 2.5] and sanitization of invalid values
+  if (
+    (validFontScale(0.1f32) - 0.5f32).abs() > 1.0e-4f32 ||
+      (validFontScale(4.0f32) - 2.5f32).abs() > 1.0e-4f32 ||
+      (validFontScale(-2.0f32) - 1.0f32).abs() > 1.0e-4f32 ||
+      (validFontScale(F32.fromBits(0x7fc0_0000u32)) - 1.0f32).abs() > 1.0e-4f32
+  ) {
+    return 124u32
+  }
+
+  1u32
+}

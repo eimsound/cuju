@@ -1,0 +1,77 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Uniform-height virtual list.
+
+impl Ui {
+  // virtualList (uses proven virtualListVisibleRange + key(itemIndex))
+  fun virtualList(
+    &mut this,
+    id: String,
+    itemCount: U32,
+    itemHeight: F32,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    overscan: U32 = 2u32,
+    itemBuilder: (&mut Ui).(U32) -> Unit
+  ): VisibleRange {
+    val nodeId = childId(id)
+    val rowHeight = f32Max(1.0f32, itemHeight)
+    val totalHeight = itemCount.toF32() * rowHeight
+    val maxScroll = f32Max(0.0f32, totalHeight - viewportHeight)
+
+    var scrollY = 0.0f32
+    val _ = withSlotBytesOfKind(nodeId, SlotKind.Scroll) { payload ->
+        val scrollYOption = readF32Bits(payload, 0u64)
+      if (scrollYOption != null) { scrollY = scrollYOption }
+    }
+    val viewport = collectionViewport(this, id, viewportWidth, viewportHeight)
+    scrollY = collectionWheelOffset(this, viewport, scrollY, maxScroll, false)
+
+    val rowHeightPixels = f32Max(1.0f32, f32Round(rowHeight)).truncU32()
+    val scrollYPixels = f32Max(0.0f32, f32Floor(scrollY)).truncU32()
+    val viewportHeightPixels = f32Max(1.0f32, f32Ceil(viewportHeight)).truncU32()
+    val range = virtualListVisibleRange(
+      itemCount,
+      rowHeightPixels,
+      scrollYPixels,
+      viewportHeightPixels,
+      overscan
+    )
+
+    val palette = theme()
+    val listId = id.share()
+    val containerScrollY = scrollY - range.startIndex.toF32() * rowHeight
+    scrollContainer(
+      listId,
+      viewportWidth,
+      viewportHeight,
+      0.0f32,
+      0.0f32,
+      containerScrollY,
+      A11yRole.List,
+      "",
+      Style(
+        bg = palette.surfaceSecondary,
+        border = palette.border,
+        borderWidth = palette.borderWidth,
+        radius = palette.radiusControl
+      )
+    ) {
+      for (index in range.startIndex until range.endIndex) {
+        key(index.toU64()) {
+          itemBuilder(this, index)
+        }
+      }
+    }
+
+    // Persist scroll state in SlotTable
+    var payload = Bytes()
+    writeF32Bits(payload, scrollY)
+    writeF32Bits(payload, totalHeight)
+    putSlot(nodeId, SlotKind.Scroll, payload)
+    range
+  }
+}

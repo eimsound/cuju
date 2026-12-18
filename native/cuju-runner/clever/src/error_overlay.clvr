@@ -1,0 +1,365 @@
+package cuju.runner.clever
+
+// Pure developer Error Overlay scene composition (scrim, centered card, header,
+// wrapped body text, footer hint, viewport clip, and damage rect).
+
+/// Wraps `text` into at most `maxLines` lines of at most `maxCharacters` codepoints each
+/// (matching `overlay/text.rs::wrap_lines`) and draws each line directly via `drawBitmapTextRangeWire`.
+@noabort
+internal fun drawWrappedErrorBodyWire(
+  output: &mut Buf<U8>,
+  order: &mut U32,
+  quadCount: &mut U32,
+  clip: U32,
+  x: F32,
+  bodyTop: F32,
+  lineStep: F32,
+  bodyPixelSize: F32,
+  text: &Slice<U8>,
+  maxCharacters: U64,
+  maxLines: U64
+) {
+  if (maxCharacters == 0u64 || maxLines == 0u64) { return }
+  var emitted = 0u64
+  var lineStart = 0u64
+
+  while (lineStart < text.len && emitted < maxLines) decreases (text.len -% lineStart) {
+    // Find end of current raw line (`\n` or `\r\n`, matching Rust `str::lines()`).
+    var newlinePosition = lineStart
+    while (newlinePosition < text.len && text[newlinePosition] != 10u8) decreases (
+      text.len -% newlinePosition
+    ) {
+      newlinePosition = newlinePosition +% 1u64
+    }
+    val rawEnd =
+      if (newlinePosition > lineStart && newlinePosition < text.len && text[newlinePosition -% 1u64] == 13u8) {
+        newlinePosition -% 1u64
+      } else {
+        newlinePosition
+      }
+    val nextLineStart =
+      if (newlinePosition < text.len) { newlinePosition +% 1u64 } else { text.len }
+
+    val trimmedEnd = trimEndRange(text, lineStart, rawEnd)
+    var chunkStart = lineStart
+    while (chunkStart < trimmedEnd && emitted < maxLines) decreases (trimmedEnd -% chunkStart) {
+      val chunkEnd = advanceCodepointsInRange(text, chunkStart, trimmedEnd, maxCharacters)
+      val y = bodyTop + emitted.toF32() * lineStep
+      drawBitmapTextRangeWire(
+        output,
+        order,
+        quadCount,
+        clip,
+        x,
+        y,
+        bodyPixelSize,
+        0.95f32,
+        0.85f32,
+        0.85f32,
+        0.96f32,
+        text,
+        chunkStart,
+        chunkEnd
+      )
+      emitted = emitted +% 1u64
+      chunkStart = chunkEnd
+    }
+
+    lineStart = nextLineStart
+  }
+
+  if (emitted == 0u64) {
+    val fallback = b"(NO ERROR DETAILS)"
+    drawBitmapTextWire(
+      output,
+      order,
+      quadCount,
+      clip,
+      x,
+      bodyTop,
+      bodyPixelSize,
+      0.95f32,
+      0.85f32,
+      0.85f32,
+      0.96f32,
+      fallback.sub(0u64, fallback.len)
+    )
+  }
+}
+
+/// Composes the development Error Overlay into the overlay binary wire format
+/// (exact match with `overlay/error.rs::compose_error_overlay`).
+@noabort
+internal fun composeErrorOverlayWireImpl(
+  width: U32,
+  height: U32,
+  scaleBits: U32,
+  clipIndex: U32,
+  startOrder: U32,
+  hasExistingDamage: U32,
+  title: &Slice<U8>,
+  message: &Slice<U8>,
+  hint: &Slice<U8>
+): Bytes {
+  var output = Bytes()
+  if (width == 0u32 || height == 0u32) {
+    output.pushLe32(0u32)
+    return output
+  }
+
+  val scale = F32.fromBits(sanitizeScaleImpl(scaleBits))
+  val viewportWidth = width.toF32()
+  val viewportHeight = height.toF32()
+  val damageFlag = if (hasExistingDamage != 0u32) { 1u32 } else { 0u32 }
+  beginOverlayWire(output, viewportWidth, viewportHeight, damageFlag, 0u32, 0u32, width, height)
+
+  var order = startOrder
+  var quadCount = 0u32
+
+  // 1. Full-viewport dark scrim backdrop
+  pushSolidQuadWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    0.0f32,
+    0.0f32,
+    viewportWidth,
+    viewportHeight,
+    0.05f32,
+    0.05f32,
+    0.08f32,
+    0.84f32
+  )
+
+  // 2. Centered error card geometry
+  val margin = minF32(minF32(24.0f32 * scale, viewportWidth * 0.08f32), viewportHeight * 0.08f32)
+  val cardWidth = maxF32(minF32(viewportWidth - margin * 2.0f32, 760.0f32 * scale), 1.0f32)
+  val cardHeight = maxF32(minF32(viewportHeight - margin * 2.0f32, 360.0f32 * scale), 1.0f32)
+  val cardX = maxF32((viewportWidth - cardWidth) * 0.5f32, 0.0f32)
+  val cardY = maxF32((viewportHeight - cardHeight) * 0.5f32, 0.0f32)
+  val radius = minF32(10.0f32 * scale, cardHeight * 0.15f32)
+  val headerHeight = minF32(36.0f32 * scale, cardHeight * 0.35f32)
+
+  // 3. Red-bordered card plus its red header bar
+  val borderWidth = 2.0f32 * scale
+  pushQuadWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    cardX,
+    cardY,
+    cardWidth,
+    cardHeight,
+    0.11f32,
+    0.11f32,
+    0.15f32,
+    0.98f32,
+    0.88f32,
+    0.24f32,
+    0.28f32,
+    0.95f32,
+    radius,
+    radius,
+    radius,
+    radius,
+    borderWidth,
+    borderWidth,
+    borderWidth,
+    borderWidth
+  )
+  pushQuadWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    cardX,
+    cardY,
+    cardWidth,
+    headerHeight,
+    0.78f32,
+    0.16f32,
+    0.21f32,
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    radius,
+    radius,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32
+  )
+
+  // 4. Header title text
+  val titlePixelSize = maxF32(2.0f32 * scale, 1.0f32)
+  val padding = 14.0f32 * scale
+  val titleY = cardY + maxF32((headerHeight - 7.0f32 * titlePixelSize) * 0.5f32, 2.0f32)
+  val maxTitleCharacters =
+    maxU64(f32FloorToU32((cardWidth - padding * 2.0f32) / (6.0f32 * titlePixelSize)).toU64(), 1u64)
+  var truncatedTitle = Bytes()
+  truncateLineInto(title, maxTitleCharacters, truncatedTitle)
+  drawBitmapTextWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    cardX + padding,
+    titleY,
+    titlePixelSize,
+    1.0f32,
+    0.96f32,
+    0.96f32,
+    1.0f32,
+    truncatedTitle.sub(0u64, truncatedTitle.len)
+  )
+
+  // 5. Wrapped error body lines
+  val bodyPixelSize = maxF32(1.5f32 * scale, 1.0f32)
+  val lineStep = 11.0f32 * bodyPixelSize
+  val bodyTop = cardY + headerHeight + 14.0f32 * scale
+  val footerHeight = 26.0f32 * scale
+  val bodyBottom = maxF32(cardY + cardHeight - footerHeight - 8.0f32 * scale, bodyTop)
+  val rawMaximumLines = f32FloorToU32((bodyBottom - bodyTop) / lineStep).toU64()
+  val maxLines = minU64(maxU64(rawMaximumLines, 1u64), 10u64)
+  val maxBodyCharacters =
+    maxU64(f32FloorToU32((cardWidth - padding * 2.0f32) / (6.0f32 * bodyPixelSize)).toU64(), 1u64)
+
+  drawWrappedErrorBodyWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    cardX + padding,
+    bodyTop,
+    lineStep,
+    bodyPixelSize,
+    message,
+    maxBodyCharacters,
+    maxLines
+  )
+
+  // 6. Footer hint strip + hint text
+  val footerY = maxF32(cardY + cardHeight - footerHeight, cardY + headerHeight)
+  pushQuadWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    cardX + 2.0f32 * scale,
+    footerY,
+    maxF32(cardWidth - 4.0f32 * scale, 0.0f32),
+    maxF32(footerHeight - 2.0f32 * scale, 0.0f32),
+    0.16f32,
+    0.16f32,
+    0.21f32,
+    0.96f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    radius,
+    radius,
+    0.0f32,
+    0.0f32,
+    0.0f32,
+    0.0f32
+  )
+  val hintPixelSize = maxF32(1.25f32 * scale, 1.0f32)
+  val maxHintCharacters =
+    maxU64(f32FloorToU32((cardWidth - padding * 2.0f32) / (6.0f32 * hintPixelSize)).toU64(), 1u64)
+  var truncatedHint = Bytes()
+  truncateLineInto(hint, maxHintCharacters, truncatedHint)
+  drawBitmapTextWire(
+    output,
+    order,
+    quadCount,
+    clipIndex,
+    cardX + padding,
+    footerY + maxF32((footerHeight - 7.0f32 * hintPixelSize) * 0.5f32, 1.0f32),
+    hintPixelSize,
+    0.72f32,
+    0.84f32,
+    0.98f32,
+    0.95f32,
+    truncatedHint.sub(0u64, truncatedHint.len)
+  )
+
+  finishOverlayWire(output, quadCount)
+  output
+}
+
+test "errorOverlay card layout scrim and empty message fallback" {
+  val title = b"COMPILE ERROR (GEN 2)"
+  val message = b"error: mismatched types"
+  val hint = b"FIX ERROR AND SAVE TO AUTO-RELOAD"
+
+  // Zero-sized viewport returns applied = 0
+  val zeroWire = composeErrorOverlayWireImpl(
+    0u32,
+    720u32,
+    (1.0f32).toBits(),
+    0u32,
+    1u32,
+    0u32,
+    title.sub(0u64, title.len),
+    message.sub(0u64, message.len),
+    hint.sub(0u64, hint.len)
+  )
+  check(zeroWire.loadLe32(0u64) == 0u32)
+
+  // 1280x720 viewport caps card at 760x360 and centers it
+  val wire = composeErrorOverlayWireImpl(
+    1280u32,
+    720u32,
+    (1.0f32).toBits(),
+    0u32,
+    1u32,
+    1u32,
+    title.sub(0u64, title.len),
+    message.sub(0u64, message.len),
+    hint.sub(0u64, hint.len)
+  )
+  check(wire.loadLe32(0u64) == 1u32)
+  check(wire.loadLe32(52u64) == 1u32)
+  check(wire.loadLe32(64u64) == 1280u32)
+  check(wire.loadLe32(68u64) == 720u32)
+  val quadCount = wire.loadLe32(72u64)
+  check(quadCount > 10u32)
+  check(wire.len == OVERLAY_WIRE_HEADER_BYTES +% quadCount.toU64() *% 96u64)
+
+  // Quad 0 = scrim [0, 0, 1280, 720]
+  val quadZeroOffset = OVERLAY_WIRE_HEADER_BYTES
+  check(wire.loadLe32(quadZeroOffset +% 16u64) == (0.0f32).toBits())
+  check(wire.loadLe32(quadZeroOffset +% 24u64) == (1280.0f32).toBits())
+  check(wire.loadLe32(quadZeroOffset +% 28u64) == (720.0f32).toBits())
+
+  // Quad 1 = centered card [260, 180, 760, 360]
+  val quadOneOffset = OVERLAY_WIRE_HEADER_BYTES +% 96u64
+  check(wire.loadLe32(quadOneOffset +% 16u64) == (260.0f32).toBits())
+  check(wire.loadLe32(quadOneOffset +% 20u64) == (180.0f32).toBits())
+  check(wire.loadLe32(quadOneOffset +% 24u64) == (760.0f32).toBits())
+  check(wire.loadLe32(quadOneOffset +% 28u64) == (360.0f32).toBits())
+
+  // Blank message emits fallback "(NO ERROR DETAILS)" quads
+  val emptyMessage = b"   \n\t\n"
+  val fallbackWire = composeErrorOverlayWireImpl(
+    640u32,
+    480u32,
+    (1.0f32).toBits(),
+    0u32,
+    1u32,
+    0u32,
+    title.sub(0u64, title.len),
+    emptyMessage.sub(0u64, emptyMessage.len),
+    hint.sub(0u64, hint.len)
+  )
+  check(fallbackWire.loadLe32(72u64) > 20u32)
+}

@@ -1,0 +1,395 @@
+package cuju.vulkan.clever
+
+// C/Rust FFI entry points for `cuju-vulkan` CPU batching, blur kernel, geometry, and damage planning.
+// All floating-point values cross FFI as IEEE-754 `U32` bit patterns; all slice records are zero-padding PODs.
+// Declared here in the entry module so `clever rust --trap=return` emits bare struct names directly.
+
+/// Zero-padding 16-byte FFI representation of `PxRect` (two's-complement bit patterns).
+@derive(Eq, Show)
+data FfiPxRect(val xBits: U32, val yBits: U32, val widthBits: U32, val heightBits: U32)
+
+/// Zero-padding 16-byte FFI tap matching `[f32; 4]` in `BlurUniforms::taps`.
+@derive(Eq, Show)
+data BlurTapFfi(val offsetBits: U32, val weightBits: U32, val padding0: U32, val padding1: U32)
+
+/// Zero-padding 8-byte sort key `(layer, order)`.
+@derive(Eq, Show)
+data PrimSortKey(val layer: U32, val order: U32)
+
+/// Zero-padding 16-byte clip bounding box in F32 bit patterns.
+@derive(Eq, Show)
+data ClipBoundsFfi(val xBits: U32, val yBits: U32, val widthBits: U32, val heightBits: U32)
+
+/// Zero-padding 32-byte clip bounds + affine scale/translate transform in F32 bit patterns.
+@derive(Eq, Show)
+data ClipTransformFfi(
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32,
+  val transform0Bits: U32,
+  val transform1Bits: U32,
+  val transform2Bits: U32,
+  val padding: U32
+)
+
+/// Zero-padding 48-byte layer composite input for layer rectangle planning.
+@derive(Eq, Show)
+data LayerCompPlanInput(
+  val layer: U32,
+  val source: U32,
+  val clip: U32,
+  val flags: U32,
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32,
+  val contentXBits: U32,
+  val contentYBits: U32,
+  val contentWidthBits: U32,
+  val contentHeightBits: U32
+)
+
+/// Zero-padding 32-byte per-layer plan (rectangle, batch range, backdrop blur flag).
+@derive(Eq, Show)
+data LayerPlanFfi(
+  val rectangleXBits: U32,
+  val rectangleYBits: U32,
+  val rectangleWidthBits: U32,
+  val rectangleHeightBits: U32,
+  val batchStart: U32,
+  val batchCount: U32,
+  val hasBackdropBlur: U32,
+  val padding: U32
+)
+
+/// Zero-padding 12-byte primitive entry for contiguous batch construction.
+@derive(Eq, Show)
+data BatchItemKey(val layer: U32, val order: U32, val textureId: U32)
+
+/// Zero-padding 16-byte instanced draw batch.
+@derive(Eq, Show)
+data DrawBatchFfi(val kind: U32, val firstInstance: U32, val count: U32, val textureId: U32)
+
+/// Zero-padding 40-byte path fill input for coverage packing.
+@derive(Eq, Show)
+data PathPackInput(
+  val clip: U32,
+  val layer: U32,
+  val inputVertexStart: U32,
+  val rawVertexCount: U32,
+  val fillRule: U32,
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32,
+  val padding: U32
+)
+
+/// Zero-padding 48-byte per-path packing decision.
+@derive(Eq, Show)
+data PathPackResult(
+  val visible: U32,
+  val coverageLayer: U32,
+  val dxBits: U32,
+  val dyBits: U32,
+  val scissorXBits: U32,
+  val scissorYBits: U32,
+  val scissorWidthBits: U32,
+  val scissorHeightBits: U32,
+  val inputVertexStart: U32,
+  val outputVertexStart: U32,
+  val vertexCount: U32,
+  val evenOdd: U32
+)
+
+/// Zero-padding 24-byte summary of packed path coverage atlas dimensions.
+@derive(Eq, Show)
+data PathAtlasSummary(
+  val textureWidth: U32,
+  val textureHeight: U32,
+  val textureLayers: U32,
+  val totalOutputVertices: U32,
+  val drawCount: U32,
+  val padding: U32
+)
+
+/// Zero-padding 16-byte input path vertex matching `cuju_platform::PathVertex`.
+@derive(Eq, Show)
+data PathVertexInFfi(val xBits: U32, val yBits: U32, val uBits: U32, val vBits: U32)
+
+/// Zero-padding 8-byte transformed XY vertex matching `[f32; 2]`.
+@derive(Eq, Show)
+data PathVertexOutFfi(val xBits: U32, val yBits: U32)
+
+/// Zero-padding 16-byte input damage rectangle matching `cuju_platform::DamageRect`.
+@derive(Eq, Show)
+data DamageRectFfi(val xBits: U32, val yBits: U32, val width: U32, val height: U32)
+
+/// Zero-padding 32-byte backdrop blur descriptor extracted from `LayerComposite`.
+@derive(Eq, Show)
+data BackdropBlurFfi(
+  val layer: U32,
+  val flags: U32,
+  val sigmaBits: U32,
+  val padding: U32,
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32
+)
+
+/// Zero-padding 40-byte persistent ring-buffer header.
+@derive(Eq, Show)
+data DamageHistoryHeader(
+  val currentFrameId: U64,
+  val lastWidth: U32,
+  val lastHeight: U32,
+  val hasLastClear: U32,
+  val lastClear0: U32,
+  val lastClear1: U32,
+  val lastClear2: U32,
+  val lastClear3: U32,
+  val padding: U32
+)
+
+/// Zero-padding 16-byte metadata for one ring-buffer slot.
+@derive(Eq, Show)
+data DamageSlotMeta(val frameId: U64, val fullRedraw: U32, val rectangleCount: U32)
+
+/// Zero-padding 24-byte result of `damageRecordFrame`.
+@derive(Eq, Show)
+data DamageRecordOut(
+  val frameId: U64,
+  val slot: U32,
+  val fullRedraw: U32,
+  val rectangleCount: U32,
+  val padding: U32
+)
+
+/// Zero-padding 8-byte result of `damagePlanForTarget`.
+@derive(Eq, Show)
+data DamagePlanOutput(val plan: U32, val rectangleCount: U32)
+
+export fun vk_px_rect_cover(
+  xBits: U32,
+  yBits: U32,
+  widthBits: U32,
+  heightBits: U32
+): FfiPxRect =
+  pxRectToFfi(
+    pxRectCover(
+      F32.fromBits(xBits),
+      F32.fromBits(yBits),
+      F32.fromBits(widthBits),
+      F32.fromBits(heightBits)
+    )
+  )
+
+export fun vk_px_rect_intersect(first: &FfiPxRect, second: &FfiPxRect): FfiPxRect =
+  pxRectToFfi(pxRectIntersect(pxRectFromFfi(first), pxRectFromFfi(second)))
+
+export fun vk_px_rect_inflate(rectangle: &FfiPxRect, amountBits: U32): FfiPxRect =
+  pxRectToFfi(pxRectInflate(pxRectFromFfi(rectangle), amountBits.truncI32()))
+
+export fun vk_compute_blur_taps(sigmaBits: U32, outputTaps: &mut Slice<BlurTapFfi>): U32 =
+  computeBlurTaps(F32.fromBits(sigmaBits), outputTaps)
+
+export fun vk_sort_prim_indices(
+  keys: &Slice<PrimSortKey>,
+  outputIndices: &mut Slice<U32>,
+  scratch: &mut Slice<U32>
+): U32 = sortPrimIndices(keys, outputIndices, scratch)
+
+export fun vk_plan_layer_rects(
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  maxPrimitiveLayer: U32,
+  clips: &Slice<ClipBoundsFfi>,
+  layers: &Slice<LayerCompPlanInput>,
+  outputPlans: &mut Slice<LayerPlanFfi>
+): U32 = planLayerRects(surfaceWidth, surfaceHeight, maxPrimitiveLayer, clips, layers, outputPlans)
+
+export fun vk_build_draw_batches(
+  layerCount: U32,
+  kindCounts: &Slice<U32>,
+  items: &Slice<BatchItemKey>,
+  outputBatches: &mut Slice<DrawBatchFfi>,
+  outputPlans: &mut Slice<LayerPlanFfi>
+): U32 = buildDrawBatches(layerCount, kindCounts, items, outputBatches, outputPlans)
+
+export fun vk_pack_path_coverage(
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  maxTextureSize: U32,
+  totalInputVertices: U32,
+  clips: &Slice<ClipTransformFfi>,
+  layerPlans: &Slice<LayerPlanFfi>,
+  paths: &Slice<PathPackInput>,
+  outputResults: &mut Slice<PathPackResult>
+): PathAtlasSummary =
+  packPathCoverage(
+    surfaceWidth,
+    surfaceHeight,
+    maxTextureSize,
+    totalInputVertices,
+    clips,
+    layerPlans,
+    paths,
+    outputResults
+  )
+
+export fun vk_transform_path_vertices(
+  paths: &Slice<PathPackInput>,
+  results: &Slice<PathPackResult>,
+  clips: &Slice<ClipTransformFfi>,
+  inputVertices: &Slice<PathVertexInFfi>,
+  outputVertices: &mut Slice<PathVertexOutFfi>
+): U32 = transformPathVertices(paths, results, clips, inputVertices, outputVertices)
+
+export fun vk_damage_reset(
+  header: &mut DamageHistoryHeader,
+  slots: &mut Slice<DamageSlotMeta>
+): U32 = damageReset(header, slots)
+
+export fun vk_damage_record_frame(
+  header: &mut DamageHistoryHeader,
+  slots: &mut Slice<DamageSlotMeta>,
+  width: U32,
+  height: U32,
+  clear0: U32,
+  clear1: U32,
+  clear2: U32,
+  clear3: U32,
+  damageRectangles: &Slice<DamageRectFfi>,
+  outputClampedRectangles: &mut Slice<FfiPxRect>
+): DamageRecordOut =
+  damageRecordFrame(
+    header,
+    slots,
+    width,
+    height,
+    clear0,
+    clear1,
+    clear2,
+    clear3,
+    damageRectangles,
+    outputClampedRectangles
+  )
+
+export fun vk_damage_plan_for_target(
+  header: &DamageHistoryHeader,
+  slots: &Slice<DamageSlotMeta>,
+  targetFrameId: U64,
+  width: U32,
+  height: U32,
+  slotRectangleOffsets: &Slice<U32>,
+  allSlotRectangles: &Slice<FfiPxRect>,
+  composites: &Slice<BackdropBlurFfi>,
+  workBuffer: &mut Slice<FfiPxRect>,
+  outputRectangles: &mut Slice<FfiPxRect>
+): DamagePlanOutput =
+  damagePlanForTarget(
+    header,
+    slots,
+    targetFrameId,
+    width,
+    height,
+    slotRectangleOffsets,
+    allSlotRectangles,
+    composites,
+    workBuffer,
+    outputRectangles
+  )
+
+test "FFI wrappers roundtrip geometry, blur, and damage history" {
+  val coveredRectangle = vk_px_rect_cover(
+    1.5f32.toBits(),
+    2.25f32.toBits(),
+    10.0f32.toBits(),
+    20.0f32.toBits()
+  )
+  checkEq(pxRectFromFfi(coveredRectangle), PxRect(1i32, 2i32, 11i32, 21i32))
+
+  var taps = Buf<BlurTapFfi>()
+  taps.resize(MAX_BLUR_TAPS, BlurTapFfi(0u32, 0u32, 0u32, 0u32))
+  checkEq(vk_compute_blur_taps(4.0f32.toBits(), taps.sub(0u64, MAX_BLUR_TAPS)), 7u32)
+
+  var header = damageHeaderDefault()
+  var slots = Buf<DamageSlotMeta>()
+  slots.resize(DAMAGE_HISTORY_LEN, damageSlotDefault())
+  var slotOffsets = Buf<U32>()
+  slotOffsets.resize(DAMAGE_HISTORY_LEN, 0u32)
+  var allRectangles = Buf<FfiPxRect>()
+  var clampBuffer = Buf<FfiPxRect>()
+  clampBuffer.resize(16u64, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var workBuffer = Buf<FfiPxRect>()
+  workBuffer.resize(32u64, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var outputRectangles = Buf<FfiPxRect>()
+  outputRectangles.resize(MAX_DAMAGE_RECTS, FfiPxRect(0u32, 0u32, 0u32, 0u32))
+  var emptyDamage = Buf<DamageRectFfi>()
+  var emptyComposites = Buf<BackdropBlurFfi>()
+
+  val firstRecord = vk_damage_record_frame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    100u32,
+    100u32,
+    0u32,
+    0u32,
+    0u32,
+    1.0f32.toBits(),
+    emptyDamage.sub(0u64, 0u64),
+    clampBuffer.sub(0u64, 16u64)
+  )
+  checkEq(firstRecord.frameId, 1u64)
+
+  var secondDamage = Buf<DamageRectFfi>()
+  secondDamage.push(DamageRectFfi(5u32, 5u32, 10u32, 10u32))
+  val secondRecord = vk_damage_record_frame(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    100u32,
+    100u32,
+    0u32,
+    0u32,
+    0u32,
+    1.0f32.toBits(),
+    secondDamage.sub(0u64, 1u64),
+    clampBuffer.sub(0u64, 16u64)
+  )
+  checkEq(secondRecord.frameId, 2u64)
+  slotOffsets[secondRecord.slot.toU64()] = allRectangles.len.truncU32()
+  allRectangles.push(clampBuffer[0u64])
+
+  val plan = vk_damage_plan_for_target(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    firstRecord.frameId,
+    100u32,
+    100u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 32u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(plan.plan, DAMAGE_PLAN_PARTIAL)
+  checkEq(plan.rectangleCount, 1u32)
+  checkEq(pxRectFromFfi(outputRectangles[0u64]), PxRect(5i32, 5i32, 10i32, 10i32))
+
+  val _resetStatus = vk_damage_reset(header, slots.sub(0u64, DAMAGE_HISTORY_LEN))
+  val afterResetPlan = vk_damage_plan_for_target(
+    header,
+    slots.sub(0u64, DAMAGE_HISTORY_LEN),
+    firstRecord.frameId,
+    100u32,
+    100u32,
+    slotOffsets.sub(0u64, DAMAGE_HISTORY_LEN),
+    allRectangles.sub(0u64, allRectangles.len),
+    emptyComposites.sub(0u64, 0u64),
+    workBuffer.sub(0u64, 32u64),
+    outputRectangles.sub(0u64, MAX_DAMAGE_RECTS)
+  )
+  checkEq(afterResetPlan.plan, DAMAGE_PLAN_FULL)
+}

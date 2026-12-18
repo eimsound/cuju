@@ -1,0 +1,479 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.tree.arena.*
+
+// Smoke test comparing fast and naive retained stepping.
+
+// Look of child 102: fill, border and underline.
+private data DemoLook(
+  val background: ColorF32,
+  val border: ColorF32,
+  val underlineX: F32,
+  val underline: ColorF32
+)
+
+private fun demoLookA(): DemoLook = DemoLook(
+  background = ColorF32(0.14f32, 0.16f32, 0.22f32, 1.0f32),
+  border = ColorF32(0.35f32, 0.40f32, 0.50f32, 1.0f32),
+  underlineX = 8.0f32,
+  underline = ColorF32(0.30f32, 0.65f32, 1.00f32, 1.0f32)
+)
+
+private fun demoLookB(): DemoLook = DemoLook(
+  background = ColorF32(0.24f32, 0.20f32, 0.34f32, 1.0f32),
+  border = ColorF32(0.95f32, 0.70f32, 0.20f32, 1.0f32),
+  underlineX = 24.0f32,
+  underline = ColorF32(1.00f32, 0.35f32, 0.35f32, 1.0f32)
+)
+
+private fun demoEnv(frameId: U64): FrameEnv =
+  FrameEnv(frameId, 800u32, 600u32, f32ToBits(2.0f32), 1u32)
+
+// Resized window and a new theme epoch.
+private fun demoEnvResized(frameId: U64): FrameEnv =
+  FrameEnv(frameId, 1024u32, 768u32, f32ToBits(2.0f32), 2u32)
+
+// Underline moved off-screen, in the B border with the A underline colour.
+private fun demoCulledB(): DemoLook =
+  demoLookB().copy(underlineX = 900.0f32, underline = demoLookA().underline)
+
+private fun makeDemoFrame(
+  environment: FrameEnv,
+  renderMode: U32,
+  look: DemoLook,
+  replaceSecondWithThird: Bool
+): RetainedFrameSpec {
+  val primaryBackground = ColorF32(0.18f32, 0.22f32, 0.30f32, 1.0f32)
+  val primaryBorder = ColorF32(0.50f32, 0.60f32, 0.70f32, 1.0f32)
+  val shadowColor = ColorF32(0.0f32, 0.0f32, 0.0f32, 0.25f32)
+  val rootBackground = ColorF32(0.10f32, 0.10f32, 0.12f32, 1.0f32)
+  val rootBorder = ColorF32(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+  var children = Buf<RetainedChildSpec>()
+  children.push(
+    retainedChildSpecNew(
+      nodeId = 101u64,
+      kind = NodeKind.Button,
+      flags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+      testId = b"btn_primary",
+      size = Size(160.0f32, 36.0f32),
+      background = primaryBackground,
+      borderColor = primaryBorder,
+      borderWidths = edgesUniform(1.0f32),
+      radii = cornerRadiiUniform(6.0f32),
+      hasUnderline = false,
+      underlineOffsetX = 0.0f32,
+      underlineOffsetY = 0.0f32,
+      underlineWidth = 0.0f32,
+      underlineThickness = 0.0f32,
+      underlineColor = primaryBorder,
+      underlineWavy = 0u32,
+      hasShadow = true,
+      shadowSigma = 4.0f32,
+      shadowColor = shadowColor
+    )
+  )
+  if (!replaceSecondWithThird) {
+    children.push(
+      retainedChildSpecNew(
+        nodeId = 102u64,
+        kind = NodeKind.Input,
+        flags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+        testId = b"input_name",
+        size = Size(200.0f32, 32.0f32),
+        background = look.background,
+        borderColor = look.border,
+        borderWidths = edgesUniform(1.0f32),
+        radii = cornerRadiiUniform(4.0f32),
+        hasUnderline = true,
+        underlineOffsetX = look.underlineX,
+        underlineOffsetY = 26.0f32,
+        underlineWidth = 60.0f32,
+        underlineThickness = 2.0f32,
+        underlineColor = look.underline,
+        underlineWavy = 0u32,
+        hasShadow = false,
+        shadowSigma = 0.0f32,
+        shadowColor = shadowColor
+      )
+    )
+  } else {
+    children.push(
+      retainedChildSpecNew(
+        nodeId = 103u64,
+        kind = NodeKind.Box,
+        flags = NODE_FLAG_VISIBLE,
+        testId = b"badge_new",
+        size = Size(120.0f32, 28.0f32),
+        background = ColorF32(0.15f32, 0.55f32, 0.35f32, 1.0f32),
+        borderColor = primaryBorder,
+        borderWidths = edgesUniform(1.0f32),
+        radii = cornerRadiiUniform(8.0f32),
+        hasUnderline = false,
+        underlineOffsetX = 0.0f32,
+        underlineOffsetY = 0.0f32,
+        underlineWidth = 0.0f32,
+        underlineThickness = 0.0f32,
+        underlineColor = primaryBorder,
+        underlineWavy = 0u32,
+        hasShadow = false,
+        shadowSigma = 0.0f32,
+        shadowColor = shadowColor
+      )
+    )
+  }
+
+  RetainedFrameSpec(
+    rootId = 10u64,
+    environment = environment,
+    renderMode = renderMode,
+    clearColorRgba8 = 0x1a1a_20ffu32,
+    padding = edgesUniform(16.0f32),
+    gap = 12.0f32,
+    rootBackground = rootBackground,
+    rootBorderColor = rootBorder,
+    children = children
+  )
+}
+
+private fun verifyPaintStreamDecodes(
+  bytes: &Bytes,
+  expectRetain: Bool,
+  expectDropId: U64
+): Bool {
+  var offset = 0u64
+  var count = 0u32
+  var sawRetain = false
+  var sawDrop = false
+  while (offset < bytes.len) decreases (bytes.len - offset) {
+    val decoded = decodePaintOp(bytes, offset) ?: return false
+    if (paintOpRetainedId(decoded.operation) != 0u64) { sawRetain = true }
+    if (expectDropId != 0u64 && paintOpDroppedId(decoded.operation) == expectDropId) {
+      sawDrop = true
+    }
+    offset = decoded.nextOffset
+    count = count +% 1u32
+  }
+  if (offset != bytes.len || count == 0u32) { return false }
+  if (expectRetain && !sawRetain) { return false }
+  if (expectDropId != 0u64 && !sawDrop) { return false }
+  true
+}
+
+private data StepPair(val fast: StepStats, val naive: StepStats, val fastPaint: Bytes)
+
+// Steps both runtimes through the same frame.
+private fun stepBoth(
+  fast: &mut RetainedRuntime,
+  naive: &mut RetainedRuntime,
+  specification: &RetainedFrameSpec
+): StepPair {
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  val fastStatistics = stepFast(fast, specification, fastScene, fastPaint)
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  val naiveStatistics = stepNaive(naive, specification, naiveScene, naivePaint)
+  StepPair(fastStatistics, naiveStatistics, fastPaint)
+}
+
+private fun sceneFramesEq(fast: &RetainedRuntime, naive: &RetainedRuntime): Bool =
+  arenasLayoutEq(fast.arena, naive.arena) && scenesPrimitivesEq(fast.scene, naive.scene)
+
+// 5-frame differential equivalence in GPU_SCENE mode
+private fun memoSmokeGpuFrames(): U32 {
+  val gpu = RenderMode.GpuScene.discriminant
+  var fast = retainedRuntimeNew()
+  var naive = retainedRuntimeNew()
+
+  // Frame 1: Initial build (boundary -> full rebuild)
+  val frame1 = stepBoth(fast, naive, makeDemoFrame(demoEnv(1u64), gpu, demoLookA(), false))
+  if (
+    !frame1.fast.isBoundary || frame1.fast.fullRebuilds != 2u32 || frame1.fast.memoHits != 0u32 ||
+      frame1.fast.patchHits != 0u32 || frame1.naive.fullRebuilds != 2u32
+  ) {
+    return 10u32
+  }
+  if (!sceneFramesEq(fast, naive)) { return 11u32 }
+
+  // Frame 2: Unchanged props/env -> memoHits == 2, replay GPU span
+  val frame2 = stepBoth(fast, naive, makeDemoFrame(demoEnv(2u64), gpu, demoLookA(), false))
+  if (
+    frame2.fast.isBoundary || frame2.fast.memoHits != 2u32 || frame2.fast.patchHits != 0u32 ||
+      frame2.fast.fullRebuilds != 0u32 || frame2.naive.fullRebuilds != 2u32
+  ) {
+    return 12u32
+  }
+  if (!sceneFramesEq(fast, naive)) { return 13u32 }
+
+  // Frame 3: Appearance-only change (bg/border/underline on child 102) -> patchHits == 1, in-place patch + DamageRect
+  val frame3 = stepBoth(fast, naive, makeDemoFrame(demoEnv(3u64), gpu, demoLookB(), false))
+  if (
+    frame3.fast.isBoundary || frame3.fast.memoHits != 1u32 || frame3.fast.patchHits != 1u32 ||
+      frame3.fast.fullRebuilds != 0u32 || frame3.naive.fullRebuilds != 2u32
+  ) {
+    return 14u32
+  }
+  if (fast.scene.damageRects.len == 0u64) { return 15u32 }
+  // NIT 2: verify HiDPI scale=2.0 rootClip physical dimensions & physical damage rect
+  val rootClip3 = fast.scene.clips[0u64]
+  if (
+    rootClip3.boundsWidth != f32ToBits(800.0f32) || rootClip3.boundsHeight != f32ToBits(600.0f32) ||
+      rootClip3.transformScale != f32ToBits(2.0f32)
+  ) {
+    return 151u32
+  }
+  val damage3 = fast.scene.damageRects[0u64]
+  // Child 102 logical rect is (16, 64, 200, 32) -> physical (32, 128, 400, 64) at scale=2.0
+  if (
+    bitsToI32(damage3.xBits) != 32i32 || bitsToI32(damage3.yBits) != 128i32 ||
+      damage3.width != 400u32 || damage3.height != 64u32
+  ) {
+    return 152u32
+  }
+  if (!sceneFramesEq(fast, naive)) { return 16u32 }
+
+  // Frame 4: Resize + themeEpoch boundary -> forced full rebuild, 0 stale hits
+  val frame4 = stepBoth(fast, naive, makeDemoFrame(demoEnvResized(4u64), gpu, demoLookB(), false))
+  if (
+    !frame4.fast.isBoundary || frame4.fast.fullRebuilds != 2u32 || frame4.fast.memoHits != 0u32 ||
+      frame4.fast.patchHits != 0u32 || frame4.naive.fullRebuilds != 2u32
+  ) {
+    return 17u32
+  }
+  if (!sceneFramesEq(fast, naive)) { return 18u32 }
+
+  // Frame 5: Structural add/remove child (drop 102, add 103) -> memoHits == 1, fullRebuilds == 1, droppedNodes == 1
+  val frame5 = stepBoth(fast, naive, makeDemoFrame(demoEnvResized(5u64), gpu, demoLookB(), true))
+  if (
+    frame5.fast.isBoundary || frame5.fast.memoHits != 1u32 || frame5.fast.fullRebuilds != 1u32 ||
+      frame5.fast.droppedNodes != 1u32 || frame5.naive.fullRebuilds != 2u32
+  ) {
+    return 19u32
+  }
+  if (!sceneFramesEq(fast, naive)) { return 20u32 }
+  1u32
+}
+
+// The same 5 frames in PAINT_SINK mode
+private fun memoSmokePaintFrames(): U32 {
+  val sink = RenderMode.PaintSink.discriminant
+  var fast = retainedRuntimeNew()
+  var naive = retainedRuntimeNew()
+
+  val frame1 = stepBoth(fast, naive, makeDemoFrame(demoEnv(1u64), sink, demoLookA(), false))
+  if (
+    !frame1.fast.isBoundary || frame1.naive.fullRebuilds != 2u32 || !psIsBalanced(fast.paintSink) ||
+      !psIsBalanced(naive.paintSink)
+  ) {
+    return 30u32
+  }
+  if (
+    !arenasLayoutEq(fast.arena, naive.arena) ||
+      !verifyPaintStreamDecodes(frame1.fastPaint, false, 0u64)
+  ) {
+    return 31u32
+  }
+
+  val frame2 = stepBoth(fast, naive, makeDemoFrame(demoEnv(2u64), sink, demoLookA(), false))
+  if (
+    frame2.fast.memoHits != 2u32 || frame2.naive.memoHits != 0u32 ||
+      fast.paintSink.retainCount != 2u32 || !psIsBalanced(fast.paintSink)
+  ) {
+    return 32u32
+  }
+  if (
+    !arenasLayoutEq(fast.arena, naive.arena) ||
+      !verifyPaintStreamDecodes(frame2.fastPaint, true, 0u64)
+  ) {
+    return 33u32
+  }
+
+  val frame3 = stepBoth(fast, naive, makeDemoFrame(demoEnv(3u64), sink, demoLookB(), false))
+  if (
+    frame3.fast.memoHits != 1u32 || frame3.fast.patchHits != 1u32 ||
+      frame3.naive.patchHits != 0u32 ||
+      !psIsBalanced(fast.paintSink)
+  ) {
+    return 34u32
+  }
+  if (
+    !arenasLayoutEq(fast.arena, naive.arena) ||
+      !verifyPaintStreamDecodes(frame3.fastPaint, true, 0u64)
+  ) {
+    return 35u32
+  }
+
+  val frame4 = stepBoth(fast, naive, makeDemoFrame(demoEnvResized(4u64), sink, demoLookB(), false))
+  if (
+    !frame4.fast.isBoundary || frame4.fast.memoHits != 0u32 || frame4.fast.patchHits != 0u32 ||
+      frame4.naive.fullRebuilds != 2u32 || !psIsBalanced(fast.paintSink)
+  ) {
+    return 36u32
+  }
+  if (
+    !arenasLayoutEq(fast.arena, naive.arena) ||
+      !verifyPaintStreamDecodes(frame4.fastPaint, false, 0u64)
+  ) {
+    return 37u32
+  }
+
+  val frame5 = stepBoth(fast, naive, makeDemoFrame(demoEnvResized(5u64), sink, demoLookB(), true))
+  if (
+    frame5.fast.droppedNodes != 1u32 || frame5.naive.fullRebuilds != 2u32 ||
+      !psIsBalanced(fast.paintSink) || !psIsBalanced(naive.paintSink)
+  ) {
+    return 38u32
+  }
+  if (
+    !arenasLayoutEq(fast.arena, naive.arena) ||
+      !verifyPaintStreamDecodes(frame5.fastPaint, true, 102u64)
+  ) {
+    return 39u32
+  }
+  1u32
+}
+
+// The same child under another test id: new props, same appearance.
+private fun withTestId(child: &RetainedChildSpec, testId: Bytes): RetainedChildSpec =
+  retainedChildSpecNew(
+    nodeId = child.nodeId,
+    kind = child.kind,
+    flags = child.flags,
+    testId = testId,
+    size = child.size,
+    background = child.background,
+    borderColor = child.borderColor,
+    borderWidths = child.borderWidths,
+    radii = child.radii,
+    hasUnderline = child.hasUnderline,
+    underlineOffsetX = child.underlineOffsetX,
+    underlineOffsetY = child.underlineOffsetY,
+    underlineWidth = child.underlineWidth,
+    underlineThickness = child.underlineThickness,
+    underlineColor = child.underlineColor,
+    underlineWavy = child.underlineWavy,
+    hasShadow = child.hasShadow,
+    shadowSigma = child.shadowSigma,
+    shadowColor = child.shadowColor
+  )
+
+// Mixed FullRebuild + PatchAppearance frame must clear damageRects (full redraw) & match stepNaive
+private fun memoSmokeMixedRebuild(): U32 {
+  val gpu = RenderMode.GpuScene.discriminant
+  var fast = retainedRuntimeNew()
+  var naive = retainedRuntimeNew()
+  val _ = stepBoth(fast, naive, makeDemoFrame(demoEnv(1u64), gpu, demoLookA(), false))
+  // Frame 2: child 101 changes props (testId changed -> FullRebuild), child 102 changes appearance (PatchAppearance)
+  val base = makeDemoFrame(demoEnv(2u64), gpu, demoLookB(), false)
+  var children = Buf<RetainedChildSpec>()
+  children.push(withTestId(base.children[0u64], b"btn_primary_renamed"))
+  children.push(base.children[1u64].share())
+  val frame2 = stepBoth(fast, naive, base.copy(children = children))
+  // MF-5.3: testId-only change on child 101 invalidated memo -> fullRebuilds == 1, patchHits == 1
+  if (
+    frame2.fast.fullRebuilds != 1u32 || frame2.fast.patchHits != 1u32 ||
+      frame2.naive.fullRebuilds != 2u32
+  ) {
+    return 40u32
+  }
+  // MF-5.1: non-in-place mixed rebuild MUST emit 0 damageRects (full redraw) and match stepNaive
+  if (fast.scene.damageRects.len != 0u64) { return 41u32 }
+  if (!sceneFramesEq(fast, naive)) { return 42u32 }
+  1u32
+}
+
+// MF-5.2: Underline moving culled off-screen -> visible -> culled off-screen must match stepNaive
+private fun memoSmokeCulledUnderline(
+  fast: &mut RetainedRuntime,
+  naive: &mut RetainedRuntime
+): U32 {
+  val gpu = RenderMode.GpuScene.discriminant
+  val culledFirst = demoLookA().copy(underlineX = 900.0f32)
+  val _ = stepBoth(fast, naive, makeDemoFrame(demoEnv(1u64), gpu, culledFirst, false))
+  if (!scenesPrimitivesEq(fast.scene, naive.scene) || fast.scene.underlines.len != 0u64) {
+    return 43u32
+  }
+  // Move underline from culled (x=900) into viewport (x=8)
+  val visible = demoLookA().copy(underline = demoLookB().underline)
+  val frame2 = stepBoth(fast, naive, makeDemoFrame(demoEnv(2u64), gpu, visible, false))
+  if (frame2.fast.fullRebuilds != 1u32 || fast.scene.underlines.len != 1u64) { return 44u32 }
+  if (!scenesPrimitivesEq(fast.scene, naive.scene)) { return 45u32 }
+  // Move underline back off-screen (x=900) -> must fall back to FullRebuild and cull cleanly
+  val frame3 = stepBoth(fast, naive, makeDemoFrame(demoEnv(3u64), gpu, demoCulledB(), false))
+  if (frame3.fast.fullRebuilds != 1u32 || fast.scene.underlines.len != 0u64) { return 46u32 }
+  if (!scenesPrimitivesEq(fast.scene, naive.scene)) { return 47u32 }
+  1u32
+}
+
+// NIT 4: Render mode switch triggers boundary rebuild, and disable/force render flags take effect.
+// Continues from the third frame of `memoSmokeCulledUnderline`.
+private fun memoSmokeRenderFlags(fast: &mut RetainedRuntime, naive: &mut RetainedRuntime): U32 {
+  val gpu = RenderMode.GpuScene.discriminant
+  var sceneOutput = Bytes()
+  var paintOutput = Bytes()
+  val toSink =
+    makeDemoFrame(demoEnv(4u64), RenderMode.PaintSink.discriminant, demoCulledB(), false)
+  val switchStatistics = stepFast(fast, toSink, sceneOutput, paintOutput)
+  if (
+    !switchStatistics.isBoundary || switchStatistics.fullRebuilds != 2u32 ||
+      switchStatistics.memoHits != 0u32
+  ) {
+    return 48u32
+  }
+  // Return to GPU_SCENE (boundary), then exercise DISABLE_MEMO, DISABLE_PATCH, FORCE_FULL_REBUILD
+  val _ = stepBoth(fast, naive, makeDemoFrame(demoEnv(5u64), gpu, demoLookA(), false))
+  val noMemo = stepBoth(
+    fast,
+    naive,
+    makeDemoFrame(demoEnv(6u64), gpu | RENDER_FLAG_DISABLE_MEMO, demoLookA(), false)
+  )
+  if (
+    noMemo.fast.memoHits != 0u32 || noMemo.fast.fullRebuilds != 2u32 ||
+      !scenesPrimitivesEq(fast.scene, naive.scene)
+  ) {
+    return 49u32
+  }
+  val movedSecond = demoLookB().copy(underlineX = 16.0f32)
+  val noPatch = stepBoth(
+    fast,
+    naive,
+    makeDemoFrame(demoEnv(7u64), gpu | RENDER_FLAG_DISABLE_PATCH, movedSecond, false)
+  )
+  if (
+    noPatch.fast.patchHits != 0u32 || noPatch.fast.memoHits != 1u32 ||
+      noPatch.fast.fullRebuilds != 1u32 || !scenesPrimitivesEq(fast.scene, naive.scene)
+  ) {
+    return 50u32
+  }
+  val force = stepBoth(
+    fast,
+    naive,
+    makeDemoFrame(demoEnv(8u64), gpu | RENDER_FLAG_FORCE_FULL_REBUILD, movedSecond, false)
+  )
+  if (
+    force.fast.memoHits != 0u32 || force.fast.patchHits != 0u32 ||
+      force.fast.fullRebuilds != 2u32 || !scenesPrimitivesEq(fast.scene, naive.scene)
+  ) {
+    return 51u32
+  }
+  1u32
+}
+
+fun memoSmoke(): U32 {
+  val gpu = memoSmokeGpuFrames()
+  if (gpu != 1u32) { return gpu }
+  val paint = memoSmokePaintFrames()
+  if (paint != 1u32) { return paint }
+  val mixed = memoSmokeMixedRebuild()
+  if (mixed != 1u32) { return mixed }
+
+  var fast = retainedRuntimeNew()
+  var naive = retainedRuntimeNew()
+  val culled = memoSmokeCulledUnderline(fast, naive)
+  if (culled != 1u32) { return culled }
+  memoSmokeRenderFlags(fast, naive)
+}

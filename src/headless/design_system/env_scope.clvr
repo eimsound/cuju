@@ -1,0 +1,179 @@
+package cuju
+
+import self.core.*
+
+// `Ui` access to the system environment: reading, setting and scoped overrides.
+//
+// Slot-kind policy: the persisted `SystemEnv` record at `DESIGN_ENV_SLOT_ID` is stored and read
+// strictly under `SlotKind.DesignToken` (exempt from the 64-frame `SlotTable` sweep). Live fields
+// (`themeMode`, `accentRgba8`, `reducedMotion`, `scale`, `isRtl`, `localeVersion`) come directly
+// from `Ui` state, while `localeTag` is read strictly from the `SlotKind.DesignToken` slot.
+
+private fun normalizeSystemEnv(environment: &SystemEnv): SystemEnv {
+  val effectiveMode = normalizeThemeMode(environment.themeMode, environment.highContrast)
+  val effectiveHighContrast = environment.highContrast || effectiveMode == ThemeMode.HighContrast
+  SystemEnv(
+    themeMode = effectiveMode,
+    accentColorRgba8 = environment.accentColorRgba8,
+    reducedMotion = environment.reducedMotion,
+    highContrast = effectiveHighContrast,
+    scale = validScale(environment.scale),
+    isRtl = environment.isRtl,
+    localeVersion = environment.localeVersion,
+    localeTag = environment.localeTag.share()
+  )
+}
+
+private fun decodeEnvLocaleTag(payload: &Bytes): String? {
+  val decodedOption = decodeSystemEnv(payload, 0u64)
+  if (decodedOption != null) {
+    Some(decodedOption.localeTag.share())
+  } else {
+    null
+  }
+}
+
+impl Ui {
+  /// Explicitly renews `SlotTable` TTL for the persisted `SystemEnv` slot if present.
+  fun touchSystemEnv(&mut this) {
+    val _ = touchSlotIfPresent(DESIGN_ENV_SLOT_ID)
+  }
+
+  /// Pure read of the active `SystemEnv`. Delegates directly to `systemEnv()` with zero mutation;
+  /// call `touchSystemEnv()` explicitly when TTL renewal is required.
+  fun readSystemEnv(&this): SystemEnv = systemEnv()
+
+  /// Pure read of the active `SystemEnv`. Combines live `Ui` environment fields with the persisted
+  /// `localeTag` from `DESIGN_ENV_SLOT_ID` (strictly `SlotKind.DesignToken`, defaulting to `"en"`).
+  fun systemEnv(&this): SystemEnv {
+    val liveScale = effectiveScale()
+    val liveMode = normalizeThemeMode(themeMode(), themeMode() == ThemeMode.HighContrast)
+    val liveHighContrast = liveMode == ThemeMode.HighContrast
+    var decodedLocaleTag: String? = null
+    val _ = withSlotBytesOfKind(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken) { payload ->
+        decodedLocaleTag = decodeEnvLocaleTag(payload)
+    }
+    SystemEnv(
+      themeMode = liveMode,
+      accentColorRgba8 = accentRgba8(),
+      reducedMotion = reducedMotion(),
+      highContrast = liveHighContrast,
+      scale = liveScale,
+      isRtl = isRtl(),
+      localeVersion = localeVersion(),
+      localeTag = decodedLocaleTag ?: "en"
+    )
+  }
+
+  fun setSystemEnv(&mut this, environment: &SystemEnv) {
+    val normalized = normalizeSystemEnv(environment)
+    val currentEnvironment = systemEnv()
+    val changed = !systemEnvEq(currentEnvironment, normalized)
+
+    if (changed || !hasSlotOfKind(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken)) {
+      var encoded = Bytes()
+      encodeSystemEnv(encoded, normalized)
+      putSlot(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken, encoded)
+    } else {
+      touchSlot(DESIGN_ENV_SLOT_ID)
+    }
+
+    applySystemEnvironment(
+      normalized.themeMode,
+      normalized.accentColorRgba8,
+      normalized.reducedMotion,
+      normalized.scale,
+      normalized.localeVersion,
+      normalized.isRtl,
+      systemEnvEpoch(normalized),
+      changed
+    )
+  }
+
+  fun withSystemEnv(&mut this, environment: &SystemEnv, body: once(&mut Ui).() -> Unit) {
+    val normalized = normalizeSystemEnv(environment)
+
+    var encoded = Bytes()
+    encodeSystemEnv(encoded, normalized)
+
+    val savedSlot = saveSlotSnapshot(DESIGN_ENV_SLOT_ID)
+    putSlot(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken, encoded)
+    withScopedSystemEnvironment(
+      normalized.themeMode,
+      normalized.accentColorRgba8,
+      normalized.reducedMotion,
+      normalized.scale,
+      normalized.localeVersion,
+      normalized.isRtl,
+      systemEnvEpoch(normalized),
+      body
+    )
+    restoreSlotSnapshot(DESIGN_ENV_SLOT_ID, savedSlot)
+  }
+}
+
+/// Pure read of the active `SystemEnv` on `UiRuntime`. Combines live `UiRuntime` environment
+/// fields (including effective scale `validScale(osScale * userScale)`) with the persisted
+/// `localeTag` from `DESIGN_ENV_SLOT_ID` (strictly `SlotKind.DesignToken`, defaulting to `"en"`).
+fun uiRuntimeSystemEnv(runtime: &UiRuntime): SystemEnv {
+  val liveScale = runtime.effectiveScale()
+  val liveMode = normalizeThemeMode(runtime.themeMode, runtime.themeMode == ThemeMode.HighContrast)
+  val liveHighContrast = liveMode == ThemeMode.HighContrast
+  var decodedLocaleTag: String? = null
+  val _ = runtime.withSlotBytesOfKind(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken) { payload ->
+      decodedLocaleTag = decodeEnvLocaleTag(payload)
+  }
+  SystemEnv(
+    themeMode = liveMode,
+    accentColorRgba8 = runtime.accentRgba8,
+    reducedMotion = runtime.reducedMotion,
+    highContrast = liveHighContrast,
+    scale = liveScale,
+    isRtl = runtime.isRtl,
+    localeVersion = runtime.localeVersion,
+    localeTag = decodedLocaleTag ?: "en"
+  )
+}
+
+/// Updates `UiRuntime`'s persistent system environment and writes `DESIGN_ENV_SLOT_ID` strictly
+/// under `SlotKind.DesignToken` (exempt from the 64-frame `SlotTable` sweep), advancing
+/// `envEpoch` when the environment changes.
+///
+/// `SystemEnv.scale` is a derived read-only effective scale (`osScale * userScale`) owned by OS
+/// display metrics (`uiRuntimeNew` / `InputEvent.Resize`) and `Ui.setGlobalScale`; this function
+/// preserves the runtime's current effective scale without overwriting `runtime.scaleBits` or
+/// `runtime.userScaleBits`.
+fun uiRuntimeSetSystemEnv(runtime: &mut UiRuntime, environment: &SystemEnv) {
+  val currentEnvironment = uiRuntimeSystemEnv(runtime)
+  val normalized = normalizeSystemEnv(environment).copy(scale = currentEnvironment.scale)
+  val changed = !systemEnvEq(currentEnvironment, normalized)
+
+  if (changed || !runtime.hasSlotOfKind(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken)) {
+    var encoded = Bytes()
+    encodeSystemEnv(encoded, normalized)
+    runtime.putSlot(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken, encoded)
+  } else {
+    runtime.touchSlot(DESIGN_ENV_SLOT_ID)
+  }
+
+  runtime.applySystemEnvironment(
+    normalized.themeMode,
+    normalized.accentColorRgba8,
+    normalized.reducedMotion,
+    normalized.localeVersion,
+    normalized.isRtl,
+    systemEnvEpoch(normalized),
+    changed
+  )
+}
+
+impl UiRuntime {
+  /// Pure read of the active `SystemEnv` on `UiRuntime`.
+  fun systemEnv(&this): SystemEnv = uiRuntimeSystemEnv(this)
+
+  /// Updates `UiRuntime`'s persistent system environment strictly under `SlotKind.DesignToken`
+  /// without mutating OS or user display scale ownership (`scaleBits` / `userScaleBits`).
+  fun setSystemEnv(&mut this, environment: &SystemEnv) {
+    uiRuntimeSetSystemEnv(this, environment)
+  }
+}

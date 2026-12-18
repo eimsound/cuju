@@ -1,0 +1,437 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Append-only streaming text with an incremental layout cache.
+
+data StreamingTextDoc(
+  val spans: Buf<RichTextSpan>,
+  val cachedMaxWidth: F32,
+  val cachedFontSize: F32,
+  val cachedLineHeightRatio: F32,
+  val cachedFontScale: F32,
+  val cachedLines: Buf<RichLayoutLine>,
+  val cachedPieces: Buf<RichPlacedPiece>,
+  val cachedPlainBytes: Bytes,
+  val laidOutSpanCount: U64,
+  val laidOutLastSpanBytes: U64,
+  val totalWidth: F32,
+  val totalHeight: F32,
+  val hasSelection: Bool,
+  val selectionAnchor: U64,
+  val selectionFocus: U64,
+  val dragging: Bool,
+  val fullLayoutCount: U64,
+  val incrementalLayoutCount: U64,
+  val lastPreservedLines: U64,
+  val dragGranularity: DragGranularity,
+  val cachedBoldAdvances: Buf<U32> = Buf<U32>(),
+  val cachedRegularAdvances: Buf<U32> = Buf<U32>()
+)
+
+fun streamingTextNew(): StreamingTextDoc = StreamingTextDoc(
+  spans = Buf<RichTextSpan>(),
+  cachedMaxWidth = 0.0f32,
+  cachedFontSize = 0.0f32,
+  cachedLineHeightRatio = 0.0f32,
+  cachedFontScale = 1.0f32,
+  cachedLines = Buf<RichLayoutLine>(),
+  cachedPieces = Buf<RichPlacedPiece>(),
+  cachedPlainBytes = Bytes(),
+  laidOutSpanCount = 0u64,
+  laidOutLastSpanBytes = 0u64,
+  totalWidth = 0.0f32,
+  totalHeight = 0.0f32,
+  hasSelection = false,
+  selectionAnchor = 0u64,
+  selectionFocus = 0u64,
+  dragging = false,
+  fullLayoutCount = 0u64,
+  incrementalLayoutCount = 0u64,
+  lastPreservedLines = 0u64,
+  dragGranularity = DragGranularity.Char
+)
+
+fun streamingTextAppend(document: &mut StreamingTextDoc, chunk: &String) {
+  if (chunk.len == 0u64) { return }
+  var spans = document.spans.share()
+  if (spans.len > 0u64) {
+    val lastIndex = spans.len -% 1u64
+    val last = spans[lastIndex].share()
+    if (
+      last.kind == RichTextSpanKind.Text && !last.bold && !last.italic && last.color == 0u32 &&
+        last.backgroundColor == 0u32 && !last.underline && !last.strikethrough &&
+        last.fontSize == 0.0f32
+    ) {
+      var merged = Bytes.withCapacity(last.text.utf8.len +% chunk.utf8.len)
+      merged.append(last.text.utf8)
+      merged.append(chunk.utf8)
+      val nextText = String.fromUtf8(merged) ?: last.text.share()
+      spans[lastIndex] = last.copy(text = nextText)
+      document = document.copy(spans = spans)
+      return
+    }
+  }
+  spans.push(richSpan(chunk.share()))
+  document = document.copy(spans = spans)
+}
+
+fun streamingTextAppendSpan(document: &mut StreamingTextDoc, span: RichTextSpan) {
+  var spans = document.spans.share()
+  spans.push(span)
+  document = document.copy(spans = spans)
+}
+
+fun streamingTextClear(document: &mut StreamingTextDoc) {
+  document = streamingTextNew()
+}
+
+fun streamingTextPlainText(document: &StreamingTextDoc): String {
+  if (document.laidOutSpanCount == document.spans.len && document.cachedPlainBytes.len > 0u64) {
+    val lastMatches =
+      if (document.spans.len == 0u64) {
+        true
+      } else {
+        val last = document.spans[document.spans.len -% 1u64].share()
+        last.kind == RichTextSpanKind.InlineObject ||
+          last.text.utf8.len == document.laidOutLastSpanBytes
+      }
+    if (lastMatches) {
+      return String.fromUtf8(document.cachedPlainBytes.share()) ?: ""
+    }
+  }
+  var output = Bytes()
+  for (i in 0u64 until document.spans.len) {
+    val span = document.spans[i].share()
+    if (span.kind == RichTextSpanKind.InlineObject) {
+      if (span.alternativeText.len > 0u64) {
+        output.append(span.alternativeText.utf8)
+      } else {
+        output.push(0xefu8)
+        output.push(0xbfu8)
+        output.push(0xbcu8)
+      }
+    } else {
+      output.append(span.text.utf8)
+    }
+  }
+  String.fromUtf8(output) ?: ""
+}
+
+fun streamingTextSetSelection(document: &mut StreamingTextDoc, anchor: U64, focus: U64) {
+  document =
+    document.copy(hasSelection = anchor != focus, selectionAnchor = anchor, selectionFocus = focus)
+}
+
+fun streamingTextSelectedText(document: &StreamingTextDoc): String {
+  val plain = streamingTextPlainText(document)
+  rtSelectedText(streamingTextSelection(document), plain.utf8)
+}
+
+private fun streamingTextSelection(document: &StreamingTextDoc): RtSelection =
+  RtSelection(
+    document.hasSelection,
+    document.selectionAnchor,
+    document.selectionFocus,
+    document.dragging,
+    document.dragGranularity
+  )
+
+private fun streamingTextLastSpanBytes(document: &StreamingTextDoc): U64 =
+  if (document.spans.len > 0u64) { document.spans[document.spans.len -% 1u64].text.utf8.len } else { 0u64 }
+
+private fun streamingTextLayoutFull(document: &mut StreamingTextDoc, style: &RichLayoutStyle) {
+  val full = rtLayoutComputeWithStyle(document.spans, style)
+  var plainBytes = Bytes.withCapacity(full.plainText.utf8.len)
+  plainBytes.append(full.plainText.utf8)
+  document = document.copy(
+    cachedMaxWidth = style.maxWidth,
+    cachedFontSize = style.fontSize,
+    cachedLineHeightRatio = style.lineHeightRatio,
+    cachedFontScale = style.fontScale,
+    cachedBoldAdvances = style.boldAdvances.share(),
+    cachedRegularAdvances = style.regularAdvances.share(),
+    cachedLines = full.lines.share(),
+    cachedPieces = full.pieces.share(),
+    cachedPlainBytes = plainBytes,
+    laidOutSpanCount = document.spans.len,
+    laidOutLastSpanBytes = streamingTextLastSpanBytes(document),
+    totalWidth = full.width,
+    totalHeight = full.height,
+    fullLayoutCount = document.fullLayoutCount +% 1u64,
+    lastPreservedLines = 0u64
+  )
+}
+
+// Where tail layout resumes: source position, line position and the number of lines kept.
+private data StreamingResumePoint(
+  val span: U64,
+  val byte: U64,
+  val lineY: F32,
+  val firstPiece: U32,
+  val preservedLines: U64
+)
+
+// Drop the incomplete tail line from `output` and say where to continue.
+// - If plainBuf ends with '\n', ALL existing lines are finalized; preserve all `lines.len`
+//   lines and begin the newly appended content on a fresh line below `lastLine`.
+// - Otherwise, preserve `[0 .. lines.len - 1)` intact and re-lay out only the incomplete
+//   tail line from `tailFirstPiece` so mid-word token appends across chunks wrap cleanly
+//   and match `richTextLayoutCompute`.
+private fun streamingTextRewindTail(
+  document: &StreamingTextDoc,
+  output: &mut RichLayoutOutput
+): StreamingResumePoint {
+  val previousSpanIndex = document.laidOutSpanCount -% 1u64
+  val previousSpanTotalLength = document.spans[previousSpanIndex].text.utf8.len
+  val startSpan =
+    if (document.laidOutLastSpanBytes < previousSpanTotalLength) { previousSpanIndex } else { document.laidOutSpanCount }
+  val startByte =
+    if (document.laidOutLastSpanBytes < previousSpanTotalLength) { document.laidOutLastSpanBytes } else { 0u64 }
+
+  val lineCount = output.lines.len
+  val endsWithNewline = output.plain.len > 0u64 && output.plain[output.plain.len -% 1u64] == 10u8
+  if (endsWithNewline && lineCount > 0u64) {
+    val lastLine = output.lines[lineCount -% 1u64]
+    val nextLineY = lastLine.y + lastLine.height
+    return StreamingResumePoint(
+      startSpan,
+      startByte,
+      nextLineY,
+      output.pieces.len.truncU32(),
+      lineCount
+    )
+  }
+
+  val preserved = if (lineCount > 0u64) { lineCount -% 1u64 } else { 0u64 }
+  val tailLine = output.lines[preserved]
+  val tailFirstPiece = tailLine.firstPiece
+  output.lines.truncate(preserved)
+  if (tailLine.pieceCount == 0u32 || tailFirstPiece.toU64() >= output.pieces.len) {
+    return StreamingResumePoint(
+      startSpan,
+      startByte,
+      tailLine.y,
+      output.pieces.len.truncU32(),
+      preserved
+    )
+  }
+  val firstPiece = output.pieces[tailFirstPiece.toU64()].share()
+  output.pieces.truncate(tailFirstPiece.toU64())
+  if (firstPiece.byteStart <= output.plain.len) {
+    output.plain.truncate(firstPiece.byteStart)
+  }
+  StreamingResumePoint(
+    firstPiece.spanIndex.toU64(),
+    firstPiece.spanByteStart,
+    tailLine.y,
+    tailFirstPiece,
+    preserved
+  )
+}
+
+private fun streamingTextLayoutTail(document: &mut StreamingTextDoc, style: &RichLayoutStyle) {
+  var output = RichLayoutOutput(
+    lines = document.cachedLines.share(),
+    pieces = document.cachedPieces.share(),
+    plain = document.cachedPlainBytes.share()
+  )
+  val from = streamingTextRewindTail(document, output)
+  rtLayoutAppendSpansFrom(
+    document.spans,
+    from.span,
+    from.byte,
+    style,
+    from.lineY,
+    from.firstPiece,
+    output
+  )
+
+  var maxWidth = 0.0f32
+  var totalHeight = 0.0f32
+  for (lineIndex in 0u64 until output.lines.len) {
+    val line = output.lines[lineIndex]
+    if (line.width > maxWidth) { maxWidth = line.width }
+  }
+  if (output.lines.len > 0u64) {
+    val lastLine = output.lines[output.lines.len -% 1u64]
+    totalHeight = lastLine.y + lastLine.height
+  }
+  document = document.copy(
+    cachedLines = output.lines.share(),
+    cachedPieces = output.pieces.share(),
+    cachedPlainBytes = output.plain.share(),
+    laidOutSpanCount = document.spans.len,
+    laidOutLastSpanBytes = streamingTextLastSpanBytes(document),
+    totalWidth = maxWidth,
+    totalHeight = totalHeight,
+    incrementalLayoutCount = document.incrementalLayoutCount +% 1u64,
+    lastPreservedLines = from.preservedLines
+  )
+}
+
+/// Incrementally lays out newly appended text/spans onto the cached layout.
+/// Preserves all completed lines before the tail so appending tokens only lays out new content.
+fun streamingTextLayoutIncremental(
+  document: &mut StreamingTextDoc,
+  maxWidth: F32,
+  fontSize: F32 = 14.0f32,
+  lineHeightRatio: F32 = 1.4f32,
+  fontScale: F32 = 1.0f32,
+  boldAdvances: Buf<U32> = Buf<U32>(),
+  regularAdvances: Buf<U32> = Buf<U32>()
+) {
+  val style =
+    rtLayoutStyle(maxWidth, fontSize, lineHeightRatio, fontScale, boldAdvances, regularAdvances)
+  val spansCount = document.spans.len
+  val parametersSame =
+    f32ToBits(document.cachedMaxWidth) == f32ToBits(style.maxWidth) &&
+    f32ToBits(document.cachedFontSize) == f32ToBits(style.fontSize) &&
+    f32ToBits(document.cachedLineHeightRatio) == f32ToBits(style.lineHeightRatio) &&
+    f32ToBits(document.cachedFontScale) == f32ToBits(style.fontScale) &&
+    document.cachedBoldAdvances == style.boldAdvances &&
+    document.cachedRegularAdvances == style.regularAdvances
+
+  // Already up to date
+  if (
+    parametersSame && document.laidOutSpanCount == spansCount &&
+      (spansCount == 0u64 || document.laidOutLastSpanBytes == streamingTextLastSpanBytes(document)) &&
+      document.cachedLines.len > 0u64
+  ) {
+    return
+  }
+
+  // Can we incrementally extend from the last cached line?
+  val canIncremental =
+    parametersSame && document.cachedLines.len > 0u64 && document.laidOutSpanCount > 0u64 &&
+    document.laidOutSpanCount <= spansCount &&
+    document.laidOutLastSpanBytes <= document.spans[document.laidOutSpanCount -% 1u64].text.utf8.len
+  if (canIncremental) {
+    streamingTextLayoutTail(document, style)
+  } else {
+    streamingTextLayoutFull(document, style)
+  }
+}
+
+impl Ui {
+  /// Renders an append-only streaming rich text document (`StreamingTextDoc`).
+  /// Caches previously laid-out lines so appending tokens only lays out the new tail,
+  /// while preserving existing selection and trailing focusable links.
+  fun streamingText(
+    &mut this,
+    id: String,
+    document: &mut StreamingTextDoc,
+    maxWidth: F32 = 0.0f32,
+    fontSize: F32 = 14.0f32,
+    textColor: U32 = 0u32,
+    linkColor: U32 = 0u32,
+    lineHeightRatio: F32 = 1.4f32,
+    selectable: Bool = true
+  ): RichTextResult {
+    val nodeId = childId(id)
+    val scale = fontScale()
+    val defaultSize = scaledFontSize(fontSize)
+    val effectiveMaxWidth =
+      if (maxWidth > 0.0f32) { maxWidth } else { f32Max(32.0f32, availableWidth()) }
+    streamingTextLayoutIncremental(
+      document,
+      effectiveMaxWidth,
+      fontSize,
+      lineHeightRatio,
+      scale,
+      this.boldAdvances.share(),
+      this.regularAdvances.share()
+    )
+
+    val layout = RichTextLayout(
+      lines = document.cachedLines.share(),
+      pieces = document.cachedPieces.share(),
+      width = document.totalWidth,
+      height = document.totalHeight,
+      plainText = String.fromUtf8(document.cachedPlainBytes.share()) ?: "",
+      boldAdvances = document.cachedBoldAdvances.share(),
+      regularAdvances = document.cachedRegularAdvances.share()
+    )
+    val baseDirection = rtResolveDir(this.st.isRtl, document.cachedPlainBytes)
+    val isRtlLine = baseDirection == BidiDirection.Rtl
+    val boxWidth = rtTextBoxWidth(isRtlLine, effectiveMaxWidth, layout.width)
+    val boxHeight = f32Max(defaultSize, layout.height)
+    val bounds = allocRect(boxWidth, boxHeight)
+    val colors = rtResolveThemeColors(this, textColor, linkColor)
+
+    if (selectable) {
+      registerFocusable(nodeId, false)
+    }
+
+    // Pointer & keyboard selection run before paint for 0-frame selection highlight
+    if (selectable) {
+      val box = RtTextBox(bounds, boxWidth, defaultSize, isRtlLine, scale)
+      val before = streamingTextSelection(document)
+      var selection = before
+      rtHandleSelection(this, selection, nodeId, document.spans, layout, box)
+      if (selection != before) {
+        document = document.copy(
+          hasSelection = selection.active,
+          selectionAnchor = selection.anchor,
+          selectionFocus = selection.focus,
+          dragging = selection.dragging,
+          dragGranularity = selection.granularity
+        )
+      }
+    }
+
+    var links = rtLinkStateNew()
+
+    val spanStart = beginSceneSpan()
+    val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
+
+    val shown = rtSelectionSpan(streamingTextSelection(document), selectable)
+    val frame = RtPaintFrame(
+      nodeId,
+      bounds,
+      defaultSize,
+      colors,
+      shown.offset,
+      shown.offset +% shown.length,
+      baseDirection,
+      scale
+    )
+    val result = rtPaintLayoutAndInteract(this, frame, document.spans, layout, links)
+
+    if (paintOpened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+
+    val propertiesHash =
+      widgetIdMixBytes(nodeId, document.cachedPlainBytes) ^ (document.selectionAnchor << 16u64) ^
+      document.selectionFocus ^ (if (isRtlLine) { 0x5254_4cu64 } else { 0u64 })
+    val appearanceHash = (colors.textPrimary.toU64() << 32u64) ^ colors.linkDefault.toU64()
+    val streamFlags =
+      NODE_FLAG_VISIBLE |
+      (if (selectable) { NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE } else { 0u32 })
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Text,
+      streamFlags,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      span.quadStart
+    )
+    recordChildMeta(arenaIndex, span)
+    pushA11yNode(
+      nodeId,
+      A11yRole.Label,
+      if (selectable) { A11Y_FLAG_FOCUSABLE } else { 0u32 },
+      bounds,
+      id,
+      layout.plainText.share()
+    )
+    rtEmitLinkArenaAndA11yNodes(this, links)
+    result
+  }
+}

@@ -1,0 +1,537 @@
+package cuju.cli.clever
+
+// Escaping helpers for Clever, TOML, XML, HTML, JSON (codegen & web), CSS, and Freedesktop
+// `.desktop` strings/Exec= arguments. Exact character-for-character parity with Rust.
+
+internal fun pushEscapedCleverString(
+  output: &mut Buf<U8>,
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64
+) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return
+  }
+  for (i in start until clampedEnd) {
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x5Cu8) {
+      pushBytes(output, b"\\\\")
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"\\\"")
+    } else if (byte == 0x24u8) {
+      pushBytes(output, b"\\$")
+    } else if (byte == 0x0Au8) {
+      pushBytes(output, b"\\n")
+    } else if (byte == 0x0Du8) {
+      pushBytes(output, b"\\r")
+    } else if (byte == 0x09u8) {
+      pushBytes(output, b"\\t")
+    } else {
+      output.push(byte)
+    }
+  }
+}
+
+internal fun escapeCleverStringBytes(slice: &Slice<U8>): Bytes {
+  var output = Bytes()
+  pushEscapedCleverString(output, slice, 0u64, slice.len)
+  output
+}
+
+internal fun pushEscapedTomlStr(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x5Cu8) {
+      pushBytes(output, b"\\\\")
+      i = i +% 1u64
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"\\\"")
+      i = i +% 1u64
+    } else if (byte == 0x0Au8) {
+      pushBytes(output, b"\\n")
+      i = i +% 1u64
+    } else if (byte == 0x0Du8) {
+      pushBytes(output, b"\\r")
+      i = i +% 1u64
+    } else if (byte == 0x09u8) {
+      pushBytes(output, b"\\t")
+      i = i +% 1u64
+    } else if (byte == 0x08u8) {
+      pushBytes(output, b"\\b")
+      i = i +% 1u64
+    } else if (byte == 0x0Cu8) {
+      pushBytes(output, b"\\f")
+      i = i +% 1u64
+    } else if (byte <= 0x1Fu8 || byte == 0x7Fu8) {
+      pushBytes(output, b"\\u")
+      pushHexLower4(output, byte.toU32())
+      i = i +% 1u64
+    } else if (byte == 0xC2u8 && i +% 1u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      if (secondByte >= 0x80u8 && secondByte <= 0x9Fu8) {
+        pushBytes(output, b"\\u")
+        pushHexLower4(output, secondByte.toU32())
+        i = i +% 2u64
+      } else {
+        output.push(byte)
+        i = i +% 1u64
+      }
+    } else {
+      output.push(byte)
+      i = i +% 1u64
+    }
+  }
+}
+
+internal fun escapeTomlStrBytes(slice: &Slice<U8>): Bytes {
+  var output = Bytes()
+  pushEscapedTomlStr(output, slice, 0u64, slice.len)
+  output
+}
+
+internal fun pushEscapedXml(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return
+  }
+  for (i in start until clampedEnd) {
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x26u8) {
+      pushBytes(output, b"&amp;")
+    } else if (byte == 0x3Cu8) {
+      pushBytes(output, b"&lt;")
+    } else if (byte == 0x3Eu8) {
+      pushBytes(output, b"&gt;")
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"&quot;")
+    } else if (byte == 0x27u8) {
+      pushBytes(output, b"&apos;")
+    } else {
+      output.push(byte)
+    }
+  }
+}
+
+internal fun pushEscapedHtml(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return
+  }
+  for (i in start until clampedEnd) {
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x26u8) {
+      pushBytes(output, b"&amp;")
+    } else if (byte == 0x3Cu8) {
+      pushBytes(output, b"&lt;")
+    } else if (byte == 0x3Eu8) {
+      pushBytes(output, b"&gt;")
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"&quot;")
+    } else if (byte == 0x27u8) {
+      pushBytes(output, b"&#39;")
+    } else {
+      output.push(byte)
+    }
+  }
+}
+
+// JSON string escaping for `codegen/assets.rs` (`assets_manifest.json`).
+internal fun pushEscapedJsonStr(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x5Cu8) {
+      pushBytes(output, b"\\\\")
+      i = i +% 1u64
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"\\\"")
+      i = i +% 1u64
+    } else if (byte == 0x0Au8) {
+      pushBytes(output, b"\\n")
+      i = i +% 1u64
+    } else if (byte == 0x0Du8) {
+      pushBytes(output, b"\\r")
+      i = i +% 1u64
+    } else if (byte == 0x09u8) {
+      pushBytes(output, b"\\t")
+      i = i +% 1u64
+    } else if (byte <= 0x1Fu8 || byte == 0x7Fu8) {
+      pushBytes(output, b"\\u")
+      pushHexLower4(output, byte.toU32())
+      i = i +% 1u64
+    } else if (byte == 0xC2u8 && i +% 1u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      if (secondByte >= 0x80u8 && secondByte <= 0x9Fu8) {
+        pushBytes(output, b"\\u")
+        pushHexLower4(output, secondByte.toU32())
+        i = i +% 2u64
+      } else {
+        output.push(byte)
+        i = i +% 1u64
+      }
+    } else {
+      output.push(byte)
+      i = i +% 1u64
+    }
+  }
+}
+
+// Script-safe JSON/JS string escaping for `web_build/page.rs` and `web_build/assets.rs`.
+internal fun pushEscapedWebJsonStr(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x5Cu8) {
+      pushBytes(output, b"\\\\")
+      i = i +% 1u64
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"\\\"")
+      i = i +% 1u64
+    } else if (byte == 0x0Au8) {
+      pushBytes(output, b"\\n")
+      i = i +% 1u64
+    } else if (byte == 0x0Du8) {
+      pushBytes(output, b"\\r")
+      i = i +% 1u64
+    } else if (byte == 0x09u8) {
+      pushBytes(output, b"\\t")
+      i = i +% 1u64
+    } else if (byte == 0x3Cu8) {
+      pushBytes(output, b"\\u003c")
+      i = i +% 1u64
+    } else if (byte == 0x3Eu8) {
+      pushBytes(output, b"\\u003e")
+      i = i +% 1u64
+    } else if (byte == 0xE2u8 && i +% 2u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      val thirdByte = sliceByteAt(slice, i +% 2u64)
+      if (secondByte == 0x80u8 && thirdByte == 0xA8u8) {
+        pushBytes(output, b"\\u2028")
+        i = i +% 3u64
+      } else if (secondByte == 0x80u8 && thirdByte == 0xA9u8) {
+        pushBytes(output, b"\\u2029")
+        i = i +% 3u64
+      } else {
+        output.push(byte)
+        i = i +% 1u64
+      }
+    } else if (byte <= 0x1Fu8 || byte == 0x7Fu8) {
+      pushBytes(output, b"\\u")
+      pushHexLower4(output, byte.toU32())
+      i = i +% 1u64
+    } else if (byte == 0xC2u8 && i +% 1u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      if (secondByte >= 0x80u8 && secondByte <= 0x9Fu8) {
+        pushBytes(output, b"\\u")
+        pushHexLower4(output, secondByte.toU32())
+        i = i +% 2u64
+      } else {
+        output.push(byte)
+        i = i +% 1u64
+      }
+    } else {
+      output.push(byte)
+      i = i +% 1u64
+    }
+  }
+}
+
+internal fun escapeWebJsonStrBytes(slice: &Slice<U8>): Bytes {
+  var output = Bytes()
+  pushEscapedWebJsonStr(output, slice, 0u64, slice.len)
+  output
+}
+
+internal fun pushEscapedCssStr(output: &mut Buf<U8>, slice: &Slice<U8>, start: U64, end: U64) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x5Cu8) {
+      pushBytes(output, b"\\\\")
+      i = i +% 1u64
+    } else if (byte == 0x22u8) {
+      pushBytes(output, b"\\\"")
+      i = i +% 1u64
+    } else if (byte <= 0x1Fu8 || byte == 0x7Fu8) {
+      i = i +% 1u64
+    } else if (byte == 0xC2u8 && i +% 1u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      if (secondByte >= 0x80u8 && secondByte <= 0x9Fu8) {
+        i = i +% 2u64
+      } else {
+        output.push(byte)
+        i = i +% 1u64
+      }
+    } else {
+      output.push(byte)
+      i = i +% 1u64
+    }
+  }
+}
+
+internal fun escapeCssStrBytes(slice: &Slice<U8>): Bytes {
+  var output = Bytes()
+  pushEscapedCssStr(output, slice, 0u64, slice.len)
+  output
+}
+
+internal fun pushEscapedDesktopString(
+  output: &mut Buf<U8>,
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64
+) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x5Cu8) {
+      pushBytes(output, b"\\\\")
+      i = i +% 1u64
+    } else if (byte == 0x0Au8) {
+      pushBytes(output, b"\\n")
+      i = i +% 1u64
+    } else if (byte == 0x0Du8) {
+      pushBytes(output, b"\\r")
+      i = i +% 1u64
+    } else if (byte == 0x09u8) {
+      pushBytes(output, b"\\t")
+      i = i +% 1u64
+    } else if (byte <= 0x1Fu8 || byte == 0x7Fu8) {
+      i = i +% 1u64
+    } else if (byte == 0xC2u8 && i +% 1u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      if (secondByte >= 0x80u8 && secondByte <= 0x9Fu8) {
+        i = i +% 2u64
+      } else {
+        output.push(byte)
+        i = i +% 1u64
+      }
+    } else {
+      output.push(byte)
+      i = i +% 1u64
+    }
+  }
+}
+
+private fun isDesktopExecQuoteChar(byte: U8): Bool =
+  byte == 0x20u8 ||
+  byte == 0x09u8 ||
+  byte == 0x0Au8 ||
+  byte == 0x0Du8 ||
+  byte == 0x22u8 ||
+  byte == 0x27u8 ||
+  byte == 0x5Cu8 ||
+  byte == 0x3Eu8 ||
+  byte == 0x3Cu8 ||
+  byte == 0x7Eu8 ||
+  byte == 0x7Cu8 ||
+  byte == 0x26u8 ||
+  byte == 0x3Bu8 ||
+  byte == 0x24u8 ||
+  byte == 0x2Au8 ||
+  byte == 0x3Fu8 ||
+  byte == 0x23u8 ||
+  byte == 0x28u8 ||
+  byte == 0x29u8 ||
+  byte == 0x60u8 ||
+  byte == 0x3Du8
+
+internal fun pushEscapedDesktopExecArg(
+  output: &mut Buf<U8>,
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64
+) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var sanitized = Bytes()
+  var needsQuote = false
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (byte == 0x09u8 || byte == 0x0Au8 || byte == 0x0Du8) {
+      sanitized.push(byte)
+      needsQuote = true
+      i = i +% 1u64
+    } else if (byte <= 0x1Fu8 || byte == 0x7Fu8) {
+      i = i +% 1u64
+    } else if (byte == 0xC2u8 && i +% 1u64 < clampedEnd) {
+      val secondByte = sliceByteAt(slice, i +% 1u64)
+      if (secondByte >= 0x80u8 && secondByte <= 0x9Fu8) {
+        i = i +% 2u64
+      } else {
+        sanitized.push(byte)
+        i = i +% 1u64
+      }
+    } else {
+      if (isDesktopExecQuoteChar(byte)) {
+        needsQuote = true
+      }
+      sanitized.push(byte)
+      i = i +% 1u64
+    }
+  }
+
+  if (sanitized.len == 0u64) {
+    needsQuote = true
+  }
+
+  var stage = Bytes()
+  if (!needsQuote) {
+    for (j in 0u64 until sanitized.len) {
+      val byte = bytesByteAt(sanitized, j)
+      if (byte == 0x25u8) {
+        pushBytes(stage, b"%%")
+      } else {
+        stage.push(byte)
+      }
+    }
+  } else {
+    stage.push(0x22u8)
+    for (j in 0u64 until sanitized.len) {
+      val byte = bytesByteAt(sanitized, j)
+      if (byte == 0x22u8 || byte == 0x60u8 || byte == 0x24u8 || byte == 0x5Cu8) {
+        stage.push(0x5Cu8)
+        stage.push(byte)
+      } else if (byte == 0x25u8) {
+        pushBytes(stage, b"%%")
+      } else {
+        stage.push(byte)
+      }
+    }
+    stage.push(0x22u8)
+  }
+
+  pushEscapedDesktopString(output, stage.sub(0u64, stage.len), 0u64, stage.len)
+}
+
+test "codegen escape parity for clever, toml, xml, html, json, css, and desktop" {
+  val cleverInput = b"a\\b\"c$d\ne\rf\tg"
+  val cleverOutput = escapeCleverStringBytes(cleverInput.sub(0u64, cleverInput.len))
+  checkEq(bytesEq(cleverOutput, b"a\\\\b\\\"c\\$d\\ne\\rf\\tg"), true)
+
+  val tomlInput = b"a\x08\x0c\x01\x7f"
+  val tomlOutput = escapeTomlStrBytes(tomlInput.sub(0u64, tomlInput.len))
+  checkEq(bytesEq(tomlOutput, b"a\\b\\f\\u0001\\u007f"), true)
+
+  val webJsonInput = b"</script>\xe2\x80\xa8\xe2\x80\xa9\x0c\"\\"
+  val webJsonOutput = escapeWebJsonStrBytes(webJsonInput.sub(0u64, webJsonInput.len))
+  checkEq(bytesEq(webJsonOutput, b"\\u003c/script\\u003e\\u2028\\u2029\\u000c\\\"\\\\"), true)
+
+  val cssInput = b"My\"Font\\A\x0c\x07\x1b\x7f\n\r\t\x00"
+  val cssOutput = escapeCssStrBytes(cssInput.sub(0u64, cssInput.len))
+  checkEq(bytesEq(cssOutput, b"My\\\"Font\\\\A"), true)
+
+  val executableRawInput = b"/opt/a\"b`c$d\\e%f=g\rh\ni\tj\x00\x1bk"
+  var executableOutput = Bytes()
+  pushEscapedDesktopExecArg(
+    executableOutput,
+    executableRawInput.sub(0u64, executableRawInput.len),
+    0u64,
+    executableRawInput.len
+  )
+  checkEq(
+    bytesEq(executableOutput, b"\"/opt/a\\\\\"b\\\\`c\\\\$d\\\\\\\\e%%f=g\\rh\\ni\\tjk\""),
+    true
+  )
+
+  val executablePlainInput = b"/usr/bin/my%app"
+  var executablePlainOutput = Bytes()
+  pushEscapedDesktopExecArg(
+    executablePlainOutput,
+    executablePlainInput.sub(0u64, executablePlainInput.len),
+    0u64,
+    executablePlainInput.len
+  )
+  checkEq(bytesEq(executablePlainOutput, b"/usr/bin/my%%app"), true)
+}

@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: the relative-panel linear edge expressions (`RelativeEdgeExpr`, `relEdgeShift`,
+// `relEdgeMidpoint`, `relEdgeEval`), adjacency-list Kahn topological sort (`RelGraph`,
+// `relAddUniqueDep`, `relCollectDeps`, `relBuildGraph`, `relReleaseDependents`, `relSolveOrder`),
+// anchor precedence (`relPlaceOnAxis`), and axis constraint solver (`relResolveAxis`) are ported
+// from `src/Fuju/Layout/RelativePanelLayout.cs` of Fuju (https://github.com/eimsound/Fuju; Fuju's
+// NOTICE reads "Fuju / Copyright 2026 Tryanks"), modified (translated from C# to Clever and adapted
+// to Cuju's layout API by the Cuju contributors) and remaining under the Apache License, Version
+// 2.0 (`LICENSES/Apache-2.0.txt`). Other code in this file is offered under the MIT License. See
+// `NOTICE` and section 1.5 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju
+
+import self.core.foundation.*
+
+// Sibling- and panel-relative constraint solver.
+
+/// Sibling- and panel-relative constraints for a child inside `Ui.relativePanel`.
+/// Horizontal anchors (`startOf`, `endOf`, `alignStartWith*`, `alignEndWith*`) are
+/// flow-relative and mirror automatically in RTL. Empty `String` means unset.
+data RelativePlacement(
+  val alignStartWithPanel: Bool = false,
+  val alignEndWithPanel: Bool = false,
+  val alignTopWithPanel: Bool = false,
+  val alignBottomWithPanel: Bool = false,
+  val alignHorizontalCenterWithPanel: Bool = false,
+  val alignVerticalCenterWithPanel: Bool = false,
+  val startOf: String = "",
+  val endOf: String = "",
+  val above: String = "",
+  val below: String = "",
+  val alignStartWith: String = "",
+  val alignEndWith: String = "",
+  val alignTopWith: String = "",
+  val alignBottomWith: String = "",
+  val alignHorizontalCenterWith: String = "",
+  val alignVerticalCenterWith: String = "",
+  val alignSelfHorizontal: Align? = null,
+  val alignSelfVertical: Align? = null
+)
+
+private data RelativeEdgeExpr(val offset: F32, val factor: F32, val hasValue: Bool)
+
+private fun relEdgeNone(): RelativeEdgeExpr = RelativeEdgeExpr(0.0f32, 0.0f32, false)
+
+private fun relEdgeShift(expression: RelativeEdgeExpr, delta: F32): RelativeEdgeExpr =
+  RelativeEdgeExpr(expression.offset + delta, expression.factor, true)
+
+private fun relEdgeMidpoint(first: RelativeEdgeExpr, second: RelativeEdgeExpr): RelativeEdgeExpr =
+  RelativeEdgeExpr(
+    (first.offset + second.offset) * 0.5f32,
+    (first.factor + second.factor) * 0.5f32,
+    true
+  )
+
+private fun relEdgeEval(expression: RelativeEdgeExpr, panelSize: F32): F32 =
+  expression.offset + expression.factor * panelSize
+
+private const REL_NONE: U32 = 0xffff_ffffu32
+
+// Anchors of one item along one axis, siblings given by index (`REL_NONE` when unset).
+// `after` / `before` place the item behind / ahead of a sibling.
+private data RelAxisAnchors(
+  val startWithPanel: Bool,
+  val endWithPanel: Bool,
+  val centerWithPanel: Bool,
+  val startWith: U32,
+  val endWith: U32,
+  val centerWith: U32,
+  val after: U32,
+  val before: U32,
+  val selfAlign: Align?
+)
+
+private data ResolvedRelItem(val horizontal: RelAxisAnchors, val vertical: RelAxisAnchors)
+
+private fun relResolveSiblingKey(
+  keys: &Buf<String>,
+  target: &String,
+  selfIndex: U64,
+  count: U64
+): U32 {
+  if (target.len == 0u64) { return REL_NONE }
+  val limit = if (keys.len < count) { keys.len } else { count }
+  for (j in 0u64 until limit) {
+    if (keys[j] == target) {
+      if (j == selfIndex) { return REL_NONE }
+      return j.truncU32()
+    }
+  }
+  REL_NONE
+}
+
+private fun relAddUniqueDep(dependency: U32, dependencies: &mut Buf<U32>) {
+  if (dependency == REL_NONE) { return }
+  for (i in 0u64 until dependencies.len) {
+    if (dependencies[i] == dependency) { return }
+  }
+  dependencies.push(dependency)
+}
+
+private data RelAxisResult(
+  val placedStart: RelativeEdgeExpr,
+  val placedEnd: RelativeEdgeExpr,
+  val required: F32
+)
+
+private fun relResolveAxis(
+  start: RelativeEdgeExpr,
+  end: RelativeEdgeExpr,
+  center: RelativeEdgeExpr,
+  childSize: F32,
+  selfAlign: Align?,
+  currentRequired: F32
+): RelAxisResult {
+  var required = currentRequired
+  var placedStart = relEdgeNone()
+  var placedEnd = relEdgeNone()
+  if (start.hasValue && end.hasValue) {
+    val deltaFactor = end.factor - start.factor
+    if (deltaFactor > 0.0f32) {
+      val need = (childSize - (end.offset - start.offset)) / deltaFactor
+      if (f32IsFinite(need) && need > required) {
+        required = need
+      }
+    }
+    val effectiveAlign = selfAlign ?: Align.Stretch
+    if (effectiveAlign == Align.Stretch) {
+      placedStart = start
+      placedEnd = end
+    } else if (effectiveAlign == Align.Start) {
+      placedStart = start
+      placedEnd = relEdgeShift(start, childSize)
+    } else if (effectiveAlign == Align.End) {
+      placedStart = relEdgeShift(end, -childSize)
+      placedEnd = end
+    } else {
+      val midpoint = relEdgeMidpoint(start, end)
+      placedStart = relEdgeShift(midpoint, -childSize * 0.5f32)
+      placedEnd = relEdgeShift(midpoint, childSize * 0.5f32)
+    }
+  } else if (start.hasValue) {
+    placedStart = start
+    placedEnd = relEdgeShift(start, childSize)
+  } else if (end.hasValue) {
+    placedStart = relEdgeShift(end, -childSize)
+    placedEnd = end
+  } else if (center.hasValue) {
+    placedStart = relEdgeShift(center, -childSize * 0.5f32)
+    placedEnd = relEdgeShift(center, childSize * 0.5f32)
+  } else {
+    placedStart = RelativeEdgeExpr(0.0f32, 0.0f32, true)
+    placedEnd = RelativeEdgeExpr(childSize, 0.0f32, true)
+  }
+
+  if (placedStart.factor > 0.0f32) {
+    val need = -placedStart.offset / placedStart.factor
+    if (f32IsFinite(need) && need > required) {
+      required = need
+    }
+  }
+  if (placedEnd.factor < 1.0f32) {
+    val denominator = 1.0f32 - placedEnd.factor
+    if (denominator > 0.0f32) {
+      val need = placedEnd.offset / denominator
+      if (f32IsFinite(need) && need > required) {
+        required = need
+      }
+    }
+  }
+  RelAxisResult(placedStart, placedEnd, required)
+}
+
+private fun relResolveItem(
+  keys: &Buf<String>,
+  placement: &RelativePlacement,
+  index: U64,
+  count: U64
+): ResolvedRelItem =
+  ResolvedRelItem(
+    horizontal = RelAxisAnchors(
+      startWithPanel = placement.alignStartWithPanel,
+      endWithPanel = placement.alignEndWithPanel,
+      centerWithPanel = placement.alignHorizontalCenterWithPanel,
+      startWith = relResolveSiblingKey(keys, placement.alignStartWith, index, count),
+      endWith = relResolveSiblingKey(keys, placement.alignEndWith, index, count),
+      centerWith = relResolveSiblingKey(keys, placement.alignHorizontalCenterWith, index, count),
+      after = relResolveSiblingKey(keys, placement.endOf, index, count),
+      before = relResolveSiblingKey(keys, placement.startOf, index, count),
+      selfAlign = placement.alignSelfHorizontal
+    ),
+    vertical = RelAxisAnchors(
+      startWithPanel = placement.alignTopWithPanel,
+      endWithPanel = placement.alignBottomWithPanel,
+      centerWithPanel = placement.alignVerticalCenterWithPanel,
+      startWith = relResolveSiblingKey(keys, placement.alignTopWith, index, count),
+      endWith = relResolveSiblingKey(keys, placement.alignBottomWith, index, count),
+      centerWith = relResolveSiblingKey(keys, placement.alignVerticalCenterWith, index, count),
+      after = relResolveSiblingKey(keys, placement.below, index, count),
+      before = relResolveSiblingKey(keys, placement.above, index, count),
+      selfAlign = placement.alignSelfVertical
+    )
+  )
+
+// Sibling dependencies: `head[d]` starts the linked list of edges to the items that wait for `d`.
+private data RelGraph(
+  val inDegree: Buf<U32>,
+  val head: Buf<U32>,
+  val edgeTo: Buf<U64>,
+  val edgeNext: Buf<U32>
+)
+
+private fun relCollectDeps(item: &ResolvedRelItem, dependencies: &mut Buf<U32>) {
+  dependencies.clear()
+  relAddUniqueDep(item.horizontal.before, dependencies)
+  relAddUniqueDep(item.horizontal.after, dependencies)
+  relAddUniqueDep(item.vertical.before, dependencies)
+  relAddUniqueDep(item.vertical.after, dependencies)
+  relAddUniqueDep(item.horizontal.startWith, dependencies)
+  relAddUniqueDep(item.horizontal.endWith, dependencies)
+  relAddUniqueDep(item.vertical.startWith, dependencies)
+  relAddUniqueDep(item.vertical.endWith, dependencies)
+  relAddUniqueDep(item.horizontal.centerWith, dependencies)
+  relAddUniqueDep(item.vertical.centerWith, dependencies)
+}
+
+private fun relBuildGraph(items: &Buf<ResolvedRelItem>): RelGraph {
+  val count = items.len
+  var inDegree = Buf<U32>.withCapacity(count)
+  var head = Buf<U32>.withCapacity(count)
+  var edgeTo = Buf<U64>()
+  var edgeNext = Buf<U32>()
+  for (i in 0u64 until count) {
+    inDegree.push(0u32)
+    head.push(REL_NONE)
+  }
+  var dependencies = Buf<U32>()
+  for (i in 0u64 until count) {
+    relCollectDeps(items[i], dependencies)
+    inDegree[i] = dependencies.len.truncU32()
+    for (j in 0u64 until dependencies.len) {
+      val dependencyIndex = dependencies[j].toU64()
+      if (dependencyIndex < count) {
+        val edgeIndex = edgeTo.len.truncU32()
+        edgeTo.push(i)
+        edgeNext.push(head[dependencyIndex])
+        head[dependencyIndex] = edgeIndex
+      }
+    }
+  }
+  RelGraph(inDegree, head, edgeTo, edgeNext)
+}
+
+// Releases the items waiting for `nodeIndex`; those with nothing left to wait for join the queue.
+private fun relReleaseDependents(graph: &mut RelGraph, nodeIndex: U64, queue: &mut Buf<U64>) {
+  val count = graph.inDegree.len
+  if (nodeIndex >= graph.head.len) { return }
+  var edge = graph.head[nodeIndex]
+  var edgeBudget = graph.edgeTo.len
+  while (edge != REL_NONE && edgeBudget > 0u64) decreases (edgeBudget) {
+    val edgeIndex = edge.toU64()
+    if (edgeIndex >= graph.edgeTo.len || edgeIndex >= graph.edgeNext.len) { break }
+    val targetIndex = graph.edgeTo[edgeIndex]
+    if (targetIndex < count && graph.inDegree[targetIndex] > 0u32) {
+      val nextDegree = graph.inDegree[targetIndex] - 1u32
+      graph.inDegree[targetIndex] = nextDegree
+      if (nextDegree == 0u32) {
+        queue.push(targetIndex)
+      }
+    }
+    edge = graph.edgeNext[edgeIndex]
+    edgeBudget = edgeBudget - 1u64
+  }
+}
+
+// Kahn's topological sort with deterministic fallback for cyclic items
+private fun relSolveOrder(items: &Buf<ResolvedRelItem>): Buf<U64> {
+  val count = items.len
+  var graph = relBuildGraph(items)
+  var queue = Buf<U64>.withCapacity(count)
+  var order = Buf<U64>.withCapacity(count)
+  var inOrder = Buf<Bool>.withCapacity(count)
+  for (i in 0u64 until count) {
+    inOrder.push(false)
+    if (graph.inDegree[i] == 0u32) {
+      queue.push(i)
+    }
+  }
+  var queueHead = 0u64
+  var searchBudget = count
+  while (queueHead < queue.len && searchBudget > 0u64) decreases (searchBudget) {
+    val nodeIndex = queue[queueHead]
+    queueHead = queueHead + 1u64
+    if (nodeIndex < count && !inOrder[nodeIndex]) {
+      inOrder[nodeIndex] = true
+      order.push(nodeIndex)
+      relReleaseDependents(graph, nodeIndex, queue)
+    }
+    searchBudget = searchBudget - 1u64
+  }
+  // Safe cycle fallback: append remaining items in declaration order
+  if (order.len < count) {
+    for (i in 0u64 until count) {
+      if (!inOrder[i]) {
+        inOrder[i] = true
+        order.push(i)
+      }
+    }
+  }
+  order
+}
+
+// Edges of the items placed so far along one axis, and the panel size they need.
+private data RelAxisTrack(
+  val starts: Buf<RelativeEdgeExpr>,
+  val ends: Buf<RelativeEdgeExpr>,
+  val required: F32
+)
+
+private fun relAxisTrackNew(count: U64): RelAxisTrack {
+  var starts = Buf<RelativeEdgeExpr>.withCapacity(count)
+  var ends = Buf<RelativeEdgeExpr>.withCapacity(count)
+  for (i in 0u64 until count) {
+    starts.push(relEdgeNone())
+    ends.push(relEdgeNone())
+  }
+  RelAxisTrack(starts, ends, 0.0f32)
+}
+
+private fun relIsPlaced(dependency: U32, placed: &Buf<Bool>): Bool =
+  dependency != REL_NONE && dependency.toU64() < placed.len && placed[dependency.toU64()]
+
+// Resolves one item along one axis (panel > alignWith > adjacency > center) and records its edges.
+private fun relPlaceOnAxis(
+  track: &mut RelAxisTrack,
+  index: U64,
+  anchors: RelAxisAnchors,
+  placed: &Buf<Bool>,
+  extent: F32,
+  spacing: F32
+) {
+  var start = relEdgeNone()
+  if (anchors.startWithPanel) {
+    start = RelativeEdgeExpr(0.0f32, 0.0f32, true)
+  } else if (relIsPlaced(anchors.startWith, placed)) {
+    start = track.starts[anchors.startWith.toU64()]
+  } else if (relIsPlaced(anchors.after, placed)) {
+    start = relEdgeShift(track.ends[anchors.after.toU64()], spacing)
+  }
+
+  var end = relEdgeNone()
+  if (anchors.endWithPanel) {
+    end = RelativeEdgeExpr(0.0f32, 1.0f32, true)
+  } else if (relIsPlaced(anchors.endWith, placed)) {
+    end = track.ends[anchors.endWith.toU64()]
+  } else if (relIsPlaced(anchors.before, placed)) {
+    end = relEdgeShift(track.starts[anchors.before.toU64()], -spacing)
+  }
+
+  var center = relEdgeNone()
+  if (!start.hasValue && !end.hasValue) {
+    if (anchors.centerWithPanel) {
+      center = RelativeEdgeExpr(0.0f32, 0.5f32, true)
+    } else if (relIsPlaced(anchors.centerWith, placed)) {
+      val dependencyIndex = anchors.centerWith.toU64()
+      center = relEdgeMidpoint(track.starts[dependencyIndex], track.ends[dependencyIndex])
+    }
+  }
+
+  val childSize = relPositiveOrZero(extent)
+  val result = relResolveAxis(start, end, center, childSize, anchors.selfAlign, track.required)
+  track.starts[index] = result.placedStart
+  track.ends[index] = result.placedEnd
+  track = track.copy(required = result.required)
+}
+
+private fun relPositiveOrZero(value: F32): F32 =
+  if (f32IsFinite(value) && value > 0.0f32) { value } else { 0.0f32 }
+
+/// Pure constraint solver for `Ui.relativePanel`.
+/// Performs Kahn topological sorting over sibling dependencies with safe cycle fallback,
+/// evaluates panel/sibling anchors with precedence matching Fuju's `RelativePanelLayout`,
+/// and mirrors horizontally in RTL.
+fun relativePanelLayout(
+  originX: F32,
+  originY: F32,
+  explicitWidth: F32,
+  explicitHeight: F32,
+  keys: &Buf<String>,
+  placements: &Buf<RelativePlacement>,
+  itemSizes: &Buf<Size>,
+  columnSpacing: F32,
+  rowSpacing: F32,
+  rtl: Bool,
+  outputRectangles: &mut Buf<Rect>
+): Size {
+  outputRectangles.clear()
+  val count = itemSizes.len
+  val hasFixedWidth = f32IsFinite(explicitWidth) && explicitWidth > 0.0f32
+  val hasFixedHeight = f32IsFinite(explicitHeight) && explicitHeight > 0.0f32
+  if (count == 0u64) {
+    return Size(relPositiveOrZero(explicitWidth), relPositiveOrZero(explicitHeight))
+  }
+
+  var items = Buf<ResolvedRelItem>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val placement = if (i < placements.len) { placements[i].share() } else { RelativePlacement() }
+    items.push(relResolveItem(keys, placement, i, count))
+  }
+  val order = relSolveOrder(items)
+
+  val columnSpace = relPositiveOrZero(columnSpacing)
+  val rowSpace = relPositiveOrZero(rowSpacing)
+  var placed = Buf<Bool>.withCapacity(count)
+  for (i in 0u64 until count) {
+    placed.push(false)
+  }
+  var horizontal = relAxisTrackNew(count)
+  var vertical = relAxisTrackNew(count)
+  for (k in 0u64 until order.len) {
+    val index = order[k]
+    if (index < count) {
+      val size = itemSizes[index]
+      relPlaceOnAxis(horizontal, index, items[index].horizontal, placed, size.width, columnSpace)
+      relPlaceOnAxis(vertical, index, items[index].vertical, placed, size.height, rowSpace)
+      placed[index] = true
+    }
+  }
+
+  val ownWidth = if (hasFixedWidth) { explicitWidth } else { f32Max(0.0f32, horizontal.required) }
+  val ownHeight = if (hasFixedHeight) { explicitHeight } else { f32Max(0.0f32, vertical.required) }
+  for (i in 0u64 until count) {
+    val flowStart = relEdgeEval(horizontal.starts[i], ownWidth)
+    val flowEnd = relEdgeEval(horizontal.ends[i], ownWidth)
+    val width = f32Max(0.0f32, flowEnd - flowStart)
+    val top = relEdgeEval(vertical.starts[i], ownHeight)
+    val bottom = relEdgeEval(vertical.ends[i], ownHeight)
+    val height = f32Max(0.0f32, bottom - top)
+    val physicalX = if (rtl) { originX + ownWidth - flowStart - width } else { originX + flowStart }
+    outputRectangles.push(Rect(physicalX, originY + top, width, height))
+  }
+  Size(ownWidth, ownHeight)
+}

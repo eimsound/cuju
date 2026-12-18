@@ -1,0 +1,229 @@
+package cuju
+
+import self.app.platform.*
+import self.core.*
+
+// System menu model: menu bar / context menu specs, item builders, copying and equality.
+
+@derive(Eq, Show)
+enum SystemMenuItemKind: U8 {
+  Action = 1,
+  Toggle = 2,
+  Radio = 3,
+  Separator = 4,
+  Submenu = 5,
+  Header = 6
+}
+
+data SystemMenuItem(
+  val id: U32,
+  val kind: SystemMenuItemKind,
+  val label: String,
+  val keyCode: U32,
+  val abstractModifiers: U32,
+  val enabled: Bool,
+  val checked: Bool,
+  val radioGroup: U32,
+  val children: Buf<SystemMenuItem>
+)
+
+data SystemMenuTop(
+  val id: U32,
+  val label: String,
+  val items: Buf<SystemMenuItem>
+)
+
+data SystemMenuBarSpec(val menus: Buf<SystemMenuTop>)
+
+data NativeContextMenuSpec(
+  val requestId: U32,
+  val anchorX: F32,
+  val anchorY: F32,
+  val items: Buf<SystemMenuItem>
+)
+
+fun systemMenuAction(
+  id: U32,
+  label: String,
+  accelerator: KeyChord? = null,
+  enabled: Bool = true
+): SystemMenuItem {
+  val chord = accelerator ?: KeyChord(0u32, 0u32)
+  SystemMenuItem(
+    id = id,
+    kind = SystemMenuItemKind.Action,
+    label = label,
+    keyCode = chord.keyCode,
+    abstractModifiers = chord.abstractModifiers,
+    enabled = enabled,
+    checked = false,
+    radioGroup = 0u32,
+    children = Buf<SystemMenuItem>()
+  )
+}
+
+fun systemMenuToggle(
+  id: U32,
+  label: String,
+  checked: Bool,
+  accelerator: KeyChord? = null,
+  enabled: Bool = true
+): SystemMenuItem {
+  val chord = accelerator ?: KeyChord(0u32, 0u32)
+  SystemMenuItem(
+    id = id,
+    kind = SystemMenuItemKind.Toggle,
+    label = label,
+    keyCode = chord.keyCode,
+    abstractModifiers = chord.abstractModifiers,
+    enabled = enabled,
+    checked = checked,
+    radioGroup = 0u32,
+    children = Buf<SystemMenuItem>()
+  )
+}
+
+fun systemMenuRadio(
+  id: U32,
+  label: String,
+  checked: Bool,
+  radioGroup: U32,
+  accelerator: KeyChord? = null,
+  enabled: Bool = true
+): SystemMenuItem {
+  val chord = accelerator ?: KeyChord(0u32, 0u32)
+  SystemMenuItem(
+    id = id,
+    kind = SystemMenuItemKind.Radio,
+    label = label,
+    keyCode = chord.keyCode,
+    abstractModifiers = chord.abstractModifiers,
+    enabled = enabled,
+    checked = checked,
+    radioGroup = radioGroup,
+    children = Buf<SystemMenuItem>()
+  )
+}
+
+fun systemMenuSeparator(): SystemMenuItem = SystemMenuItem(
+  id = 0u32,
+  kind = SystemMenuItemKind.Separator,
+  label = "",
+  keyCode = 0u32,
+  abstractModifiers = 0u32,
+  enabled = false,
+  checked = false,
+  radioGroup = 0u32,
+  children = Buf<SystemMenuItem>()
+)
+
+fun systemMenuHeader(label: String): SystemMenuItem = SystemMenuItem(
+  id = 0u32,
+  kind = SystemMenuItemKind.Header,
+  label = label,
+  keyCode = 0u32,
+  abstractModifiers = 0u32,
+  enabled = false,
+  checked = false,
+  radioGroup = 0u32,
+  children = Buf<SystemMenuItem>()
+)
+
+fun systemMenuSubmenu(
+  id: U32,
+  label: String,
+  children: Buf<SystemMenuItem>,
+  enabled: Bool = true
+): SystemMenuItem = SystemMenuItem(
+  id = id,
+  kind = SystemMenuItemKind.Submenu,
+  label = label,
+  keyCode = 0u32,
+  abstractModifiers = 0u32,
+  enabled = enabled,
+  checked = false,
+  radioGroup = 0u32,
+  children = children
+)
+
+internal fun menuCopyItemList(
+  items: &Buf<SystemMenuItem>,
+  remainingDepth: U32
+): Buf<SystemMenuItem>
+  decreases (remainingDepth) {
+    var output = Buf<SystemMenuItem>.withCapacity(items.len)
+    for (i in 0u64 until items.len) {
+      val itemOption = items.get(i)
+      if (itemOption != null) {
+        val children = if (remainingDepth > 0u32) {
+          menuCopyItemList(itemOption.children, remainingDepth -% 1u32)
+        } else {
+          Buf<SystemMenuItem>()
+        }
+        output.push(
+          SystemMenuItem(
+            id = itemOption.id,
+            kind = itemOption.kind,
+            label = itemOption.label.share(),
+            keyCode = itemOption.keyCode,
+            abstractModifiers = itemOption.abstractModifiers,
+            enabled = itemOption.enabled,
+            checked = itemOption.checked,
+            radioGroup = itemOption.radioGroup,
+            children = children
+          )
+        )
+      }
+    }
+    output
+  }
+
+internal fun menuItemListEq(
+  left: &Buf<SystemMenuItem>,
+  right: &Buf<SystemMenuItem>,
+  remainingDepth: U32
+): Bool
+  decreases (remainingDepth) {
+    if (left.len != right.len) { return false }
+    for (i in 0u64 until left.len) {
+      val leftItem = left.get(i) ?: return false
+      val rightItem = right.get(i) ?: return false
+      if (
+        leftItem.id != rightItem.id || leftItem.kind != rightItem.kind ||
+          leftItem.label != rightItem.label || leftItem.keyCode != rightItem.keyCode ||
+          leftItem.abstractModifiers != rightItem.abstractModifiers ||
+          leftItem.enabled != rightItem.enabled || leftItem.checked != rightItem.checked ||
+          leftItem.radioGroup != rightItem.radioGroup
+      ) {
+        return false
+      }
+      if (remainingDepth > 0u32) {
+        if (!menuItemListEq(leftItem.children, rightItem.children, remainingDepth -% 1u32)) {
+          return false
+        }
+      } else if (leftItem.children.len != 0u64 || rightItem.children.len != 0u64) {
+        return false
+      }
+    }
+    true
+  }
+
+fun systemMenuBarSpecEq(left: &SystemMenuBarSpec, right: &SystemMenuBarSpec): Bool {
+  if (left.menus.len != right.menus.len) { return false }
+  for (i in 0u64 until left.menus.len) {
+    val leftMenu = left.menus.get(i) ?: return false
+    val rightMenu = right.menus.get(i) ?: return false
+    if (leftMenu.id != rightMenu.id || leftMenu.label != rightMenu.label) { return false }
+    if (!menuItemListEq(leftMenu.items, rightMenu.items, DESKTOP_MAX_MENU_DEPTH)) { return false }
+  }
+  true
+}
+
+fun nativeContextMenuSpecEq(
+  left: &NativeContextMenuSpec,
+  right: &NativeContextMenuSpec
+): Bool =
+  left.requestId == right.requestId &&
+  f32ToBits(left.anchorX) == f32ToBits(right.anchorX) &&
+  f32ToBits(left.anchorY) == f32ToBits(right.anchorY) &&
+  menuItemListEq(left.items, right.items, DESKTOP_MAX_MENU_DEPTH)

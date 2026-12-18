@@ -1,0 +1,651 @@
+import cuju.*
+
+// SelectionArea: cross-paragraph drag and copy, focus handoff, UTF-8 rows and nested isolation.
+
+private fun encodeEv(event: InputEvent): Bytes {
+  var buffer = Bytes()
+  encodeInputEvent(buffer, event)
+  buffer
+}
+
+private fun encodeEv2(firstEvent: InputEvent, secondEvent: InputEvent): Bytes {
+  var buffer = Bytes()
+  encodeInputEvent(buffer, firstEvent)
+  encodeInputEvent(buffer, secondEvent)
+  buffer
+}
+
+// How the article page ends: no button, a painted button, or a button that takes pointer presses.
+private enum ArticleButton { Absent, Painted, Clickable }
+
+// What one frame of the article reported. `button` is zero when the frame built none.
+private data ArticleStep(
+  val firstParagraph: Rect,
+  val thirdParagraph: Rect,
+  val button: Rect,
+  val buttonClicks: U32,
+  val copied: Bool
+)
+
+// Paragraphs, excluded block, custom swatch participant and optionally a button, inside one
+// SelectionArea. `runtime` and `selection` carry the session across frames; every step clears its output buffers.
+private fun articleFrame(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionAreaState,
+  input: &Bytes,
+  button: ArticleButton
+): ArticleStep {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var firstParagraphBounds = rectZero()
+  var thirdParagraphBounds = rectZero()
+  var buttonBounds = rectZero()
+  var buttonClicks = 0u32
+  var copied = false
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    copied = selectionArea("article", selection, Style(gap = 6.0f32)) { scope ->
+        firstParagraphBounds = selectableParagraph(scope, "p1", "Hello world", 400.0f32, 14.0f32)
+      selectionExcluded(scope) { excludedScope ->
+          val _ =
+          selectableParagraph(excludedScope, "ad", "Sponsored excluded block", 400.0f32, 14.0f32)
+      }
+      val _ = selectableParticipant(scope, "swatch", 24.0f32, 24.0f32, "#0078D4", "Blue")
+      thirdParagraphBounds = selectableParagraph(scope, "p3", "Final paragraph", 400.0f32, 14.0f32)
+      if (button != ArticleButton.Absent) {
+        // Simulate interactive button inside SelectionArea
+        val buttonId = childId("inner_btn")
+        buttonBounds = allocRect(80.0f32, 28.0f32)
+        if (
+          button == ArticleButton.Clickable && this.input.pointerDown &&
+            !this.st.pointerConsumed &&
+            rectContains(buttonBounds, this.input.pointerX, this.input.pointerY)
+        ) {
+          buttonClicks = buttonClicks +% 1u32
+          markPointerConsumed()
+        }
+        { val _ = paintQuad(buttonBounds, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32) }
+        {
+          val _ = pushArenaNode(
+            buttonId,
+            NodeKind.Button,
+            NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+            1u64,
+            1u64,
+            buttonBounds,
+            0u32
+          )
+        }
+      }
+    }
+  }
+  ArticleStep(firstParagraphBounds, thirdParagraphBounds, buttonBounds, buttonClicks, copied)
+}
+
+private fun articleCopyText(): String = "Hello world\n#0078D4\nFinal paragraph"
+
+// Press and release at one point.
+private fun clickPoint(x: F32, y: F32, clicks: U32): Bytes =
+  encodeEv2(
+    InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, 0u32),
+    InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32)
+  )
+
+// Frames 1..5; returns 0 or a failure code, and leaves the last paragraph-1 rect in `firstParagraph`.
+private fun testArticleDragCopyAndButton(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionAreaState,
+  firstParagraph: &mut Rect
+): U32 {
+  // Frame 1: lay out paragraphs, excluded block, custom swatch participant & button
+  val firstFrame = articleFrame(runtime, selection, Bytes(), ArticleButton.Clickable)
+  if (selection.previousParticipants.len != 4u64) { return 400u32 }
+
+  // Frame 2: Drag from middle of p1 down to middle of p3 (crossing excluded block & swatch!)
+  val dragStartEvent = encodeEv(
+    InputEvent.PointerDown(
+      firstFrame.firstParagraph.x + 2.0f32,
+      firstFrame.firstParagraph.y + 8.0f32,
+      PointerButton.Primary,
+      1u32,
+      0u32
+    )
+  )
+  val secondFrame = articleFrame(runtime, selection, dragStartEvent, ArticleButton.Absent)
+  val dragMoveEvent = encodeEv2(
+    InputEvent.PointerMove(
+      secondFrame.thirdParagraph.x + 200.0f32,
+      secondFrame.thirdParagraph.y + 8.0f32,
+      0u32
+    ),
+    InputEvent.PointerUp(
+      secondFrame.thirdParagraph.x + 200.0f32,
+      secondFrame.thirdParagraph.y + 8.0f32,
+      PointerButton.Primary,
+      0u32
+    )
+  )
+  val _ = articleFrame(runtime, selection, dragMoveEvent, ArticleButton.Absent)
+  if (!selectionAreaHasSelection(selection)) { return 401u32 }
+
+  // Frame 4: Ctrl+C copies selected text -> must include p1, "#0078D4", p3 and EXCLUDE sponsored block!
+  val copyEvent = encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+  val copyFrame = articleFrame(runtime, selection, copyEvent, ArticleButton.Painted)
+  if (!copyFrame.copied) { return 402u32 }
+  val expectedCopy = articleCopyText()
+  if (selection.lastCopied != expectedCopy || runtime.clipboardText != expectedCopy) {
+    return 403u32
+  }
+
+  // Frame 5: Clicking inner button still triggers button click (SelectionArea does NOT steal it!)
+  val buttonEvent = clickPoint(copyFrame.button.x + 10.0f32, copyFrame.button.y + 10.0f32, 1u32)
+  val clickFrame = articleFrame(runtime, selection, buttonEvent, ArticleButton.Clickable)
+  if (firstFrame.buttonClicks +% clickFrame.buttonClicks != 1u32) { return 404u32 }
+  firstParagraph = clickFrame.firstParagraph
+  0u32
+}
+
+private fun testArticleKeyboardExtend(
+  runtime: &mut UiRuntime,
+  selection: &mut SelectionAreaState,
+  firstParagraph: Rect
+): U32 {
+  // Frame 6: Double-click word select on "Hello", then extend with Shift+arrows, then Ctrl+A
+  val doubleClickEvent =
+    clickPoint(firstParagraph.x + 10.0f32, firstParagraph.y + 8.0f32, 2u32)
+  { val _ = articleFrame(runtime, selection, doubleClickEvent, ArticleButton.Absent) }
+  if (selectionAreaSelectedText(selection) != "Hello") { return 405u32 }
+
+  // Shift+ArrowRight extends by 1 char ("Hello ")
+  val shiftRightEvent = encodeEv(InputEvent.KeyDown(KEY_ARROW_RIGHT, MOD_SHIFT, 0u32))
+  { val _ = articleFrame(runtime, selection, shiftRightEvent, ArticleButton.Absent) }
+  if (selectionAreaSelectedText(selection) != "Hello ") { return 406u32 }
+
+  // Shift+ArrowDown extends over the atomic swatch, then into p3 (skipping the excluded block)
+  val shiftDownEvent = encodeEv(InputEvent.KeyDown(KEY_ARROW_DOWN, MOD_SHIFT, 0u32))
+  { val _ = articleFrame(runtime, selection, shiftDownEvent, ArticleButton.Absent) }
+  if (selectionAreaSelectedText(selection) != "Hello world\n#0078D4") { return 417u32 }
+  { val _ = articleFrame(runtime, selection, shiftDownEvent, ArticleButton.Absent) }
+  // The column it lands on is left open: only the participant and the text before it are checked.
+  if (selection.focusParticipant != 3u32 || selection.focusOffset == 0u64) { return 418u32 }
+  if (!selectionAreaSelectedText(selection).startsWith("Hello world\n#0078D4\nF")) { return 419u32 }
+
+  // Ctrl+A selects all non-excluded participants
+  val selectAllEvent = encodeEv(InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  { val _ = articleFrame(runtime, selection, selectAllEvent, ArticleButton.Absent) }
+  if (selectionAreaSelectedText(selection) != articleCopyText()) { return 407u32 }
+  0u32
+}
+
+private fun testSelectionDragAndCopy(): U32 {
+  var selection = selectionAreaStateNew()
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var firstParagraph = rectZero()
+  val drag = testArticleDragCopyAndButton(runtime, selection, firstParagraph)
+  if (drag != 0u32) { return drag }
+  testArticleKeyboardExtend(runtime, selection, firstParagraph)
+}
+
+// Rects of the two paragraphs and the y of the TextArea between them.
+private data FocusStep(val firstParagraph: Rect, val secondParagraph: Rect, val areaY: F32)
+
+// SelectionArea "sa_a", a TextArea, then SelectionArea "sa_b".
+private fun focusFrame(
+  runtime: &mut UiRuntime,
+  firstSelection: &mut SelectionAreaState,
+  secondSelection: &mut SelectionAreaState,
+  document: &mut TextDocument,
+  input: &Bytes
+): FocusStep {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var firstParagraphBounds = rectZero()
+  var secondParagraphBounds = rectZero()
+  var textAreaY = 0.0f32
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    column(Style(id = "foc_root", gap = 8.0f32)) {
+      {
+        val _ = selectionArea("sa_a", firstSelection, null) { scope ->
+            firstParagraphBounds =
+            selectableParagraph(scope, "pa", "Area A text", 300.0f32, 14.0f32)
+        }
+      }
+      textAreaY = peekNextOrigin().y
+      { val _ = textAreaDoc("ta_mid", document, 300.0f32, 50.0f32, true) }
+      {
+        val _ = selectionArea("sa_b", secondSelection, null) { scope ->
+            secondParagraphBounds =
+            selectableParagraph(scope, "pb", "Area B text", 300.0f32, 14.0f32)
+        }
+      }
+    }
+  }
+  FocusStep(firstParagraphBounds, secondParagraphBounds, textAreaY)
+}
+
+private fun testSelectionFocusHandoff(): U32 {
+  // Fix #3: Focus handoff — focusing a TextArea or second SelectionArea stops first from stealing keys
+  var firstSelection = selectionAreaStateNew()
+  var secondSelection = selectionAreaStateNew()
+  var document = textDocNew("Editor text")
+  var focusRuntime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  val initialFrame = focusFrame(focusRuntime, firstSelection, secondSelection, document, Bytes())
+  // Click Area A, then Ctrl+A
+  val clickFirstArea =
+    clickPoint(initialFrame.firstParagraph.x + 4.0f32, initialFrame.firstParagraph.y + 6.0f32, 1u32)
+  { val _ = focusFrame(focusRuntime, firstSelection, secondSelection, document, clickFirstArea) }
+  if (!firstSelection.focused) { return 408u32 }
+  // Now click TextArea in the middle -> firstSelection MUST lose focus
+  val clickTextArea = clickPoint(16.0f32, initialFrame.areaY + 12.0f32, 1u32)
+  { val _ = focusFrame(focusRuntime, firstSelection, secondSelection, document, clickTextArea) }
+  if (firstSelection.focused) { return 409u32 }
+  // Ctrl+A followed by Ctrl+C must go to TextArea, NOT Area A!
+  val selectAllEvent = encodeEv(InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  { val _ = focusFrame(focusRuntime, firstSelection, secondSelection, document, selectAllEvent) }
+  val copyEvent = encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+  val copyFrame = focusFrame(focusRuntime, firstSelection, secondSelection, document, copyEvent)
+  if (focusRuntime.clipboardText != "Editor text") { return 410u32 }
+  // Click Area B -> Area B handles Ctrl+A + Ctrl+C while Area A stays unfocused
+  val clickSecondArea =
+    clickPoint(copyFrame.secondParagraph.x + 4.0f32, copyFrame.secondParagraph.y + 6.0f32, 1u32)
+  { val _ = focusFrame(focusRuntime, firstSelection, secondSelection, document, clickSecondArea) }
+  { val _ = focusFrame(focusRuntime, firstSelection, secondSelection, document, selectAllEvent) }
+  { val _ = focusFrame(focusRuntime, firstSelection, secondSelection, document, copyEvent) }
+  if (firstSelection.focused || !secondSelection.focused || focusRuntime.clipboardText != "Area B text") {
+    return 411u32
+  }
+  0u32
+}
+
+private fun testSelectionUtf8AndAtomicCopy(): U32 {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  // Fix #6 + #8: Shift+ArrowUp/Down into multi-byte UTF-8, atomic participant copy, embedded '\n'
+  var utf8Selection = selectionAreaStateNew()
+  var utf8Runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var firstParagraphBounds = rectZero()
+  var newlineBounds = rectZero()
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  // Embedded '\n' splits into 2 rows (height >= 2 * 14 * 1.4 = 39.2)
+  if (!(newlineBounds.height >= 38.0f32)) { return 412u32 }
+  // Click p0 ("A") then Shift+ArrowRight -> focusOffset = 1; Shift+ArrowDown into "你好世界" (3-byte UTF-8)
+  val clickFirstParagraph = encodeEv2(
+    InputEvent.PointerDown(
+      firstParagraphBounds.x + 1.0f32,
+      firstParagraphBounds.y + 6.0f32,
+      PointerButton.Primary,
+      1u32,
+      0u32
+    ),
+    InputEvent.PointerUp(
+      firstParagraphBounds.x + 1.0f32,
+      firstParagraphBounds.y + 6.0f32,
+      PointerButton.Primary,
+      0u32
+    )
+  )
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      clickFirstParagraph,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  val shiftRightEvent = encodeEv(InputEvent.KeyDown(KEY_ARROW_RIGHT, MOD_SHIFT, 0u32))
+  val shiftDownEvent = encodeEv(InputEvent.KeyDown(KEY_ARROW_DOWN, MOD_SHIFT, 0u32))
+  val shiftUpEvent = encodeEv(InputEvent.KeyDown(KEY_ARROW_UP, MOD_SHIFT, 0u32))
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      shiftRightEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      shiftDownEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  // focusOffset=1 clamped cleanly to UTF-8 boundary 0 inside "你好世界" (not mid-UTF-8!)
+  if (utf8Selection.focusParticipant != 1u32 || utf8Selection.focusOffset != 0u64) { return 413u32 }
+  // Step right by 1 char ("你" = 3 bytes), then Shift+ArrowDown into "😀🚀!" (4-byte emoji),
+  // then Shift+ArrowRight ("😀" = 4 bytes), then Shift+ArrowUp back into "你好世界" -> clamps to 3 ("你")!
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      shiftRightEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      shiftDownEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  if (utf8Selection.focusParticipant != 2u32 || utf8Selection.focusOffset != 0u64) { return 414u32 }
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      shiftRightEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  {
+    val _ = uiStepFast(
+      utf8Runtime,
+      shiftUpEvent,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = selectionArea("sa_utf8", utf8Selection, null) { scope ->
+          firstParagraphBounds = selectableParagraph(scope, "u0", "A", 300.0f32, 14.0f32)
+        { val _ = selectableParagraph(scope, "u1", "你好世界", 300.0f32, 14.0f32) }
+        { val _ = selectableParagraph(scope, "u2", "😀🚀!", 300.0f32, 14.0f32) }
+        {
+          val _ =
+            selectableParticipant(scope, "sw_atom", 40.0f32, 24.0f32, "#FF00AA", "PinkSwatch")
+        }
+        newlineBounds = selectableParagraph(scope, "u_nl", "First\nSecond", 300.0f32, 14.0f32)
+      }
+    }
+  }
+  if (
+    utf8Selection.focusParticipant != 1u32 || utf8Selection.focusOffset != 3u64 ||
+      selectionAreaSelectedText(utf8Selection) != "A\n你"
+  ) {
+    return 415u32
+  }
+  // Atomic copy: even a partial offset inside atomic participant 3 ("PinkSwatch") copies "#FF00AA"!
+  val partialAtomic = utf8Selection.copy(
+    hasSelection = true,
+    anchorParticipant = 3u32,
+    anchorOffset = 0u64,
+    focusParticipant = 3u32,
+    focusOffset = 2u64
+  )
+  if (selectionAreaSelectedText(partialAtomic) != "#FF00AA") { return 416u32 }
+  0u32
+}
+
+private fun testSelectionArea(): U32 {
+  val dragResult = testSelectionDragAndCopy()
+  if (dragResult != 0u32) { return dragResult }
+  val focusResult = testSelectionFocusHandoff()
+  if (focusResult != 0u32) { return focusResult }
+  val utf8Result = testSelectionUtf8AndAtomicCopy()
+  if (utf8Result != 0u32) { return utf8Result }
+  0u32
+}
+
+// Rects of the three paragraphs of the nested page.
+private data NestedRects(val firstOuter: Rect, val inner: Rect, val secondOuter: Rect)
+
+// "outer_sel" holding a paragraph, the nested "inner_sel" and another paragraph.
+private fun nestedSelectionFrame(
+  runtime: &mut UiRuntime,
+  outerSelection: &mut SelectionAreaState,
+  innerSelection: &mut SelectionAreaState,
+  input: &Bytes
+): NestedRects {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var firstOuterBounds = rectZero()
+  var innerBounds = rectZero()
+  var secondOuterBounds = rectZero()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y
+  ) {
+    val _ =
+      selectionArea("outer_sel", outerSelection, Style(gap = 6.0f32, pad = 6.0f32)) { outerScope ->
+          firstOuterBounds =
+          selectableParagraph(outerScope, "o1", "Outer alpha paragraph", 400.0f32, 14.0f32)
+        val _ = selectionArea(
+          "inner_sel",
+          innerSelection,
+          Style(gap = 6.0f32, pad = 6.0f32)
+        ) { innerScope ->
+            innerBounds =
+            selectableParagraph(innerScope, "i1", "Inner beta paragraph", 360.0f32, 14.0f32)
+        }
+        secondOuterBounds =
+          selectableParagraph(outerScope, "o2", "Outer gamma paragraph", 400.0f32, 14.0f32)
+      }
+  }
+  NestedRects(firstOuterBounds, innerBounds, secondOuterBounds)
+}
+
+private fun testNestedSelectionAreaIsolation(): U32 {
+  var outerSelection = selectionAreaStateNew()
+  var innerSelection = selectionAreaStateNew()
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+
+  // Frame 1: Initial layout
+  val initialFrame = nestedSelectionFrame(runtime, outerSelection, innerSelection, Bytes())
+
+  // Frame 2: Double-click "Outer" in o1 -> selects "Outer" in outerSelection
+  val selectOuterEvent =
+    clickPoint(initialFrame.firstOuter.x + 12.0f32, initialFrame.firstOuter.y + 8.0f32, 2u32)
+  val outerFrame =
+    nestedSelectionFrame(runtime, outerSelection, innerSelection, selectOuterEvent)
+  if (
+    !selectionAreaHasSelection(outerSelection) ||
+      selectionAreaSelectedText(outerSelection) != "Outer"
+  ) {
+    return 1100u32
+  }
+  if (selectionAreaHasSelection(innerSelection)) { return 1101u32 }
+
+  // Frame 3: Double-click "Inner" inside nested inner_sel -> selects "Inner" AND preserves outerSelection!
+  val selectInnerEvent =
+    clickPoint(outerFrame.inner.x + 12.0f32, outerFrame.inner.y + 8.0f32, 2u32)
+  val innerFrame =
+    nestedSelectionFrame(runtime, outerSelection, innerSelection, selectInnerEvent)
+  if (
+    !selectionAreaHasSelection(innerSelection) ||
+      selectionAreaSelectedText(innerSelection) != "Inner"
+  ) {
+    return 1102u32
+  }
+  if (
+    !selectionAreaHasSelection(outerSelection) ||
+      selectionAreaSelectedText(outerSelection) != "Outer"
+  ) {
+    return 1103u32
+  }
+
+  // Frame 4: Click empty padding inside inner_sel -> clears innerSelection ONLY, preserves outerSelection!
+  val clearInnerEvent =
+    clickPoint(innerFrame.inner.x - 3.0f32, innerFrame.inner.y + 4.0f32, 1u32)
+  { val _ = nestedSelectionFrame(runtime, outerSelection, innerSelection, clearInnerEvent) }
+  if (selectionAreaHasSelection(innerSelection)) { return 1104u32 }
+  if (
+    !selectionAreaHasSelection(outerSelection) ||
+      selectionAreaSelectedText(outerSelection) != "Outer"
+  ) {
+    return 1105u32
+  }
+
+  // Frame 5: Re-select "Inner" in innerSelection, then double-click o2 in outerSelection -> preserves innerSelection!
+  val reselectInnerFrame =
+    nestedSelectionFrame(runtime, outerSelection, innerSelection, selectInnerEvent)
+  if (
+    !selectionAreaHasSelection(innerSelection) ||
+      selectionAreaSelectedText(innerSelection) != "Inner"
+  ) {
+    return 1106u32
+  }
+  val selectSecondOuterEvent = clickPoint(
+    reselectInnerFrame.secondOuter.x + 60.0f32,
+    reselectInnerFrame.secondOuter.y + 8.0f32,
+    2u32
+  )
+  { val _ = nestedSelectionFrame(runtime, outerSelection, innerSelection, selectSecondOuterEvent) }
+  if (
+    !selectionAreaHasSelection(outerSelection) ||
+      selectionAreaSelectedText(outerSelection) != "gamma"
+  ) {
+    return 1107u32
+  }
+  if (
+    !selectionAreaHasSelection(innerSelection) ||
+      selectionAreaSelectedText(innerSelection) != "Inner"
+  ) {
+    return 1108u32
+  }
+  0u32
+}
+
+export fun selectionAreaSmoke(): U32 {
+  val selectionAreaResult = testSelectionArea()
+  if (selectionAreaResult != 0u32) { return selectionAreaResult }
+  val nestedIsolationResult = testNestedSelectionAreaIsolation()
+  if (nestedIsolationResult != 0u32) { return nestedIsolationResult }
+  1u32
+}

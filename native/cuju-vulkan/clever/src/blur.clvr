@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: `computeBlurTaps` (with `MAX_BLUR_TAPS` and `MAX_BLUR_RADIUS`) is ported from
+// `BlurTaps` in `src/Fuju.Apple/Metal/MetalRenderer.cs` and `src/Shared/Wgpu/WgpuRenderer.cs` of
+// Fuju (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks"),
+// modified (translated from C# to Clever by the Cuju contributors) and remaining under the Apache
+// License, Version 2.0 (`LICENSES/Apache-2.0.txt`). Other code in this file (including `f32ExpNeg`
+// and tests) is offered under the MIT License. See `NOTICE` and section 1.5 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju.vulkan.clever
+
+// Separable linear-sampling Gaussian blur kernel computation (cut at 3 sigma, normalized).
+// Uses pure trap-free IEEE-754 range-reduced exp in F64 so zero runtime checks survive.
+
+const MAX_BLUR_TAPS: U64 = 32u64
+const MAX_BLUR_RADIUS: U64 = 62u64
+
+fun blurTapFromF32(offset: F32, weight: F32): BlurTapFfi =
+  BlurTapFfi(offset.toBits(), weight.toBits(), 0u32, 0u32)
+
+/// Trap-free IEEE-754 `exp(x)` for non-positive `x <= 0.0f32` (exact to < 1 ULP in F32).
+fun f32ExpNeg(x: F32): F32 {
+  if (x != x) {
+    return 0.0f32
+  }
+  if (x >= 0.0f32) {
+    return 1.0f32
+  }
+  if (x <= -87.0f32) {
+    return 0.0f32
+  }
+  val xF64 = x.toF64()
+  val inverseLn2 = 1.44269504088896340736f64
+  val ln2 = 0.69314718055994530942f64
+  val powerOfTwo = f32FloorClampedToI32((xF64 * inverseLn2 + 0.5f64).toF32(), -126i32, 0i32)
+  val remainder = xF64 - powerOfTwo.toF64() * ln2
+  val polynomial = 1.0f64 + remainder * (1.0f64 + remainder * (0.5f64 + remainder * (
+    0.16666666666666666f64 + remainder * (
+      0.041666666666666664f64 + remainder * (
+        0.008333333333333333f64 + remainder * (
+          0.001388888888888889f64 + remainder * (
+            0.0001984126984126984f64 + remainder * (
+              0.0000248015873015873f64 + remainder * 0.0000027557319223985893f64))))))))
+  val exponentField = (1023i32 +% powerOfTwo).truncU32().toU64()
+  val scale = F64.fromBits(exponentField << 52u64)
+  (polynomial * scale).toF32()
+}
+
+/// Computes linear-sampling Gaussian blur taps for `sigma` into `outputTaps`, returning tap count.
+fun computeBlurTaps(sigma: F32, outputTaps: &mut Slice<BlurTapFfi>): U32 {
+  if (outputTaps.len == 0u64) {
+    return 0u32
+  }
+  if (!(sigma > 1.0e-4f32)) {
+    outputTaps[0u64] = blurTapFromF32(0.0f32, 1.0f32)
+    return 1u32
+  }
+
+  val radiusI32 = f32CeilClampedToI32(3.0f32 * sigma, 0i32, 62i32)
+  val radius = if (radiusI32 > 0i32) {
+    minU64(radiusI32.truncU32().toU64(), MAX_BLUR_RADIUS)
+  } else {
+    0u64
+  }
+
+  val twoSigmaSquared = 2.0f32 * sigma * sigma
+  var total = 1.0f32
+  for (i in 1u64 until (radius +% 1u64)) {
+    val floatIndex = i.toF32()
+    total = total + 2.0f32 * f32ExpNeg((0.0f32 - floatIndex * floatIndex) / twoSigmaSquared)
+  }
+
+  outputTaps[0u64] = blurTapFromF32(0.0f32, 1.0f32 / total)
+  var count = 1u64
+  for (pair in 0u64 until (MAX_BLUR_TAPS -% 1u64)) {
+    val i = pair *% 2u64 +% 1u64
+    if (i <= radius && count < outputTaps.len) {
+      val firstOffset = i.toF32()
+      val firstWeight = f32ExpNeg((0.0f32 - firstOffset * firstOffset) / twoSigmaSquared) / total
+      val secondOffset = (i +% 1u64).toF32()
+      val secondWeight = if (i < radius) {
+        f32ExpNeg((0.0f32 - secondOffset * secondOffset) / twoSigmaSquared) / total
+      } else {
+        0.0f32
+      }
+      val combinedWeight = firstWeight + secondWeight
+      val offset = if (combinedWeight > 0.0f32) {
+        (firstOffset * firstWeight + secondOffset * secondWeight) / combinedWeight
+      } else {
+        firstOffset
+      }
+      outputTaps[count] = blurTapFromF32(offset, combinedWeight)
+      count = count +% 1u64
+    }
+  }
+  count.truncU32()
+}
+
+test "f32ExpNeg accuracy and edge cases" {
+  checkEq(f32ExpNeg(0.0f32), 1.0f32)
+  checkEq(f32ExpNeg(2.0f32), 1.0f32)
+  checkEq(f32ExpNeg(-100.0f32), 0.0f32)
+  check((f32ExpNeg(-1.0f32) - 0.36787945f32).abs() < 1.0e-6f32)
+  check((f32ExpNeg(-4.5f32) - 0.011108996f32).abs() < 1.0e-7f32)
+}
+
+test "Gaussian blur taps degenerate, normalized, monotonic, and capped" {
+  var taps = Buf<BlurTapFfi>()
+  taps.resize(MAX_BLUR_TAPS, BlurTapFfi(0u32, 0u32, 0u32, 0u32))
+
+  // Zero / tiny / negative sigma -> single identity tap
+  val zeroCount = computeBlurTaps(0.0f32, taps.sub(0u64, MAX_BLUR_TAPS))
+  checkEq(zeroCount, 1u32)
+  checkEq(F32.fromBits(taps[0u64].offsetBits), 0.0f32)
+  checkEq(F32.fromBits(taps[0u64].weightBits), 1.0f32)
+
+  val negativeCount = computeBlurTaps(-2.0f32, taps.sub(0u64, MAX_BLUR_TAPS))
+  checkEq(negativeCount, 1u32)
+
+  // Normal sigma=4.0: radius=12 -> 1 + 6 = 7 taps, normalized weights sum to 1.0
+  val normalCount = computeBlurTaps(4.0f32, taps.sub(0u64, MAX_BLUR_TAPS))
+  checkEq(normalCount, 7u32)
+  var normalWeightSum = F32.fromBits(taps[0u64].weightBits)
+  var previousOffset = F32.fromBits(taps[0u64].offsetBits)
+  for (index in 1u64 until normalCount.toU64()) {
+    val offset = F32.fromBits(taps[index].offsetBits)
+    val weight = F32.fromBits(taps[index].weightBits)
+    check(offset > previousOffset)
+    check(weight > 0.0f32)
+    normalWeightSum = normalWeightSum + 2.0f32 * weight
+    previousOffset = offset
+  }
+  check((normalWeightSum - 1.0f32).abs() < 1.0e-5f32)
+
+  // Huge sigma=100.0 caps at MAX_BLUR_TAPS (32 taps) and still normalizes to 1.0
+  val cappedCount = computeBlurTaps(100.0f32, taps.sub(0u64, MAX_BLUR_TAPS))
+  checkEq(cappedCount, 32u32)
+  var cappedWeightSum = F32.fromBits(taps[0u64].weightBits)
+  for (index in 1u64 until cappedCount.toU64()) {
+    cappedWeightSum = cappedWeightSum + 2.0f32 * F32.fromBits(taps[index].weightBits)
+  }
+  check((cappedWeightSum - 1.0f32).abs() < 1.0e-4f32)
+}

@@ -1,0 +1,283 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Accessibility tree: nodes, lookup and action dispatch.
+
+data A11yNode(
+  val nodeId: U64,
+  val parentId: U64,
+  val role: A11yRole,
+  val flags: U32,
+  val boundsBits: RectBits,
+  val label: String,
+  val value: String,
+  val children: Buf<U64>
+)
+
+data A11yTree(
+  val nodes: Buf<A11yNode>,
+  val rootId: U64,
+  val focusId: U64,
+  val indexTable: Buf<U64> = Buf<U64>()
+)
+
+@derive(Eq)
+data A11yMatchedAction(val matched: Bool, val nodeId: U64, val action: A11yAction)
+
+@noabort
+fun a11yValidNodeId(nodeId: U64): Bool = nodeId != 0u64
+
+@noabort
+fun a11yActionAllowed(flags: U32, action: A11yAction): Bool =
+  if ((flags & (A11Y_FLAG_DISABLED | A11Y_FLAG_HIDDEN)) != 0u32) {
+    false
+  } else {
+    when (action) {
+      A11yAction.Click -> (flags & A11Y_FLAG_CLICKABLE) != 0u32
+      A11yAction.Focus -> (flags & A11Y_FLAG_FOCUSABLE) != 0u32
+      A11yAction.SetValue, A11yAction.Increment, A11yAction.Decrement ->
+        (flags & A11Y_FLAG_READ_ONLY) == 0u32
+      A11yAction.Blur, A11yAction.Expand, A11yAction.Collapse,
+      A11yAction.ScrollIntoView, A11yAction.ShowContextMenu -> true
+    }
+  }
+
+internal fun a11yCopyBytes(source: &Bytes): Bytes {
+  var destination = Bytes.withCapacity(source.len)
+  destination.append(source)
+  destination
+}
+
+private fun a11yU64BufEq(first: &Buf<U64>, second: &Buf<U64>): Bool {
+  if (first.len != second.len) { return false }
+  for (i in 0u64 until first.len) {
+    if (first[i] != second[i]) { return false }
+  }
+  true
+}
+
+internal fun a11yU64BufContains(buffer: &Buf<U64>, target: U64): Bool {
+  for (i in 0u64 until buffer.len) {
+    if (buffer[i] == target) { return true }
+  }
+  false
+}
+
+private fun a11yU64BufWithout(buffer: &Buf<U64>, target: U64): Buf<U64> {
+  var destination = Buf<U64>.withCapacity(buffer.len)
+  for (i in 0u64 until buffer.len) {
+    if (buffer[i] != target) {
+      destination.push(buffer[i])
+    }
+  }
+  destination
+}
+
+fun a11yTreeNew(): A11yTree = A11yTree(Buf<A11yNode>(), 0u64, 0u64, Buf<U64>())
+
+fun a11ySetRoot(tree: &mut A11yTree, rootId: U64) {
+  tree = A11yTree(tree.nodes.share(), rootId, tree.focusId, tree.indexTable.share())
+}
+
+fun a11ySetFocus(tree: &mut A11yTree, focusId: U64) {
+  tree = A11yTree(tree.nodes.share(), tree.rootId, focusId, tree.indexTable.share())
+}
+
+private fun a11yEnsureIndex(tree: &mut A11yTree) {
+  if (idIndexLen(tree.indexTable) == 0u64 && tree.nodes.len > 0u64) {
+    for (i in 0u64 until tree.nodes.len) {
+      val id = tree.nodes[i].nodeId
+      if (idIndexGet(tree.indexTable, id) == NODE_NONE) {
+        idIndexSet(tree.indexTable, id, i.truncU32())
+      }
+    }
+  }
+}
+
+fun a11yFindNode(tree: &A11yTree, nodeId: U64): U32 {
+  val indexLength = idIndexLen(tree.indexTable)
+  if (indexLength > 0u64) {
+    val index = idIndexGet(tree.indexTable, nodeId)
+    if (
+      index != NODE_NONE && index.toU64() < tree.nodes.len &&
+        tree.nodes[index.toU64()].nodeId == nodeId
+    ) {
+      return index
+    }
+    if (indexLength == tree.nodes.len) {
+      return NODE_NONE
+    }
+  }
+  for (i in 0u64 until tree.nodes.len) {
+    if (tree.nodes[i].nodeId == nodeId) {
+      return i.truncU32()
+    }
+  }
+  NODE_NONE
+}
+
+// Replaces the bounds of the node at `index`; an index outside the tree is ignored.
+internal fun a11ySetBoundsAt(tree: &mut A11yTree, index: U32, bounds: Rect) {
+  if (index.toU64() >= tree.nodes.len) { return }
+  val node = tree.nodes[index.toU64()].share()
+  tree.nodes[index.toU64()] = A11yNode(
+    node.nodeId,
+    node.parentId,
+    node.role,
+    node.flags,
+    rectToBits(bounds),
+    node.label.share(),
+    node.value.share(),
+    node.children.share()
+  )
+}
+
+internal fun a11ySetNodeBounds(tree: &mut A11yTree, nodeId: U64, bounds: Rect) {
+  val index = a11yFindNode(tree, nodeId)
+  if (index != NODE_NONE) {
+    a11ySetBoundsAt(tree, index, bounds)
+  }
+}
+
+fun a11yNodeEq(first: &A11yNode, second: &A11yNode): Bool =
+  first.nodeId == second.nodeId && first.parentId == second.parentId &&
+  first.role == second.role && first.flags == second.flags &&
+  rectBitsEq(first.boundsBits, second.boundsBits) && first.label.utf8 == second.label.utf8 &&
+  first.value.utf8 == second.value.utf8 && a11yU64BufEq(first.children, second.children)
+
+// Appends `childId` to `tree.nodes[parentIndex].children` in place when unshared (O(1) amortized).
+private fun a11yPushChildInPlace(tree: &mut A11yTree, parentIndex: U64, childId: U64) {
+  if (parentIndex >= tree.nodes.len) { return }
+  val parentNodeId = tree.nodes[parentIndex].nodeId
+  val parentParentId = tree.nodes[parentIndex].parentId
+  val parentRole = tree.nodes[parentIndex].role
+  val parentFlags = tree.nodes[parentIndex].flags
+  val parentBounds = tree.nodes[parentIndex].boundsBits
+  val parentLabel = tree.nodes[parentIndex].label.share()
+  val parentValue = tree.nodes[parentIndex].value.share()
+  var nextChildren = tree.nodes[parentIndex].children.share()
+  // Drop the slot's reference first so `nextChildren` drops back to rc == 1 and pushes in place.
+  tree.nodes[parentIndex] =
+    A11yNode(0u64, 0u64, A11yRole.Group, 0u32, rectBitsZero(), "", "", Buf<U64>())
+  nextChildren.push(childId)
+  tree.nodes[parentIndex] = A11yNode(
+    parentNodeId,
+    parentParentId,
+    parentRole,
+    parentFlags,
+    parentBounds,
+    parentLabel,
+    parentValue,
+    nextChildren
+  )
+}
+
+fun a11yAddNodeBits(
+  tree: &mut A11yTree,
+  nodeId: U64,
+  parentId: U64,
+  role: A11yRole,
+  flags: U32,
+  boundsBits: RectBits,
+  label: String,
+  value: String
+): U32 {
+  if (!a11yValidNodeId(nodeId) || tree.nodes.len >= ARENA_MAX_NODES.toU64()) { return NODE_NONE }
+  a11yEnsureIndex(tree)
+  val indexedBefore = idIndexLen(tree.indexTable) == tree.nodes.len
+  val existing = a11yFindNode(tree, nodeId)
+  var index = existing
+  var isNew = false
+  if (existing != NODE_NONE && existing.toU64() < tree.nodes.len) {
+    val existingIndex = existing.toU64()
+    val oldParentId = tree.nodes[existingIndex].parentId
+    val previousChildren = tree.nodes[existingIndex].children.share()
+    tree.nodes[existingIndex] =
+      A11yNode(nodeId, parentId, role, flags, boundsBits, label, value, previousChildren)
+    if (oldParentId != parentId && a11yValidNodeId(oldParentId)) {
+      val oldParentIndex = a11yFindNode(tree, oldParentId)
+      if (oldParentIndex != NODE_NONE && oldParentIndex.toU64() < tree.nodes.len) {
+        val oldParent = tree.nodes[oldParentIndex.toU64()].share()
+        if (a11yU64BufContains(oldParent.children, nodeId)) {
+          val filteredChildren = a11yU64BufWithout(oldParent.children, nodeId)
+          tree.nodes[oldParentIndex.toU64()] = A11yNode(
+            oldParent.nodeId,
+            oldParent.parentId,
+            oldParent.role,
+            oldParent.flags,
+            oldParent.boundsBits,
+            oldParent.label.share(),
+            oldParent.value.share(),
+            filteredChildren
+          )
+        }
+      }
+    }
+  } else {
+    isNew = true
+    index = tree.nodes.len.truncU32()
+    tree.nodes.push(A11yNode(nodeId, parentId, role, flags, boundsBits, label, value, Buf<U64>()))
+    idIndexSet(tree.indexTable, nodeId, index)
+  }
+  if (a11yValidNodeId(parentId) && parentId != nodeId) {
+    val parentIndex = a11yFindNode(tree, parentId)
+    if (parentIndex != NODE_NONE && parentIndex.toU64() < tree.nodes.len) {
+      val parentIndexU64 = parentIndex.toU64()
+      val alreadyChild =
+        if (isNew && indexedBefore) {
+          false
+        } else {
+          a11yU64BufContains(tree.nodes[parentIndexU64].children, nodeId)
+        }
+      if (!alreadyChild) {
+        a11yPushChildInPlace(tree, parentIndexU64, nodeId)
+      }
+    }
+  }
+  index
+}
+
+fun a11yAddNode(
+  tree: &mut A11yTree,
+  nodeId: U64,
+  parentId: U64,
+  role: A11yRole,
+  flags: U32,
+  bounds: Rect,
+  label: String,
+  value: String
+): U32 = a11yAddNodeBits(tree, nodeId, parentId, role, flags, rectToBits(bounds), label, value)
+
+fun a11yMatchAction(event: &InputEvent, targetNodeId: U64, expectedAction: A11yAction): Bool =
+  when (event) {
+    is InputEvent.A11yAction -> event.nodeId == targetNodeId && event.action == expectedAction
+    else -> false
+  }
+
+fun a11yExtractAction(event: &InputEvent): A11yMatchedAction = when (event) {
+  is InputEvent.A11yAction -> A11yMatchedAction(true, event.nodeId, event.action)
+  else -> A11yMatchedAction(false, 0u64, A11yAction.Click)
+}
+
+fun a11yActionValueBytes(event: &InputEvent): Bytes? = when (event) {
+  is InputEvent.A11yAction -> Some(a11yCopyBytes(event.value))
+  else -> null
+}
+
+fun a11yCanDispatchEvent(tree: &A11yTree, event: &InputEvent): Bool {
+  val matchedAction = a11yExtractAction(event)
+  if (!matchedAction.matched) { return false }
+  val index = a11yFindNode(tree, matchedAction.nodeId)
+  if (index == NODE_NONE || index.toU64() >= tree.nodes.len) { return false }
+  a11yActionAllowed(tree.nodes[index.toU64()].flags, matchedAction.action)
+}
+
+law a11yActionAllowed_blocks_disabled_and_hidden(flags: U32, action: A11yAction):
+  (flags & (A11Y_FLAG_DISABLED | A11Y_FLAG_HIDDEN)) == 0u32 || !a11yActionAllowed(flags, action)
+  proof by simp
+
+law a11yValidNodeId_zero_false(): !a11yValidNodeId(0u64)
+  proof by bv

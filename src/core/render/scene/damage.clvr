@@ -1,0 +1,117 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Scene damage rectangles in physical pixels.
+
+const DAMAGE_COORD_LIMIT: F32 = 536870912.0f32
+
+internal fun clipCmdBounds(clip: &ClipCmd): Rect =
+  Rect(
+    bitsToF32(clip.boundsX),
+    bitsToF32(clip.boundsY),
+    bitsToF32(clip.boundsWidth),
+    bitsToF32(clip.boundsHeight)
+  )
+
+internal fun rectIsFinite(rectangle: Rect): Bool =
+  f32IsFinite(rectangle.x) && f32IsFinite(rectangle.y) && f32IsFinite(rectangle.width) &&
+  f32IsFinite(rectangle.height)
+
+fun clipMapRect(clip: &ClipCmd, rectangle: Rect): Rect {
+  val rawScale = bitsToF32(clip.transformScale)
+  val translateX = bitsToF32(clip.transformTranslateX)
+  val translateY = bitsToF32(clip.transformTranslateY)
+  if (
+    !f32IsFinite(rawScale) || !f32IsFinite(translateX) || !f32IsFinite(translateY) ||
+      !rectIsFinite(rectangle)
+  ) {
+    return rectZero()
+  }
+  val scale =
+    if (rawScale == 0.0f32 && translateX == 0.0f32 && translateY == 0.0f32) {
+      1.0f32
+    } else {
+      rawScale
+    }
+  if (!(scale > 0.0f32) || rectangle.width <= 0.0f32 || rectangle.height <= 0.0f32) {
+    return rectZero()
+  }
+  val mappedX = rectangle.x * scale + translateX
+  val mappedY = rectangle.y * scale + translateY
+  val mappedWidth = rectangle.width * scale
+  val mappedHeight = rectangle.height * scale
+  if (
+    !f32IsFinite(mappedX) || !f32IsFinite(mappedY) || !f32IsFinite(mappedWidth) ||
+      !f32IsFinite(mappedHeight)
+  ) {
+    return rectZero()
+  }
+  Rect(mappedX, mappedY, mappedWidth, mappedHeight)
+}
+
+private fun rectToSnappedDamage(rectangle: Rect, scale: F32): DamageRectCmd? {
+  if (!rectIsFinite(rectangle) || rectangle.width <= 0.0f32 || rectangle.height <= 0.0f32) {
+    return null
+  }
+  val safeScale = validScale(scale)
+  val scaledLeft = rectangle.x * safeScale
+  val scaledTop = rectangle.y * safeScale
+  val scaledRight = (rectangle.x + rectangle.width) * safeScale
+  val scaledBottom = (rectangle.y + rectangle.height) * safeScale
+  if (
+    !f32IsFinite(scaledLeft) || !f32IsFinite(scaledTop) || !f32IsFinite(scaledRight) ||
+      !f32IsFinite(scaledBottom)
+  ) {
+    return null
+  }
+  val floorLeft = clampF32(f32Floor(scaledLeft), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val floorTop = clampF32(f32Floor(scaledTop), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val ceilingRight = clampF32(f32Ceil(scaledRight), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val ceilingBottom = clampF32(f32Ceil(scaledBottom), -DAMAGE_COORD_LIMIT, DAMAGE_COORD_LIMIT)
+  val left = floorLeft.truncI32()
+  val top = floorTop.truncI32()
+  val right = ceilingRight.truncI32()
+  val bottom = ceilingBottom.truncI32()
+  val width = if (right > left) { (right -% left).truncU32() } else { 0u32 }
+  val height = if (bottom > top) { (bottom -% top).truncU32() } else { 0u32 }
+  if (width == 0u32 || height == 0u32) { return null }
+  DamageRectCmd(i32ToBits(left), i32ToBits(top), width, height)
+}
+
+internal fun sceneAddDamagePhysicalRect(scene: &mut GpuScene, rectangle: Rect) {
+  val damage = rectToSnappedDamage(rectangle, 1.0f32) ?: return
+  scene.damageRects.push(damage)
+}
+
+internal fun sceneAddClippedDamage(scene: &mut GpuScene, clipId: U32, localBounds: Rect) {
+  val clipIndex = clipId.toU64()
+  if (clipIndex < scene.clips.len) {
+    val clip = scene.clips[clipIndex]
+    val clipBounds = clipCmdBounds(clip)
+    if (!rectIsFinite(clipBounds)) { return }
+    val mapped = clipMapRect(clip, localBounds)
+    val clipped = rectIntersect(mapped, clipBounds)
+    sceneAddDamagePhysicalRect(scene, clipped)
+  } else {
+    sceneAddDamageRect(scene, localBounds)
+  }
+}
+
+fun sceneAddDamageRect(scene: &mut GpuScene, rectangle: Rect) {
+  val damage = rectToSnappedDamage(rectangle, scene.scale) ?: return
+  scene.damageRects.push(damage)
+}
+
+fun sceneAddDamageIntRect(scene: &mut GpuScene, rectangle: IntRect) {
+  if (rectangle.width <= 0i32 || rectangle.height <= 0i32) { return }
+  scene.damageRects.push(
+    DamageRectCmd(
+      i32ToBits(rectangle.x),
+      i32ToBits(rectangle.y),
+      rectangle.width.truncU32(),
+      rectangle.height.truncU32()
+    )
+  )
+}

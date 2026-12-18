@@ -1,0 +1,987 @@
+package cuju.cli.clever
+
+// Pure TOML subset parser matching `native/cuju-cli/src/manifest/toml.rs`:
+// supports `#` comments outside quotes, `[section]`, `[[array_table]]` (when `!strictTables`),
+// single/double-quoted strings with escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\uXXXX`, `\UXXXXXXXX`),
+// signed 64-bit ints (with `_`), bools, multi-line arrays `[...]`, inline tables `{...}`,
+// duplicate section/key detection, and exact 1-based line-numbered errors.
+//
+// Explicit resource limits (keeping untrusted inputs bounded and trap-free):
+// - source size <= 1 MiB (1_048_576 bytes), line count <= 65_536
+// - multi-line array continuation <= 256 KiB (262_144 bytes)
+// - nesting depth <= 32, value nodes <= 16_384, sections <= 1_024, entries <= 8_192
+
+const MAX_TOML_SOURCE_BYTES: U64 = 1_048_576u64
+const MAX_TOML_LINES: U64 = 65_536u64
+const MAX_TOML_CONTINUATION_BYTES: U64 = 262_144u64
+const MAX_TOML_DEPTH: U64 = 32u64
+const MAX_TOML_NODES: U64 = 16_384u64
+const MAX_TOML_SECTIONS: U64 = 1_024u64
+const MAX_TOML_ENTRIES: U64 = 8_192u64
+
+internal data TomlErr(
+  val hasLine: Bool,
+  val line: U64,
+  val message: Bytes,
+  val hasDebugSuffix: Bool,
+  val debugSuffix: Bytes
+)
+
+internal data TomlKv(val key: Bytes, val valueIndex: U64)
+
+internal enum TomlNode {
+  Str(val text: Bytes),
+  Int(val isNegative: Bool, val magnitude: U64),
+  BoolVal(val value: Bool),
+  Arr(val items: Buf<U64>),
+  InlineTbl(val entries: Buf<TomlKv>)
+}
+
+internal data TomlEntry(val key: Bytes, val line: U64, val valueIndex: U64)
+
+internal data TomlSection(
+  val name: Bytes,
+  val hasLine: Bool,
+  val line: U64,
+  val entries: Buf<TomlEntry>
+)
+
+internal data TomlDocument(val sections: Buf<TomlSection>, val nodes: Buf<TomlNode>)
+
+internal fun tomlErrLine(line: U64, message: Bytes): TomlErr =
+  TomlErr(true, line, message, false, Bytes())
+
+internal fun tomlErrLineDebug(line: U64, prefix: Bytes, raw: Bytes): TomlErr =
+  TomlErr(true, line, prefix, true, raw)
+
+internal fun tomlErrNoLine(message: Bytes): TomlErr =
+  TomlErr(false, 0u64, message, false, Bytes())
+
+// Splits source into line spans matching Rust `str::lines()` (`\n` or `\r\n`, ignoring trailing newline).
+private fun splitLines(source: &Slice<U8>): Buf<Span> {
+  var lines = Buf<Span>()
+  var start = 0u64
+  val sourceLength = source.len
+  for (i in 0u64 until sourceLength) {
+    if (sliceByteAt(source, i) == 0x0Au8) {
+      val lineEnd = if (i > start && sliceByteAt(source, i -% 1u64) == 0x0Du8) {
+        i -% 1u64
+      } else {
+        i
+      }
+      lines.push(Span(start, lineEnd))
+      start = i +% 1u64
+      if (lines.len > MAX_TOML_LINES) {
+        return lines
+      }
+    }
+  }
+  if (start < sourceLength) {
+    lines.push(Span(start, sourceLength))
+  }
+  lines
+}
+
+// Returns the end offset within [start, end) before any unquoted `#` comment.
+private fun stripTomlCommentEnd(source: &Slice<U8>, start: U64, end: U64): U64 {
+  val clampedEnd = if (end <= source.len) {
+    end
+  } else {
+    source.len
+  }
+  var i = if (start <= clampedEnd) {
+    start
+  } else {
+    clampedEnd
+  }
+  var inDouble = false
+  var inSingle = false
+  val maxSteps = clampedEnd -% i
+  for (_ in 0u64 until maxSteps) {
+    if (i >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(source, i)
+    if (inDouble) {
+      if (byte == 0x5Cu8) {
+        i = i +% 2u64
+      } else {
+        if (byte == 0x22u8) {
+          inDouble = false
+        }
+        i = i +% 1u64
+      }
+    } else if (inSingle) {
+      if (byte == 0x27u8) {
+        inSingle = false
+      }
+      i = i +% 1u64
+    } else {
+      if (byte == 0x22u8) {
+        inDouble = true
+        i = i +% 1u64
+      } else if (byte == 0x27u8) {
+        inSingle = true
+        i = i +% 1u64
+      } else if (byte == 0x23u8) {
+        return i
+      } else {
+        i = i +% 1u64
+      }
+    }
+  }
+  clampedEnd
+}
+
+private fun needsMoreLines(valueBytes: &Bytes): Bool {
+  val length = valueBytes.len
+  var i = 0u64
+  var inDouble = false
+  var inSingle = false
+  var brackets = 0i64
+  var braces = 0i64
+  for (_ in 0u64 until length) {
+    if (i >= length) {
+      break
+    }
+    val byte = bytesByteAt(valueBytes, i)
+    if (inDouble) {
+      if (byte == 0x5Cu8) {
+        i = i +% 2u64
+      } else {
+        if (byte == 0x22u8) {
+          inDouble = false
+        }
+        i = i +% 1u64
+      }
+    } else if (inSingle) {
+      if (byte == 0x27u8) {
+        inSingle = false
+      }
+      i = i +% 1u64
+    } else {
+      if (byte == 0x22u8) {
+        inDouble = true
+      } else if (byte == 0x27u8) {
+        inSingle = true
+      } else if (byte == 0x5Bu8) {
+        brackets = brackets +% 1i64
+      } else if (byte == 0x5Du8) {
+        brackets = brackets -% 1i64
+      } else if (byte == 0x7Bu8) {
+        braces = braces +% 1i64
+      } else if (byte == 0x7Du8) {
+        braces = braces -% 1i64
+      }
+      i = i +% 1u64
+    }
+  }
+  !inDouble && !inSingle && (brackets > 0i64 || braces > 0i64)
+}
+
+private fun skipAsciiWsInSlice(slice: &Slice<U8>, position: U64, end: U64): U64 {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  var cursor = if (position <= clampedEnd) {
+    position
+  } else {
+    clampedEnd
+  }
+  val maxSteps = clampedEnd -% cursor
+  for (_ in 0u64 until maxSteps) {
+    if (cursor >= clampedEnd || !isAsciiWs(sliceByteAt(slice, cursor))) {
+      break
+    }
+    cursor = cursor +% 1u64
+  }
+  cursor
+}
+
+private data ParsedStr(val nextPosition: U64, val text: Bytes)
+
+private fun parseHexCodepoint(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  digits: U64,
+  lineNumber: U64
+): Result<U32, TomlErr> {
+  if (end < start || end -% start < digits) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"unterminated unicode string escape")))
+  }
+  var codepoint = 0u32
+  for (k in 0u64 until digits) {
+    val digitOption = hexDigitVal(sliceByteAt(slice, start +% k))
+    val digit = digitOption ?: return Err(
+      tomlErrLine(lineNumber, cloneBytes(b"invalid hex digit in unicode escape"))
+    )
+    codepoint = (codepoint << 4u32) | digit
+  }
+  if (codepoint > 0x10FFFFu32 || (codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32)) {
+    return Err(
+      tomlErrLine(lineNumber, cloneBytes(b"invalid unicode scalar value in string escape"))
+    )
+  }
+  Ok(codepoint)
+}
+
+private fun parseTomlStringAt(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  lineNumber: U64
+): Result<ParsedStr, TomlErr> {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (start >= clampedEnd) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"expected string literal")))
+  }
+  val quote = sliceByteAt(slice, start)
+  var position = start +% 1u64
+  var output = Bytes()
+
+  if (quote == 0x27u8) {
+    val maxSteps = clampedEnd -% position
+    for (_ in 0u64 until maxSteps) {
+      if (position >= clampedEnd) {
+        break
+      }
+      val byte = sliceByteAt(slice, position)
+      position = position +% 1u64
+      if (byte == 0x27u8) {
+        return Ok(ParsedStr(position, output))
+      }
+      output.push(byte)
+    }
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"unterminated single-quoted string")))
+  }
+
+  val maxSteps = clampedEnd -% position
+  for (_ in 0u64 until maxSteps) {
+    if (position >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, position)
+    position = position +% 1u64
+    if (byte == 0x22u8) {
+      return Ok(ParsedStr(position, output))
+    }
+    if (byte == 0x5Cu8) {
+      if (position >= clampedEnd) {
+        return Err(tomlErrLine(lineNumber, cloneBytes(b"unterminated string escape")))
+      }
+      val escapeByte = sliceByteAt(slice, position)
+      if (escapeByte == 0x22u8) {
+        output.push(0x22u8)
+        position = position +% 1u64
+      } else if (escapeByte == 0x5Cu8) {
+        output.push(0x5Cu8)
+        position = position +% 1u64
+      } else if (escapeByte == 0x6Eu8) {
+        output.push(0x0Au8)
+        position = position +% 1u64
+      } else if (escapeByte == 0x72u8) {
+        output.push(0x0Du8)
+        position = position +% 1u64
+      } else if (escapeByte == 0x74u8) {
+        output.push(0x09u8)
+        position = position +% 1u64
+      } else if (escapeByte == 0x75u8) {
+        val codepoint = parseHexCodepoint(slice, position +% 1u64, clampedEnd, 4u64, lineNumber)?
+        pushUtf8Codepoint(output, codepoint)
+        position = position +% 5u64
+      } else if (escapeByte == 0x55u8) {
+        val codepoint = parseHexCodepoint(slice, position +% 1u64, clampedEnd, 8u64, lineNumber)?
+        pushUtf8Codepoint(output, codepoint)
+        position = position +% 9u64
+      } else {
+        val characterLength = utf8LeadLen(escapeByte)
+        val escapeEnd = if (position +% characterLength <= clampedEnd) {
+          position +% characterLength
+        } else {
+          clampedEnd
+        }
+        var message = Bytes()
+        pushBytes(message, b"unsupported string escape `\\")
+        pushSliceRange(message, slice, position, escapeEnd)
+        pushBytes(message, b"`")
+        return Err(tomlErrLine(lineNumber, message))
+      }
+    } else {
+      output.push(byte)
+    }
+  }
+  Err(tomlErrLine(lineNumber, cloneBytes(b"unterminated double-quoted string")))
+}
+
+private fun isBareKeyByte(byte: U8): Bool =
+  isAsciiAlnum(byte) || byte == 0x5Fu8 || byte == 0x2Du8
+
+private fun parseInlineKeyAt(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  lineNumber: U64
+): Result<ParsedStr, TomlErr> {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  val position = skipAsciiWsInSlice(slice, start, clampedEnd)
+  if (position >= clampedEnd) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"unexpected end of inline table")))
+  }
+  val firstByte = sliceByteAt(slice, position)
+  if (firstByte == 0x22u8 || firstByte == 0x27u8) {
+    return parseTomlStringAt(slice, position, clampedEnd, lineNumber)
+  }
+  var cursor = position
+  val maxSteps = clampedEnd -% cursor
+  for (_ in 0u64 until maxSteps) {
+    if (cursor >= clampedEnd || !isBareKeyByte(sliceByteAt(slice, cursor))) {
+      break
+    }
+    cursor = cursor +% 1u64
+  }
+  if (cursor == position) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"expected key in inline table")))
+  }
+  Ok(ParsedStr(cursor, copySliceRange(slice, position, cursor)))
+}
+
+private fun inlineTblHasKey(entries: &Buf<TomlKv>, key: &Bytes): Bool {
+  for (i in 0u64 until entries.len) {
+    if (i < entries.len && bytesEq(entries[i].key, key)) {
+      return true
+    }
+  }
+  false
+}
+
+private data ParsedVal(val nextPosition: U64, val valueIndex: U64)
+
+private fun parseTomlValueAt(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  lineNumber: U64,
+  depth: U64,
+  nodes: &mut Buf<TomlNode>
+): Result<ParsedVal, TomlErr> decreases (depth) {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  val position = skipAsciiWsInSlice(slice, start, clampedEnd)
+  if (position >= clampedEnd) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"expected value")))
+  }
+  if (nodes.len >= MAX_TOML_NODES) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"TOML value count exceeds maximum limit")))
+  }
+  val firstByte = sliceByteAt(slice, position)
+
+  // String literal
+  if (firstByte == 0x22u8 || firstByte == 0x27u8) {
+    val parsedString = parseTomlStringAt(slice, position, clampedEnd, lineNumber)?
+    val index = nodes.len
+    nodes.push(TomlNode.Str(parsedString.text.share()))
+    return Ok(ParsedVal(parsedString.nextPosition, index))
+  }
+
+  // Array `[...]`
+  if (firstByte == 0x5Bu8) {
+    if (depth == 0u64) {
+      return Err(tomlErrLine(lineNumber, cloneBytes(b"maximum TOML nesting depth exceeded")))
+    }
+    var cursor = position +% 1u64
+    var items = Buf<U64>()
+    val maxIterations = (clampedEnd -% cursor) +% 1u64
+    for (_ in 0u64 until maxIterations) {
+      cursor = skipAsciiWsInSlice(slice, cursor, clampedEnd)
+      if (cursor < clampedEnd && sliceByteAt(slice, cursor) == 0x5Du8) {
+        val index = nodes.len
+        nodes.push(TomlNode.Arr(items))
+        return Ok(ParsedVal(cursor +% 1u64, index))
+      }
+      val element = parseTomlValueAt(slice, cursor, clampedEnd, lineNumber, depth -% 1u64, nodes)?
+      items.push(element.valueIndex)
+      cursor = skipAsciiWsInSlice(slice, element.nextPosition, clampedEnd)
+      if (cursor < clampedEnd && sliceByteAt(slice, cursor) == 0x2Cu8) {
+        cursor = cursor +% 1u64
+      } else if (cursor < clampedEnd && sliceByteAt(slice, cursor) == 0x5Du8) {
+        val index = nodes.len
+        nodes.push(TomlNode.Arr(items))
+        return Ok(ParsedVal(cursor +% 1u64, index))
+      } else {
+        return Err(tomlErrLine(lineNumber, cloneBytes(b"expected `,` or `]` in array")))
+      }
+    }
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"expected `,` or `]` in array")))
+  }
+
+  // Inline table `{...}`
+  if (firstByte == 0x7Bu8) {
+    if (depth == 0u64) {
+      return Err(tomlErrLine(lineNumber, cloneBytes(b"maximum TOML nesting depth exceeded")))
+    }
+    var cursor = position +% 1u64
+    var entries = Buf<TomlKv>()
+    val maxIterations = (clampedEnd -% cursor) +% 1u64
+    for (_ in 0u64 until maxIterations) {
+      cursor = skipAsciiWsInSlice(slice, cursor, clampedEnd)
+      if (cursor < clampedEnd && sliceByteAt(slice, cursor) == 0x7Du8) {
+        val index = nodes.len
+        nodes.push(TomlNode.InlineTbl(entries))
+        return Ok(ParsedVal(cursor +% 1u64, index))
+      }
+      val parsedKey = parseInlineKeyAt(slice, cursor, clampedEnd, lineNumber)?
+      val key = parsedKey.text.share()
+      cursor = skipAsciiWsInSlice(slice, parsedKey.nextPosition, clampedEnd)
+      if (cursor >= clampedEnd || sliceByteAt(slice, cursor) != 0x3Du8) {
+        var message = Bytes()
+        pushBytes(message, b"expected `=` after inline table key `")
+        pushBytes(message, key)
+        pushBytes(message, b"`")
+        return Err(tomlErrLine(lineNumber, message))
+      }
+      cursor = cursor +% 1u64
+      val element = parseTomlValueAt(slice, cursor, clampedEnd, lineNumber, depth -% 1u64, nodes)?
+      if (inlineTblHasKey(entries, key)) {
+        var message = Bytes()
+        pushBytes(message, b"duplicate key `")
+        pushBytes(message, key)
+        pushBytes(message, b"` in inline table")
+        return Err(tomlErrLine(lineNumber, message))
+      }
+      entries.push(TomlKv(key, element.valueIndex))
+      cursor = skipAsciiWsInSlice(slice, element.nextPosition, clampedEnd)
+      if (cursor < clampedEnd && sliceByteAt(slice, cursor) == 0x2Cu8) {
+        cursor = cursor +% 1u64
+      } else if (cursor < clampedEnd && sliceByteAt(slice, cursor) == 0x7Du8) {
+        val index = nodes.len
+        nodes.push(TomlNode.InlineTbl(entries))
+        return Ok(ParsedVal(cursor +% 1u64, index))
+      } else {
+        return Err(tomlErrLine(lineNumber, cloneBytes(b"expected `,` or `}` in inline table")))
+      }
+    }
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"expected `,` or `}` in inline table")))
+  }
+
+  // Scalar: bool or signed 64-bit integer
+  var cursor = position
+  val maxSteps = clampedEnd -% position
+  for (_ in 0u64 until maxSteps) {
+    if (cursor >= clampedEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, cursor)
+    if (isAsciiWs(byte) || byte == 0x2Cu8 || byte == 0x5Du8 || byte == 0x7Du8) {
+      break
+    }
+    cursor = cursor +% 1u64
+  }
+
+  if (sliceEqBytes(slice, position, cursor, b"true")) {
+    val index = nodes.len
+    nodes.push(TomlNode.BoolVal(true))
+    return Ok(ParsedVal(cursor, index))
+  }
+  if (sliceEqBytes(slice, position, cursor, b"false")) {
+    val index = nodes.len
+    nodes.push(TomlNode.BoolVal(false))
+    return Ok(ParsedVal(cursor, index))
+  }
+
+  val parsedInteger = parseTomlInt(slice, position, cursor)
+  if (parsedInteger.isValid) {
+    val index = nodes.len
+    nodes.push(TomlNode.Int(parsedInteger.isNegative, parsedInteger.magnitude))
+    return Ok(ParsedVal(cursor, index))
+  }
+
+  var message = Bytes()
+  pushBytes(message, b"invalid value `")
+  pushSliceRange(message, slice, position, cursor)
+  pushBytes(message, b"` (expected string, integer, boolean, array, or inline table)")
+  Err(tomlErrLine(lineNumber, message))
+}
+
+private fun parseTomlFullValue(
+  raw: &Bytes,
+  lineNumber: U64,
+  nodes: &mut Buf<TomlNode>
+): Result<U64, TomlErr> {
+  val parsedValue =
+    parseTomlValueAt(raw.sub(0u64, raw.len), 0u64, raw.len, lineNumber, MAX_TOML_DEPTH, nodes)?
+  val after = skipAsciiWsInSlice(raw.sub(0u64, raw.len), parsedValue.nextPosition, raw.len)
+  if (after < raw.len) {
+    var message = Bytes()
+    pushBytes(message, b"unexpected trailing tokens `")
+    pushBytesRange(message, raw, after, raw.len)
+    pushBytes(message, b"`")
+    return Err(tomlErrLine(lineNumber, message))
+  }
+  Ok(parsedValue.valueIndex)
+}
+
+private data SplitKv(val key: Bytes, val valueStart: U64)
+
+private fun splitKeyValue(
+  source: &Slice<U8>,
+  start: U64,
+  end: U64,
+  lineNumber: U64
+): Result<SplitKv, TomlErr> {
+  val trimmedStart = trimStartSliceRange(source, start, end)
+  if (
+    trimmedStart < end &&
+      (sliceByteAt(source, trimmedStart) == 0x22u8 || sliceByteAt(source, trimmedStart) == 0x27u8)
+  ) {
+    val parsedKey = parseTomlStringAt(source, trimmedStart, end, lineNumber)?
+    val afterKey = skipAsciiWsInSlice(source, parsedKey.nextPosition, end)
+    if (afterKey >= end || sliceByteAt(source, afterKey) != 0x3Du8) {
+      var message = Bytes()
+      pushBytes(message, b"expected `=` after quoted key `")
+      pushBytes(message, parsedKey.text)
+      pushBytes(message, b"`")
+      return Err(tomlErrLine(lineNumber, message))
+    }
+    return Ok(SplitKv(parsedKey.text.share(), afterKey +% 1u64))
+  }
+
+  val equalsOption = findByteInSlice(source, trimmedStart, end, 0x3Du8)
+  if (equalsOption == null) {
+    var message = Bytes()
+    pushBytes(message, b"expected `key = value`, found `")
+    pushSliceRange(message, source, trimmedStart, end)
+    pushBytes(message, b"`")
+    return Err(tomlErrLine(lineNumber, message))
+  }
+  val equalsIndex = equalsOption
+
+  val keySpan = trimSliceRange(source, trimmedStart, equalsIndex)
+  var validBare = keySpan.start < keySpan.end
+  if (validBare) {
+    for (i in keySpan.start until keySpan.end) {
+      if (!isBareKeyByte(sliceByteAt(source, i))) {
+        validBare = false
+        break
+      }
+    }
+  }
+  if (!validBare) {
+    var message = Bytes()
+    pushBytes(message, b"invalid bare key `")
+    pushSliceRange(message, source, keySpan.start, keySpan.end)
+    pushBytes(message, b"` (quote keys containing dots or special characters)")
+    return Err(tomlErrLine(lineNumber, message))
+  }
+  Ok(SplitKv(copySliceRange(source, keySpan.start, keySpan.end), equalsIndex +% 1u64))
+}
+
+internal fun findSectionIdx(sections: &Buf<TomlSection>, name: &Bytes): U64? {
+  for (i in 0u64 until sections.len) {
+    if (i < sections.len && bytesEq(sections[i].name, name)) {
+      return Some(i)
+    }
+  }
+  null
+}
+
+internal fun findEntryIdx(entries: &Buf<TomlEntry>, key: &Bytes): U64? {
+  for (i in 0u64 until entries.len) {
+    if (i < entries.len && bytesEq(entries[i].key, key)) {
+      return Some(i)
+    }
+  }
+  null
+}
+
+private fun ensureSection(
+  sections: &mut Buf<TomlSection>,
+  name: &Bytes,
+  hasLine: Bool,
+  line: U64,
+  lineNumber: U64
+): Result<U64, TomlErr> {
+  val existing = findSectionIdx(sections, name)
+  if (existing != null) {
+    return Ok(existing)
+  }
+  if (sections.len >= MAX_TOML_SECTIONS) {
+    return Err(tomlErrLine(lineNumber, cloneBytes(b"TOML section count exceeds maximum limit")))
+  }
+  val index = sections.len
+  sections.push(TomlSection(cloneBytes(name), hasLine, line, Buf<TomlEntry>()))
+  Ok(index)
+}
+
+internal fun parseTomlSubset(
+  source: &Slice<U8>,
+  strictTables: Bool
+): Result<TomlDocument, TomlErr> {
+  if (source.len > MAX_TOML_SOURCE_BYTES) {
+    return Err(tomlErrNoLine(cloneBytes(b"manifest exceeds maximum supported size")))
+  }
+  val rawLines = splitLines(source)
+  if (rawLines.len > MAX_TOML_LINES) {
+    return Err(tomlErrNoLine(cloneBytes(b"manifest exceeds maximum supported line count")))
+  }
+
+  var sections = Buf<TomlSection>()
+  var nodes = Buf<TomlNode>()
+  var currentSection = Bytes()
+  var inArrayTable = false
+  var totalEntries = 0u64
+
+  var index = 0u64
+  val lineCount = rawLines.len
+  for (_ in 0u64 until lineCount) {
+    if (index >= lineCount) {
+      break
+    }
+    val lineSpan = if (index < rawLines.len) {
+      rawLines[index]
+    } else {
+      Span(0u64, 0u64)
+    }
+    val lineNumber = index +% 1u64
+    index = index +% 1u64
+
+    val noCommentEnd = stripTomlCommentEnd(source, lineSpan.start, lineSpan.end)
+    val stripped = trimSliceRange(source, lineSpan.start, noCommentEnd)
+    val strippedStart = stripped.start
+    val strippedEnd = stripped.end
+    val strippedLength = strippedEnd -% strippedStart
+
+    if (strippedLength > 0u64) {
+      val firstByte = sliceByteAt(source, strippedStart)
+      if (
+        strippedLength >= 2u64 &&
+          firstByte == 0x5Bu8 &&
+          sliceByteAt(source, strippedStart +% 1u64) == 0x5Bu8
+      ) {
+        // `[[array_table]]`
+        if (strictTables) {
+          return Err(
+            tomlErrLine(
+              lineNumber,
+              cloneBytes(b"array-of-tables `[[...]]` syntax is not supported in cuju.toml")
+            )
+          )
+        }
+        if (
+          strippedLength < 4u64 ||
+            sliceByteAt(source, strippedEnd -% 2u64) != 0x5Du8 ||
+            sliceByteAt(source, strippedEnd -% 1u64) != 0x5Du8
+        ) {
+          return Err(tomlErrLine(lineNumber, cloneBytes(b"unterminated `[[...]]` table header")))
+        }
+        val inner = trimSliceRange(source, strippedStart +% 2u64, strippedEnd -% 2u64)
+        if (inner.start >= inner.end) {
+          return Err(tomlErrLine(lineNumber, cloneBytes(b"empty `[[...]]` table header")))
+        }
+        var arrayTableName = Bytes()
+        pushBytes(arrayTableName, b"__")
+        pushSliceRange(arrayTableName, source, inner.start, inner.end)
+        pushBytes(arrayTableName, b"__")
+        currentSection = arrayTableName
+        inArrayTable = true
+      } else if (firstByte == 0x5Bu8) {
+        // `[section]`
+        if (strippedLength < 2u64 || sliceByteAt(source, strippedEnd -% 1u64) != 0x5Du8) {
+          return Err(tomlErrLine(lineNumber, cloneBytes(b"unterminated `[section]` header")))
+        }
+        val inner = trimSliceRange(source, strippedStart +% 1u64, strippedEnd -% 1u64)
+        if (inner.start >= inner.end) {
+          return Err(tomlErrLine(lineNumber, cloneBytes(b"empty `[section]` header")))
+        }
+        val header = copySliceRange(source, inner.start, inner.end)
+        if (strictTables && findSectionIdx(sections, header) != null) {
+          var message = Bytes()
+          pushBytes(message, b"duplicate section `[")
+          pushBytes(message, header)
+          pushBytes(message, b"]`")
+          return Err(tomlErrLine(lineNumber, message))
+        }
+        inArrayTable = false
+        val _ = ensureSection(sections, header, true, lineNumber, lineNumber)?
+        currentSection = header
+      } else {
+        // `key = value`
+        val keyValue = splitKeyValue(source, strippedStart, strippedEnd, lineNumber)?
+        val valueTrimmed = trimSliceRange(source, keyValue.valueStart, strippedEnd)
+        var valueBuffer = copySliceRange(source, valueTrimmed.start, valueTrimmed.end)
+
+        val remainingLines = lineCount -% index
+        for (_ in 0u64 until remainingLines +% 1u64) {
+          if (!needsMoreLines(valueBuffer)) {
+            break
+          }
+          if (index >= lineCount) {
+            var message = Bytes()
+            pushBytes(message, b"unterminated value for key `")
+            pushBytes(message, keyValue.key)
+            pushBytes(message, b"`")
+            return Err(tomlErrLine(lineNumber, message))
+          }
+          val continuationSpan = if (index < rawLines.len) {
+            rawLines[index]
+          } else {
+            Span(0u64, 0u64)
+          }
+          index = index +% 1u64
+          val continuationNoComment =
+            stripTomlCommentEnd(source, continuationSpan.start, continuationSpan.end)
+          val continuationTrimmed =
+            trimSliceRange(source, continuationSpan.start, continuationNoComment)
+          if (continuationTrimmed.start < continuationTrimmed.end) {
+            val addedLength = (continuationTrimmed.end -% continuationTrimmed.start) +% 1u64
+            if (valueBuffer.len +% addedLength > MAX_TOML_CONTINUATION_BYTES) {
+              var message = Bytes()
+              pushBytes(message, b"value for key `")
+              pushBytes(message, keyValue.key)
+              pushBytes(message, b"` exceeds maximum supported size")
+              return Err(tomlErrLine(lineNumber, message))
+            }
+            valueBuffer.push(0x20u8)
+            pushSliceRange(valueBuffer, source, continuationTrimmed.start, continuationTrimmed.end)
+          }
+        }
+        if (needsMoreLines(valueBuffer)) {
+          var message = Bytes()
+          pushBytes(message, b"unterminated value for key `")
+          pushBytes(message, keyValue.key)
+          pushBytes(message, b"`")
+          return Err(tomlErrLine(lineNumber, message))
+        }
+
+        val valueIndex = parseTomlFullValue(valueBuffer, lineNumber, nodes)?
+        if (!inArrayTable) {
+          if (totalEntries >= MAX_TOML_ENTRIES) {
+            return Err(tomlErrLine(
+              lineNumber,
+              cloneBytes(b"TOML entry count exceeds maximum limit")
+            ))
+          }
+          val sectionIndex = ensureSection(sections, currentSection, false, 0u64, lineNumber)?
+          if (sectionIndex < sections.len) {
+            val existingEntries = sections[sectionIndex].entries.share()
+            if (findEntryIdx(existingEntries, keyValue.key) != null) {
+              var message = Bytes()
+              pushBytes(message, b"duplicate key `")
+              pushBytes(message, keyValue.key)
+              pushBytes(message, b"` in section `[")
+              pushBytes(message, currentSection)
+              pushBytes(message, b"]`")
+              return Err(tomlErrLine(lineNumber, message))
+            }
+            var updatedEntries = existingEntries
+            updatedEntries.push(TomlEntry(keyValue.key.share(), lineNumber, valueIndex))
+            val updatedSection = sections[sectionIndex].share().copy(entries = updatedEntries)
+            sections[sectionIndex] = updatedSection
+            totalEntries = totalEntries +% 1u64
+          }
+        }
+      }
+    }
+  }
+
+  Ok(TomlDocument(sections, nodes))
+}
+
+// --- Unit tests ---
+
+test "toml parses sections, comments, escapes, multiline arrays, inline tables" {
+  val source =
+    b"# leading comment\n[app]\nname = \"Demo \\\"App\\\" \\u0041\"\nwidth = 1_280 # inline comment\nflag = true\nitems = [\n  \"a\",\n  \"b\", # trailing comma\n]\n[deps]\n\"cuju.i18n\" = { path = '../cuju-i18n', caps = [] }\n"
+  val result = parseTomlSubset(source.sub(0u64, source.len), true)
+  var isParsed = false
+  var sectionCount = 0u64
+  var nameMatched = false
+  when (result) {
+    is Err -> {}
+    is Ok -> {
+      isParsed = true
+      val document = result.value.share()
+      sectionCount = document.sections.len
+      val appSectionOption = findSectionIdx(document.sections, b"app")
+      val appSectionIndex = appSectionOption ?: 999u64
+      if (appSectionIndex < document.sections.len) {
+        val nameEntryOption = findEntryIdx(document.sections[appSectionIndex].entries, b"name")
+        val nameEntryIndex = nameEntryOption ?: 999u64
+        if (nameEntryIndex < document.sections[appSectionIndex].entries.len) {
+          val valueIndex = document.sections[appSectionIndex].entries[nameEntryIndex].valueIndex
+          if (valueIndex < document.nodes.len) {
+            val node = document.nodes[valueIndex].share()
+            when (node) {
+              is TomlNode.Str -> {
+                nameMatched = bytesEq(node.text, b"Demo \"App\" A")
+              }
+              else -> {}
+            }
+          }
+        }
+      }
+    }
+  }
+  checkEq(isParsed, true)
+  checkEq(sectionCount, 2u64)
+  checkEq(nameMatched, true)
+}
+
+test "toml rejects duplicate sections, duplicate keys, strict array tables, bad escapes" {
+  val duplicateSectionSource = b"[app]\na = 1\n[app]\nb = 2\n"
+  val result1 =
+    parseTomlSubset(duplicateSectionSource.sub(0u64, duplicateSectionSource.len), true)
+  var result1Line = 0u64
+  var result1MessageMatched = false
+  when (result1) {
+    is Ok -> {}
+    is Err -> {
+      result1Line = result1.error.line
+      result1MessageMatched = bytesEq(result1.error.message, b"duplicate section `[app]`")
+    }
+  }
+  checkEq(result1Line, 3u64)
+  checkEq(result1MessageMatched, true)
+
+  val duplicateKeySource = b"[app]\na = 1\na = 2\n"
+  val result2 = parseTomlSubset(duplicateKeySource.sub(0u64, duplicateKeySource.len), true)
+  var result2Line = 0u64
+  var result2MessageMatched = false
+  when (result2) {
+    is Ok -> {}
+    is Err -> {
+      result2Line = result2.error.line
+      result2MessageMatched =
+        bytesEq(result2.error.message, b"duplicate key `a` in section `[app]`")
+    }
+  }
+  checkEq(result2Line, 3u64)
+  checkEq(result2MessageMatched, true)
+
+  val arrayTableStrictSource = b"[[test]]\nname = \"x\"\n"
+  val result3 =
+    parseTomlSubset(arrayTableStrictSource.sub(0u64, arrayTableStrictSource.len), true)
+  var result3Line = 0u64
+  when (result3) {
+    is Ok -> {}
+    is Err -> {
+      result3Line = result3.error.line
+    }
+  }
+  checkEq(result3Line, 1u64)
+
+  val arrayTableNonStrictSource = b"[[test]]\nname = \"x\"\n"
+  val result4 = parseTomlSubset(
+    arrayTableNonStrictSource.sub(0u64, arrayTableNonStrictSource.len),
+    false
+  )
+  var fourthResultValid = false
+  var result4SectionCount = 999u64
+  when (result4) {
+    is Err -> {}
+    is Ok -> {
+      fourthResultValid = true
+      result4SectionCount = result4.value.sections.len
+    }
+  }
+  checkEq(fourthResultValid, true)
+  checkEq(result4SectionCount, 0u64)
+
+  val badEscapeSource = b"[app]\na = \"\\q\"\n"
+  val result5 = parseTomlSubset(badEscapeSource.sub(0u64, badEscapeSource.len), true)
+  var result5Line = 0u64
+  var result5MessageMatched = false
+  when (result5) {
+    is Ok -> {}
+    is Err -> {
+      result5Line = result5.error.line
+      result5MessageMatched = bytesEq(result5.error.message, b"unsupported string escape `\\q`")
+    }
+  }
+  checkEq(result5Line, 2u64)
+  checkEq(result5MessageMatched, true)
+}
+
+test "toml handles unicode escapes, crlf, multiline inline tables, and max depth" {
+  val source =
+    b"[app]\r\ntitle = \"\\u4e2d\\t\\n\\r\\\\\\\"\"\r\nlit = 'no\\escape # kept'\r\ntbl = {\r\n  a = 1,\r\n  b = [10, -20],\r\n}\r\n"
+  val result = parseTomlSubset(source.sub(0u64, source.len), true)
+  var isParsed = false
+  var titleMatched = false
+  var literalMatched = false
+  when (result) {
+    is Err -> {}
+    is Ok -> {
+      isParsed = true
+      val document = result.value.share()
+      val appSectionIndex = findSectionIdx(document.sections, b"app") ?: 999u64
+      if (appSectionIndex < document.sections.len) {
+        val titleEntryIndex =
+          findEntryIdx(document.sections[appSectionIndex].entries, b"title") ?: 999u64
+        if (titleEntryIndex < document.sections[appSectionIndex].entries.len) {
+          val valueIndex = document.sections[appSectionIndex].entries[titleEntryIndex].valueIndex
+          if (valueIndex < document.nodes.len) {
+            val node = document.nodes[valueIndex].share()
+            when (node) {
+              is TomlNode.Str -> {
+                var expected = x"e4b8ad"
+                pushBytes(expected, b"\t\n\r\\\"")
+                titleMatched = bytesEq(node.text, expected)
+              }
+              else -> {}
+            }
+          }
+        }
+        val literalEntryIndex =
+          findEntryIdx(document.sections[appSectionIndex].entries, b"lit") ?: 999u64
+        if (literalEntryIndex < document.sections[appSectionIndex].entries.len) {
+          val valueIndex = document.sections[appSectionIndex].entries[literalEntryIndex].valueIndex
+          if (valueIndex < document.nodes.len) {
+            val node = document.nodes[valueIndex].share()
+            when (node) {
+              is TomlNode.Str -> {
+                literalMatched = bytesEq(node.text, b"no\\escape # kept")
+              }
+              else -> {}
+            }
+          }
+        }
+      }
+    }
+  }
+  checkEq(isParsed, true)
+  checkEq(titleMatched, true)
+  checkEq(literalMatched, true)
+
+  // Deep nesting > MAX_TOML_DEPTH must fail cleanly without trapping
+  var deep = Bytes()
+  pushBytes(deep, b"[app]\na = ")
+  for (_ in 0u64 until 40u64) {
+    deep.push(0x5Bu8)
+  }
+  for (_ in 0u64 until 40u64) {
+    deep.push(0x5Du8)
+  }
+  val deepResult = parseTomlSubset(deep.sub(0u64, deep.len), true)
+  var deepFailed = false
+  when (deepResult) {
+    is Ok -> {}
+    is Err -> {
+      deepFailed = true
+    }
+  }
+  checkEq(deepFailed, true)
+}

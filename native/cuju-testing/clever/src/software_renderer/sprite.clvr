@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `sample_mask`, the bounds and corner-radius scaling of `map_poly_sprite`, and the per-pixel work
+// of `mono_sprite_fragment` and `poly_sprite_fragment`. That WGSL file is derived from Fuju's
+// `shaders/wgsl/Fuju.wgsl` (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju /
+// Copyright 2026 Tryanks") and is under the Apache License, Version 2.0
+// (`LICENSES/Apache-2.0.txt`). The translated portions are modified (translated from WGSL to
+// Clever and adapted to a CPU renderer by the Cuju contributors) and remain under Apache-2.0.
+// Other code in this file is offered under the MIT License. See `NOTICE` and section 1.1 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Monochrome glyph-mask and polychrome premultiplied sprite rasterization + texture sampling.
+
+const MONO_SPRITE_STRIDE: U64 = 16u64
+const POLY_SPRITE_STRIDE: U64 = 24u64
+
+@noabort
+internal fun texReadAlpha(
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  bytesPerPixel: U32,
+  x: U32,
+  y: U32
+): F32 {
+  val index = (y.toU64() *% textureWidth.toU64() +% x.toU64()) *% bytesPerPixel.toU64()
+  sliceU8(texture, index).toU32().toF32() / 255.0f32
+}
+
+@noabort
+internal fun texReadRgba(
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  bytesPerPixel: U32,
+  x: U32,
+  y: U32
+): Rgba {
+  if (bytesPerPixel == 1u32) {
+    val index = y.toU64() *% textureWidth.toU64() +% x.toU64()
+    return Rgba(sliceU8(texture, index).toU32().toF32() * INV_255_F32, 0.0f32, 0.0f32, 1.0f32)
+  }
+  val index = (y.toU64() *% textureWidth.toU64() +% x.toU64()) << 2u64
+  Rgba(
+    sliceU8(texture, index).toU32().toF32() * INV_255_F32,
+    sliceU8(texture, index +% 1u64).toU32().toF32() * INV_255_F32,
+    sliceU8(texture, index +% 2u64).toU32().toF32() * INV_255_F32,
+    sliceU8(texture, index +% 3u64).toU32().toF32() * INV_255_F32
+  )
+}
+
+@noabort
+internal fun texSampleMask(
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32,
+  texelX: F32,
+  texelY: F32,
+  sourceX: F32,
+  sourceY: F32,
+  sourceWidth: F32,
+  sourceHeight: F32
+): F32 {
+  if (!f32IsFinite(texelX) ||
+      !f32IsFinite(texelY) ||
+      !allFinite4(sourceX, sourceY, sourceWidth, sourceHeight) ||
+      textureWidth == 0u32 ||
+      textureHeight == 0u32) {
+    return 0.0f32
+  }
+  val minX = sourceX + 0.5f32
+  val minY = sourceY + 0.5f32
+  val maxX = f32Max(minX, sourceX + sourceWidth - 0.5f32)
+  val maxY = f32Max(minY, sourceY + sourceHeight - 0.5f32)
+  if (!allFinite4(minX, minY, maxX, maxY)) { return 0.0f32 }
+
+  val sampleX = f32Clamp(texelX, minX, maxX) - 0.5f32
+  val sampleY = f32Clamp(texelY, minY, maxY) - 0.5f32
+  val baseX = f32Floor(sampleX)
+  val baseY = f32Floor(sampleY)
+  val weightX = sampleX - baseX
+  val weightY = sampleY - baseY
+
+  val maxTexelX = satSubU32(textureWidth, 1u32)
+  val maxTexelY = satSubU32(textureHeight, 1u32)
+  val left = minU32(f32NonNegToU32(f32Max(baseX, 0.0f32)), maxTexelX)
+  val top = minU32(f32NonNegToU32(f32Max(baseY, 0.0f32)), maxTexelY)
+  val right = minU32(satAddU32(left, 1u32), maxTexelX)
+  val bottom = minU32(satAddU32(top, 1u32), maxTexelY)
+
+  val topLeftAlpha = texReadAlpha(texture, textureWidth, bytesPerPixel, left, top)
+  val topRightAlpha = texReadAlpha(texture, textureWidth, bytesPerPixel, right, top)
+  val bottomLeftAlpha = texReadAlpha(texture, textureWidth, bytesPerPixel, left, bottom)
+  val bottomRightAlpha = texReadAlpha(texture, textureWidth, bytesPerPixel, right, bottom)
+  val topAlpha = topLeftAlpha + (topRightAlpha - topLeftAlpha) * weightX
+  val bottomAlpha = bottomLeftAlpha + (bottomRightAlpha - bottomLeftAlpha) * weightX
+  topAlpha + (bottomAlpha - topAlpha) * weightY
+}
+
+@noabort
+internal fun texSampleRgba(
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32,
+  texelX: F32,
+  texelY: F32
+): Rgba {
+  if (!f32IsFinite(texelX) || !f32IsFinite(texelY) || textureWidth == 0u32 || textureHeight == 0u32) {
+    return rgbaZero()
+  }
+  val sampleX = texelX - 0.5f32
+  val sampleY = texelY - 0.5f32
+  val baseX = f32Floor(sampleX)
+  val baseY = f32Floor(sampleY)
+  val weightX = sampleX - baseX
+  val weightY = sampleY - baseY
+
+  val maxTexelX = satSubU32(textureWidth, 1u32).truncI32()
+  val maxTexelY = satSubU32(textureHeight, 1u32).truncI32()
+  val leftSigned = f32ToI32Sat(f32Clamp(baseX, -1.0f32, textureWidth.toF32()))
+  val topSigned = f32ToI32Sat(f32Clamp(baseY, -1.0f32, textureHeight.toF32()))
+  val left = clampI32(leftSigned, 0i32, maxTexelX).truncU32()
+  val right = clampI32(leftSigned +% 1i32, 0i32, maxTexelX).truncU32()
+  val top = clampI32(topSigned, 0i32, maxTexelY).truncU32()
+  val bottom = clampI32(topSigned +% 1i32, 0i32, maxTexelY).truncU32()
+
+  val topColor = rgbaMix(
+    texReadRgba(texture, textureWidth, bytesPerPixel, left, top),
+    texReadRgba(texture, textureWidth, bytesPerPixel, right, top),
+    weightX
+  )
+  val bottomColor = rgbaMix(
+    texReadRgba(texture, textureWidth, bytesPerPixel, left, bottom),
+    texReadRgba(texture, textureWidth, bytesPerPixel, right, bottom),
+    weightX
+  )
+  rgbaMix(topColor, bottomColor, weightY)
+}
+
+@noabort
+internal fun drawSingleMonoSprite(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  sprites: &Slice<U32>,
+  index: U64,
+  clips: &Slice<U32>,
+  totalClips: U64,
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32
+) {
+  if (textureWidth == 0u32 || textureHeight == 0u32) { return }
+  val base = index *% MONO_SPRITE_STRIDE
+  val clipField = sliceU32(sprites, base +% 1u64)
+  val spriteBoundsX = sliceF32(sprites, base +% 4u64)
+  val spriteBoundsY = sliceF32(sprites, base +% 5u64)
+  val spriteBoundsWidth = sliceF32(sprites, base +% 6u64)
+  val spriteBoundsHeight = sliceF32(sprites, base +% 7u64)
+  val colorRed = sliceF32(sprites, base +% 8u64)
+  val colorGreen = sliceF32(sprites, base +% 9u64)
+  val colorBlue = sliceF32(sprites, base +% 10u64)
+  val colorAlpha = sliceF32(sprites, base +% 11u64)
+  val sourceX = sliceF32(sprites, base +% 12u64)
+  val sourceY = sliceF32(sprites, base +% 13u64)
+  val sourceWidth = sliceF32(sprites, base +% 14u64)
+  val sourceHeight = sliceF32(sprites, base +% 15u64)
+
+  val clipIndex = checkedClipIdx(clipField, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip) ||
+      !allFinite4(spriteBoundsX, spriteBoundsY, spriteBoundsWidth, spriteBoundsHeight) ||
+      !allFinite4(sourceX, sourceY, sourceWidth, sourceHeight) ||
+      !f32IsFinite(sourceX + sourceWidth) ||
+      !f32IsFinite(sourceY + sourceHeight)) {
+    return
+  }
+
+  val boundsX = mapRectX(spriteBoundsX, clip.transformScale, clip.transformOffsetX)
+  val boundsY = mapRectY(spriteBoundsY, clip.transformScale, clip.transformOffsetY)
+  val boundsWidth = spriteBoundsWidth * clip.transformScale
+  val boundsHeight = spriteBoundsHeight * clip.transformScale
+  if (!allFinite4(boundsX, boundsY, boundsWidth, boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32) {
+    return
+  }
+
+  val span = coverSpan(
+    pass,
+    boundsX,
+    boundsY,
+    boundsX + boundsWidth,
+    boundsY + boundsHeight,
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  val exactTexels =
+    keepsTexelsTransform(clip.transformScale, clip.transformOffsetX, clip.transformOffsetY) &&
+    f32Floor(boundsX) == boundsX &&
+    f32Floor(boundsY) == boundsY &&
+    boundsWidth == sourceWidth &&
+    boundsHeight == sourceHeight
+  val filtered = !exactTexels
+
+  val scaleX = sourceWidth / boundsWidth
+  val scaleY = sourceHeight / boundsHeight
+  if (!f32IsFinite(scaleX) || !f32IsFinite(scaleY)) { return }
+
+  val lastX = f32Max(sourceX, sourceX + sourceWidth - 1.0f32)
+  val lastY = f32Max(sourceY, sourceY + sourceHeight - 1.0f32)
+  val maxCoordinateX = satSubU32(textureWidth, 1u32).toF32()
+  val maxCoordinateY = satSubU32(textureHeight, 1u32).toF32()
+
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    val texelY = sourceY + (pointY - boundsY) * scaleY
+    val clampedTexelY =
+      f32NonNegToU32(f32Clamp(f32Clamp(f32Floor(texelY), sourceY, lastY), 0.0f32, maxCoordinateY))
+    for (x in span.startX until span.endX) {
+      val pointX = pass.originX + x.toF32() + 0.5f32
+      val texelX = sourceX + (pointX - boundsX) * scaleX
+      val coverage = if (filtered) {
+        texSampleMask(
+          texture,
+          textureWidth,
+          textureHeight,
+          bytesPerPixel,
+          texelX,
+          texelY,
+          sourceX,
+          sourceY,
+          sourceWidth,
+          sourceHeight
+        )
+      } else {
+        val clampedTexelX =
+          f32NonNegToU32(f32Clamp(
+            f32Clamp(f32Floor(texelX), sourceX, lastX),
+            0.0f32,
+            maxCoordinateX
+          ))
+        texReadAlpha(texture, textureWidth, bytesPerPixel, clampedTexelX, clampedTexelY)
+      }
+      var alpha = colorAlpha * coverage
+      if (roundedClip) {
+        alpha = alpha * clipCoverage(pointX, pointY, clip)
+      }
+      targetBlendPixel(
+        destination,
+        pass.width,
+        x,
+        y,
+        Rgba(colorRed * alpha, colorGreen * alpha, colorBlue * alpha, alpha)
+      )
+    }
+  }
+}
+
+@noabort
+fun drawMonoSpriteBatchImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  sprites: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>,
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32
+) {
+  val spriteCount = sprites.len / MONO_SPRITE_STRIDE
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val start = first.toU64()
+  val end = minU64(start +% count.toU64(), spriteCount)
+  for (i in start until end) {
+    drawSingleMonoSprite(
+      destination,
+      pass,
+      sprites,
+      i,
+      clips,
+      totalClips,
+      texture,
+      textureWidth,
+      textureHeight,
+      bytesPerPixel
+    )
+  }
+}
+
+@noabort
+internal fun drawSinglePolySprite(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  sprites: &Slice<U32>,
+  index: U64,
+  clips: &Slice<U32>,
+  totalClips: U64,
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32
+) {
+  if (textureWidth == 0u32 || textureHeight == 0u32) { return }
+  val base = index *% POLY_SPRITE_STRIDE
+  val clipField = sliceU32(sprites, base +% 1u64)
+  val spriteBoundsX = sliceF32(sprites, base +% 4u64)
+  val spriteBoundsY = sliceF32(sprites, base +% 5u64)
+  val spriteBoundsWidth = sliceF32(sprites, base +% 6u64)
+  val spriteBoundsHeight = sliceF32(sprites, base +% 7u64)
+  val sourceX = sliceF32(sprites, base +% 8u64)
+  val sourceY = sliceF32(sprites, base +% 9u64)
+  val sourceWidth = sliceF32(sprites, base +% 10u64)
+  val sourceHeight = sliceF32(sprites, base +% 11u64)
+  var topLeftRadius = sliceF32(sprites, base +% 12u64)
+  var topRightRadius = sliceF32(sprites, base +% 13u64)
+  var bottomRightRadius = sliceF32(sprites, base +% 14u64)
+  var bottomLeftRadius = sliceF32(sprites, base +% 15u64)
+  val tintRed = sliceF32(sprites, base +% 16u64)
+  val tintGreen = sliceF32(sprites, base +% 17u64)
+  val tintBlue = sliceF32(sprites, base +% 18u64)
+  val tintAlpha = sliceF32(sprites, base +% 19u64)
+  val nearest = sliceU32(sprites, base +% 20u64)
+
+  val clipIndex = checkedClipIdx(clipField, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip) ||
+      !allFinite4(spriteBoundsX, spriteBoundsY, spriteBoundsWidth, spriteBoundsHeight) ||
+      !allFinite4(sourceX, sourceY, sourceWidth, sourceHeight) ||
+      !f32IsFinite(sourceX + sourceWidth) ||
+      !f32IsFinite(sourceY + sourceHeight)) {
+    return
+  }
+
+  var boundsX = spriteBoundsX
+  var boundsY = spriteBoundsY
+  var boundsWidth = spriteBoundsWidth
+  var boundsHeight = spriteBoundsHeight
+  if (!isIdentityTransform(clip.transformScale, clip.transformOffsetX, clip.transformOffsetY)) {
+    boundsX = mapRectX(boundsX, clip.transformScale, clip.transformOffsetX)
+    boundsY = mapRectY(boundsY, clip.transformScale, clip.transformOffsetY)
+    boundsWidth = boundsWidth * clip.transformScale
+    boundsHeight = boundsHeight * clip.transformScale
+    topLeftRadius = topLeftRadius * clip.transformScale
+    topRightRadius = topRightRadius * clip.transformScale
+    bottomRightRadius = bottomRightRadius * clip.transformScale
+    bottomLeftRadius = bottomLeftRadius * clip.transformScale
+  }
+  if (!allFinite4(boundsX, boundsY, boundsWidth, boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32) {
+    return
+  }
+
+  val span = coverSpan(
+    pass,
+    boundsX,
+    boundsY,
+    boundsX + boundsWidth,
+    boundsY + boundsHeight,
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  val shaped = hasRadii(topLeftRadius, topRightRadius, bottomRightRadius, bottomLeftRadius)
+  val scaleX = sourceWidth / boundsWidth
+  val scaleY = sourceHeight / boundsHeight
+  if (!f32IsFinite(scaleX) || !f32IsFinite(scaleY)) { return }
+
+  val lastX = f32Max(sourceX, sourceX + sourceWidth - 1.0f32)
+  val lastY = f32Max(sourceY, sourceY + sourceHeight - 1.0f32)
+  val minX = sourceX + 0.5f32
+  val minY = sourceY + 0.5f32
+  val maxX = f32Max(minX, sourceX + sourceWidth - 0.5f32)
+  val maxY = f32Max(minY, sourceY + sourceHeight - 0.5f32)
+  val maxCoordinateX = satSubU32(textureWidth, 1u32).toF32()
+  val maxCoordinateY = satSubU32(textureHeight, 1u32).toF32()
+
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    val texelY = sourceY + (pointY - boundsY) * scaleY
+    for (x in span.startX until span.endX) {
+      val pointX = pass.originX + x.toF32() + 0.5f32
+      val texelX = sourceX + (pointX - boundsX) * scaleX
+      val texel = if (nearest != 0u32) {
+        val clampedTexelX =
+          f32NonNegToU32(f32Clamp(
+            f32Clamp(f32Floor(texelX), sourceX, lastX),
+            0.0f32,
+            maxCoordinateX
+          ))
+        val clampedTexelY =
+          f32NonNegToU32(f32Clamp(
+            f32Clamp(f32Floor(texelY), sourceY, lastY),
+            0.0f32,
+            maxCoordinateY
+          ))
+        texReadRgba(texture, textureWidth, bytesPerPixel, clampedTexelX, clampedTexelY)
+      } else {
+        texSampleRgba(
+          texture,
+          textureWidth,
+          textureHeight,
+          bytesPerPixel,
+          f32Clamp(texelX, minX, maxX),
+          f32Clamp(texelY, minY, maxY)
+        )
+      }
+      var coverage = tintAlpha
+      if (shaped) {
+        coverage = coverage *
+          saturateF32(
+            ANTIALIAS_THRESHOLD -
+              roundedRectSdf(
+                pointX,
+                pointY,
+                boundsX,
+                boundsY,
+                boundsWidth,
+                boundsHeight,
+                topLeftRadius,
+                topRightRadius,
+                bottomRightRadius,
+                bottomLeftRadius
+              )
+          )
+      }
+      if (roundedClip) {
+        coverage = coverage * clipCoverage(pointX, pointY, clip)
+      }
+      targetBlendPixel(
+        destination,
+        pass.width,
+        x,
+        y,
+        Rgba(
+          texel.r * tintRed * coverage,
+          texel.g * tintGreen * coverage,
+          texel.b * tintBlue * coverage,
+          texel.a * coverage
+        )
+      )
+    }
+  }
+}
+
+@noabort
+fun drawPolySpriteBatchImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  sprites: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>,
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32
+) {
+  val spriteCount = sprites.len / POLY_SPRITE_STRIDE
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val start = first.toU64()
+  val end = minU64(start +% count.toU64(), spriteCount)
+  for (i in start until end) {
+    drawSinglePolySprite(
+      destination,
+      pass,
+      sprites,
+      i,
+      clips,
+      totalClips,
+      texture,
+      textureWidth,
+      textureHeight,
+      bytesPerPixel
+    )
+  }
+}
+
+test "sprite sampling reads Alpha8 and bilinear RGBA8" {
+  // 2x1 Alpha8 texture: [0, 255]
+  var mask = Bytes.zeros(2u64)
+  mask[0u64] = 0u8
+  mask[1u64] = 255u8
+  val midpoint = texSampleMask(
+    mask.sub(0u64, 2u64),
+    2u32,
+    1u32,
+    1u32,
+    1.0f32,
+    0.5f32,
+    0.0f32,
+    0.0f32,
+    2.0f32,
+    1.0f32
+  )
+  check((midpoint - 0.5f32).abs() < 1e-5f32)
+}
+
+test "texReadAlpha matches exact division by 255.0f32 across all 256 byte values" {
+  var mask = Bytes.zeros(256u64)
+  for (i in 0u64 until 256u64) {
+    mask[i] = i.truncU8()
+  }
+  for (i in 0u32 until 256u32) {
+    val actual = texReadAlpha(mask.sub(0u64, 256u64), 256u32, 1u32, i, 0u32)
+    val expected = i.toF32() / 255.0f32
+    check(actual.toBits() == expected.toBits())
+  }
+
+  // Mono sprite with alpha=0.5 over all 256 coverage values must match exact roundToU8(0.5 * (b / 255.0))
+  var destination = Bytes.zeros(256u64 *% 4u64)
+  var clips = Buf<U32>()
+  // identity clip [0, 0, 256, 1], radii 0, transform [1, 0, 0], flags 0
+  clips.push((0.0f32).toBits())
+  clips.push((0.0f32).toBits())
+  clips.push((256.0f32).toBits())
+  clips.push((1.0f32).toBits())
+  for (_index in 0u64 until 4u64) { clips.push(0u32) }
+  clips.push((1.0f32).toBits())
+  clips.push(0u32)
+  clips.push(0u32)
+  clips.push(0u32)
+
+  var sprites = Buf<U32>()
+  // MonoSprite: order=0, clip=0, tex=1, layer=0, bounds=[0,0,256,1], color=[1,1,1,0.5], source=[0,0,256,1]
+  sprites.push(0u32)
+  sprites.push(0u32)
+  sprites.push(1u32)
+  sprites.push(0u32)
+  sprites.push((0.0f32).toBits())
+  sprites.push((0.0f32).toBits())
+  sprites.push((256.0f32).toBits())
+  sprites.push((1.0f32).toBits())
+  sprites.push((1.0f32).toBits())
+  sprites.push((1.0f32).toBits())
+  sprites.push((1.0f32).toBits())
+  sprites.push((0.5f32).toBits())
+  sprites.push((0.0f32).toBits())
+  sprites.push((0.0f32).toBits())
+  sprites.push((256.0f32).toBits())
+  sprites.push((1.0f32).toBits())
+
+  val bounds = PxRect(0i32, 0i32, 256i32, 1i32)
+  val pass = PassInfo(0.0f32, 0.0f32, 256u32, 1u32, bounds, bounds)
+  drawMonoSpriteBatchImpl(
+    destination.sub(0u64, 256u64 *% 4u64),
+    pass,
+    sprites.sub(0u64, 16u64),
+    0u32,
+    1u32,
+    clips.sub(0u64, 12u64),
+    mask.sub(0u64, 256u64),
+    256u32,
+    1u32,
+    1u32
+  )
+  for (i in 0u64 until 256u64) {
+    val expectedByte = roundToU8(0.5f32 * (i.truncU32().toF32() / 255.0f32))
+    val base = i << 2u64
+    check(destination[base] == expectedByte && destination[base +% 3u64] == expectedByte)
+  }
+}

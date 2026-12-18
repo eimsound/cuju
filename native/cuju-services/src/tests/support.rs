@@ -1,0 +1,72 @@
+//! Shared fixtures: test waker and in-memory encoded images.
+
+use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cuju_platform::{PlatformError, PlatformWaker};
+
+pub(super) struct TestWaker {
+    pub(super) wakes: AtomicUsize,
+}
+
+impl PlatformWaker for TestWaker {
+    fn post(&self, task: Box<dyn FnOnce() + Send>) -> Result<(), PlatformError> {
+        task();
+        Ok(())
+    }
+
+    fn wake(&self) -> Result<(), PlatformError> {
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+pub(super) fn encode_test_png(width: u32, height: u32, color_type: png::ColorType, data: &[u8]) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(Cursor::new(&mut buffer), width, height);
+        encoder.set_color(color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(data).expect("png data");
+    }
+    buffer
+}
+
+pub(super) fn encode_test_gif_2x2() -> Vec<u8> {
+    let mut buffer = Vec::new();
+    {
+        // Global palette: index 0 = red (255, 0, 0), index 1 = green (0, 255, 0)
+        let palette = [255u8, 0, 0, 0, 255, 0];
+        let mut encoder = gif::Encoder::new(&mut buffer, 2, 2, &palette).expect("gif encoder");
+        let mut frame = gif::Frame::from_indexed_pixels(2, 2, vec![0, 1, 1, 0], None);
+        frame.dispose = gif::DisposalMethod::Keep;
+        encoder.write_frame(&frame).expect("gif frame");
+    }
+    buffer
+}
+
+/// Minimal valid 1x1 baseline JFIF JPEG fixture (solid white pixel).
+pub(super) const MINIMAL_JPEG_1X1: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xFF,
+    0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00,
+    0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08,
+    0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7F, 0x00, 0xFF, 0xD9,
+];
+
+/// Minimal valid 1x1 lossless VP8L WebP fixture (opaque red pixel: RGBA = 255, 0, 0, 255).
+pub(super) fn encode_test_webp_1x1_rgba(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let mut output = Vec::new();
+    let encoder = image_webp::WebPEncoder::new(&mut output);
+    encoder
+        .encode(&[r, g, b, a], 1, 1, image_webp::ColorType::Rgba8)
+        .expect("webp encode");
+    output
+}

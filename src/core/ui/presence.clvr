@@ -1,0 +1,179 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Slot-backed presence animation: keeps content mounted while it enters and leaves.
+
+private const ANIM_SALT_PRESENCE: U64 = 0xa100_0006_0000_0006u64
+
+data AnimatedPresence(val visible: Bool, val progress: F32, val exiting: Bool)
+
+// Transition as saved last frame. `durationMilliseconds` is 0 when the hook's own duration applies.
+private data PresenceTrack(
+  val start: F32,
+  val target: F32,
+  val startMilliseconds: U64,
+  val progress: F32,
+  val durationMilliseconds: U32,
+  val active: Bool,
+  val shown: Bool
+)
+
+private data PresenceProgress(val value: F32, val active: Bool)
+
+private fun animEncodePresence(
+  startProgress: F32,
+  targetProgress: F32,
+  startMilliseconds: U64,
+  currentProgress: F32,
+  durationMilliseconds: U32,
+  active: Bool,
+  lastShown: Bool
+): Bytes {
+  var buffer = Bytes.withCapacity(26u64)
+  writeF32Bits(buffer, startProgress)
+  writeF32Bits(buffer, targetProgress)
+  writeU64Le(buffer, startMilliseconds)
+  writeF32Bits(buffer, currentProgress)
+  writeU32Le(buffer, durationMilliseconds)
+  writeU8(buffer, if (active) { 1u8 } else { 0u8 })
+  writeU8(buffer, if (lastShown) { 1u8 } else { 0u8 })
+  buffer
+}
+
+private fun savedPresence(ui: &Ui, slotId: U64, now: U64): PresenceTrack? {
+  val record = slotTableGet(ui.slotTable, slotId)
+  if (record == null || record.kindTag != SlotKind.Anim || record.payload.len != 26u64) {
+    return null
+  }
+  val target = readF32Bits(record.payload, 4u64) ?: 0.0f32
+  Some(
+    PresenceTrack(
+      start = readF32Bits(record.payload, 0u64) ?: 0.0f32,
+      target = target,
+      startMilliseconds = readU64Le(record.payload, 8u64) ?: now,
+      progress = readF32Bits(record.payload, 16u64) ?: target,
+      durationMilliseconds = readU32Le(record.payload, 20u64) ?: 0u32,
+      active = (readU8(record.payload, 24u64) ?: 0u8) != 0u8,
+      shown = (readU8(record.payload, 25u64) ?: 0u8) != 0u8
+    )
+  )
+}
+
+private fun presenceProgress(
+  track: PresenceTrack,
+  now: U64,
+  enterMilliseconds: U32,
+  exitMilliseconds: U32,
+  reducedMotion: Bool
+): PresenceProgress {
+  val entering = track.target > 0.5f32
+  val hookDurationMilliseconds = if (entering) { enterMilliseconds } else { exitMilliseconds }
+  val durationMilliseconds =
+    if (track.durationMilliseconds > 0u32) { track.durationMilliseconds } else { hookDurationMilliseconds }
+  if (!track.active || reducedMotion || durationMilliseconds == 0u32) {
+    return PresenceProgress(track.target, false)
+  }
+  val elapsed = animElapsedMs(now, track.startMilliseconds)
+  val totalDurationMilliseconds = durationMilliseconds.toU64()
+  if (elapsed >= totalDurationMilliseconds) { return PresenceProgress(track.target, false) }
+  val fraction = elapsed.toF32() / totalDurationMilliseconds.toF32()
+  val ease = if (entering) { EaseCurve.FastOutSlowIn } else { EaseCurve.SlowOutFastIn }
+  PresenceProgress(
+    clampF32(f32Lerp(track.start, track.target, evalEase(ease, fraction)), 0.0f32, 1.0f32),
+    true
+  )
+}
+
+// Saves and reports the resting state for `shown`.
+private fun settlePresence(ui: &mut Ui, slotId: U64, shown: Bool): AnimatedPresence {
+  val rest = if (shown) { 1.0f32 } else { 0.0f32 }
+  val buffer = animEncodePresence(rest, rest, ui.timestampMs(), rest, 0u32, false, shown)
+  ui.putSlot(slotId, SlotKind.Anim, buffer)
+  AnimatedPresence(visible = shown, progress = rest, exiting = false)
+}
+
+private fun runningPresence(progress: F32, shown: Bool): AnimatedPresence {
+  val visible = shown || progress > 0.001f32
+  AnimatedPresence(visible = visible, progress = progress, exiting = !shown && visible)
+}
+
+// Starts towards the other state from `anchor`, with the duration scaled to the distance left.
+private fun retargetPresence(
+  ui: &mut Ui,
+  slotId: U64,
+  anchor: F32,
+  shown: Bool,
+  fullMilliseconds: U32
+): AnimatedPresence {
+  if (ui.st.reducedMotion || fullMilliseconds == 0u32) {
+    return settlePresence(ui, slotId, shown)
+  }
+  val target = if (shown) { 1.0f32 } else { 0.0f32 }
+  val distance = (target - anchor).abs()
+  if (distance <= 0.001f32) { return settlePresence(ui, slotId, shown) }
+  val durationMilliseconds = maxU32(1u32, f32Round(fullMilliseconds.toF32() * distance).truncU32())
+  val buffer =
+    animEncodePresence(anchor, target, ui.timestampMs(), anchor, durationMilliseconds, true, shown)
+  ui.putSlot(slotId, SlotKind.Anim, buffer)
+  ui.requestAnimationFrame()
+  runningPresence(anchor, shown)
+}
+
+private fun continuePresence(
+  ui: &mut Ui,
+  slotId: U64,
+  track: PresenceTrack,
+  progress: F32
+): AnimatedPresence {
+  if (!track.shown && progress <= 0.001f32) { return settlePresence(ui, slotId, false) }
+  val buffer = animEncodePresence(
+    track.start,
+    track.target,
+    track.startMilliseconds,
+    progress,
+    track.durationMilliseconds,
+    true,
+    track.shown
+  )
+  ui.putSlot(slotId, SlotKind.Anim, buffer)
+  ui.requestAnimationFrame()
+  runningPresence(progress, track.shown)
+}
+
+impl Ui {
+  fun useAnimatedPresence(
+    &mut this,
+    id: String,
+    shown: Bool,
+    enterMilliseconds: U32,
+    exitMilliseconds: U32
+  ): AnimatedPresence {
+    val slotId = widgetIdMixU64(childId(id), ANIM_SALT_PRESENCE)
+    val now = timestampMs()
+    val saved = savedPresence(this, slotId, now)
+    if (saved == null) { return settlePresence(this, slotId, shown) }
+    val track = saved
+    val current =
+      presenceProgress(track, now, enterMilliseconds, exitMilliseconds, this.st.reducedMotion)
+    if (shown != track.shown) {
+      val anchor = if (track.active) { current.value } else { track.progress }
+      return retargetPresence(
+        this,
+        slotId,
+        anchor,
+        shown,
+        if (shown) { enterMilliseconds } else { exitMilliseconds }
+      )
+    }
+    if (current.active) { return continuePresence(this, slotId, track, current.value) }
+    val rest = if (shown) { 1.0f32 } else { 0.0f32 }
+    if (track.active || (track.progress - rest).abs() > 0.0f32) {
+      return settlePresence(this, slotId, shown)
+    }
+    touchSlot(slotId)
+    AnimatedPresence(visible = shown, progress = rest, exiting = false)
+  }
+}

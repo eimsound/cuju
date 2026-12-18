@@ -1,0 +1,209 @@
+package cuju.cli.clever
+
+// Pure web asset path helpers, `assets-manifest.json`, and `@font-face` CSS rendering.
+// Exact parity with `native/cuju-cli/src/web_build/assets.rs`.
+
+internal fun encodeUrlPathSegmentsBytes(relativePath: &Slice<U8>): Bytes {
+  var output = Bytes()
+  for (i in 0u64 until relativePath.len) {
+    val byte = sliceByteAt(relativePath, i)
+    if (
+      byte == 0x2Fu8 ||
+        isAsciiAlnum(byte) ||
+        byte == 0x2Du8 ||
+        byte == 0x2Eu8 ||
+        byte == 0x5Fu8 ||
+        byte == 0x7Eu8
+    ) {
+      output.push(byte)
+    } else {
+      output.push(0x25u8)
+      pushHexUpperByte(output, byte)
+    }
+  }
+  output
+}
+
+internal fun hashedAssetRelPathBytes(logicalPath: &Slice<U8>, shortHash: &Slice<U8>): Bytes {
+  var lastDot: U64? = null
+  for (i in 0u64 until logicalPath.len) {
+    if (sliceByteAt(logicalPath, i) == 0x2Eu8) {
+      lastDot = Some(i)
+    }
+  }
+  var output = Bytes()
+  val dotOption = lastDot
+  if (dotOption != null) {
+    val dotIndex = dotOption
+    if (
+      dotIndex > 0u64 && !sliceContainsByte(logicalPath, dotIndex +% 1u64, logicalPath.len, 0x2Fu8)
+    ) {
+      pushSliceRange(output, logicalPath, 0u64, dotIndex)
+      output.push(0x2Eu8)
+      pushSliceRange(output, shortHash, 0u64, shortHash.len)
+      output.push(0x2Eu8)
+      pushSliceRange(output, logicalPath, dotIndex +% 1u64, logicalPath.len)
+      return output
+    }
+  }
+  pushSliceRange(output, logicalPath, 0u64, logicalPath.len)
+  output.push(0x2Eu8)
+  pushSliceRange(output, shortHash, 0u64, shortHash.len)
+  output
+}
+
+// Wire input:
+//   u32(count)
+//   repeat count:
+//     lp(const_name), lp(logical_path), u32(asset_id), u32(kind),
+//     lp(mime), lp(url), u64(content_hash), u64(byte_len)
+internal fun renderWebAssetsManifestJsonBytes(wire: &Slice<U8>): Bytes {
+  var cursor = 0u64
+  val countU32 = wireReadU32(wire, cursor) ?: return Bytes()
+  val count = countU32.toU64()
+
+  var output = Bytes()
+  pushBytes(output, b"{\n  \"version\": 1,\n  \"assets\": [\n")
+  for (index in 0u64 until count) {
+    val constantSpan = wireReadLpSpan(wire, cursor) ?: break
+    val pathSpan = wireReadLpSpan(wire, cursor) ?: break
+    val assetId = wireReadU32(wire, cursor) ?: break
+    val kind = wireReadU32(wire, cursor) ?: break
+    val mimeSpan = wireReadLpSpan(wire, cursor) ?: break
+    val urlSpan = wireReadLpSpan(wire, cursor) ?: break
+    val contentHash = wireReadU64(wire, cursor) ?: break
+    val byteLength = wireReadU64(wire, cursor) ?: break
+
+    pushBytes(output, b"    {\n      \"const_name\": \"")
+    pushEscapedWebJsonStr(output, wire, constantSpan.start, constantSpan.end)
+    pushBytes(output, b"\",\n      \"logical_path\": \"")
+    pushEscapedWebJsonStr(output, wire, pathSpan.start, pathSpan.end)
+    pushBytes(output, b"\",\n      \"asset_id\": ")
+    pushDecimalU64(output, assetId.toU64())
+    pushBytes(output, b",\n      \"asset_id_hex\": \"0x")
+    pushHexLower8(output, assetId)
+    pushBytes(output, b"\",\n      \"kind\": \"")
+    pushBytes(output, assetKindLabelBytes(kind))
+    pushBytes(output, b"\",\n      \"mime\": \"")
+    pushEscapedWebJsonStr(output, wire, mimeSpan.start, mimeSpan.end)
+    pushBytes(output, b"\",\n      \"url\": \"")
+    pushEscapedWebJsonStr(output, wire, urlSpan.start, urlSpan.end)
+    pushBytes(output, b"\",\n      \"content_hash\": \"0x")
+    pushHexLower16(output, contentHash)
+    pushBytes(output, b"\",\n      \"byte_len\": ")
+    pushDecimalU64(output, byteLength)
+    pushBytes(output, b"\n    }")
+    if (index +% 1u64 < count) {
+      output.push(0x2Cu8)
+    }
+    output.push(0x0Au8)
+  }
+  pushBytes(output, b"  ]\n}\n")
+  output
+}
+
+private fun fontFormatHintBytes(slice: &Slice<U8>, extensionStart: U64, extensionEnd: U64): Bytes {
+  if (sliceEqIgnoreAsciiCaseBytes(slice, extensionStart, extensionEnd, b"woff2")) {
+    b"woff2"
+  } else if (sliceEqIgnoreAsciiCaseBytes(slice, extensionStart, extensionEnd, b"woff")) {
+    b"woff"
+  } else if (sliceEqIgnoreAsciiCaseBytes(slice, extensionStart, extensionEnd, b"ttf")) {
+    b"truetype"
+  } else if (sliceEqIgnoreAsciiCaseBytes(slice, extensionStart, extensionEnd, b"otf")) {
+    b"opentype"
+  } else {
+    Bytes()
+  }
+}
+
+// Wire input: u32(count), repeat count: lp(logical_path), lp(url)
+// Wire output: tag 0 (None), or tag 1 + lp(css)
+internal fun renderFontsCssWire(wire: &Slice<U8>): Bytes {
+  var cursor = 0u64
+  val countU32 = wireReadU32(wire, cursor) ?: return Bytes()
+  val count = countU32.toU64()
+
+  var css = Bytes()
+  for (_ in 0u64 until count) {
+    val pathSpan = wireReadLpSpan(wire, cursor) ?: break
+    val urlSpan = wireReadLpSpan(wire, cursor) ?: break
+
+    // Extract filename (matching Rust `Path::file_stem` and `Path::extension`).
+    var trimEnd = pathSpan.end
+    val maxTrim = pathSpan.end -% pathSpan.start
+    for (_ in 0u64 until maxTrim) {
+      if (trimEnd > pathSpan.start && sliceByteAt(wire, trimEnd -% 1u64) == 0x2Fu8) {
+        trimEnd = trimEnd -% 1u64
+      } else {
+        break
+      }
+    }
+    var filenameStart = pathSpan.start
+    for (i in pathSpan.start until trimEnd) {
+      if (sliceByteAt(wire, i) == 0x2Fu8) {
+        filenameStart = i +% 1u64
+      }
+    }
+
+    var lastDot: U64? = null
+    for (i in filenameStart until trimEnd) {
+      if (sliceByteAt(wire, i) == 0x2Eu8) {
+        lastDot = Some(i)
+      }
+    }
+    val dotOption = lastDot
+    if (dotOption != null) {
+      val dotIndex = dotOption
+      if (dotIndex > filenameStart) {
+        val hint = fontFormatHintBytes(wire, dotIndex +% 1u64, trimEnd)
+        if (hint.len > 0u64) {
+          pushBytes(css, b"@font-face {\n  font-family: \"")
+          pushEscapedCssStr(css, wire, filenameStart, dotIndex)
+          pushBytes(css, b"\";\n  src: url(\"")
+          pushEscapedCssStr(css, wire, urlSpan.start, urlSpan.end)
+          pushBytes(css, b"\") format(\"")
+          pushBytes(css, hint)
+          pushBytes(css, b"\");\n  font-display: swap;\n}\n")
+        }
+      }
+    }
+  }
+
+  var output = Bytes()
+  if (css.len == 0u64) {
+    output.push(0u8)
+  } else {
+    output.push(1u8)
+    pushLpBytes(output, css)
+  }
+  output
+}
+
+test "web assets URL encoding, hashed rel path, and fonts.css" {
+  val raw = b"fonts/My Font (Bold) \"v1\" #2?a%b.1234abcd.woff2"
+  val encoded = encodeUrlPathSegmentsBytes(raw.sub(0u64, raw.len))
+  checkEq(
+    bytesEq(encoded, b"fonts/My%20Font%20%28Bold%29%20%22v1%22%20%232%3Fa%25b.1234abcd.woff2"),
+    true
+  )
+
+  val assetPath = b"icons/logo.svg"
+  val shortHash = b"1234abcd"
+  val hashedPath =
+    hashedAssetRelPathBytes(assetPath.sub(0u64, assetPath.len), shortHash.sub(0u64, shortHash.len))
+  checkEq(bytesEq(hashedPath, b"icons/logo.1234abcd.svg"), true)
+
+  val pathWithoutExtension = b"README"
+  val hashedNoExtension = hashedAssetRelPathBytes(
+    pathWithoutExtension.sub(0u64, pathWithoutExtension.len),
+    shortHash.sub(0u64, shortHash.len)
+  )
+  checkEq(bytesEq(hashedNoExtension, b"README.1234abcd"), true)
+
+  var fontsWire = Bytes()
+  pushLe32(fontsWire, 1u32)
+  pushLpBytes(fontsWire, b"fonts/Inter.woff2")
+  pushLpBytes(fontsWire, b"./assets/fonts/Inter.12345678.woff2")
+  val fontsCss = renderFontsCssWire(fontsWire.sub(0u64, fontsWire.len))
+  checkEq(bytesByteAt(fontsCss, 0u64), 1u8)
+}

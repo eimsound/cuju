@@ -1,0 +1,1662 @@
+package cuju.runner.clever
+
+// Pure CLI argument, flag, environment variable parsing, validation, defaults,
+// and help/version text rendering for `cuju-runner`.
+
+const CLI_DEFAULT_WIDTH: U32 = 800u32
+const CLI_DEFAULT_HEIGHT: U32 = 600u32
+const CLI_DEFAULT_SCALE_BITS: U32 = 0x3F80_0000u32 // 1.0f32
+const CLI_DEFAULT_HEADLESS_FRAMES: U32 = 1u32
+
+const CLI_MODE_WAYLAND: U8 = 0u8
+const CLI_MODE_HEADLESS_SOFTWARE: U8 = 1u8
+const CLI_MODE_HEADLESS_VULKAN: U8 = 2u8
+
+const CLI_TITLE_BAR_SYSTEM: U8 = 0u8
+const CLI_TITLE_BAR_CUSTOM: U8 = 1u8
+
+const CLI_DARK_NONE: U8 = 0u8
+const CLI_DARK_FALSE: U8 = 1u8
+const CLI_DARK_TRUE: U8 = 2u8
+
+const CLI_OUT_ERR: U8 = 0u8
+const CLI_OUT_HELP: U8 = 1u8
+const CLI_OUT_VERSION: U8 = 2u8
+const CLI_OUT_RUN: U8 = 3u8
+
+const CLI_FLAG_TEST_PAINT_SINK: U8 = 1u8
+const CLI_FLAG_HOT_RELOAD: U8 = 2u8
+const CLI_FLAG_ENTRY_EXPLICIT: U8 = 4u8
+const CLI_FLAG_DISABLE_MEMO: U8 = 8u8
+const CLI_FLAG_DISABLE_PATCH: U8 = 16u8
+const CLI_FLAG_PERF_HUD: U8 = 32u8
+const CLI_FLAG_HAS_AUTO_QUIT_MS: U8 = 64u8
+
+// --- Slice comparison & parsing helpers ---
+
+@noabort
+internal fun sliceRangeEqBytes(
+  bytes: &Slice<U8>,
+  start: U64,
+  end: U64,
+  literal: &Slice<U8>
+): Bool {
+  val limit = minU64(end, bytes.len)
+  val lower = minU64(start, limit)
+  val length = limit -% lower
+  if (length != literal.len) { return false }
+  for (i in 0u64 until length) {
+    val index = lower +% i
+    if (index >= bytes.len || bytes[index] != literal[i]) { return false }
+  }
+  true
+}
+
+@noabort
+internal fun asciiLower(byte: U8): U8 =
+  if (byte >= 65u8 && byte <= 90u8) { byte +% 32u8 } else { byte }
+
+@noabort
+internal fun sliceRangeEqAsciiLower(
+  bytes: &Slice<U8>,
+  start: U64,
+  end: U64,
+  lowerLiteral: &Slice<U8>
+): Bool {
+  val limit = minU64(end, bytes.len)
+  val lower = minU64(start, limit)
+  val length = limit -% lower
+  if (length != lowerLiteral.len) { return false }
+  for (i in 0u64 until length) {
+    val index = lower +% i
+    if (index >= bytes.len || asciiLower(bytes[index]) != lowerLiteral[i]) { return false }
+  }
+  true
+}
+
+/// Parses an exact Rust `u64::from_str` decimal string from `bytes[start..end]`.
+/// Returns `(ok, value)`.
+@noabort
+internal fun parseU64Range(bytes: &Slice<U8>, start: U64, end: U64): (Bool, U64) {
+  val limit = minU64(end, bytes.len)
+  var position = minU64(start, limit)
+  if (position >= limit) { return (false, 0u64) }
+  if (bytes[position] == 43u8) { // '+'
+    position = position +% 1u64
+    if (position >= limit) { return (false, 0u64) }
+  }
+  var accumulator = 0u64
+  while (position < limit) decreases (limit -% position) {
+    val character = bytes[position]
+    if (character < 48u8 || character > 57u8) { return (false, 0u64) }
+    val digit = (character -% 48u8).toU64()
+    if (accumulator > 1_844_674_407_370_955_161u64) { return (false, 0u64) }
+    if (accumulator == 1_844_674_407_370_955_161u64 && digit > 5u64) { return (false, 0u64) }
+    accumulator = accumulator *% 10u64 +% digit
+    position = position +% 1u64
+  }
+  (true, accumulator)
+}
+
+/// Parses an exact Rust `u32::from_str` decimal string from `bytes[start..end]`.
+/// Returns `(ok, value)`.
+@noabort
+internal fun parseU32Range(bytes: &Slice<U8>, start: U64, end: U64): (Bool, U32) {
+  val (ok, value) = parseU64Range(bytes, start, end)
+  if (!ok || value > U32_MAX_U64) {
+    (false, 0u32)
+  } else {
+    (true, value.truncU32())
+  }
+}
+
+// --- Exact fixed-width 512-bit unsigned integer helpers for IEEE-754 F32 parsing ---
+
+@noabort
+internal fun bnMulAdd(limbs: &mut Array<U32, 16>, multiplier: U32, addend: U32) {
+  var carry = addend.toU64()
+  val multiplierU64 = multiplier.toU64()
+  for (i in 0u64 until 16u64) {
+    val product = limbs[i].toU64() *% multiplierU64 +% carry
+    limbs[i] = product.truncU32()
+    carry = product >> 32u64
+  }
+}
+
+@noabort
+internal fun bnShl(limbs: &mut Array<U32, 16>, shift: U32) {
+  val wordShift = (shift >> 5u32).toU64()
+  val bitShift = shift & 31u32
+  if (wordShift >= 16u64) {
+    for (i in 0u64 until 16u64) {
+      limbs[i] = 0u32
+    }
+    return
+  }
+  if (wordShift > 0u64) {
+    for (k in 0u64 until 16u64) {
+      val limbIndex = 15u64 -% k
+      if (limbIndex >= wordShift) {
+        val sourceIndex = limbIndex -% wordShift
+        if (sourceIndex < 16u64) {
+          limbs[limbIndex] = limbs[sourceIndex]
+        }
+      } else {
+        limbs[limbIndex] = 0u32
+      }
+    }
+  }
+  if (bitShift > 0u32) {
+    val inverseShift = (32u32 -% bitShift) & 31u32
+    for (k in 0u64 until 16u64) {
+      val limbIndex = 15u64 -% k
+      val highBits = limbs[limbIndex] << bitShift
+      val lowBits = if (limbIndex > 0u64) {
+        val previousIndex = limbIndex -% 1u64
+        if (previousIndex < 16u64) { limbs[previousIndex] >> inverseShift } else { 0u32 }
+      } else {
+        0u32
+      }
+      limbs[limbIndex] = highBits | lowBits
+    }
+  }
+}
+
+@noabort
+internal fun bnBitLen(limbs: &Array<U32, 16>): I64 {
+  for (k in 0u64 until 16u64) {
+    val limbIndex = 15u64 -% k
+    val word = limbs[limbIndex]
+    if (word != 0u32) {
+      var remaining = word
+      var bitCount = 0i64
+      for (_ in 0u64 until 32u64) {
+        if (remaining != 0u32) {
+          bitCount = bitCount +% 1i64
+          remaining = remaining >> 1u32
+        }
+      }
+      return limbIndex.truncI64() *% 32i64 +% bitCount
+    }
+  }
+  0i64
+}
+
+@noabort
+internal fun bnCmp(left: &Array<U32, 16>, right: &Array<U32, 16>): I32 {
+  for (k in 0u64 until 16u64) {
+    val limbIndex = 15u64 -% k
+    if (left[limbIndex] != right[limbIndex]) {
+      return if (left[limbIndex] > right[limbIndex]) { 1i32 } else { -1i32 }
+    }
+  }
+  0i32
+}
+
+@noabort
+internal fun bnSubAssign(left: &mut Array<U32, 16>, right: &Array<U32, 16>) {
+  var borrow = 0u64
+  for (i in 0u64 until 16u64) {
+    val leftLimb = left[i].toU64()
+    val rightLimb = right[i].toU64() +% borrow
+    if (leftLimb >= rightLimb) {
+      left[i] = (leftLimb -% rightLimb).truncU32()
+      borrow = 0u64
+    } else {
+      left[i] = (0x1_0000_0000u64 +% leftLimb -% rightLimb).truncU32()
+      borrow = 1u64
+    }
+  }
+}
+
+@noabort
+internal fun bnCopy(source: &Array<U32, 16>): Array<U32, 16> {
+  var destination = [0u32; 16]
+  for (i in 0u64 until 16u64) {
+    destination[i] = source[i]
+  }
+  destination
+}
+
+/// Parses an exact, single-rounded IEEE-754 `F32` (ties-to-even, matching Rust `f32::from_str`)
+/// from `bytes[start..end]` using fixed-width 512-bit integer arithmetic (no F64 double-rounding).
+/// Returns `(status, bits)` where:
+///   `status == 0` -> parse error
+///   `status == 1` -> valid finite float (`bits` is exact IEEE-754 F32 bit pattern)
+///   `status == 2` -> valid non-finite float (`NaN` / `inf` / `-inf`)
+@noabort
+internal fun parseF32Range(bytes: &Slice<U8>, start: U64, end: U64): (U8, U32) {
+  val limit = minU64(end, bytes.len)
+  var position = minU64(start, limit)
+  if (position >= limit) { return (0u8, 0u32) }
+
+  var isNegative = false
+  if (bytes[position] == 45u8) { // '-'
+    isNegative = true
+    position = position +% 1u64
+  } else if (bytes[position] == 43u8) { // '+'
+    position = position +% 1u64
+  }
+  if (position >= limit) { return (0u8, 0u32) }
+
+  val signBit = if (isNegative) { 0x8000_0000u32 } else { 0u32 }
+
+  // Special values accepted by Rust `f32::from_str`: nan, inf, infinity (case-insensitive)
+  val nanLiteral = b"nan"
+  val infinityShortLiteral = b"inf"
+  val infinityLiteral = b"infinity"
+  if (sliceRangeEqAsciiLower(bytes, position, limit, nanLiteral.sub(0u64, nanLiteral.len))) {
+    return (2u8, 0x7FC0_0000u32)
+  }
+  if (
+    sliceRangeEqAsciiLower(
+      bytes,
+      position,
+      limit,
+      infinityShortLiteral.sub(0u64, infinityShortLiteral.len)
+    ) ||
+      sliceRangeEqAsciiLower(bytes, position, limit, infinityLiteral.sub(0u64, infinityLiteral.len))
+  ) {
+    return (2u8, signBit | 0x7F80_0000u32)
+  }
+
+  // Every IEEE-754 F32 midpoint has at most 113 significant decimal digits; keeping 114
+  // digits plus a sticky flag for any subsequent non-zero digit is exact for all F32 values.
+  val maxSignificantDigits = 114u32
+  var numerator = [0u32; 16]
+  var significantDigits = 0u32
+  var truncatedNonZero = false
+  var hasAnyDigit = false
+  var decimalExponent = 0i64
+
+  // Integer part
+  while (position < limit && bytes[position] >= 48u8 && bytes[position] <= 57u8) decreases (
+    limit -% position
+  ) {
+    val digit = (bytes[position] -% 48u8).toU32()
+    hasAnyDigit = true
+    if (significantDigits != 0u32 || digit != 0u32) {
+      if (significantDigits < maxSignificantDigits) {
+        bnMulAdd(numerator, 10u32, digit)
+        significantDigits = significantDigits +% 1u32
+      } else {
+        if (digit != 0u32) { truncatedNonZero = true }
+        if (decimalExponent < 10_000_000i64) { decimalExponent = decimalExponent +% 1i64 }
+      }
+    }
+    position = position +% 1u64
+  }
+
+  // Fractional part
+  if (position < limit && bytes[position] == 46u8) { // '.'
+    position = position +% 1u64
+    while (position < limit && bytes[position] >= 48u8 && bytes[position] <= 57u8) decreases (
+      limit -% position
+    ) {
+      val digit = (bytes[position] -% 48u8).toU32()
+      hasAnyDigit = true
+      if (significantDigits == 0u32 && digit == 0u32) {
+        // Leading fractional zeros still shift the decimal point left.
+        if (decimalExponent > -10_000_000i64) { decimalExponent = decimalExponent -% 1i64 }
+      } else if (significantDigits < maxSignificantDigits) {
+        bnMulAdd(numerator, 10u32, digit)
+        significantDigits = significantDigits +% 1u32
+        if (decimalExponent > -10_000_000i64) { decimalExponent = decimalExponent -% 1i64 }
+      } else {
+        if (digit != 0u32) { truncatedNonZero = true }
+      }
+      position = position +% 1u64
+    }
+  }
+
+  if (!hasAnyDigit) { return (0u8, 0u32) }
+
+  // Optional exponent part (`e`/`E` [+/-] digits+)
+  var explicitExponent = 0i64
+  if (position < limit && (bytes[position] == 101u8 || bytes[position] == 69u8)) {
+    position = position +% 1u64
+    var exponentNegative = false
+    if (position < limit && bytes[position] == 45u8) {
+      exponentNegative = true
+      position = position +% 1u64
+    } else if (position < limit && bytes[position] == 43u8) {
+      position = position +% 1u64
+    }
+    var hasExponentDigit = false
+    var exponentMagnitude = 0i64
+    while (position < limit && bytes[position] >= 48u8 && bytes[position] <= 57u8) decreases (
+      limit -% position
+    ) {
+      hasExponentDigit = true
+      val digit = (bytes[position] -% 48u8).toI64()
+      if (exponentMagnitude < 100_000_000i64) {
+        exponentMagnitude = exponentMagnitude *% 10i64 +% digit
+      }
+      position = position +% 1u64
+    }
+    if (!hasExponentDigit) { return (0u8, 0u32) }
+    explicitExponent =
+      if (exponentNegative) { 0i64 -% exponentMagnitude } else { exponentMagnitude }
+  }
+
+  // Must consume entire slice
+  if (position != limit) { return (0u8, 0u32) }
+
+  if (significantDigits == 0u32) {
+    return (1u8, signBit)
+  }
+
+  if (truncatedNonZero) {
+    bnMulAdd(numerator, 10u32, 1u32)
+    significantDigits = significantDigits +% 1u32
+    decimalExponent = decimalExponent -% 1i64
+  }
+
+  val totalExponent = decimalExponent +% explicitExponent
+  val scientificExponent = totalExponent +% significantDigits.toI64() -% 1i64
+  if (scientificExponent >= 39i64) {
+    return (2u8, signBit | 0x7F80_0000u32)
+  }
+  if (scientificExponent <= -47i64) {
+    return (1u8, signBit)
+  }
+
+  // Express exact value as `(numerator / denominator) * 2^binaryExponent` by factoring `10^e = 5^e * 2^e`.
+  var denominator = [0u32; 16]
+  denominator[0u64] = 1u32
+  val binaryExponent = totalExponent
+  if (totalExponent > 0i64) {
+    val steps = totalExponent.truncU64()
+    for (_ in 0u64 until steps) {
+      bnMulAdd(numerator, 5u32, 0u32)
+    }
+  } else if (totalExponent < 0i64) {
+    val steps = (0i64 -% totalExponent).truncU64()
+    for (_ in 0u64 until steps) {
+      bnMulAdd(denominator, 5u32, 0u32)
+    }
+  }
+
+  val numeratorBitLength = bnBitLen(numerator)
+  val denominatorBitLength = bnBitLen(denominator)
+  val estimatedQuotientExponent =
+    numeratorBitLength -% denominatorBitLength +% binaryExponent -% 24i64
+  var quotientExponent =
+    if (estimatedQuotientExponent > -149i64) { estimatedQuotientExponent } else { -149i64 }
+
+  if (binaryExponent > quotientExponent) {
+    bnShl(numerator, (binaryExponent -% quotientExponent).truncU32())
+  } else if (quotientExponent > binaryExponent) {
+    bnShl(denominator, (quotientExponent -% binaryExponent).truncU32())
+  }
+
+  // Normalize so `numerator < (denominator << 24)` and if `quotientExponent > -149` then `numerator >= (denominator << 23)`.
+  for (_ in 0u64 until 2u64) {
+    var denominatorShifted24 = bnCopy(denominator)
+    bnShl(denominatorShifted24, 24u32)
+    if (bnCmp(numerator, denominatorShifted24) >= 0i32) {
+      bnShl(denominator, 1u32)
+      quotientExponent = quotientExponent +% 1i64
+    }
+  }
+  for (_ in 0u64 until 2u64) {
+    if (quotientExponent > -149i64) {
+      var denominatorShifted23Check = bnCopy(denominator)
+      bnShl(denominatorShifted23Check, 23u32)
+      if (bnCmp(numerator, denominatorShifted23Check) < 0i32) {
+        bnShl(numerator, 1u32)
+        quotientExponent = quotientExponent -% 1i64
+      }
+    }
+  }
+
+  var denominatorShifted23 = bnCopy(denominator)
+  bnShl(denominatorShifted23, 23u32)
+
+  // Compute exact 24-bit integer quotient `significand = floor(numerator / denominator)` and `numerator = 2 * rem * 2^23`.
+  var significand = 0u32
+  for (_ in 0u64 until 24u64) {
+    significand = significand << 1u32
+    if (bnCmp(numerator, denominatorShifted23) >= 0i32) {
+      bnSubAssign(numerator, denominatorShifted23)
+      significand = significand | 1u32
+    }
+    bnShl(numerator, 1u32)
+  }
+
+  // IEEE-754 round-to-nearest-even comparing `2 * rem` vs `denominator` (both scaled by 2^23).
+  val remainderComparison = bnCmp(numerator, denominatorShifted23)
+  if (remainderComparison > 0i32 || (remainderComparison == 0i32 && (significand & 1u32) == 1u32)) {
+    significand = significand +% 1u32
+    if (significand == 0x0100_0000u32) {
+      significand = 0x0080_0000u32
+      quotientExponent = quotientExponent +% 1i64
+    }
+  }
+
+  if (quotientExponent == -149i64 && significand < 0x0080_0000u32) {
+    return (1u8, signBit | significand)
+  }
+  val biasedExponent = quotientExponent +% 150i64
+  if (biasedExponent >= 255i64) {
+    return (2u8, signBit | 0x7F80_0000u32)
+  }
+  val exponentField = (biasedExponent.truncU32() & 0xFFu32) << 23u32
+  (1u8, signBit | exponentField | (significand & 0x007F_FFFFu32))
+}
+
+// --- Help & Version text rendering ---
+
+/// Renders the exact formatted CLI help text matching original `cli.rs::help_text`
+/// (including flush-left option lines produced by Rust's `\n\` string continuations).
+@noabort
+internal fun renderHelpTextImpl(version: &Slice<U8>): Bytes {
+  var output = Bytes()
+  output.append(b"cuju-runner ")
+  output.append(version)
+  output.append(b"\nNative Wayland + Vulkan and headless host runner for Cuju CleverLang UI apps.\n\n")
+  output.append(b"USAGE:\n    cuju-runner [OPTIONS]\n\n")
+  output.append(b"OPTIONS:\n")
+  output.append(b"--headless                 Run offscreen with HeadlessPlatform + SoftwareRenderer\n")
+  output.append(b"--vulkan-headless          Run offscreen with HeadlessPlatform + VulkanRenderer::new_headless\n")
+  output.append(b"--dump-ppm <PATH>          Write rendered framebuffer as binary PPM (P6)\n")
+  output.append(b"--dump-png <PATH>          Write rendered framebuffer as PNG\n")
+  output.append(b"--test-paint-sink          Step in PaintSink mode, validate PaintSinkRecorder invariants, and summarize\n")
+  output.append(b"--hot-reload               Compile entry .clvr to a temporary .so and hot-reload on file changes\n")
+  output.append(b"--entry <PATH>             Clever entry file for --hot-reload [default: examples/gallery/src/main.clvr]\n")
+  output.append(b"--watch-dir <DIR>          Directory to watch for .clvr changes (repeatable)\n")
+  output.append(b"--width <U32>              Initial width in logical pixels [default: 800]\n")
+  output.append(b"--height <U32>             Initial height in logical pixels [default: 600]\n")
+  output.append(b"--title <TEXT>             Initial window title\n")
+  output.append(b"--app-id <ID>              Wayland/desktop application ID\n")
+  output.append(b"--title-bar <STYLE>        Title bar style: system or custom (CSD) [default: system]\n")
+  output.append(b"--scale <F32>              Display scale factor [default: 1]\n")
+  output.append(b"--dark                     Dark theme mode whatever the desktop uses\n")
+  output.append(b"--light                    Light theme mode whatever the desktop uses\n")
+  output.append(b"--frames <U32>             Number of frames to execute in headless mode [default: 1]\n")
+  output.append(b"--disable-memo             Set renderMode bit 8 (0x100, DISABLE_MEMO) [env: CUJU_DISABLE_MEMO=1]\n")
+  output.append(b"--disable-patch            Set renderMode bit 9 (0x200, DISABLE_PATCH) [env: CUJU_DISABLE_PATCH=1]\n")
+  output.append(b"--perf-hud                 Enable real-time Performance HUD overlay (toggle: F12 / Primary+Shift+P) [env: CUJU_PERF_HUD=1]\n")
+  output.append(b"--auto-quit-ms <U64>       Cleanly exit live Wayland loop after <MS> milliseconds [env: CUJU_AUTO_QUIT_MS]\n")
+  output.append(b"-h, --help                 Print help information\n")
+  output.append(b"-V, --version              Print version information\n")
+  output
+}
+
+/// Renders the exact formatted CLI version line matching `cli.rs::version_text`.
+@noabort
+internal fun renderVersionTextImpl(version: &Slice<U8>): Bytes {
+  var output = Bytes()
+  output.append(b"cuju-runner ")
+  output.append(version)
+  output
+}
+
+// --- Wire response builders ---
+
+@noabort
+internal fun makeCliTaggedBytes(tag: U8, payload: &Slice<U8>): Bytes {
+  var output = Bytes()
+  output.push(tag)
+  output.pushLe32(payload.len.truncU32())
+  output.append(payload)
+  output
+}
+
+@noabort
+internal fun makeCliErr1(
+  prefix: &Slice<U8>,
+  middle: &Slice<U8>,
+  middleStart: U64,
+  middleEnd: U64,
+  suffix: &Slice<U8>
+): Bytes {
+  var message = Bytes()
+  message.append(prefix)
+  appendSliceRange(message, middle, middleStart, middleEnd)
+  message.append(suffix)
+  makeCliTaggedBytes(CLI_OUT_ERR, message.sub(0u64, message.len))
+}
+
+@noabort
+internal fun makeCliErr2(
+  firstPrefix: &Slice<U8>,
+  firstSlice: &Slice<U8>,
+  firstStart: U64,
+  firstEnd: U64,
+  secondPrefix: &Slice<U8>,
+  secondSlice: &Slice<U8>,
+  secondStart: U64,
+  secondEnd: U64,
+  suffix: &Slice<U8>
+): Bytes {
+  var message = Bytes()
+  message.append(firstPrefix)
+  appendSliceRange(message, firstSlice, firstStart, firstEnd)
+  message.append(secondPrefix)
+  appendSliceRange(message, secondSlice, secondStart, secondEnd)
+  message.append(suffix)
+  makeCliTaggedBytes(CLI_OUT_ERR, message.sub(0u64, message.len))
+}
+
+/// Reads a length-prefixed byte span `(ok, start, end, nextPosition)` from `wire` at `position`.
+@noabort
+internal fun readWireSpan(wire: &Slice<U8>, position: U64): (Bool, U64, U64, U64) {
+  if (wire.len < 4u64 || position > wire.len -% 4u64) {
+    return (false, 0u64, 0u64, position)
+  }
+  val length = wire.loadLe32(position).toU64()
+  val start = position +% 4u64
+  if (length > wire.len -% start) {
+    return (false, 0u64, 0u64, position)
+  }
+  val end = start +% length
+  (true, start, end, end)
+}
+
+/// Splits `wire[start..end]` on the first `=` ONLY if it starts with `"--"`.
+/// Returns `(flagStart, flagEnd, hasInline, valueStart, valueEnd)`.
+@noabort
+internal fun splitFlagRange(wire: &Slice<U8>, start: U64, end: U64): (U64, U64, Bool, U64, U64) {
+  val limit = minU64(end, wire.len)
+  val lower = minU64(start, limit)
+  if (limit -% lower >= 2u64 && wire[lower] == 45u8 && wire[lower +% 1u64] == 45u8) {
+    var index = lower +% 2u64
+    while (index < limit) decreases (limit -% index) {
+      if (wire[index] == 61u8) { // '='
+        return (lower, index, true, index +% 1u64, limit)
+      }
+      index = index +% 1u64
+    }
+  }
+  (lower, limit, false, limit, limit)
+}
+
+/// Parses an environment boolean matching `cli.rs::parse_env_bool`.
+/// Returns `0` for false, `1` for true, `2` for error.
+@noabort
+internal fun parseEnvBoolRange(wire: &Slice<U8>, start: U64, end: U64): U8 {
+  val (lower, upper) = trimRange(wire, start, end)
+  val literalZero = b"0"
+  val literalFalse = b"false"
+  val literalNo = b"no"
+  val literalOff = b"off"
+  val literalOne = b"1"
+  val literalTrue = b"true"
+  val literalYes = b"yes"
+  val literalOn = b"on"
+  if (
+    lower == upper ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalZero.sub(0u64, literalZero.len)) ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalFalse.sub(0u64, literalFalse.len)) ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalNo.sub(0u64, literalNo.len)) ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalOff.sub(0u64, literalOff.len))
+  ) {
+    return 0u8
+  }
+  if (
+    sliceRangeEqAsciiLower(wire, lower, upper, literalOne.sub(0u64, literalOne.len)) ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalTrue.sub(0u64, literalTrue.len)) ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalYes.sub(0u64, literalYes.len)) ||
+      sliceRangeEqAsciiLower(wire, lower, upper, literalOn.sub(0u64, literalOn.len))
+  ) {
+    return 1u8
+  }
+  2u8
+}
+
+@noabort
+internal fun writeOptWireSpan(
+  output: &mut Buf<U8>,
+  wire: &Slice<U8>,
+  present: Bool,
+  start: U64,
+  end: U64
+) {
+  if (!present) {
+    output.push(0u8)
+    return
+  }
+  val limit = minU64(end, wire.len)
+  val lower = minU64(start, limit)
+  output.push(1u8)
+  output.pushLe32((limit -% lower).truncU32())
+  appendSliceRange(output, wire, lower, limit)
+}
+
+/// Parses CLI arguments + 4 environment variable slots from the binary input wire and returns
+/// the tagged binary output (`ERR`, `HELP`, `VERSION`, or `RUN`).
+@noabort
+internal fun parseCliWireImpl(wire: &Slice<U8>): Bytes {
+  val malformedMessage = b"malformed CLI wire input"
+
+  // 1. Read package version string
+  val (versionOk, versionStart, versionEnd, positionAfterVersion) = readWireSpan(wire, 0u64)
+  if (!versionOk) {
+    return makeCliTaggedBytes(CLI_OUT_ERR, malformedMessage.sub(0u64, malformedMessage.len))
+  }
+
+  // 2. Read argumentCount and argument spans
+  if (wire.len < 4u64 || positionAfterVersion > wire.len -% 4u64) {
+    return makeCliTaggedBytes(CLI_OUT_ERR, malformedMessage.sub(0u64, malformedMessage.len))
+  }
+  val argumentCount = wire.loadLe32(positionAfterVersion).toU64()
+  var position = positionAfterVersion +% 4u64
+  var argumentStarts = Buf<U64>()
+  var argumentEnds = Buf<U64>()
+  for (_ in 0u64 until argumentCount) {
+    val (argumentOk, argumentStart, argumentEnd, nextPosition) = readWireSpan(wire, position)
+    if (!argumentOk) {
+      return makeCliTaggedBytes(CLI_OUT_ERR, malformedMessage.sub(0u64, malformedMessage.len))
+    }
+    argumentStarts.push(argumentStart)
+    argumentEnds.push(argumentEnd)
+    position = nextPosition
+  }
+
+  // 3. Read 4 optional env spans:
+  //    0: CUJU_DISABLE_MEMO, 1: CUJU_DISABLE_PATCH, 2: CUJU_PERF_HUD, 3: CUJU_AUTO_QUIT_MS
+  var environmentPresent = [false; 4]
+  var environmentStart = [0u64; 4]
+  var environmentEnd = [0u64; 4]
+  for (environmentIndex in 0u64 until 4u64) {
+    if (position >= wire.len) {
+      return makeCliTaggedBytes(CLI_OUT_ERR, malformedMessage.sub(0u64, malformedMessage.len))
+    }
+    val present = wire[position] != 0u8
+    position = position +% 1u64
+    if (present) {
+      val (environmentOk, valueStart, valueEnd, nextPosition) = readWireSpan(wire, position)
+      if (!environmentOk) {
+        return makeCliTaggedBytes(CLI_OUT_ERR, malformedMessage.sub(0u64, malformedMessage.len))
+      }
+      environmentPresent[environmentIndex] = true
+      environmentStart[environmentIndex] = valueStart
+      environmentEnd[environmentIndex] = valueEnd
+      position = nextPosition
+    }
+  }
+
+  // 4. Config + CLI overrides state
+  var width = CLI_DEFAULT_WIDTH
+  var height = CLI_DEFAULT_HEIGHT
+  var titleBar = CLI_TITLE_BAR_SYSTEM
+  var scaleBits = CLI_DEFAULT_SCALE_BITS
+  var darkMode = CLI_DARK_NONE
+  var frames = CLI_DEFAULT_HEADLESS_FRAMES
+  var testPaintSink = false
+  var hotReload = false
+  var entryExplicit = false
+  var disableMemo = false
+  var disablePatch = false
+  var performanceHud = false
+  var hasAutoQuitMilliseconds = false
+  var autoQuitMilliseconds = 0u64
+
+  var hasTitle = false
+  var titleStart = 0u64
+  var titleEnd = 0u64
+  var hasAppId = false
+  var appIdStart = 0u64
+  var appIdEnd = 0u64
+  var hasDumpPpm = false
+  var dumpPpmStart = 0u64
+  var dumpPpmEnd = 0u64
+  var hasDumpPng = false
+  var dumpPngStart = 0u64
+  var dumpPngEnd = 0u64
+  var hasEntry = false
+  var entryStart = 0u64
+  var entryEnd = 0u64
+  var watchStarts = Buf<U64>()
+  var watchEnds = Buf<U64>()
+
+  var cliHeadless = false
+  var cliVulkanHeadless = false
+  var cliDisableMemo = false
+  var cliDisablePatch = false
+  var cliPerformanceHud = false
+  var cliHasAutoQuitMilliseconds = false
+  var cliAutoQuitMilliseconds = 0u64
+
+  // Flag literals
+  val flagHelpShort = b"-h"
+  val flagHelp = b"--help"
+  val flagVersionShort = b"-V"
+  val flagVersion = b"--version"
+  val flagHeadless = b"--headless"
+  val flagVulkanHeadless = b"--vulkan-headless"
+  val flagTestPaintSink = b"--test-paint-sink"
+  val flagHotReload = b"--hot-reload"
+  val flagDark = b"--dark"
+  val flagLight = b"--light"
+  val flagDisableMemo = b"--disable-memo"
+  val flagDisablePatch = b"--disable-patch"
+  val flagPerformanceHud = b"--perf-hud"
+  val flagDumpPpm = b"--dump-ppm"
+  val flagDumpPng = b"--dump-png"
+  val flagEntry = b"--entry"
+  val flagWatchDirectory = b"--watch-dir"
+  val flagWidth = b"--width"
+  val flagHeight = b"--height"
+  val flagTitle = b"--title"
+  val flagAppId = b"--app-id"
+  val flagTitleBar = b"--title-bar"
+  val flagScale = b"--scale"
+  val flagFrames = b"--frames"
+  val flagAutoQuitMilliseconds = b"--auto-quit-ms"
+
+  val literalSystem = b"system"
+  val literalCustom = b"custom"
+
+  val errorTick = b"`"
+  val errorInformationValue = b"` does not take a value"
+  val errorSwitchPrefix = b"flag `"
+  val errorSwitchMiddle = b"` does not accept a value (got `"
+  val errorSwitchSuffix = b"`)"
+  val errorOptionPrefix = b"option `"
+  val errorOptionMissing = b"` requires a value"
+  val errorOptionEmpty = b"` requires a non-empty value"
+  val errorUnrecognizedPrefix = b"unrecognized argument `"
+  val errorUnrecognizedSuffix = b"` (pass --help for usage)"
+  val errorInvalidPrefix = b"invalid "
+  val errorInvalidMiddle = b" value `"
+  val errorPositiveInteger = b"`: expected positive integer"
+  val errorAtLeastOne = b"`: must be >= 1"
+  val errorTitleBarPrefix = b"invalid --title-bar value `"
+  val errorTitleBarSuffix = b"`: expected `system` or `custom`"
+  val errorScaleParsePrefix = b"invalid --scale value `"
+  val errorScaleParseSuffix = b"`: expected finite positive float"
+  val errorScaleRangeSuffix = b"`: scale must be finite and > 0"
+  val errorAutoQuitCliPrefix = b"invalid --auto-quit-ms value `"
+  val errorAutoQuitSuffix = b"`: expected non-negative integer milliseconds"
+
+  // 5. Parse CLI arguments in order
+  var argumentIndex = 0u64
+  while (argumentIndex < argumentStarts.len) decreases (argumentStarts.len -% argumentIndex) {
+    val argumentStart = argumentStarts[argumentIndex]
+    val argumentEnd =
+      if (argumentIndex < argumentEnds.len) { argumentEnds[argumentIndex] } else { argumentStart }
+    val (flagStart, flagEnd, hasInline, initialValueStart, initialValueEnd) =
+      splitFlagRange(wire, argumentStart, argumentEnd)
+
+    val isHelp =
+      sliceRangeEqBytes(wire, flagStart, flagEnd, flagHelpShort.sub(0u64, flagHelpShort.len)) ||
+      sliceRangeEqBytes(wire, flagStart, flagEnd, flagHelp.sub(0u64, flagHelp.len))
+    if (isHelp) {
+      if (hasInline) {
+        return makeCliErr1(
+          errorTick.sub(0u64, errorTick.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorInformationValue.sub(0u64, errorInformationValue.len)
+        )
+      }
+      val versionLength = versionEnd -% versionStart
+      val helpBytes = if (versionStart <= wire.len && versionLength <= wire.len -% versionStart) {
+        renderHelpTextImpl(wire.sub(versionStart, versionLength))
+      } else {
+        renderHelpTextImpl(wire.sub(0u64, 0u64))
+      }
+      return makeCliTaggedBytes(CLI_OUT_HELP, helpBytes.sub(0u64, helpBytes.len))
+    }
+
+    val isVersion =
+      sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagVersionShort.sub(0u64, flagVersionShort.len)
+      ) ||
+      sliceRangeEqBytes(wire, flagStart, flagEnd, flagVersion.sub(0u64, flagVersion.len))
+    if (isVersion) {
+      if (hasInline) {
+        return makeCliErr1(
+          errorTick.sub(0u64, errorTick.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorInformationValue.sub(0u64, errorInformationValue.len)
+        )
+      }
+      val versionLength = versionEnd -% versionStart
+      val versionBytes =
+        if (versionStart <= wire.len && versionLength <= wire.len -% versionStart) {
+          renderVersionTextImpl(wire.sub(versionStart, versionLength))
+        } else {
+          renderVersionTextImpl(wire.sub(0u64, 0u64))
+        }
+      return makeCliTaggedBytes(CLI_OUT_VERSION, versionBytes.sub(0u64, versionBytes.len))
+    }
+
+    // Value-less switches
+    var handledSwitch = true
+    if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagHeadless.sub(0u64, flagHeadless.len))) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      cliHeadless = true
+    } else if (sliceRangeEqBytes(
+      wire,
+      flagStart,
+      flagEnd,
+      flagVulkanHeadless.sub(0u64, flagVulkanHeadless.len)
+    )) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      cliVulkanHeadless = true
+    } else if (sliceRangeEqBytes(
+      wire,
+      flagStart,
+      flagEnd,
+      flagTestPaintSink.sub(0u64, flagTestPaintSink.len)
+    )) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      testPaintSink = true
+    } else if (sliceRangeEqBytes(
+      wire,
+      flagStart,
+      flagEnd,
+      flagHotReload.sub(0u64, flagHotReload.len)
+    )) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      hotReload = true
+    } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagDark.sub(0u64, flagDark.len))) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      darkMode = CLI_DARK_TRUE
+    } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagLight.sub(0u64, flagLight.len))) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      darkMode = CLI_DARK_FALSE
+    } else if (sliceRangeEqBytes(
+      wire,
+      flagStart,
+      flagEnd,
+      flagDisableMemo.sub(0u64, flagDisableMemo.len)
+    )) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      cliDisableMemo = true
+    } else if (sliceRangeEqBytes(
+      wire,
+      flagStart,
+      flagEnd,
+      flagDisablePatch.sub(0u64, flagDisablePatch.len)
+    )) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      cliDisablePatch = true
+    } else if (sliceRangeEqBytes(
+      wire,
+      flagStart,
+      flagEnd,
+      flagPerformanceHud.sub(0u64, flagPerformanceHud.len)
+    )) {
+      if (hasInline) {
+        return makeCliErr2(
+          errorSwitchPrefix.sub(0u64, errorSwitchPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorSwitchMiddle.sub(0u64, errorSwitchMiddle.len),
+          wire,
+          initialValueStart,
+          initialValueEnd,
+          errorSwitchSuffix.sub(0u64, errorSwitchSuffix.len)
+        )
+      }
+      cliPerformanceHud = true
+    } else {
+      handledSwitch = false
+    }
+
+    if (!handledSwitch) {
+      // Identify which value flag this is before consuming a value.
+      var valueFlagId = 0u8
+      if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagDumpPpm.sub(0u64, flagDumpPpm.len))) {
+        valueFlagId = 1u8
+      } else if (sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagDumpPng.sub(0u64, flagDumpPng.len)
+      )) {
+        valueFlagId = 2u8
+      } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagEntry.sub(0u64, flagEntry.len))) {
+        valueFlagId = 3u8
+      } else if (sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagWatchDirectory.sub(0u64, flagWatchDirectory.len)
+      )) {
+        valueFlagId = 4u8
+      } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagWidth.sub(0u64, flagWidth.len))) {
+        valueFlagId = 5u8
+      } else if (sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagHeight.sub(0u64, flagHeight.len)
+      )) {
+        valueFlagId = 6u8
+      } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagTitle.sub(0u64, flagTitle.len))) {
+        valueFlagId = 7u8
+      } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagAppId.sub(0u64, flagAppId.len))) {
+        valueFlagId = 8u8
+      } else if (sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagTitleBar.sub(0u64, flagTitleBar.len)
+      )) {
+        valueFlagId = 9u8
+      } else if (sliceRangeEqBytes(wire, flagStart, flagEnd, flagScale.sub(0u64, flagScale.len))) {
+        valueFlagId = 10u8
+      } else if (sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagFrames.sub(0u64, flagFrames.len)
+      )) {
+        valueFlagId = 11u8
+      } else if (sliceRangeEqBytes(
+        wire,
+        flagStart,
+        flagEnd,
+        flagAutoQuitMilliseconds.sub(0u64, flagAutoQuitMilliseconds.len)
+      )) {
+        valueFlagId = 12u8
+      } else {
+        return makeCliErr1(
+          errorUnrecognizedPrefix.sub(0u64, errorUnrecognizedPrefix.len),
+          wire,
+          flagStart,
+          flagEnd,
+          errorUnrecognizedSuffix.sub(0u64, errorUnrecognizedSuffix.len)
+        )
+      }
+
+      // Take value (either inline or next argument)
+      var valueStart = initialValueStart
+      var valueEnd = initialValueEnd
+      if (hasInline) {
+        if (valueStart >= valueEnd) {
+          return makeCliErr1(
+            errorOptionPrefix.sub(0u64, errorOptionPrefix.len),
+            wire,
+            flagStart,
+            flagEnd,
+            errorOptionEmpty.sub(0u64, errorOptionEmpty.len)
+          )
+        }
+      } else {
+        val nextIndex = argumentIndex +% 1u64
+        if (nextIndex >= argumentStarts.len || nextIndex >= argumentEnds.len) {
+          return makeCliErr1(
+            errorOptionPrefix.sub(0u64, errorOptionPrefix.len),
+            wire,
+            flagStart,
+            flagEnd,
+            errorOptionMissing.sub(0u64, errorOptionMissing.len)
+          )
+        }
+        valueStart = argumentStarts[nextIndex]
+        valueEnd = argumentEnds[nextIndex]
+        if (valueStart >= valueEnd) {
+          return makeCliErr1(
+            errorOptionPrefix.sub(0u64, errorOptionPrefix.len),
+            wire,
+            flagStart,
+            flagEnd,
+            errorOptionEmpty.sub(0u64, errorOptionEmpty.len)
+          )
+        }
+        argumentIndex = nextIndex
+      }
+
+      if (valueFlagId == 1u8) {
+        hasDumpPpm = true
+        dumpPpmStart = valueStart
+        dumpPpmEnd = valueEnd
+      } else if (valueFlagId == 2u8) {
+        hasDumpPng = true
+        dumpPngStart = valueStart
+        dumpPngEnd = valueEnd
+      } else if (valueFlagId == 3u8) {
+        hasEntry = true
+        entryStart = valueStart
+        entryEnd = valueEnd
+        entryExplicit = true
+      } else if (valueFlagId == 4u8) {
+        watchStarts.push(valueStart)
+        watchEnds.push(valueEnd)
+      } else if (valueFlagId == 5u8 || valueFlagId == 6u8 || valueFlagId == 11u8) {
+        val (ok, parsedValue) = parseU32Range(wire, valueStart, valueEnd)
+        if (!ok) {
+          return makeCliErr2(
+            errorInvalidPrefix.sub(0u64, errorInvalidPrefix.len),
+            wire,
+            flagStart,
+            flagEnd,
+            errorInvalidMiddle.sub(0u64, errorInvalidMiddle.len),
+            wire,
+            valueStart,
+            valueEnd,
+            errorPositiveInteger.sub(0u64, errorPositiveInteger.len)
+          )
+        }
+        if (parsedValue == 0u32) {
+          return makeCliErr2(
+            errorInvalidPrefix.sub(0u64, errorInvalidPrefix.len),
+            wire,
+            flagStart,
+            flagEnd,
+            errorInvalidMiddle.sub(0u64, errorInvalidMiddle.len),
+            wire,
+            valueStart,
+            valueEnd,
+            errorAtLeastOne.sub(0u64, errorAtLeastOne.len)
+          )
+        }
+        if (valueFlagId == 5u8) {
+          width = parsedValue
+        } else if (valueFlagId == 6u8) {
+          height = parsedValue
+        } else {
+          frames = parsedValue
+        }
+      } else if (valueFlagId == 7u8) {
+        hasTitle = true
+        titleStart = valueStart
+        titleEnd = valueEnd
+      } else if (valueFlagId == 8u8) {
+        hasAppId = true
+        appIdStart = valueStart
+        appIdEnd = valueEnd
+      } else if (valueFlagId == 9u8) {
+        if (
+          sliceRangeEqBytes(wire, valueStart, valueEnd, literalSystem.sub(0u64, literalSystem.len))
+        ) {
+          titleBar = CLI_TITLE_BAR_SYSTEM
+        } else if (
+          sliceRangeEqBytes(wire, valueStart, valueEnd, literalCustom.sub(0u64, literalCustom.len))
+        ) {
+          titleBar = CLI_TITLE_BAR_CUSTOM
+        } else {
+          return makeCliErr1(
+            errorTitleBarPrefix.sub(0u64, errorTitleBarPrefix.len),
+            wire,
+            valueStart,
+            valueEnd,
+            errorTitleBarSuffix.sub(0u64, errorTitleBarSuffix.len)
+          )
+        }
+      } else if (valueFlagId == 10u8) {
+        val (floatStatus, floatBits) = parseF32Range(wire, valueStart, valueEnd)
+        if (floatStatus == 0u8) {
+          return makeCliErr1(
+            errorScaleParsePrefix.sub(0u64, errorScaleParsePrefix.len),
+            wire,
+            valueStart,
+            valueEnd,
+            errorScaleParseSuffix.sub(0u64, errorScaleParseSuffix.len)
+          )
+        }
+        val parsed = F32.fromBits(floatBits)
+        if (floatStatus != 1u8 || !f32IsFinite(parsed) || parsed <= 0.0f32) {
+          return makeCliErr1(
+            errorScaleParsePrefix.sub(0u64, errorScaleParsePrefix.len),
+            wire,
+            valueStart,
+            valueEnd,
+            errorScaleRangeSuffix.sub(0u64, errorScaleRangeSuffix.len)
+          )
+        }
+        scaleBits = floatBits
+      } else if (valueFlagId == 12u8) {
+        val (ok, milliseconds) = parseU64Range(wire, valueStart, valueEnd)
+        if (!ok) {
+          return makeCliErr1(
+            errorAutoQuitCliPrefix.sub(0u64, errorAutoQuitCliPrefix.len),
+            wire,
+            valueStart,
+            valueEnd,
+            errorAutoQuitSuffix.sub(0u64, errorAutoQuitSuffix.len)
+          )
+        }
+        cliHasAutoQuitMilliseconds = true
+        cliAutoQuitMilliseconds = milliseconds
+      }
+    }
+
+    argumentIndex = argumentIndex +% 1u64
+  }
+
+  // 6. Apply environment variable overrides
+  val errorEnvironmentBooleanSuffix = b"`: expected 0/1 or false/true"
+  if (environmentPresent[0u64]) {
+    val parsedBoolean = parseEnvBoolRange(wire, environmentStart[0u64], environmentEnd[0u64])
+    if (parsedBoolean == 2u8) {
+      val prefix = b"invalid CUJU_DISABLE_MEMO value `"
+      return makeCliErr1(
+        prefix.sub(0u64, prefix.len),
+        wire,
+        environmentStart[0u64],
+        environmentEnd[0u64],
+        errorEnvironmentBooleanSuffix.sub(0u64, errorEnvironmentBooleanSuffix.len)
+      )
+    }
+    disableMemo = parsedBoolean == 1u8
+  }
+  if (environmentPresent[1u64]) {
+    val parsedBoolean = parseEnvBoolRange(wire, environmentStart[1u64], environmentEnd[1u64])
+    if (parsedBoolean == 2u8) {
+      val prefix = b"invalid CUJU_DISABLE_PATCH value `"
+      return makeCliErr1(
+        prefix.sub(0u64, prefix.len),
+        wire,
+        environmentStart[1u64],
+        environmentEnd[1u64],
+        errorEnvironmentBooleanSuffix.sub(0u64, errorEnvironmentBooleanSuffix.len)
+      )
+    }
+    disablePatch = parsedBoolean == 1u8
+  }
+  if (environmentPresent[2u64]) {
+    val parsedBoolean = parseEnvBoolRange(wire, environmentStart[2u64], environmentEnd[2u64])
+    if (parsedBoolean == 2u8) {
+      val prefix = b"invalid CUJU_PERF_HUD value `"
+      return makeCliErr1(
+        prefix.sub(0u64, prefix.len),
+        wire,
+        environmentStart[2u64],
+        environmentEnd[2u64],
+        errorEnvironmentBooleanSuffix.sub(0u64, errorEnvironmentBooleanSuffix.len)
+      )
+    }
+    performanceHud = parsedBoolean == 1u8
+  }
+  if (environmentPresent[3u64]) {
+    val (trimmedStart, trimmedEnd) = trimRange(wire, environmentStart[3u64], environmentEnd[3u64])
+    if (trimmedStart < trimmedEnd) {
+      val (ok, milliseconds) = parseU64Range(wire, trimmedStart, trimmedEnd)
+      if (!ok) {
+        val prefix = b"invalid CUJU_AUTO_QUIT_MS value `"
+        return makeCliErr1(
+          prefix.sub(0u64, prefix.len),
+          wire,
+          environmentStart[3u64],
+          environmentEnd[3u64],
+          errorAutoQuitSuffix.sub(0u64, errorAutoQuitSuffix.len)
+        )
+      }
+      hasAutoQuitMilliseconds = true
+      autoQuitMilliseconds = milliseconds
+    }
+  }
+
+  // 7. Apply CLI overrides on top of env
+  if (cliDisableMemo) { disableMemo = true }
+  if (cliDisablePatch) { disablePatch = true }
+  if (cliPerformanceHud) { performanceHud = true }
+  if (cliHasAutoQuitMilliseconds) {
+    hasAutoQuitMilliseconds = true
+    autoQuitMilliseconds = cliAutoQuitMilliseconds
+  }
+  val mode = if (cliVulkanHeadless) {
+    CLI_MODE_HEADLESS_VULKAN
+  } else if (cliHeadless) {
+    CLI_MODE_HEADLESS_SOFTWARE
+  } else {
+    CLI_MODE_WAYLAND
+  }
+
+  // 8. Encode CLI_OUT_RUN response
+  var flags = 0u8
+  if (testPaintSink) { flags = flags | CLI_FLAG_TEST_PAINT_SINK }
+  if (hotReload) { flags = flags | CLI_FLAG_HOT_RELOAD }
+  if (entryExplicit) { flags = flags | CLI_FLAG_ENTRY_EXPLICIT }
+  if (disableMemo) { flags = flags | CLI_FLAG_DISABLE_MEMO }
+  if (disablePatch) { flags = flags | CLI_FLAG_DISABLE_PATCH }
+  if (performanceHud) { flags = flags | CLI_FLAG_PERF_HUD }
+  if (hasAutoQuitMilliseconds) { flags = flags | CLI_FLAG_HAS_AUTO_QUIT_MS }
+
+  var output = Bytes()
+  output.push(CLI_OUT_RUN)
+  output.push(mode)
+  output.push(titleBar)
+  output.push(darkMode)
+  output.push(flags)
+  output.pushLe32(width)
+  output.pushLe32(height)
+  output.pushLe32(scaleBits)
+  output.pushLe32(frames)
+  output.pushLe64(autoQuitMilliseconds)
+
+  writeOptWireSpan(output, wire, hasTitle, titleStart, titleEnd)
+  writeOptWireSpan(output, wire, hasAppId, appIdStart, appIdEnd)
+  writeOptWireSpan(output, wire, hasDumpPpm, dumpPpmStart, dumpPpmEnd)
+  writeOptWireSpan(output, wire, hasDumpPng, dumpPngStart, dumpPngEnd)
+
+  if (hasEntry) {
+    val limit = minU64(entryEnd, wire.len)
+    val lower = minU64(entryStart, limit)
+    output.pushLe32((limit -% lower).truncU32())
+    appendSliceRange(output, wire, lower, limit)
+  } else {
+    val defaultEntry = b"examples/gallery/src/main.clvr"
+    output.pushLe32(defaultEntry.len.truncU32())
+    output.append(defaultEntry)
+  }
+
+  val watchCount = minU64(watchStarts.len, watchEnds.len)
+  output.pushLe32(watchCount.truncU32())
+  for (i in 0u64 until watchCount) {
+    val watchStart = watchStarts[i]
+    val watchEnd = watchEnds[i]
+    val limit = minU64(watchEnd, wire.len)
+    val lower = minU64(watchStart, limit)
+    output.pushLe32((limit -% lower).truncU32())
+    appendSliceRange(output, wire, lower, limit)
+  }
+
+  output
+}
+
+// --- Test helpers & Clever unit tests ---
+
+internal fun pushTestLenBytes(output: &mut Buf<U8>, bytes: &Slice<U8>) {
+  output.pushLe32(bytes.len.truncU32())
+  output.append(bytes)
+}
+
+internal fun pushTestNoEnv(output: &mut Buf<U8>) {
+  output.push(0u8)
+  output.push(0u8)
+  output.push(0u8)
+  output.push(0u8)
+}
+
+test "cli defaults full flags env overrides and short-circuit help" {
+  // Default empty args & env
+  var defaultWire = Bytes()
+  val version = b"0.1.0"
+  pushTestLenBytes(defaultWire, version.sub(0u64, version.len))
+  defaultWire.pushLe32(0u32)
+  pushTestNoEnv(defaultWire)
+  val defaultResult = parseCliWireImpl(defaultWire.sub(0u64, defaultWire.len))
+  check(defaultResult[0u64] == CLI_OUT_RUN)
+  check(defaultResult[1u64] == CLI_MODE_WAYLAND)
+  check(defaultResult[2u64] == CLI_TITLE_BAR_SYSTEM)
+  check(defaultResult[3u64] == CLI_DARK_NONE)
+  check(defaultResult[4u64] == 0u8)
+  check(defaultResult.loadLe32(5u64) == 800u32)
+  check(defaultResult.loadLe32(9u64) == 600u32)
+  check(defaultResult.loadLe32(13u64) == (1.0f32).toBits())
+  check(defaultResult.loadLe32(17u64) == 1u32)
+
+  // Full flags with inline `=` and separate values
+  var fullWire = Bytes()
+  pushTestLenBytes(fullWire, version.sub(0u64, version.len))
+  fullWire.pushLe32(12u32)
+  val argument0 = b"--headless"
+  val argument1 = b"--vulkan-headless"
+  val argument2 = b"--width=1024"
+  val argument3 = b"--height"
+  val argument4 = b"768"
+  val argument5 = b"--scale=1.5"
+  val argument6 = b"--dark"
+  val argument7 = b"--perf-hud"
+  val argument8 = b"--disable-memo"
+  val argument9 = b"--title-bar=custom"
+  val argument10 = b"--frames=4"
+  val argument11 = b"--auto-quit-ms=750"
+  pushTestLenBytes(fullWire, argument0.sub(0u64, argument0.len))
+  pushTestLenBytes(fullWire, argument1.sub(0u64, argument1.len))
+  pushTestLenBytes(fullWire, argument2.sub(0u64, argument2.len))
+  pushTestLenBytes(fullWire, argument3.sub(0u64, argument3.len))
+  pushTestLenBytes(fullWire, argument4.sub(0u64, argument4.len))
+  pushTestLenBytes(fullWire, argument5.sub(0u64, argument5.len))
+  pushTestLenBytes(fullWire, argument6.sub(0u64, argument6.len))
+  pushTestLenBytes(fullWire, argument7.sub(0u64, argument7.len))
+  pushTestLenBytes(fullWire, argument8.sub(0u64, argument8.len))
+  pushTestLenBytes(fullWire, argument9.sub(0u64, argument9.len))
+  pushTestLenBytes(fullWire, argument10.sub(0u64, argument10.len))
+  pushTestLenBytes(fullWire, argument11.sub(0u64, argument11.len))
+  pushTestNoEnv(fullWire)
+
+  val fullResult = parseCliWireImpl(fullWire.sub(0u64, fullWire.len))
+  check(fullResult[0u64] == CLI_OUT_RUN)
+  check(fullResult[1u64] == CLI_MODE_HEADLESS_VULKAN)
+  check(fullResult[2u64] == CLI_TITLE_BAR_CUSTOM)
+  check(fullResult[3u64] == CLI_DARK_TRUE)
+  check((fullResult[4u64] & CLI_FLAG_PERF_HUD) != 0u8)
+  check((fullResult[4u64] & CLI_FLAG_DISABLE_MEMO) != 0u8)
+  check((fullResult[4u64] & CLI_FLAG_HAS_AUTO_QUIT_MS) != 0u8)
+  check(fullResult.loadLe32(5u64) == 1024u32)
+  check(fullResult.loadLe32(9u64) == 768u32)
+  check(fullResult.loadLe32(13u64) == (1.5f32).toBits())
+  check(fullResult.loadLe32(17u64) == 4u32)
+  check(fullResult.loadLe64(21u64) == 750u64)
+
+  // -h short-circuits BEFORE invalid env variables
+  var helpWire = Bytes()
+  pushTestLenBytes(helpWire, version.sub(0u64, version.len))
+  helpWire.pushLe32(1u32)
+  val helpFlag = b"-h"
+  pushTestLenBytes(helpWire, helpFlag.sub(0u64, helpFlag.len))
+  val invalidEnvironment = b"maybe"
+  helpWire.push(1u8)
+  pushTestLenBytes(helpWire, invalidEnvironment.sub(0u64, invalidEnvironment.len))
+  helpWire.push(0u8)
+  helpWire.push(0u8)
+  helpWire.push(0u8)
+  val helpResult = parseCliWireImpl(helpWire.sub(0u64, helpWire.len))
+  check(helpResult[0u64] == CLI_OUT_HELP)
+
+  // Invalid scale NaN returns ERR with exact message
+  var invalidScaleWire = Bytes()
+  pushTestLenBytes(invalidScaleWire, version.sub(0u64, version.len))
+  invalidScaleWire.pushLe32(2u32)
+  val scaleFlag = b"--scale"
+  val nanValue = b"NaN"
+  pushTestLenBytes(invalidScaleWire, scaleFlag.sub(0u64, scaleFlag.len))
+  pushTestLenBytes(invalidScaleWire, nanValue.sub(0u64, nanValue.len))
+  pushTestNoEnv(invalidScaleWire)
+  val invalidScaleResult = parseCliWireImpl(invalidScaleWire.sub(0u64, invalidScaleWire.len))
+  check(invalidScaleResult[0u64] == CLI_OUT_ERR)
+  val messageLength = invalidScaleResult.loadLe32(1u64).toU64()
+  check(invalidScaleResult.sub(
+    5u64,
+    messageLength
+  ).toBuf() == b"invalid --scale value `NaN`: scale must be finite and > 0")
+}
+
+test "cli error cases env vars and overrides" {
+  val version = b"0.1.0"
+
+  // Env vars enable disable_memo, disable_patch, perf_hud, auto_quit_ms; CLI overrides auto_quit_ms
+  var environmentWire = Bytes()
+  pushTestLenBytes(environmentWire, version.sub(0u64, version.len))
+  environmentWire.pushLe32(3u32)
+  val argument0 = b"--headless"
+  val argument1 = b"--auto-quit-ms"
+  val argument2 = b"250"
+  pushTestLenBytes(environmentWire, argument0.sub(0u64, argument0.len))
+  pushTestLenBytes(environmentWire, argument1.sub(0u64, argument1.len))
+  pushTestLenBytes(environmentWire, argument2.sub(0u64, argument2.len))
+  val environmentMemo = b"1"
+  val environmentPatch = b"true"
+  val environmentHud = b"YES"
+  val environmentAutoQuit = b" 600 "
+  environmentWire.push(1u8)
+  pushTestLenBytes(environmentWire, environmentMemo.sub(0u64, environmentMemo.len))
+  environmentWire.push(1u8)
+  pushTestLenBytes(environmentWire, environmentPatch.sub(0u64, environmentPatch.len))
+  environmentWire.push(1u8)
+  pushTestLenBytes(environmentWire, environmentHud.sub(0u64, environmentHud.len))
+  environmentWire.push(1u8)
+  pushTestLenBytes(environmentWire, environmentAutoQuit.sub(0u64, environmentAutoQuit.len))
+
+  val environmentResult = parseCliWireImpl(environmentWire.sub(0u64, environmentWire.len))
+  check(environmentResult[0u64] == CLI_OUT_RUN)
+  check(environmentResult[1u64] == CLI_MODE_HEADLESS_SOFTWARE)
+  check((environmentResult[4u64] & CLI_FLAG_DISABLE_MEMO) != 0u8)
+  check((environmentResult[4u64] & CLI_FLAG_DISABLE_PATCH) != 0u8)
+  check((environmentResult[4u64] & CLI_FLAG_PERF_HUD) != 0u8)
+  check((environmentResult[4u64] & CLI_FLAG_HAS_AUTO_QUIT_MS) != 0u8)
+  check(environmentResult.loadLe64(21u64) == 250u64)
+
+  // Unrecognized flag error message
+  var unknownWire = Bytes()
+  pushTestLenBytes(unknownWire, version.sub(0u64, version.len))
+  unknownWire.pushLe32(1u32)
+  val unknownFlag = b"--unknown"
+  pushTestLenBytes(unknownWire, unknownFlag.sub(0u64, unknownFlag.len))
+  pushTestNoEnv(unknownWire)
+  val unknownResult = parseCliWireImpl(unknownWire.sub(0u64, unknownWire.len))
+  check(unknownResult[0u64] == CLI_OUT_ERR)
+  val unknownMessageLength = unknownResult.loadLe32(1u64).toU64()
+  check(unknownResult.sub(
+    5u64,
+    unknownMessageLength
+  ).toBuf() == b"unrecognized argument `--unknown` (pass --help for usage)")
+
+  // Switch with inline value error message
+  var switchWire = Bytes()
+  pushTestLenBytes(switchWire, version.sub(0u64, version.len))
+  switchWire.pushLe32(1u32)
+  val switchFlag = b"--headless=true"
+  pushTestLenBytes(switchWire, switchFlag.sub(0u64, switchFlag.len))
+  pushTestNoEnv(switchWire)
+  val switchResult = parseCliWireImpl(switchWire.sub(0u64, switchWire.len))
+  check(switchResult[0u64] == CLI_OUT_ERR)
+  val switchMessageLength = switchResult.loadLe32(1u64).toU64()
+  check(
+    switchResult.sub(5u64, switchMessageLength).toBuf() ==
+      b"flag `--headless` does not accept a value (got `true`)"
+  )
+
+  // Width 0 error message
+  var zeroWidthWire = Bytes()
+  pushTestLenBytes(zeroWidthWire, version.sub(0u64, version.len))
+  zeroWidthWire.pushLe32(2u32)
+  val widthFlag = b"--width"
+  val widthZero = b"0"
+  pushTestLenBytes(zeroWidthWire, widthFlag.sub(0u64, widthFlag.len))
+  pushTestLenBytes(zeroWidthWire, widthZero.sub(0u64, widthZero.len))
+  pushTestNoEnv(zeroWidthWire)
+  val zeroWidthResult = parseCliWireImpl(zeroWidthWire.sub(0u64, zeroWidthWire.len))
+  check(zeroWidthResult[0u64] == CLI_OUT_ERR)
+  val zeroWidthMessageLength = zeroWidthResult.loadLe32(1u64).toU64()
+  check(
+    zeroWidthResult.sub(5u64, zeroWidthMessageLength).toBuf() ==
+      b"invalid --width value `0`: must be >= 1"
+  )
+
+  // Invalid CUJU_PERF_HUD env value
+  var invalidEnvironmentWire = Bytes()
+  pushTestLenBytes(invalidEnvironmentWire, version.sub(0u64, version.len))
+  invalidEnvironmentWire.pushLe32(0u32)
+  invalidEnvironmentWire.push(0u8)
+  invalidEnvironmentWire.push(0u8)
+  invalidEnvironmentWire.push(1u8)
+  val invalidHudValue = b"notabool"
+  pushTestLenBytes(invalidEnvironmentWire, invalidHudValue.sub(0u64, invalidHudValue.len))
+  invalidEnvironmentWire.push(0u8)
+  val invalidEnvironmentResult =
+    parseCliWireImpl(invalidEnvironmentWire.sub(0u64, invalidEnvironmentWire.len))
+  check(invalidEnvironmentResult[0u64] == CLI_OUT_ERR)
+  val invalidEnvironmentMessageLength = invalidEnvironmentResult.loadLe32(1u64).toU64()
+  check(
+    invalidEnvironmentResult.sub(5u64, invalidEnvironmentMessageLength).toBuf() ==
+      b"invalid CUJU_PERF_HUD value `notabool`: expected 0/1 or false/true"
+  )
+}
+
+test "cli help and version text rendering" {
+  val version = b"0.2.0"
+  val versionText = renderVersionTextImpl(version.sub(0u64, version.len))
+  check(versionText == b"cuju-runner 0.2.0")
+  val helpText = renderHelpTextImpl(version.sub(0u64, version.len))
+  check(helpText.len > 500u64)
+}
+
+internal fun checkParseF32(bytes: &Slice<U8>, expectedStatus: U8, expectedBits: U32): Bool {
+  val (status, bits) = parseF32Range(bytes, 0u64, bytes.len)
+  status == expectedStatus && bits == expectedBits
+}
+
+test "parseF32Range fractional leading zeros exact rounding and edge cases" {
+  val samplePoint05 = b"0.05"
+  check(checkParseF32(samplePoint05.sub(0u64, samplePoint05.len), 1u8, 0x3D4C_CCCDu32))
+
+  val sampleLeadingDot05 = b".05"
+  check(checkParseF32(sampleLeadingDot05.sub(0u64, sampleLeadingDot05.len), 1u8, 0x3D4C_CCCDu32))
+
+  val samplePoint01 = b"0.01"
+  check(checkParseF32(samplePoint01.sub(0u64, samplePoint01.len), 1u8, 0x3C23_D70Au32))
+
+  val samplePoint001 = b"0.001"
+  check(checkParseF32(samplePoint001.sub(0u64, samplePoint001.len), 1u8, 0x3A83_126Fu32))
+
+  val samplePoint0072 = b"0.0072"
+  check(checkParseF32(samplePoint0072.sub(0u64, samplePoint0072.len), 1u8, 0x3BEB_EDFAu32))
+
+  val sampleScaled005 = b"0.005e1"
+  check(checkParseF32(sampleScaled005.sub(0u64, sampleScaled005.len), 1u8, 0x3D4C_CCCDu32))
+
+  val sampleScaled0335 = b"0.0335069483e4"
+  check(checkParseF32(sampleScaled0335.sub(0u64, sampleScaled0335.len), 1u8, 0x43A7_88E5u32))
+
+  val sampleZero = b"0.0"
+  check(checkParseF32(sampleZero.sub(0u64, sampleZero.len), 1u8, 0x0000_0000u32))
+
+  // Single-rounded exact midpoint boundary (F64 double-rounding would yield 0x3F80_0000)
+  val sampleMidpointUp = b"1.0000000596046448"
+  check(checkParseF32(sampleMidpointUp.sub(0u64, sampleMidpointUp.len), 1u8, 0x3F80_0001u32))
+
+  val sampleMidpointTie = b"1.000000059604644775390625"
+  check(checkParseF32(sampleMidpointTie.sub(0u64, sampleMidpointTie.len), 1u8, 0x3F80_0000u32))
+
+  val sampleDoubleRound = b"7.038531e-26"
+  check(checkParseF32(sampleDoubleRound.sub(0u64, sampleDoubleRound.len), 1u8, 0x15AE_43FDu32))
+
+  val sampleOnePointFive = b"1.5"
+  check(checkParseF32(sampleOnePointFive.sub(0u64, sampleOnePointFive.len), 1u8, 0x3FC0_0000u32))
+
+  val sampleOnePointTwoFive = b"1.25e0"
+  check(
+    checkParseF32(sampleOnePointTwoFive.sub(0u64, sampleOnePointTwoFive.len), 1u8, 0x3FA0_0000u32)
+  )
+
+  // Huge leading-zero fractional string must not overflow decimalExponent
+  var manyZeros = Bytes()
+  manyZeros.append(b"0.")
+  for (_ in 0u64 until 400u64) {
+    manyZeros.push(48u8)
+  }
+  manyZeros.push(49u8)
+  check(checkParseF32(manyZeros.sub(0u64, manyZeros.len), 1u8, 0u32))
+
+  // Huge leading-zero string cancelled by matching positive exponent
+  var manyZerosScaled = Bytes()
+  manyZerosScaled.append(b"0.")
+  for (_ in 0u64 until 400u64) {
+    manyZerosScaled.push(48u8)
+  }
+  manyZerosScaled.append(b"5e401")
+  check(checkParseF32(manyZerosScaled.sub(0u64, manyZerosScaled.len), 1u8, (5.0f32).toBits()))
+
+  // Non-finite and invalid inputs
+  val sampleNan = b"NaN"
+  val (nanStatus, _) = parseF32Range(sampleNan.sub(0u64, sampleNan.len), 0u64, sampleNan.len)
+  check(nanStatus == 2u8)
+
+  val sampleInfinity = b"inf"
+  check(checkParseF32(sampleInfinity.sub(0u64, sampleInfinity.len), 2u8, 0x7F80_0000u32))
+
+  val sampleNegativeInfinity = b"-infinity"
+  check(
+    checkParseF32(
+      sampleNegativeInfinity.sub(0u64, sampleNegativeInfinity.len),
+      2u8,
+      0xFF80_0000u32
+    )
+  )
+
+  val sampleInvalid = b"."
+  check(checkParseF32(sampleInvalid.sub(0u64, sampleInvalid.len), 0u8, 0u32))
+}

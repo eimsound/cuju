@@ -1,0 +1,72 @@
+import cuju.*
+import cuju.basic.*
+
+// A screen reader reads the name of a control aloud: what the user sees, not the id from the source.
+// Text fields without a placeholder keep the id until an app can pass a name, a list is better off unnamed.
+
+impl Ui {
+  fun namedFields(&mut this) {
+    { val _ = textField("id.field", placeholder = "Your name") }
+    { val _ = textField("id.secret", placeholder = "Password", password = true) }
+    { val _ = textField("id.bare") }
+    var text = ""
+    { val _ = textArea("id.area", text, height = 60.0f32, placeholder = "Your story") }
+    { val _ = textArea("id.bareArea", text, height = 60.0f32) }
+  }
+
+  fun unnamedAreas(&mut this) {
+    {
+      val _ = scrollView("id.scroll", 200.0f32, 40.0f32, 0.0f32, 0.0f32) { label("text", "Text") }
+    }
+    { val _ = virtualList("id.virtual", 2u32, 20.0f32, 200.0f32, 40.0f32, 0u32) { _ -> } }
+    var lazy = lazyListStateNew(20.0f32, 0.0f32)
+    { val _ = lazyList("id.lazy", 2u32, 200.0f32, 40.0f32, lazy) { _ -> } }
+    var nodes = Buf<TreeNodeSpec>()
+    nodes.push(TreeNodeSpec(1u64, INDEX_NONE, 0u32, false, false))
+    var rows = hierarchyListStateNew()
+    {
+      val _ = hierarchyList("id.tree", nodes, 200.0f32, 40.0f32, rows, HierarchyListStyle()) {
+        entry, bounds ->
+      }
+    }
+    var tiles = selectionModelNew(SelectionMode.Single, 1u32)
+    {
+      val _ = gridView("id.grid", 1u32, 200.0f32, 40.0f32, tiles, GridViewStyle()) {
+        index, bounds, selected ->
+      }
+    }
+  }
+}
+
+/// The names of the text fields and scroll areas in reading order.
+fun a11yNamesReport(): String {
+  var runtime = uiRuntimeNew(800u32, 900u32, 1.0f32, ThemeMode.Light)
+  var sceneBytes = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val mode = RenderMode.GpuScene.discriminant
+  val _ = uiStepNaive(runtime, Bytes(), mode, sceneBytes, paint, commands, a11y) {
+    column(Style(id = "page", gap = 4.0f32)) {
+      namedFields()
+      unnamedAreas()
+    }
+  }
+  var names = ""
+  val nodes = runtime.prevA11y.nodes.share()
+  for (node in nodes) {
+    val role = node.role
+    val isField =
+      role == A11yRole.TextInput || role == A11yRole.PasswordInput ||
+      role == A11yRole.MultilineTextInput
+    if (isField || role == A11yRole.ScrollView || role == A11yRole.List) {
+      names = "${names.share()}'${node.label}' "
+    }
+  }
+  names
+}
+
+fun a11yNamesSmoke(): I32 {
+  val fields = "'Your name' 'Password' 'id.bare' 'Your story' 'id.bareArea' "
+  if (a11yNamesReport() == "${fields}'' '' '' '' '' ") { 1i32 } else { 0i32 }
+}

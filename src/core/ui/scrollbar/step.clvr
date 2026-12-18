@@ -1,0 +1,262 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Scrollbar frame step: saved state, gesture, then auto-hide and expansion timing.
+
+// One scrollbar as laid out this frame.
+internal data SbBar(
+  val nodeId: U64,
+  val containerRectangle: Rect,
+  val scrollOffset: F32,
+  val viewportExtent: F32,
+  val contentExtent: F32,
+  val axis: ScrollBarAxis,
+  val style: ScrollbarStyle,
+  val disabled: Bool,
+  val cornerInset: F32
+)
+
+internal data SbVisual(
+  val visibility: F32,
+  val extras: F32,
+  val width: F32,
+  val widthAnimating: Bool,
+  val hoverArrow: I32,
+  val pressedArrow: I32,
+  val thumbHovered: Bool,
+  val isDragging: Bool
+)
+
+private data SbStepResult(val nextOffset: F32, val visual: SbVisual)
+
+internal fun sbIsVertical(bar: &SbBar): Bool = bar.axis == ScrollBarAxis.Vertical
+
+internal fun sbBarMetrics(bar: &SbBar, rtl: Bool): SbMetrics =
+  sbComputeMetrics(
+    bar.containerRectangle,
+    bar.scrollOffset,
+    bar.viewportExtent,
+    bar.contentExtent,
+    sbIsVertical(bar),
+    rtl,
+    bar.cornerInset
+  )
+
+private fun sbSettledTrack(value: F32, now: U64): SbTrack = SbTrack(value, value, value, now, false)
+
+private fun sbInitialState(now: U64, offset: F32, alwaysShown: Bool): SbState {
+  val expansion = sbSettledTrack(if (alwaysShown) { 1.0f32 } else { 0.0f32 }, now)
+  SbState(
+    visibility = sbSettledTrack(1.0f32, now),
+    extras = expansion,
+    width = expansion,
+    lastActivityMilliseconds = now,
+    dragStartPointer = 0.0f32,
+    dragStartOffset = offset,
+    lastScrollOffset = offset,
+    repeatAnchorMilliseconds = 0u64,
+    contractAnchorMilliseconds = 0u64,
+    shown = true,
+    expanded = alwaysShown,
+    isDragging = false,
+    wasAlwaysShown = alwaysShown,
+    repeatDirection = 0i32,
+    pressedArrow = 0i32,
+    repeatPhase = 0u32
+  )
+}
+
+private fun sbSavedState(ui: &Ui, slotId: U64): SbState? {
+  val record = slotTableGet(ui.slotTable, slotId)
+  if (record == null || record.kindTag != SlotKind.Scroll) { return null }
+  sbDecodeState(record.payload)
+}
+
+private fun sbAdvanceTracks(state: &mut SbState, now: U64, reducedMotion: Bool) {
+  state = state.copy(
+    visibility =
+      sbAdvanceTrack(state.visibility, now, SCROLLBAR_FADE_MS, EaseCurve.Linear, reducedMotion),
+    extras = sbAdvanceTrack(state.extras, now, SCROLLBAR_FADE_MS, EaseCurve.Linear, reducedMotion),
+    width = sbAdvanceTrack(
+      state.width,
+      now,
+      SCROLLBAR_GROW_MS,
+      EaseCurve.FastOutSlowIn,
+      reducedMotion
+    )
+  )
+}
+
+private fun sbPinShown(state: &mut SbState, now: U64) {
+  state = state.copy(
+    shown = true,
+    expanded = true,
+    contractAnchorMilliseconds = 0u64,
+    visibility = sbSettledTrack(1.0f32, now),
+    extras = sbSettledTrack(1.0f32, now),
+    width = sbSettledTrack(1.0f32, now),
+    lastActivityMilliseconds = now
+  )
+}
+
+// Starts expanding or contracting the bar from its current width.
+private fun sbRetargetExpansion(
+  state: &mut SbState,
+  expanded: Bool,
+  now: U64,
+  reducedMotion: Bool
+) {
+  val target = if (expanded) { 1.0f32 } else { 0.0f32 }
+  state = state.copy(
+    expanded = expanded,
+    contractAnchorMilliseconds = 0u64,
+    extras = sbRetargetTrack(state.extras, target, now, SCROLLBAR_FADE_MS, reducedMotion),
+    width = sbRetargetTrack(state.width, target, now, SCROLLBAR_GROW_MS, reducedMotion)
+  )
+}
+
+// Contracts 500ms after the pointer left, replaying the part of the animation that already elapsed.
+private fun sbStepContraction(ui: &mut Ui, state: &mut SbState, now: U64) {
+  if (ui.st.reducedMotion || now == 0u64 || state.wasAlwaysShown) {
+    sbRetargetExpansion(state, false, now, ui.st.reducedMotion)
+    state = state.copy(lastActivityMilliseconds = now)
+  } else if (state.contractAnchorMilliseconds == 0u64) {
+    state = state.copy(contractAnchorMilliseconds = now, lastActivityMilliseconds = now)
+    ui.requestNextFrame(SCROLLBAR_CONTRACT_DELAY_MS)
+  } else if (animElapsedMs(now, state.contractAnchorMilliseconds) >= SCROLLBAR_CONTRACT_DELAY_MS) {
+    val startMilliseconds = state.contractAnchorMilliseconds +% SCROLLBAR_CONTRACT_DELAY_MS
+    state = state.copy(
+      expanded = false,
+      contractAnchorMilliseconds = 0u64,
+      extras = sbAdvanceTrack(
+        SbTrack(state.extras.current, state.extras.current, 0.0f32, startMilliseconds, true),
+        now,
+        SCROLLBAR_FADE_MS,
+        EaseCurve.Linear,
+        false
+      ),
+      width = sbAdvanceTrack(
+        SbTrack(state.width.current, state.width.current, 0.0f32, startMilliseconds, true),
+        now,
+        SCROLLBAR_GROW_MS,
+        EaseCurve.FastOutSlowIn,
+        false
+      )
+    )
+  } else {
+    ui.requestNextFrame(
+      animDelayRemainingMs(now, state.contractAnchorMilliseconds, SCROLLBAR_CONTRACT_DELAY_MS)
+    )
+  }
+}
+
+// AutoHide idle fade-out after 2000ms (over 83ms)
+private fun sbStepIdleFade(ui: &mut Ui, state: &mut SbState, now: U64) {
+  if (!state.shown || now == 0u64 || state.lastActivityMilliseconds == 0u64) { return }
+  if (animElapsedMs(now, state.lastActivityMilliseconds) < SCROLLBAR_HIDE_DELAY_MS) {
+    ui.requestNextFrame(
+      animDelayRemainingMs(now, state.lastActivityMilliseconds, SCROLLBAR_HIDE_DELAY_MS)
+    )
+    return
+  }
+  val reducedMotion = ui.st.reducedMotion
+  val visibility = if (reducedMotion) {
+    sbSettledTrack(0.0f32, now)
+  } else {
+    val fadeStartMilliseconds = state.lastActivityMilliseconds +% SCROLLBAR_HIDE_DELAY_MS
+    val started =
+      SbTrack(
+        state.visibility.current,
+        state.visibility.current,
+        0.0f32,
+        fadeStartMilliseconds,
+        true
+      )
+    sbAdvanceTrack(started, now, SCROLLBAR_FADE_MS, EaseCurve.Linear, false)
+  }
+  state = state.copy(shown = false, visibility = visibility)
+  if (state.expanded) {
+    sbRetargetExpansion(state, false, now, reducedMotion)
+  }
+}
+
+// `engaged`: the pointer is over the bar or a gesture is running, which keeps it shown and expanded.
+private fun sbStepAutoHide(
+  ui: &mut Ui,
+  state: &mut SbState,
+  now: U64,
+  activity: Bool,
+  engaged: Bool
+) {
+  if (state.wasAlwaysShown) {
+    // Mode switched AlwaysShown -> AutoHide: begin idle countdown from now
+    state = state.copy(lastActivityMilliseconds = now)
+  }
+  if (activity) {
+    state = state.copy(lastActivityMilliseconds = now)
+    if (!state.shown || state.visibility.current < 0.999f32) {
+      state = state.copy(shown = true, visibility = sbSettledTrack(1.0f32, now))
+    }
+  }
+  if (engaged) {
+    state = state.copy(contractAnchorMilliseconds = 0u64)
+    if (!state.expanded) {
+      sbRetargetExpansion(state, true, now, ui.st.reducedMotion)
+    }
+  } else {
+    if (state.expanded) {
+      sbStepContraction(ui, state, now)
+    }
+    sbStepIdleFade(ui, state, now)
+  }
+}
+
+internal fun uiScrollBarStep(ui: &mut Ui, bar: &SbBar): SbStepResult {
+  val now = ui.timestampMs()
+  val alwaysShown =
+    (bar.style.modeOverride ?: ui.st.scrollBarMode) == ScrollBarMode.AlwaysShown
+  val metrics = sbBarMetrics(bar, ui.st.isRtl)
+  val slotId = widgetIdMixU64(bar.nodeId, SCROLLBAR_STATE_SALT)
+  val saved = sbSavedState(ui, slotId)
+  var state = saved ?: sbInitialState(now, metrics.clampedOffset, alwaysShown)
+  val scrolledElsewhere =
+    saved != null && (metrics.clampedOffset - state.lastScrollOffset).abs() > 0.01f32
+
+  val pointer = sbReadPointer(ui, bar, metrics)
+  var nextOffset = metrics.clampedOffset
+  val acted = sbStepGesture(ui, bar, metrics, pointer, state, nextOffset)
+
+  sbAdvanceTracks(state, now, ui.st.reducedMotion)
+  if (state.lastActivityMilliseconds == 0u64 && now > 0u64) {
+    state = state.copy(lastActivityMilliseconds = now)
+  }
+  val engaged = pointer.overBar || state.isDragging || state.repeatDirection != 0i32
+  if (alwaysShown) {
+    sbPinShown(state, now)
+  } else {
+    val activity = acted || scrolledElsewhere || pointer.activeInContainer || engaged
+    sbStepAutoHide(ui, state, now, activity, engaged)
+  }
+  if (state.visibility.active || state.extras.active || state.width.active) {
+    ui.requestAnimationFrame()
+  }
+
+  state = state.copy(lastScrollOffset = nextOffset, wasAlwaysShown = alwaysShown)
+  ui.putSlot(slotId, SlotKind.Scroll, sbEncodeState(state))
+  SbStepResult(
+    nextOffset = nextOffset,
+    visual = SbVisual(
+      visibility = state.visibility.current,
+      extras = state.extras.current,
+      width = state.width.current,
+      widthAnimating = state.width.active,
+      hoverArrow = pointer.overArrow,
+      pressedArrow = state.pressedArrow,
+      thumbHovered = pointer.overThumb,
+      isDragging = state.isDragging
+    )
+  )
+}

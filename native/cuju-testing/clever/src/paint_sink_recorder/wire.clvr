@@ -1,0 +1,228 @@
+package cuju.testing.clever
+
+// Bounds-safe binary wire reader/writer and canonical text/float formatters for
+// `paint_sink_recorder` (`@noabort`, 0 trap sites).
+
+@noabort
+internal fun psSliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+internal fun psBytesU8(bytes: &Bytes, index: U64): U8 =
+  if (index < bytes.len) { bytes[index] } else { 0u8 }
+
+@noabort
+internal fun psReadU8(slice: &Slice<U8>, position: &mut U64): (Bool, U8) {
+  if (position >= slice.len) { return (false, 0u8) }
+  val value = psSliceU8(slice, position)
+  position = position +% 1u64
+  (true, value)
+}
+
+@noabort
+internal fun psReadU32(slice: &Slice<U8>, position: &mut U64): (Bool, U32) {
+  if (position > slice.len || (slice.len -% position) < 4u64) { return (false, 0u32) }
+  val byte0 = psSliceU8(slice, position).toU32()
+  val byte1 = psSliceU8(slice, position +% 1u64).toU32()
+  val byte2 = psSliceU8(slice, position +% 2u64).toU32()
+  val byte3 = psSliceU8(slice, position +% 3u64).toU32()
+  position = position +% 4u64
+  (true, byte0 | (byte1 << 8u32) | (byte2 << 16u32) | (byte3 << 24u32))
+}
+
+@noabort
+internal fun psReadU64(slice: &Slice<U8>, position: &mut U64): (Bool, U64) {
+  val (lowOk, lowWord) = psReadU32(slice, position)
+  if (!lowOk) { return (false, 0u64) }
+  val (highOk, highWord) = psReadU32(slice, position)
+  if (!highOk) { return (false, 0u64) }
+  (true, lowWord.toU64() | (highWord.toU64() << 32u64))
+}
+
+@noabort
+internal fun psPushLe32(output: &mut Buf<U8>, value: U32) {
+  output.push((value & 0xFFu32).truncU8())
+  output.push(((value >> 8u32) & 0xFFu32).truncU8())
+  output.push(((value >> 16u32) & 0xFFu32).truncU8())
+  output.push(((value >> 24u32) & 0xFFu32).truncU8())
+}
+
+@noabort
+internal fun psPushLe64(output: &mut Buf<U8>, value: U64) {
+  psPushLe32(output, (value & 0xFFFF_FFFFu64).truncU32())
+  psPushLe32(output, (value >> 32u64).truncU32())
+}
+
+@noabort
+internal fun psPushBytes(output: &mut Buf<U8>, bytes: &Bytes) {
+  for (i in 0u64 until bytes.len) {
+    output.push(psBytesU8(bytes, i))
+  }
+}
+
+@noabort
+internal fun psPushLpBytes(output: &mut Buf<U8>, bytes: &Bytes) {
+  psPushLe32(output, bytes.len.truncU32())
+  psPushBytes(output, bytes)
+}
+
+@noabort
+internal fun psPushU64List(output: &mut Buf<U8>, list: &Buf<U64>) {
+  psPushLe32(output, list.len.truncU32())
+  for (i in 0u64 until list.len) {
+    val value = if (i < list.len) { list[i] } else { 0u64 }
+    psPushLe64(output, value)
+  }
+}
+
+@noabort
+internal fun psPushU32List(output: &mut Buf<U8>, list: &Buf<U32>) {
+  psPushLe32(output, list.len.truncU32())
+  for (i in 0u64 until list.len) {
+    val value = if (i < list.len) { list[i] } else { 0u32 }
+    psPushLe32(output, value)
+  }
+}
+
+@noabort
+internal fun psPushAscii(output: &mut Buf<U8>, text: &String) {
+  val bytes = text.utf8
+  psPushBytes(output, bytes)
+}
+
+@noabort
+internal fun psPushU64Dec(output: &mut Buf<U8>, value: U64) {
+  if (value == 0u64) {
+    output.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var remaining = value
+  for (_step in 0u64 until 20u64) {
+    if (remaining == 0u64) { break }
+    digits.push(((remaining % 10u64).truncU8()) +% 48u8)
+    remaining = remaining / 10u64
+  }
+  var index = digits.len
+  for (_step in 0u64 until 20u64) {
+    if (index == 0u64) { break }
+    index = index -% 1u64
+    output.push(psBytesU8(digits, index))
+  }
+}
+
+@noabort
+internal fun psHexLowerDigit(nibble: U32): U8 {
+  val digit = nibble & 0xFu32
+  if (digit < 10u32) { (48u32 +% digit).truncU8() } else { (87u32 +% digit).truncU8() }
+}
+
+@noabort
+internal fun psPushHex8Lower(output: &mut Buf<U8>, value: U32) {
+  output.push(psHexLowerDigit(value >> 28u32))
+  output.push(psHexLowerDigit(value >> 24u32))
+  output.push(psHexLowerDigit(value >> 20u32))
+  output.push(psHexLowerDigit(value >> 16u32))
+  output.push(psHexLowerDigit(value >> 12u32))
+  output.push(psHexLowerDigit(value >> 8u32))
+  output.push(psHexLowerDigit(value >> 4u32))
+  output.push(psHexLowerDigit(value))
+}
+
+@noabort
+private fun psF64FloorToU64(value: F64): U64 {
+  val bits = value.toBits()
+  if ((bits >> 63u64) != 0u64) { return 0u64 }
+  val exponent = (bits >> 52u64) & 0x7FFu64
+  val fraction = bits & 0x000F_FFFF_FFFF_FFFFu64
+  if (exponent < 1023u64 || exponent >= 1075u64) { return 0u64 }
+  val mantissa = 0x0010_0000_0000_0000u64 | fraction
+  val shift = 1075u64 -% exponent
+  if (shift < 64u64) { mantissa >> shift } else { 0u64 }
+}
+
+@noabort
+private fun psRoundHalfEvenU64(value: F64): U64 {
+  val floorValue = psF64FloorToU64(value)
+  val difference = value - floorValue.toF64()
+  if (difference > 0.5f64) {
+    floorValue +% 1u64
+  } else if (difference < 0.5f64) {
+    floorValue
+  } else {
+    if ((floorValue & 1u64) != 0u64) { floorValue +% 1u64 } else { floorValue }
+  }
+}
+
+@noabort
+internal fun psPushU128Dec(output: &mut Buf<U8>, value: U128) {
+  if (value == 0u128) {
+    output.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var remaining = value
+  for (_step in 0u64 until 40u64) {
+    if (remaining == 0u128) { break }
+    digits.push(((remaining % 10u128).truncU8()) +% 48u8)
+    remaining = remaining / 10u128
+  }
+  var index = digits.len
+  for (_step in 0u64 until 40u64) {
+    if (index == 0u64) { break }
+    index = index -% 1u64
+    output.push(psBytesU8(digits, index))
+  }
+}
+
+/// Formats `F32` with `decimals` digits after decimal point (1 or 2), matching Rust `{:.1}`/`{:.2}`
+/// bit-for-bit across all finite IEEE-754 `F32` values up to `f32::MAX`.
+@noabort
+internal fun psPushF32Fixed(output: &mut Buf<U8>, value: F32, decimals: U32) {
+  val bits = value.toBits()
+  val negative = (bits & 0x8000_0000u32) != 0u32
+  val exponent = (bits >> 23u32) & 0xFFu32
+  val fraction = bits & 0x007F_FFFFu32
+  if (exponent == 0xFFu32) {
+    if (fraction != 0u32) {
+      psPushAscii(output, "NaN")
+    } else if (negative) {
+      psPushAscii(output, "-inf")
+    } else {
+      psPushAscii(output, "inf")
+    }
+    return
+  }
+  if (negative) {
+    output.push(0x2Du8) // '-'
+  }
+  // Every finite F32 with exponent >= 150 (|value| >= 2^23) is an exact integer <= (2^24 - 1) * 2^104 < 2^128.
+  if (exponent >= 150u32) {
+    val shift = exponent -% 150u32
+    val mantissa = (0x0080_0000u32 | fraction).toU128()
+    val integerValue = if (shift < 128u32) { mantissa << shift.toU128() } else { 0u128 }
+    psPushU128Dec(output, integerValue)
+    output.push(0x2Eu8) // '.'
+    if (decimals == 2u32) {
+      output.push(48u8)
+      output.push(48u8)
+    } else {
+      output.push(48u8)
+    }
+    return
+  }
+  val magnitude = F32.fromBits(bits & 0x7FFF_FFFFu32).toF64()
+  val scaleFloat = if (decimals == 2u32) { 100.0f64 } else { 10.0f64 }
+  val scaleUnsigned = if (decimals == 2u32) { 100u64 } else { 10u64 }
+  val scaled = psRoundHalfEvenU64(magnitude * scaleFloat)
+  val integerPart = scaled / scaleUnsigned
+  val fractionalPart = scaled % scaleUnsigned
+  psPushU64Dec(output, integerPart)
+  output.push(0x2Eu8) // '.'
+  if (decimals == 2u32) {
+    output.push(((fractionalPart / 10u64).truncU8()) +% 48u8)
+    output.push(((fractionalPart % 10u64).truncU8()) +% 48u8)
+  } else {
+    output.push((fractionalPart.truncU8()) +% 48u8)
+  }
+}

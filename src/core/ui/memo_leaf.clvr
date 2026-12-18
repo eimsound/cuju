@@ -1,0 +1,152 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Memo / patch / rebuild helpers for leaf widgets.
+
+// `hash` mixed with the current clip and whether it cuts sideways: they decide which primitives are
+// culled, so output recorded under another clip cannot be reused.
+internal fun uiClippedHash(ui: &Ui, hash: U64): U64 = sceneClipStateHash(ui.scene, hash)
+
+impl Ui {
+  fun decideLeafUpdate(
+    &this,
+    nodeId: U64,
+    propertiesHash: U64,
+    appearanceHash: U64,
+    bounds: Rect
+  ): RetainedDecision {
+    val previousOption = memoTableGet(this.previousMemoTable, nodeId)
+    if (previousOption == null) {
+      return decideSubtreeUpdate(this.st.retainedConfiguration, false, false, false, false, false)
+    }
+    val previous = previousOption
+    decideSubtreeUpdate(
+      this.st.retainedConfiguration,
+      true,
+      previous.propsHash == uiClippedHash(this, propertiesHash),
+      previous.appearanceHash == appearanceHash,
+      rectBitsEq(previous.boundsBits, rectToBits(bounds)),
+      previous.envEpoch == this.st.environmentEpoch
+    )
+  }
+
+  fun recordMemoEntry(
+    &mut this,
+    nodeId: U64,
+    propertiesHash: U64,
+    appearanceHash: U64,
+    bounds: Rect,
+    span: PrimitiveSpan
+  ) {
+    val entry = MemoEntry(
+      nodeId,
+      uiClippedHash(this, propertiesHash),
+      appearanceHash,
+      this.st.environmentEpoch,
+      rectToBits(bounds),
+      span,
+      true
+    )
+    memoTablePut(this.memoTable, entry)
+  }
+
+  fun tryReplayLeafGpu(&mut this, nodeId: U64): PrimitiveSpan? {
+    val previousOption = memoTableGet(this.previousMemoTable, nodeId) ?: return null
+    // The recorded clips already carry the viewbox transform, which would be applied again.
+    if (previousOption.span.clipStart < previousOption.span.clipEnd && uiInsideViewbox(this)) {
+      return null
+    }
+    val previousScene = this.previousScene.share()
+    var target = uiTakeTarget(this)
+    val replayed = targetReplayLeaf(target, previousScene, previousOption.span)
+    uiRestoreTarget(this, target)
+    replayed
+  }
+
+  fun patchLeafQuadAndTextGpu(
+    &mut this,
+    span: PrimitiveSpan,
+    backgroundRgba8: U32,
+    borderRgba8: U32,
+    borderWidth: F32,
+    radius: F32,
+    textRgba8: U32
+  ): Bool {
+    var target = uiTakeTarget(this)
+    val patched = targetPatchLeafQuadAndText(
+      target,
+      span,
+      backgroundRgba8,
+      borderRgba8,
+      borderWidth,
+      radius,
+      textRgba8
+    )
+    uiRestoreTarget(this, target)
+    patched
+  }
+
+  /// Replays (GPU) or retains (PaintSink) last frame's leaf output when memo hashes and bounds
+  /// match. Returns `null` when the leaf must repaint.
+  fun tryReuseLeaf(
+    &mut this,
+    nodeId: U64,
+    propertiesHash: U64,
+    appearanceHash: U64,
+    bounds: Rect
+  ): PrimitiveSpan? {
+    val decision = decideLeafUpdate(nodeId, propertiesHash, appearanceHash, bounds)
+    if (decision != RetainedDecision.ReuseMemo) { return null }
+    if (isGpuMode()) {
+      val replayed = tryReplayLeafGpu(nodeId) ?: return null
+      markMemoHit()
+      return Some(replayed)
+    }
+    if (!tryRetainPaintNode(nodeId, bounds.x, bounds.y)) { return null }
+    markMemoHit()
+    Some(primitiveSpanEmpty())
+  }
+
+  /// Runs `paint` inside a leaf paint node and returns the primitive span it produced.
+  fun repaintLeaf(
+    &mut this,
+    nodeId: U64,
+    bounds: Rect,
+    testId: &Bytes,
+    paint: once(&mut Ui).() -> Unit
+  ): PrimitiveSpan {
+    val spanStart = sceneBeginSpan(this.scene)
+    val opened = beginPaintNode(nodeId, bounds, testId)
+    paint(this)
+    if (opened) { endPaintNode() }
+    val span = sceneEndSpan(this.scene, spanStart)
+    markFullRebuild()
+    span
+  }
+
+  /// Reuses the leaf when memo hashes and bounds match, otherwise runs `paint`, and records the
+  /// resulting memo entry either way.
+  fun paintLeaf(
+    &mut this,
+    nodeId: U64,
+    propertiesHash: U64,
+    appearanceHash: U64,
+    bounds: Rect,
+    testId: &Bytes,
+    paint: once(&mut Ui).() -> Unit
+  ): PrimitiveSpan {
+    val reused = tryReuseLeaf(nodeId, propertiesHash, appearanceHash, bounds)
+    val span = if (reused != null) {
+      reused
+    } else {
+      repaintLeaf(nodeId, bounds, testId, paint)
+    }
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, span)
+    span
+  }
+}

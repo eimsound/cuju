@@ -1,0 +1,106 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Scrolling the focused control into view. Each scroll view around it, from the inside out, looks after
+// its content was built and brings the control, or the part that inner ones will show, into its viewport.
+
+// Space left between the control and the edge it was scrolled in from.
+private const SCROLL_FOCUS_GAP: F32 = 8.0f32
+
+// Whether a focus that moved is shown: not when the pointer moved it, which can only be to a visible control.
+internal fun focusNeedsReveal(ui: &Ui): Bool {
+  val asked = ui.input.hasA11yAction && ui.input.a11yAction == A11yAction.Focus
+  ui.st.focusedId != 0u64 && ui.st.focusedId != ui.st.settledFocusId &&
+    (ui.st.lastInputWasKeyboard || asked)
+}
+
+// Nearest position of `length` at `position` inside the span of `viewLength` at `viewStart`.
+private fun pulledInto(position: F32, length: F32, viewStart: F32, viewLength: F32): F32 =
+  f32Max(viewStart, f32Min(position, viewStart + viewLength - length))
+
+// What a scroll view with viewport `view` shows of `rectangle` once it has scrolled to it.
+private fun shownIn(rectangle: Rect, view: Rect): Rect {
+  val moved = Rect(
+    pulledInto(rectangle.x, rectangle.width, view.x, view.width),
+    pulledInto(rectangle.y, rectangle.height, view.y, view.height),
+    rectangle.width,
+    rectangle.height
+  )
+  rectIntersect(moved, view)
+}
+
+private fun toParentSpace(node: &UiNode, rectangle: Rect): Rect {
+  if ((node.flags & NODE_FLAG_TRANSFORM) == 0u32) { return rectangle }
+  val scale = bitsToF32(node.transformScaleBits)
+  Rect(
+    rectangle.x * scale + bitsToF32(node.transformTranslateXBits),
+    rectangle.y * scale + bitsToF32(node.transformTranslateYBits),
+    rectangle.width * scale,
+    rectangle.height * scale
+  )
+}
+
+// Bounds of the node at `index` inside the scroll view at `viewIndex`, after the ones between scrolled to it;
+// null when it is elsewhere or on a layer above.
+private fun boundsInScroller(arena: &UiArena, index: U32, viewIndex: U32): Rect? {
+  var node = arena.nodes[index.toU64()]
+  var rectangle = rectFromBits(node.boundsBits)
+  var steps = node.depth
+  while (node.parent != NODE_NONE && steps > 0u32) decreases (steps) {
+    val parent = arena.nodes[node.parent.toU64()]
+    if (leavesParentLayer(node, parent)) { return null }
+    rectangle = toParentSpace(parent, rectangle)
+    if (node.parent == viewIndex) { return Some(rectangle) }
+    if ((parent.flags & NODE_FLAG_CLIP) != 0u32 || parent.kind == NodeKind.Scroll) {
+      rectangle = shownIn(rectangle, rectFromBits(parent.boundsBits))
+    }
+    node = parent
+    steps = steps -% 1u32
+  }
+  null
+}
+
+// How far to scroll along one axis, from where reading starts. What does not fit shows its start.
+private fun revealDistance(position: F32, length: F32, viewStart: F32, viewLength: F32): F32 {
+  val end = position + length
+  val viewEnd = viewStart + viewLength
+  val gap = clampF32((viewLength - length) * 0.5f32, 0.0f32, SCROLL_FOCUS_GAP)
+  if (position >= viewStart && end <= viewEnd) {
+    0.0f32
+  } else if (length > viewLength) {
+    if (position <= viewStart && end >= viewEnd) { 0.0f32 } else { position - viewStart }
+  } else if (position < viewStart) {
+    position - gap - viewStart
+  } else {
+    end + gap - viewEnd
+  }
+}
+
+// Scrolls `nodeId` to the focused control if the focus just moved to it. Runs after the view was closed.
+internal fun revealFocus(ui: &mut Ui, nodeId: U64, state: &ScrollState) {
+  if (!focusNeedsReveal(ui)) { return }
+  val focused = arenaFindByNodeId(ui.arena, ui.st.focusedId)
+  val view = arenaFindByNodeId(ui.arena, nodeId)
+  if (focused == NODE_NONE || view == NODE_NONE) { return }
+  val rectangle = boundsInScroller(ui.arena, focused, view) ?: return
+  val viewport = rectFromBits(ui.arena.nodes[view.toU64()].boundsBits)
+  val dx = if (ui.st.isRtl) {
+    revealDistance(
+      -(rectangle.x + rectangle.width),
+      rectangle.width,
+      -(viewport.x + viewport.width),
+      viewport.width
+    )
+  } else {
+    revealDistance(rectangle.x, rectangle.width, viewport.x, viewport.width)
+  }
+  val dy = revealDistance(rectangle.y, rectangle.height, viewport.y, viewport.height)
+  val target = clampToScrollLimit(state, Point(state.offset.x + dx, state.offset.y + dy))
+  if (!samePoint(target, state.offset)) {
+    ui.scrollTo(nodeId, Some(target.x), Some(target.y), smooth = true)
+  }
+}

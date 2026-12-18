@@ -1,0 +1,331 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Registering arena, accessibility and paint nodes, overlay scopes, parent scopes, and node scopes.
+
+/// Opaque scope returned by `Ui.beginNodeScope` and closed by `Ui.endNodeScope` or `Ui.closeInlineNode`.
+data NodeScope(
+  val nodeId: U64,
+  val arenaIndex: U32,
+  val paintOpened: Bool,
+  val savedA11yDepth: U64,
+  val savedContainerDepth: U64,
+  val spanStart: PrimitiveSpan,
+  val paintSinkStart: U64
+)
+
+internal fun uiSetA11yBounds(ui: &mut Ui, nodeId: U64, bounds: Rect) {
+  val index = a11yFindNode(ui.a11y, nodeId)
+  if (index != NODE_NONE && index.toU64() < ui.a11y.nodes.len) {
+    a11ySetBoundsAt(ui.a11y, index, bounds)
+  }
+}
+
+internal fun uiSetA11yBoundsAndLabel(ui: &mut Ui, nodeId: U64, bounds: Rect, label: &String) {
+  val index = a11yFindNode(ui.a11y, nodeId)
+  if (index != NODE_NONE && index.toU64() < ui.a11y.nodes.len) {
+    if (label.len == 0u64) {
+      a11ySetBoundsAt(ui.a11y, index, bounds)
+    } else {
+      val node = ui.a11y.nodes[index.toU64()].share()
+      ui.a11y.nodes[index.toU64()] = A11yNode(
+        node.nodeId,
+        node.parentId,
+        node.role,
+        node.flags,
+        rectToBits(bounds),
+        label.share(),
+        node.value.share(),
+        node.children.share()
+      )
+    }
+  }
+}
+
+private fun overlayFlags(depth: U32): U32 =
+  NODE_FLAG_OVERLAY | (minU32(depth, NODE_OVERLAY_LAYER_MAX) << NODE_OVERLAY_LAYER_SHIFT)
+
+private fun putOverlayDepth(state: &mut UiState, depth: U32) {
+  state = state.copy(overlayDepth = depth)
+}
+
+impl Ui {
+  /// Enters a top-level overlay scope: escapes ancestor clips, elevates Z-order above normal
+  /// content, and routes pointer hit-testing for popups.
+  ///
+  /// Viewport-space contract: all `beginOverlay()` content MUST be positioned in viewport space
+  /// (using absolute or previous-frame anchor coordinates) and is NEVER shifted by an enclosing
+  /// container's arrange/settle relocation. In-flow layout coordinates inside `beginOverlay()` are
+  /// unsupported. Must be paired with `endOverlay()`.
+  fun beginOverlay(&mut this) {
+    beginPopupInput()
+    uiCountLivePart(this.st)
+    val nextDepth = this.st.overlayDepth +% 1u32
+    putOverlayDepth(this.st, nextDepth)
+    var target = uiTakeTarget(this)
+    targetBeginOverlay(target)
+    uiRestoreTarget(this, target)
+  }
+
+  fun endOverlay(&mut this) {
+    val nextDepth = if (this.st.overlayDepth > 0u32) { this.st.overlayDepth -% 1u32 } else { 0u32 }
+    putOverlayDepth(this.st, nextDepth)
+    endPopupInput()
+    if (nextDepth < this.st.wheelLayerDepth) { closeWheelLayer(this) }
+    var target = uiTakeTarget(this)
+    targetEndOverlay(target)
+    uiRestoreTarget(this, target)
+  }
+
+  /// Pushes a viewport-space overlay column container frame for `(arenaIndex, nodeId, bounds)`
+  /// and returns the prior container stack depth to restore via `endOverlayContainer`.
+  fun beginOverlayContainer(&mut this, arenaIndex: U32, nodeId: U64, bounds: Rect): U64 {
+    val previousDepth = this.containerStack.len
+    val size = Size(bounds.width, bounds.height)
+    this.containerStack.push(
+      uiColumnFrame(
+        arenaIndex,
+        nodeId,
+        Point(bounds.x, bounds.y),
+        size,
+        size,
+        isRtl(),
+        beginSceneSpan(),
+        false
+      )
+    )
+    previousDepth
+  }
+
+  /// Restores the container stack depth previously returned by `beginOverlayContainer`.
+  fun endOverlayContainer(&mut this, savedDepth: U64) {
+    this.containerStack.truncate(savedDepth)
+  }
+
+  fun pushArenaNode(
+    &mut this,
+    nodeId: U64,
+    kind: NodeKind,
+    flags: U32,
+    propertiesHash: U64,
+    appearanceHash: U64,
+    bounds: Rect,
+    spanIndex: U32
+  ): U32 {
+    if (this.st.wheelLayer != 0u64 && nodeId == this.st.wheelLayer) { openWheelLayer(this) }
+    val parentIndex = currentArenaParent()
+    val depth = this.st.overlayDepth
+    val effectiveFlags = if (depth > 0u32) { flags | overlayFlags(depth) } else { flags }
+    val isModal = this.st.modalId != 0u64 && nodeId == this.st.modalId
+    if (isModal || (this.pointerPopups.len > 0u64 && isInputPopup(kind, flags))) {
+      reachPopup(this, nodeId, effectiveFlags, parentIndex)
+    }
+    arenaPushNode(
+      this.arena,
+      parentIndex,
+      nodeId,
+      kind,
+      effectiveFlags,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      spanIndex
+    )
+  }
+
+  fun markArenaNodeFlags(&mut this, index: U32, flagBits: U32) {
+    val position = index.toU64()
+    val nodeOption = this.arena.nodes.get(position)
+    if (nodeOption != null && position < this.arena.nodes.len) {
+      this.arena.nodes[position] = nodeOption.copy(flags = nodeOption.flags | flagBits)
+    }
+  }
+
+  fun pushA11yNode(
+    &mut this,
+    nodeId: U64,
+    role: A11yRole,
+    flags: U32,
+    bounds: Rect,
+    label: String,
+    value: String
+  ) {
+    val parentId = currentA11yParent()
+    val _ = a11yAddNode(this.a11y, nodeId, parentId, role, flags, bounds, label, value)
+  }
+
+  fun beginPaintNode(&mut this, nodeId: U64, bounds: Rect, testId: &Bytes): Bool {
+    var target = uiTakeTarget(this)
+    val opened = targetBeginNode(target, nodeId, bounds, testId)
+    uiRestoreTarget(this, target)
+    opened
+  }
+
+  fun endPaintNode(&mut this) {
+    var target = uiTakeTarget(this)
+    targetEndNode(target)
+    uiRestoreTarget(this, target)
+  }
+
+  fun tryRetainPaintNode(&mut this, nodeId: U64, x: F32, y: F32): Bool {
+    var target = uiTakeTarget(this)
+    val retained = targetTryRetainNode(target, nodeId, x, y)
+    uiRestoreTarget(this, target)
+    retained
+  }
+
+  /// Captures the start cursor of a presentation primitive span.
+  fun beginSpan(&this): PrimitiveSpan =
+    if (uiSupportsSpanShift(this)) {
+      sceneBeginSpan(this.scene)
+    } else {
+      primitiveSpanEmpty()
+    }
+
+  /// Closes a presentation primitive span previously opened by `beginSpan`.
+  fun endSpan(&this, start: PrimitiveSpan): PrimitiveSpan =
+    if (uiSupportsSpanShift(this)) {
+      sceneEndSpan(this.scene, start)
+    } else {
+      primitiveSpanEmpty()
+    }
+
+  /// Pushes `nodeId` onto the accessibility parent stack and returns the saved depth for `popA11yParent`.
+  fun pushA11yParent(&mut this, nodeId: U64): U64 {
+    val savedDepth = this.a11yParentStack.len
+    this.a11yParentStack.push(nodeId)
+    savedDepth
+  }
+
+  /// Restores the accessibility parent stack to `savedDepth`.
+  fun popA11yParent(&mut this, savedDepth: U64) {
+    if (savedDepth <= this.a11yParentStack.len) {
+      this.a11yParentStack.truncate(savedDepth)
+    }
+  }
+
+  /// Runs `body` with `nodeId` as the active accessibility parent.
+  fun withA11yParent(&mut this, nodeId: U64, body: once(&mut Ui).() -> Unit) {
+    val savedDepth = pushA11yParent(nodeId)
+    body(this)
+    popA11yParent(savedDepth)
+  }
+
+  /// Pushes a temporary arena parent frame anchored at `bounds` and returns the saved depth for `popArenaParent`.
+  fun pushArenaParent(&mut this, parentArenaIndex: U32, bounds: Rect): U64 {
+    val savedDepth = this.containerStack.len
+    this.containerStack.push(
+      uiColumnFrame(
+        parentArenaIndex,
+        currentId(),
+        Point(bounds.x, bounds.y),
+        Size(bounds.width, bounds.height),
+        Size(bounds.width, bounds.height),
+        this.st.isRtl,
+        primitiveSpanEmpty(),
+        false
+      )
+    )
+    savedDepth
+  }
+
+  /// Restores the container stack to `savedDepth`.
+  fun popArenaParent(&mut this, savedDepth: U64) {
+    if (savedDepth <= this.containerStack.len) {
+      this.containerStack.truncate(savedDepth)
+    }
+  }
+
+  /// Runs `body` with nested arena nodes parented under `parentArenaIndex` and anchored at `bounds`.
+  fun withArenaParent(
+    &mut this,
+    parentArenaIndex: U32,
+    bounds: Rect,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val savedDepth = pushArenaParent(parentArenaIndex, bounds)
+    body(this)
+    popArenaParent(savedDepth)
+  }
+
+  /// Enters a composite node scope that parents nested arena and accessibility nodes under
+  /// `(arenaIndex, nodeId)` and captures presentation span / PaintSink cursors for change detection.
+  fun beginNodeScope(
+    &mut this,
+    nodeId: U64,
+    arenaIndex: U32,
+    bounds: Rect,
+    paintOpened: Bool,
+    spanStart: PrimitiveSpan? = null
+  ): NodeScope {
+    val savedA11yDepth = pushA11yParent(nodeId)
+    val savedContainerDepth = pushArenaParent(arenaIndex, bounds)
+    val capturedSpanStart = spanStart ?: beginSpan()
+    val paintSinkStart = uiCapturePaintOffset(this)
+    NodeScope(
+      nodeId = nodeId,
+      arenaIndex = arenaIndex,
+      paintOpened = paintOpened,
+      savedA11yDepth = savedA11yDepth,
+      savedContainerDepth = savedContainerDepth,
+      spanStart = capturedSpanStart,
+      paintSinkStart = paintSinkStart
+    )
+  }
+
+  /// Restores parent stacks and ends the paint node opened for `scope`.
+  fun endNodeScope(&mut this, scope: NodeScope) {
+    popArenaParent(scope.savedContainerDepth)
+    popA11yParent(scope.savedA11yDepth)
+    if (scope.paintOpened) {
+      endPaintNode()
+    }
+  }
+
+  /// Closes an inline composite node scope, detects presentation changes across both `GpuScene`
+  /// and `PaintSink` backends, updates memo / rebuild accounting, and records child metadata.
+  fun closeInlineNode(&mut this, scope: NodeScope, spanStart: PrimitiveSpan? = null) {
+    endNodeScope(scope)
+    val effectiveSpanStart = spanStart ?: scope.spanStart
+    val finalSpan = endSpan(effectiveSpanStart)
+    val nodeOption = this.arena.nodes.get(scope.arenaIndex.toU64())
+    if (nodeOption != null) {
+      val node = nodeOption
+      val bounds = rectFromBits(node.boundsBits)
+      val propertiesHash = targetInlineNodePropertiesHash(
+        this.st.renderMode,
+        node.propsHash,
+        this.paintSinkBytes,
+        scope.paintSinkStart
+      )
+      val decision = decideLeafUpdate(node.nodeId, propertiesHash, node.appearanceHash, bounds)
+      var unchanged = false
+      if (decision == RetainedDecision.ReuseMemo) {
+        val previousEntry = memoTableGet(this.previousMemoTable, node.nodeId)
+        if (previousEntry != null) {
+          unchanged = targetInlineNodeUnchanged(
+            this.st.renderMode,
+            this.previousScene,
+            previousEntry.span,
+            this.scene,
+            finalSpan
+          )
+        }
+      }
+      if (!unchanged) {
+        markFullRebuild()
+      }
+      recordMemoEntry(node.nodeId, propertiesHash, node.appearanceHash, bounds, finalSpan)
+    } else {
+      markFullRebuild()
+    }
+    recordChildMeta(scope.arenaIndex, finalSpan)
+  }
+}

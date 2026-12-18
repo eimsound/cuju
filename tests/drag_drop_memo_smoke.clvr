@@ -1,0 +1,397 @@
+import cuju.*
+
+// Drag and drop inside `ui.memo`: uiStepFast draws what uiStepNaive draws while hovering, dragging
+// source to target, and dropping files. `native/cuju-testing/src/tests/retained_damage_pixels.rs`
+// presents the traced scenes of `dragDropMemoScenarios` to check partial-redraw pixels.
+
+private fun smokeBytesEq(first: &Bytes, second: &Bytes): Bool {
+  if (first.len != second.len) { return false }
+  for (i in 0u64 until first.len) {
+    val firstByte = first.get(i) ?: return false
+    val secondByte = second.get(i) ?: return false
+    if (firstByte != secondByte) { return false }
+  }
+  true
+}
+
+// One fast / naive step of a scenario and its frame flags, kept for the damage check and the
+// pixel check.
+private data TracedStep(
+  val sequence: U32,
+  val frame: U32,
+  val fastFlags: U32,
+  val fast: Bytes,
+  val naiveFlags: U32,
+  val naive: Bytes
+)
+
+// Whether the damage metadata of every traced step is consistent. The naive rebuild is a full
+// redraw without damage rectangles. A fast frame with damage rectangles is a partial redraw; one
+// without them is a full redraw or draws exactly what the previous fast frame of its sequence drew.
+private fun traceDamageConsistent(trace: &Buf<TracedStep>): Bool {
+  for (i in 0u64 until trace.len) {
+    val step = trace[i].share()
+    val fastHeader = readSceneHeader(step.fast, 0u64) ?: return false
+    val naiveHeader = readSceneHeader(step.naive, 0u64) ?: return false
+    if ((step.naiveFlags & FRAME_FLAG_FULL_REDRAW) == 0u32 || naiveHeader.damageRectCount != 0u32) {
+      return false
+    }
+    val fastFull = (step.fastFlags & FRAME_FLAG_FULL_REDRAW) != 0u32
+    if (fastHeader.damageRectCount > 0u32) {
+      if (fastFull) { return false }
+    } else if (!fastFull) {
+      if (i == 0u64) { return false }
+      val previous = trace[i - 1u64].share()
+      if (previous.sequence != step.sequence || !sceneStreamsDrawEqual(previous.fast, step.fast)) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+private fun evTick(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrMove(x: F32, y: F32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrDown(x: F32, y: F32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, 0u32))
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrUp(x: F32, y: F32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, 0u32))
+  encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+// What one step of the memo-wrapped page produced. `source` and `destination` stay idle when the memo replayed the body.
+private data MemoDragStep(
+  val flags: U32,
+  val scene: Bytes,
+  val platform: Bytes,
+  val source: DragSourceResult,
+  val destination: DropTargetResult,
+  val memoHits: U32
+)
+
+// The same input stepped on the fast and the naive path.
+private data MemoDragPair(val fast: MemoDragStep, val naive: MemoDragStep)
+
+private fun idleDropResult(): DropTargetResult =
+  DropTargetResult(DropTargetEventKind.None, false, false, DRAG_EFFECT_NONE, 0.0f32, 0.0f32, null)
+
+private fun idleDragResult(): DragSourceResult =
+  DragSourceResult(false, false, DRAG_EFFECT_NONE, false)
+
+// A drag source above a drop target, both inside one `ui.memo`; reports both results.
+private fun memoDragPage(
+  ui: &mut Ui,
+  dragDrop: &mut DragDropState,
+  source: &mut DragSourceResult,
+  destination: &mut DropTargetResult
+) {
+  dragDropBeginFrame(dragDrop, ui)
+  ui.memo("dd_memo", true, 1u64) {
+    column(Style(id = "dd_mcol", gap = 8.0f32)) {
+      source = dragSource(
+        "msrc",
+        dragDrop,
+        DRAG_EFFECT_COPY | DRAG_EFFECT_MOVE,
+        { DragDropPayload.Text("Memo Card") },
+        200.0f32,
+        40.0f32
+      ) { innerUi, _ -> val _ = innerUi.allocRect(180.0f32, 32.0f32) }
+      destination = dropTarget(
+        "mdst",
+        dragDrop,
+        DRAG_EFFECT_COPY | DRAG_EFFECT_MOVE,
+        DRAG_KIND_TEXT | DRAG_KIND_FILES,
+        "",
+        DropTargetStyle(width = 200.0f32, height = 100.0f32)
+      ) { innerUi, dragOver -> }
+    }
+  }
+  dragDropEndFrame(dragDrop, ui, true)
+}
+
+private fun memoFastStep(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState,
+  input: &Bytes
+): MemoDragStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var source = idleDragResult()
+  var destination = idleDropResult()
+  val frame = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    memoDragPage(this, dragDrop, source, destination)
+  }
+  MemoDragStep(
+    frame.header.flags,
+    sceneBytes,
+    platformCommandBytes,
+    source,
+    destination,
+    frame.memoHits
+  )
+}
+
+private fun memoNaiveStep(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState,
+  input: &Bytes
+): MemoDragStep {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var source = idleDragResult()
+  var destination = idleDropResult()
+  val frame = uiStepNaive(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    memoDragPage(this, dragDrop, source, destination)
+  }
+  MemoDragStep(
+    frame.header.flags,
+    sceneBytes,
+    platformCommandBytes,
+    source,
+    destination,
+    frame.memoHits
+  )
+}
+
+private fun memoStepBoth(
+  fastRuntime: &mut UiRuntime,
+  fastDragDrop: &mut DragDropState,
+  naiveRuntime: &mut UiRuntime,
+  naiveDragDrop: &mut DragDropState,
+  trace: &mut Buf<TracedStep>,
+  input: &Bytes
+): MemoDragPair {
+  val fast = memoFastStep(fastRuntime, fastDragDrop, input)
+  val naive = memoNaiveStep(naiveRuntime, naiveDragDrop, input)
+  val frame = trace.len.truncU32()
+  trace.push(TracedStep(
+    0u32,
+    frame,
+    fast.flags,
+    fast.scene.share(),
+    naive.flags,
+    naive.scene.share()
+  ))
+  MemoDragPair(fast, naive)
+}
+
+private fun testDragMemoIdle(
+  fastRuntime: &mut UiRuntime,
+  fastDragDrop: &mut DragDropState,
+  naiveRuntime: &mut UiRuntime,
+  naiveDragDrop: &mut DragDropState,
+  trace: &mut Buf<TracedStep>
+): I32 {
+  // Step 0: initial build (pointer outside at 450, 320)
+  val initialStep = memoStepBoth(
+    fastRuntime,
+    fastDragDrop,
+    naiveRuntime,
+    naiveDragDrop,
+    trace,
+    evPtrMove(450.0f32, 320.0f32, 0u32, 7000u64)
+  )
+  if (
+    !sceneStreamsDrawEqual(initialStep.fast.scene, initialStep.naive.scene) ||
+      !smokeBytesEq(initialStep.fast.platform, initialStep.naive.platform)
+  ) {
+    return 428i32
+  }
+
+  // Step 1: idle tick -> memo HIT on fast path, identical output to naive
+  val idleStep =
+    memoStepBoth(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace, evTick(7016u64))
+  if (
+    idleStep.fast.memoHits == 0u32 ||
+      !sceneStreamsDrawEqual(idleStep.fast.scene, idleStep.naive.scene) ||
+      !smokeBytesEq(idleStep.fast.platform, idleStep.naive.platform)
+  ) {
+    return 429i32
+  }
+  0i32
+}
+
+private fun testDragMemoHover(
+  fastRuntime: &mut UiRuntime,
+  fastDragDrop: &mut DragDropState,
+  naiveRuntime: &mut UiRuntime,
+  naiveDragDrop: &mut DragDropState,
+  trace: &mut Buf<TracedStep>
+): I32 {
+  // Step 2: hover over dragSource inside memo -> invalidates memo via NODE_FLAG_INTERACTIVE & emits Grab cursor
+  val hoverStep = memoStepBoth(
+    fastRuntime,
+    fastDragDrop,
+    naiveRuntime,
+    naiveDragDrop,
+    trace,
+    evPtrMove(50.0f32, 20.0f32, 0u32, 7032u64)
+  )
+  if (
+    hoverStep.fast.platform.len == 0u64 ||
+      !sceneStreamsDrawEqual(hoverStep.fast.scene, hoverStep.naive.scene) ||
+      !smokeBytesEq(hoverStep.fast.platform, hoverStep.naive.platform)
+  ) {
+    return 430i32
+  }
+  0i32
+}
+
+private fun memoPairMatches(pair: &MemoDragPair): Bool =
+  sceneStreamsDrawEqual(pair.fast.scene, pair.naive.scene) &&
+  smokeBytesEq(pair.fast.platform, pair.naive.platform)
+
+private fun testDragMemoSourceToTarget(
+  fastRuntime: &mut UiRuntime,
+  fastDragDrop: &mut DragDropState,
+  naiveRuntime: &mut UiRuntime,
+  naiveDragDrop: &mut DragDropState,
+  trace: &mut Buf<TracedStep>
+): I32 {
+  // Press the source, then move past the threshold onto the target -> Enter
+  val press = memoStepBoth(
+    fastRuntime,
+    fastDragDrop,
+    naiveRuntime,
+    naiveDragDrop,
+    trace,
+    evPtrDown(50.0f32, 20.0f32, 7033u64)
+  )
+  if (!memoPairMatches(press)) { return 432i32 }
+  val over = memoStepBoth(
+    fastRuntime,
+    fastDragDrop,
+    naiveRuntime,
+    naiveDragDrop,
+    trace,
+    evPtrMove(80.0f32, 90.0f32, 0u32, 7035u64)
+  )
+  if (!over.fast.source.isDragging || !over.naive.source.isDragging) { return 433i32 }
+  if (!over.fast.destination.isDragOver || !over.naive.destination.isDragOver) { return 434i32 }
+  if (!memoPairMatches(over)) { return 435i32 }
+
+  // Release -> Drop on the target; the source hears about it on the next frame, exactly once
+  val drop = memoStepBoth(
+    fastRuntime,
+    fastDragDrop,
+    naiveRuntime,
+    naiveDragDrop,
+    trace,
+    evPtrUp(80.0f32, 90.0f32, 7037u64)
+  )
+  if (
+    drop.fast.destination.event != DropTargetEventKind.Drop ||
+      drop.naive.destination.event != DropTargetEventKind.Drop
+  ) {
+    return 436i32
+  }
+  if (!memoPairMatches(drop)) { return 437i32 }
+  val done =
+    memoStepBoth(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace, evTick(7039u64))
+  if (!done.fast.source.completed || !done.naive.source.completed) { return 438i32 }
+  if (
+    done.fast.source.cancelled || done.fast.source.effect == DRAG_EFFECT_NONE ||
+      done.fast.source.effect != done.naive.source.effect
+  ) {
+    return 439i32
+  }
+  if (!memoPairMatches(done)) { return 440i32 }
+  val after =
+    memoStepBoth(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace, evTick(7041u64))
+  if (after.fast.source.completed || after.naive.source.completed) { return 441i32 }
+  if (!memoPairMatches(after)) { return 442i32 }
+  0i32
+}
+
+private fun testDragMemoExternalDrop(
+  fastRuntime: &mut UiRuntime,
+  fastDragDrop: &mut DragDropState,
+  naiveRuntime: &mut UiRuntime,
+  naiveDragDrop: &mut DragDropState,
+  trace: &mut Buf<TracedStep>
+): I32 {
+  // External FilesDropped bridged into memo-wrapped dropTarget -> bypasses memo & matches naive
+  val externalDropEvent = effectEventFilesDropped(0u64, "/tmp/memo_drop.txt")
+  { val _ = dragDropBridgeEffectEvent(fastDragDrop, externalDropEvent, 80.0f32, 90.0f32) }
+  { val _ = dragDropBridgeEffectEvent(naiveDragDrop, externalDropEvent, 80.0f32, 90.0f32) }
+  val dropStep =
+    memoStepBoth(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace, evTick(7048u64))
+  if (
+    dropStep.fast.destination.event != DropTargetEventKind.Drop ||
+      dropStep.naive.destination.event != DropTargetEventKind.Drop ||
+      !sceneStreamsDrawEqual(dropStep.fast.scene, dropStep.naive.scene)
+  ) {
+    return 431i32
+  }
+  0i32
+}
+
+private fun testDragMemoParity(trace: &mut Buf<TracedStep>): I32 {
+  // ui.memo + uiStepFast / uiStepNaive drawing parity (hover, drag-over, drop, completion,
+  // externalFilesPending). The scenarios run in order on one fast/naive pair, traced as sequence 0.
+  var fastRuntime = uiRuntimeNew(520u32, 360u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(520u32, 360u32, 1.0f32, ThemeMode.Light)
+  var fastDragDrop = dragDropStateNew()
+  var naiveDragDrop = dragDropStateNew()
+  val idle = testDragMemoIdle(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace)
+  if (idle != 0i32) { return idle }
+  val hover = testDragMemoHover(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace)
+  if (hover != 0i32) { return hover }
+  val internal =
+    testDragMemoSourceToTarget(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace)
+  if (internal != 0i32) { return internal }
+  testDragMemoExternalDrop(fastRuntime, fastDragDrop, naiveRuntime, naiveDragDrop, trace)
+}
+
+// Returns 1 or the failure code; 443 when the damage metadata of a step is inconsistent.
+private fun dragDropMemoScenarios(trace: &mut Buf<TracedStep>): I32 {
+  val parityResult = testDragMemoParity(trace)
+  if (parityResult != 0i32) { return parityResult }
+  if (!traceDamageConsistent(trace)) { return 443i32 }
+  1i32
+}
+
+export fun dragDropMemoSmoke(): I32 {
+  var trace = Buf<TracedStep>()
+  dragDropMemoScenarios(trace)
+}

@@ -1,0 +1,462 @@
+package cuju.testing.clever
+
+// Visual inspector overlay quad composition (`compose_inspector_overlay`) and scene max-order scan.
+// Emits 24-word `Quad` POD structs directly zero-copy into Rust's `&mut Slice<U32>`.
+
+const IN_QUAD_STRIDE: U64 = 24u64
+const IN_SHADOW_STRIDE: U64 = 28u64
+const IN_UNDERLINE_STRIDE: U64 = 16u64
+const IN_MONO_SPRITE_STRIDE: U64 = 16u64
+const IN_POLY_SPRITE_STRIDE: U64 = 24u64
+const IN_LAYER_STRIDE: U64 = 20u64
+const IN_PATH_FILL_STRIDE: U64 = 14u64
+
+@noabort
+private fun inMaxOrderInSlice(slice: &Slice<U32>, stride: U64, currentMaximum: U32): U32 {
+  if (stride == 0u64) { return currentMaximum }
+  val count = slice.len / stride
+  var best = currentMaximum
+  for (i in 0u64 until count) {
+    val order = inSliceU32(slice, i *% stride)
+    if (order > best) {
+      best = order
+    }
+  }
+  best
+}
+
+@noabort
+fun nextSceneOrderImpl(
+  quads: &Slice<U32>,
+  shadows: &Slice<U32>,
+  underlines: &Slice<U32>,
+  monochromeSprites: &Slice<U32>,
+  polychromeSprites: &Slice<U32>,
+  layers: &Slice<U32>,
+  pathFills: &Slice<U32>
+): U32 {
+  var maxOrder: U32 = 0u32
+  maxOrder = inMaxOrderInSlice(quads, IN_QUAD_STRIDE, maxOrder)
+  maxOrder = inMaxOrderInSlice(shadows, IN_SHADOW_STRIDE, maxOrder)
+  maxOrder = inMaxOrderInSlice(underlines, IN_UNDERLINE_STRIDE, maxOrder)
+  maxOrder = inMaxOrderInSlice(monochromeSprites, IN_MONO_SPRITE_STRIDE, maxOrder)
+  maxOrder = inMaxOrderInSlice(polychromeSprites, IN_POLY_SPRITE_STRIDE, maxOrder)
+  maxOrder = inMaxOrderInSlice(layers, IN_LAYER_STRIDE, maxOrder)
+  maxOrder = inMaxOrderInSlice(pathFills, IN_PATH_FILL_STRIDE, maxOrder)
+  inSatAddU32(maxOrder, 1u32)
+}
+
+@noabort
+private fun inScaleAndClampBounds(
+  boundsX: F32,
+  boundsY: F32,
+  boundsWidth: F32,
+  boundsHeight: F32,
+  scale: F32,
+  viewportWidth: F32,
+  viewportHeight: F32
+): (Bool, F32, F32, F32, F32) {
+  if (
+    !inF32IsFinite(boundsX) ||
+      !inF32IsFinite(boundsY) ||
+      !inF32IsFinite(boundsWidth) ||
+      !inF32IsFinite(boundsHeight) ||
+      boundsWidth <= 0.0f32 ||
+      boundsHeight <= 0.0f32
+  ) {
+    return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+  val left = inF32Clamp(boundsX * scale, 0.0f32, viewportWidth)
+  val top = inF32Clamp(boundsY * scale, 0.0f32, viewportHeight)
+  val right = inF32Clamp((boundsX + boundsWidth) * scale, 0.0f32, viewportWidth)
+  val bottom = inF32Clamp((boundsY + boundsHeight) * scale, 0.0f32, viewportHeight)
+  val width = right - left
+  val height = bottom - top
+  if (width >= 1.0f32 && height >= 1.0f32) {
+    (true, left, top, width, height)
+  } else {
+    (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+}
+
+@noabort
+private fun inWriteOverlayQuad(
+  outputQuads: &mut Slice<U32>,
+  emitted: &mut U32,
+  order: &mut U32,
+  clipIndex: U32,
+  boundsX: F32,
+  boundsY: F32,
+  boundsWidth: F32,
+  boundsHeight: F32,
+  backgroundRed: F32,
+  backgroundGreen: F32,
+  backgroundBlue: F32,
+  backgroundAlpha: F32,
+  borderRed: F32,
+  borderGreen: F32,
+  borderBlue: F32,
+  borderAlpha: F32,
+  borderWidth: F32
+) {
+  val base = emitted.toU64() *% IN_QUAD_STRIDE
+  if (base +% IN_QUAD_STRIDE > outputQuads.len) {
+    return
+  }
+  inSetSliceU32(outputQuads, base, order)
+  inSetSliceU32(outputQuads, base +% 1u64, clipIndex)
+  inSetSliceU32(outputQuads, base +% 2u64, 0u32)
+  inSetSliceU32(outputQuads, base +% 3u64, 0u32)
+  inSetSliceU32(outputQuads, base +% 4u64, boundsX.toBits())
+  inSetSliceU32(outputQuads, base +% 5u64, boundsY.toBits())
+  inSetSliceU32(outputQuads, base +% 6u64, boundsWidth.toBits())
+  inSetSliceU32(outputQuads, base +% 7u64, boundsHeight.toBits())
+  inSetSliceU32(outputQuads, base +% 8u64, backgroundRed.toBits())
+  inSetSliceU32(outputQuads, base +% 9u64, backgroundGreen.toBits())
+  inSetSliceU32(outputQuads, base +% 10u64, backgroundBlue.toBits())
+  inSetSliceU32(outputQuads, base +% 11u64, backgroundAlpha.toBits())
+  inSetSliceU32(outputQuads, base +% 12u64, borderRed.toBits())
+  inSetSliceU32(outputQuads, base +% 13u64, borderGreen.toBits())
+  inSetSliceU32(outputQuads, base +% 14u64, borderBlue.toBits())
+  inSetSliceU32(outputQuads, base +% 15u64, borderAlpha.toBits())
+  inSetSliceU32(outputQuads, base +% 16u64, 0u32)
+  inSetSliceU32(outputQuads, base +% 17u64, 0u32)
+  inSetSliceU32(outputQuads, base +% 18u64, 0u32)
+  inSetSliceU32(outputQuads, base +% 19u64, 0u32)
+  val borderWidthBits = borderWidth.toBits()
+  inSetSliceU32(outputQuads, base +% 20u64, borderWidthBits)
+  inSetSliceU32(outputQuads, base +% 21u64, borderWidthBits)
+  inSetSliceU32(outputQuads, base +% 22u64, borderWidthBits)
+  inSetSliceU32(outputQuads, base +% 23u64, borderWidthBits)
+  order = inSatAddU32(order, 1u32)
+  emitted = emitted +% 1u32
+}
+
+/// Composes overlay quads from compact snapshot wire:
+/// - `viewportWidth: U32, viewportHeight: U32`
+/// - `heatCount: U32, [x: I32, y: I32, width: U32, height: U32, heatBits: U32; heatCount]`
+/// - `rootCount: U32, [rootId: U64; rootCount]`
+/// - `nodeCount: U32, [nodeId: U64, status: U8, bounds: 4*U32, childCount: U32, [childId: U64]; nodeCount]`
+@noabort
+fun composeOverlayQuadsImpl(
+  snapshotWire: &Slice<U8>,
+  hasSelected: U32,
+  selectedId: U64,
+  showBounds: U32,
+  showHeatmap: U32,
+  scaleBits: U32,
+  clipIndex: U32,
+  startOrder: U32,
+  outputQuads: &mut Slice<U32>
+): U32 {
+  var position: U64 = 0u64
+  val (widthOk, viewportWidth) = inReadU32(snapshotWire, position)
+  val (heightOk, viewportHeight) = inReadU32(snapshotWire, position)
+  if (
+    !widthOk ||
+      !heightOk ||
+      viewportWidth == 0u32 ||
+      viewportHeight == 0u32 ||
+      (showBounds == 0u32 && showHeatmap == 0u32 && hasSelected == 0u32)
+  ) {
+    return 0u32
+  }
+
+  val rawScale = F32.fromBits(scaleBits)
+  val scale = if (inF32IsFinite(rawScale) && rawScale > 0.0f32) { rawScale } else { 1.0f32 }
+  val strokeScale = inF32Clamp(scale, 0.5f32, 4.0f32)
+  val viewportWidthFloat = viewportWidth.toU64().toF64().toF32()
+  val viewportHeightFloat = viewportHeight.toU64().toF64().toF32()
+
+  // Decode heatmap entries
+  val (heatCountOk, heatCount) = inReadU32(snapshotWire, position)
+  if (!heatCountOk) { return 0u32 }
+  var heatEntries = Buf<InHeatEntry>()
+  for (_index in 0u64 until heatCount.toU64()) {
+    val (xOk, x) = inReadI32(snapshotWire, position)
+    val (yOk, y) = inReadI32(snapshotWire, position)
+    val (entryWidthOk, entryWidth) = inReadU32(snapshotWire, position)
+    val (entryHeightOk, entryHeight) = inReadU32(snapshotWire, position)
+    val (heatBitsOk, heatBits) = inReadU32(snapshotWire, position)
+    if (!xOk || !yOk || !entryWidthOk || !entryHeightOk || !heatBitsOk) { return 0u32 }
+    heatEntries.push(InHeatEntry(x, y, entryWidth, entryHeight, heatBits, 0u32, 0u64))
+  }
+
+  // Decode root children & nodes
+  val (rootChildrenCountOk, rootChildrenCount) = inReadU32(snapshotWire, position)
+  if (
+    !rootChildrenCountOk ||
+      position > snapshotWire.len ||
+      (snapshotWire.len -% position) < rootChildrenCount.toU64() *% 8u64
+  ) {
+    return 0u32
+  }
+  var rootChildren = Buf<U64>()
+  for (_index in 0u64 until rootChildrenCount.toU64()) {
+    val (childOk, id) = inReadU64(snapshotWire, position)
+    if (childOk) { rootChildren.push(id) }
+  }
+
+  val (nodeCountOk, nodeCount) = inReadU32(snapshotWire, position)
+  if (!nodeCountOk) { return 0u32 }
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<InNode>()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+  val baseNode = inEmptyNode()
+  for (_index in 0u64 until nodeCount.toU64()) {
+    val (nodeIdOk, nodeId) = inReadU64(snapshotWire, position)
+    val (statusOk, status) = inReadU8(snapshotWire, position)
+    val (boundsXOk, boundsX) = inReadU32(snapshotWire, position)
+    val (boundsYOk, boundsY) = inReadU32(snapshotWire, position)
+    val (boundsWidthOk, boundsWidth) = inReadU32(snapshotWire, position)
+    val (boundsHeightOk, boundsHeight) = inReadU32(snapshotWire, position)
+    val (childCountOk, childCount) = inReadU32(snapshotWire, position)
+    if (
+      !nodeIdOk ||
+        !statusOk ||
+        !boundsXOk ||
+        !boundsYOk ||
+        !boundsWidthOk ||
+        !boundsHeightOk ||
+        !childCountOk ||
+        position > snapshotWire.len ||
+        (snapshotWire.len -% position) < childCount.toU64() *% 8u64
+    ) {
+      break
+    }
+    var childHead = IN_NONE
+    var childTail = IN_NONE
+    for (_childIndex in 0u64 until childCount.toU64()) {
+      val (childOk, childId) = inReadU64(snapshotWire, position)
+      if (childOk) {
+        val (nextHead, nextTail) =
+          inU64ListPush(u64Values, u64NextLinks, childHead, childTail, childId)
+        childHead = nextHead
+        childTail = nextTail
+      }
+    }
+    val slot = nodes.len
+    nodes.push(
+      baseNode.copy(
+        nodeId = nodeId,
+        status = status,
+        boundsXBits = boundsX,
+        boundsYBits = boundsY,
+        boundsWidthBits = boundsWidth,
+        boundsHeightBits = boundsHeight,
+        childHead = childHead,
+        childTail = childTail
+      )
+    )
+    nodeIndex.set(nodeId, slot)
+  }
+
+  var order = startOrder
+  var emitted: U32 = 0u32
+
+  // 1. Damage heatmap overlay quads (device-pixel rectangles)
+  if (showHeatmap != 0u32) {
+    for (i in 0u64 until heatEntries.len) {
+      val entry = inHeatAt(heatEntries, i)
+      val rawHeat = F32.fromBits(entry.heatBits)
+      if (entry.width != 0u32 && entry.height != 0u32 && inF32IsFinite(rawHeat)) {
+        val heat = inF32Clamp(rawHeat, 0.0f32, 1.0f32)
+        if (heat > 0.0f32) {
+          val left = inF32Clamp(entry.x.toI64().toF64().toF32(), 0.0f32, viewportWidthFloat)
+          val top = inF32Clamp(entry.y.toI64().toF64().toF32(), 0.0f32, viewportHeightFloat)
+          val right = inF32Clamp(
+            (entry.x.toI64() +% entry.width.toU64().truncI64()).toF64().toF32(),
+            0.0f32,
+            viewportWidthFloat
+          )
+          val bottom = inF32Clamp(
+            (entry.y.toI64() +% entry.height.toU64().truncI64()).toF64().toF32(),
+            0.0f32,
+            viewportHeightFloat
+          )
+          val quadWidth = right - left
+          val quadHeight = bottom - top
+          if (quadWidth >= 1.0f32 && quadHeight >= 1.0f32) {
+            val fillGreen = inF32Clamp(1.0f32 - heat * 0.78f32, 0.12f32, 0.92f32)
+            val fillAlpha = 0.14f32 + 0.34f32 * heat
+            val borderGreen = inF32Clamp(0.75f32 - heat * 0.65f32, 0.08f32, 0.75f32)
+            val borderAlpha = 0.55f32 + 0.40f32 * heat
+            inWriteOverlayQuad(
+              outputQuads,
+              emitted,
+              order,
+              clipIndex,
+              left,
+              top,
+              quadWidth,
+              quadHeight,
+              1.0f32,
+              fillGreen,
+              0.12f32,
+              fillAlpha,
+              1.0f32,
+              borderGreen,
+              0.10f32,
+              borderAlpha,
+              1.0f32 * strokeScale
+            )
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Node bounding-box outlines in paint order
+  if (showBounds != 0u32) {
+    val orderedIds = inCollectPaintOrder(rootChildren, nodeIndex, nodes, u64Values, u64NextLinks)
+    for (i in 0u64 until orderedIds.len) {
+      val id = inU64At(orderedIds, i)
+      if (!(hasSelected != 0u32 && selectedId == id)) {
+        val maybeSlot = nodeIndex.get(id)
+        if (maybeSlot != null) {
+          val node = inNodeAt(nodes, maybeSlot)
+          val (physicalOk, physicalX, physicalY, physicalWidth, physicalHeight) =
+            inScaleAndClampBounds(
+              F32.fromBits(node.boundsXBits),
+              F32.fromBits(node.boundsYBits),
+              F32.fromBits(node.boundsWidthBits),
+              F32.fromBits(node.boundsHeightBits),
+              scale,
+              viewportWidthFloat,
+              viewportHeightFloat
+            )
+          if (physicalOk) {
+            if (node.status == IN_STATUS_RETAINED) {
+              inWriteOverlayQuad(
+                outputQuads,
+                emitted,
+                order,
+                clipIndex,
+                physicalX,
+                physicalY,
+                physicalWidth,
+                physicalHeight,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                0.16f32,
+                0.84f32,
+                0.56f32,
+                0.78f32,
+                1.0f32 * strokeScale
+              )
+            } else {
+              inWriteOverlayQuad(
+                outputQuads,
+                emitted,
+                order,
+                clipIndex,
+                physicalX,
+                physicalY,
+                physicalWidth,
+                physicalHeight,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                0.0f32,
+                0.98f32,
+                0.58f32,
+                0.16f32,
+                0.85f32,
+                1.0f32 * strokeScale
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Selected node highlight drawn last (topmost)
+  if (hasSelected != 0u32) {
+    val maybeSlot = nodeIndex.get(selectedId)
+    if (maybeSlot != null) {
+      val node = inNodeAt(nodes, maybeSlot)
+      val (physicalOk, physicalX, physicalY, physicalWidth, physicalHeight) = inScaleAndClampBounds(
+        F32.fromBits(node.boundsXBits),
+        F32.fromBits(node.boundsYBits),
+        F32.fromBits(node.boundsWidthBits),
+        F32.fromBits(node.boundsHeightBits),
+        scale,
+        viewportWidthFloat,
+        viewportHeightFloat
+      )
+      if (physicalOk) {
+        inWriteOverlayQuad(
+          outputQuads,
+          emitted,
+          order,
+          clipIndex,
+          physicalX,
+          physicalY,
+          physicalWidth,
+          physicalHeight,
+          0.20f32,
+          0.62f32,
+          1.0f32,
+          0.22f32,
+          0.20f32,
+          0.66f32,
+          1.0f32,
+          0.98f32,
+          2.0f32 * strokeScale
+        )
+      }
+    }
+  }
+
+  emitted
+}
+
+test "inspector heatmap, geometry damage ratio, JSON float formatting, and ingest smoke" {
+  // Damage union ratio: two 100x100 rects overlapping by 50x100 in 400x300 = 15000 / 120000 = 0.125
+  var damage = Buf<InDamageRect>()
+  damage.push(InDamageRect(0i32, 0i32, 100u32, 100u32))
+  damage.push(InDamageRect(50i32, 0i32, 100u32, 100u32))
+  val ratio = inComputeDamageAreaRatio(damage, 400u32, 300u32)
+  check(ratio > 0.124f32 && ratio < 0.126f32)
+
+  // Heatmap decay + accumulation
+  var heat = Buf<InHeatEntry>()
+  inHeatmapRecordFrame(
+    (0.5f32).toBits(),
+    (0.4f32).toBits(),
+    (0.02f32).toBits(),
+    256u32,
+    1u64,
+    heat,
+    damage
+  )
+  check(heat.len == 2u64)
+  var secondDamage = Buf<InDamageRect>()
+  secondDamage.push(InDamageRect(0i32, 0i32, 100u32, 100u32))
+  inHeatmapRecordFrame(
+    (0.5f32).toBits(),
+    (0.4f32).toBits(),
+    (0.02f32).toBits(),
+    256u32,
+    2u64,
+    heat,
+    secondDamage
+  )
+  check(heat.len == 2u64)
+  val firstEntry = inHeatAt(heat, 0u64)
+  check(firstEntry.hits == 2u32)
+  val firstHeat = F32.fromBits(firstEntry.heatBits)
+  check(firstHeat > 0.599f32 && firstHeat < 0.601f32)
+
+  // JSON float formatting sanity
+  var jsonOutput = Bytes()
+  inPushJsonF32(jsonOutput, 0.125f32)
+  check(jsonOutput.len == 5u64) // "0.125"
+  var jsonZero = Bytes()
+  inPushJsonF32(jsonZero, 0.0f32)
+  check(jsonZero.len == 1u64 && jsonZero[0u64] == 48u8)
+}

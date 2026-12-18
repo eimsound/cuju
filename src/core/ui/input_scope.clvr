@@ -1,0 +1,322 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.tree.arena.*
+
+// How much of the frame's input reaches the content being built. Behind an open modal there is none;
+// content under a popup does not see a pointer over the popup, nor content that a container clips one
+// outside the container.
+
+// Where a hidden pointer is.
+internal fun pointerAway(): Point = Point(-1.0e9f32, -1.0e9f32)
+
+// Frame state that is not input.
+private fun inputBehindModal(real: &FrameInput): FrameInput =
+  frameInputEmpty().copy(
+    pointerLeave = true,
+    pointerCancel = true,
+    closeRequested = real.closeRequested,
+    timestampMilliseconds = real.timestampMilliseconds,
+    hadAnyEvent = real.hadAnyEvent,
+    fileDialogResults = real.fileDialogResults.share(),
+    imageDecodeResults = real.imageDecodeResults.share()
+  )
+
+private fun inputOfChrome(real: &FrameInput): FrameInput =
+  inputBehindModal(real).copy(
+    pointerMoved = real.pointerMoved,
+    pointerDown = real.pointerDown,
+    pointerUp = real.pointerUp,
+    pointerLeave = real.pointerLeave,
+    pointerCancel = real.pointerCancel,
+    pointerButton = real.pointerButton,
+    pointerClickCount = real.pointerClickCount,
+    pointerModifiers = real.pointerModifiers,
+    hasA11yAction = real.hasA11yAction,
+    a11yTargetId = real.a11yTargetId,
+    a11yAction = real.a11yAction,
+    a11yValue = real.a11yValue.share()
+  )
+
+internal fun inputOfReach(
+  real: &FrameInput,
+  reach: InputReach,
+  closingPress: Bool
+): FrameInput = when (reach) {
+  InputReach.All -> real.copy(pointerDown = real.pointerDown && !closingPress)
+  InputReach.Chrome -> inputOfChrome(real)
+  InputReach.None -> inputBehindModal(real)
+}
+
+private fun currentScope(ui: &Ui): InputScope =
+  InputScope(
+    ui.inputReach,
+    Point(ui.st.pointerX, ui.st.pointerY),
+    ui.st.pointerButtons,
+    Point(ui.input.pointerX, ui.input.pointerY),
+    Point(ui.input.scrollX, ui.input.scrollY)
+  )
+
+private fun hiddenScope(reach: InputReach, buttons: U32): InputScope {
+  val away = pointerAway()
+  InputScope(reach, away, buttons, away, away)
+}
+
+internal fun isPointerAway(ui: &Ui): Bool = ui.st.pointerX <= pointerAway().x
+
+private fun isWindowPointerAway(ui: &Ui): Bool {
+  val window = ui.inputScopes.get(0u64) ?: return false
+  window.pointer.x <= pointerAway().x
+}
+
+internal fun isWheelAway(ui: &Ui): Bool = ui.input.scrollX <= pointerAway().x
+
+// The whole window's scope, narrowed to `reach`.
+private fun windowScope(ui: &Ui, reach: InputReach): InputScope =
+  if (reach == InputReach.None) {
+    hiddenScope(reach, 0u32)
+  } else {
+    ui.inputScopes[0u64].copy(reach = reach)
+  }
+
+// Under a popup that has the pointer. The wheel has its own rule, see `wheelLayer`.
+private fun coveredScope(ui: &Ui): InputScope {
+  val away = pointerAway()
+  ui.inputScopes[0u64].copy(pointer = away, event = away)
+}
+
+// What a memo's body depends on. Distinguishes scope-masked pointers from a window pointer that
+// has not entered (or left) the window so the first pointer entry does not invalidate unrelated memos.
+internal fun uiInputMark(ui: &Ui): U32 =
+  ui.inputReach.discriminant.toU32() |
+  (if (isPointerAway(ui) && !isWindowPointerAway(ui)) { 0x100u32 } else { 0u32 }) |
+  (if (ui.st.pointerConsumed) { 0x200u32 } else { 0u32 }) |
+  (if (ui.st.scrollConsumed || isWheelAway(ui)) { 0x400u32 } else { 0u32 })
+
+// In place, see `fields.clvr`.
+private fun putPointer(state: &mut UiState, position: Point, buttons: U32) {
+  state = state.copy(pointerX = position.x, pointerY = position.y, pointerButtons = buttons)
+}
+
+private fun putPointerMaskState(
+  state: &mut UiState,
+  hoveredId: U64,
+  previousHoveredId: U64,
+  pointerConsumed: Bool,
+  scrollConsumed: Bool
+) {
+  state = state.copy(
+    hoveredId = hoveredId,
+    previousHoveredId = previousHoveredId,
+    pointerConsumed = pointerConsumed,
+    scrollConsumed = scrollConsumed
+  )
+}
+
+private fun putEvents(input: &mut FrameInput, event: Point, wheel: Point) {
+  input =
+    input.copy(pointerX = event.x, pointerY = event.y, scrollX = wheel.x, scrollY = wheel.y)
+}
+
+private fun clearModal(state: &mut UiState) {
+  state = state.copy(modalId = 0u64)
+}
+
+private fun dropA11yAction(input: &mut FrameInput) {
+  input = input.copy(hasA11yAction = false)
+}
+
+// The action of assistive technology has been carried out.
+internal fun uiConsumeA11yAction(ui: &mut Ui) {
+  dropA11yAction(ui.input)
+  dropA11yAction(ui.wholeInput[0u64])
+}
+
+// The one place that changes what content sees.
+private fun applyScope(ui: &mut Ui, scope: InputScope) {
+  if (ui.inputReach != scope.reach) {
+    val input = inputOfReach(ui.wholeInput[0u64], scope.reach, ui.st.closingPress)
+    uiPut(ui.input, input)
+    uiPut(ui.inputReach, scope.reach)
+  }
+  putPointer(ui.st, scope.pointer, scope.buttons)
+  putEvents(ui.input, scope.event, scope.wheel)
+}
+
+private fun pushInputScope(ui: &mut Ui) {
+  val scope = currentScope(ui)
+  ui.inputScopes.push(scope)
+}
+
+private fun popInputScope(ui: &mut Ui) {
+  if (ui.inputScopes.len <= 1u64) { return }
+  val top = ui.inputScopes.len - 1u64
+  val scope = ui.inputScopes[top]
+  ui.inputScopes.truncate(top)
+  applyScope(ui, scope)
+}
+
+// Starts the frame, with everything behind the modal `ui.st.modalId` if one is open.
+internal fun openInputScopes(ui: &mut Ui) {
+  pushInputScope(ui)
+  val scope = if (ui.st.modalId != 0u64) {
+    windowScope(ui, InputReach.None)
+  } else if (ui.pointerPopups.len > 0u64) {
+    coveredScope(ui)
+  } else {
+    return
+  }
+  applyScope(ui, scope)
+}
+
+// Back to the whole window's input, which the next frame starts from.
+internal fun closeInputScopes(ui: &mut Ui) {
+  val window = ui.inputScopes[0u64]
+  applyScope(ui, window)
+}
+
+// The modal or a popup is about to be built, in the node at `parent`. The modal takes input, and so does
+// what opens over it later in the frame.
+internal fun reachPopup(ui: &mut Ui, nodeId: U64, flags: U32, parent: U32) {
+  if (nodeId == ui.st.modalId) {
+    clearModal(ui.st)
+  } else if (ui.st.modalId != 0u64) {
+    return
+  }
+  val hasPointer =
+    ui.pointerPopups.len == 0u64 || uiFindU64Index(ui.pointerPopups, nodeId) != NODE_NONE
+  if (!hasPointer && !startsPopup(ui.arena, parent, flags)) { return }
+  applyScope(ui, if (hasPointer) { windowScope(ui, InputReach.All) } else { coveredScope(ui) })
+}
+
+// Whether content sees the pointer that the container `nodeId`, at `bounds`, clips. It does when the
+// pointer is inside, and while a button that was pressed there is held: the container may move meanwhile.
+internal fun clipShowsPointer(ui: &mut Ui, nodeId: U64, bounds: Rect?): Bool {
+  if (uiFindU64Index(ui.heldClips, nodeId) != NODE_NONE) { return true }
+  if (bounds != null && !rectContains(bounds, ui.st.pointerX, ui.st.pointerY)) { return false }
+  if (ui.input.pointerDown) { ui.heldClips.push(nodeId) }
+  true
+}
+
+// Content of a container that clips it.
+internal fun beginClippedInput(ui: &mut Ui, nodeId: U64, hint: U32) {
+  pushInputScope(ui)
+  if (isPointerAway(ui)) { return }
+  val bounds = lastBounds(ui, nodeId, hint)
+  if (!clipShowsPointer(ui, nodeId, bounds)) {
+    applyScope(ui, hiddenScope(ui.inputReach, ui.st.pointerButtons))
+  }
+}
+
+internal fun endClippedInput(ui: &mut Ui) {
+  popInputScope(ui)
+}
+
+// Bounds of the node in the last frame, in which it was probably at `hint`. On the mount frame
+// (when absent from `previousArena`), falls back to the current-frame provisional bounds for
+// non-settling nodes with positive size so clipping and `uiInputMark` agree across frames 0 and 1.
+private fun lastBounds(ui: &Ui, nodeId: U64, hint: U32): Rect? {
+  val guess = ui.previousArena.nodes.get(hint.toU64())
+  if (guess != null && guess.nodeId == nodeId) { return Some(rectFromBits(guess.boundsBits)) }
+  val previousNode =
+    ui.previousArena.nodes.get(arenaFindByNodeId(ui.previousArena, nodeId).toU64())
+  if (previousNode != null) { return Some(rectFromBits(previousNode.boundsBits)) }
+  // Mount-frame provisional-bounds fallback when the node was not present in `previousArena`.
+  val current = ui.arena.nodes.get(hint.toU64())
+  if (
+    current != null && current.nodeId == nodeId && (current.flags & NODE_FLAG_SETTLES) == 0u32
+  ) {
+    val bounds = rectFromBits(current.boundsBits)
+    if (bounds.width > 0.0f32 && bounds.height > 0.0f32) {
+      return Some(bounds)
+    }
+  }
+  null
+}
+
+impl Ui {
+  /// Marks the current frame's assistive-technology action as handled.
+  fun consumeA11yAction(&mut this) {
+    uiConsumeA11yAction(this)
+  }
+
+  /// Between this and `endPopupInput`, code sees the input a popup would: the containers around it do
+  /// not clip the pointer. `beginOverlay` does the same, so only tests made before it need this.
+  fun beginPopupInput(&mut this) {
+    pushInputScope(this)
+    val reach = if (this.st.modalId != 0u64) { InputReach.None } else { InputReach.All }
+    applyScope(this, windowScope(this, reach))
+  }
+
+  fun endPopupInput(&mut this) {
+    popInputScope(this)
+  }
+
+  /// Between this and `endWindowChrome`, clicks work behind a modal as well, and during a
+  /// popup-closing press: for the buttons of the window itself and the part that moves it.
+  fun beginWindowChrome(&mut this) {
+    pushInputScope(this)
+    val popupIsClosing = this.st.closingPress && this.pointerPopups.len == 0u64
+    if (this.inputReach != InputReach.None && !popupIsClosing) { return }
+    uiCountLivePart(this.st)
+    val window = windowScope(this, InputReach.Chrome)
+    val modal = topModal(this.previousArena)
+    val hit = arenaHitTestInteractive(this.previousArena, window.pointer.x, window.pointer.y)
+    val covered =
+      modal != NODE_NONE && hit != NODE_NONE && isInFrontOfModal(this.previousArena, modal, hit)
+    applyScope(
+      this,
+      if (covered) { hiddenScope(InputReach.Chrome, window.buttons) } else { window }
+    )
+  }
+
+  fun endWindowChrome(&mut this) {
+    popInputScope(this)
+  }
+
+  /// Runs `body` with pointer coordinates, hover, and pointer consumption masked out when
+  /// `masked` is true; when `maskScroll` is also true, scroll wheel input is masked as well.
+  /// When `masked` is false, `body` runs directly with zero scope overhead.
+  fun withPointerMasked(
+    &mut this,
+    masked: Bool,
+    maskScroll: Bool = false,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    if (!masked) {
+      body(this)
+    } else {
+      pushInputScope(this)
+      val savedHoveredId = this.st.hoveredId
+      val savedPreviousHoveredId = this.st.previousHoveredId
+      val savedPointerConsumed = this.st.pointerConsumed
+      val savedScrollConsumed = this.st.scrollConsumed
+      val away = pointerAway()
+      val current = currentScope(this)
+      val maskedScope = current.copy(
+        pointer = away,
+        event = away,
+        wheel = if (maskScroll) { away } else { current.wheel }
+      )
+      applyScope(this, maskedScope)
+      putPointerMaskState(
+        this.st,
+        0u64,
+        0u64,
+        true,
+        if (maskScroll) { true } else { savedScrollConsumed }
+      )
+      body(this)
+      popInputScope(this)
+      val restoredScrollConsumed =
+        if (maskScroll) { savedScrollConsumed } else { this.st.scrollConsumed }
+      putPointerMaskState(
+        this.st,
+        savedHoveredId,
+        savedPreviousHoveredId,
+        savedPointerConsumed,
+        restoredScrollConsumed
+      )
+    }
+  }
+}

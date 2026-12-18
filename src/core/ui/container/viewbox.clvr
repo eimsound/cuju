@@ -1,0 +1,139 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Uniformly scaled viewbox container.
+
+// Extent the content may grow to: a positive size as given, otherwise unbounded when the other axis
+// is fixed, otherwise what the parent has left. Negative and NaN sizes give 0.
+private fun viewboxAvailExtent(extent: F32, otherIsFixed: Bool, parentAvailable: F32): F32 =
+  if (f32IsFinite(extent) && extent > 0.0f32) {
+    extent
+  } else if (!f32IsFinite(extent) && extent > 0.0f32) {
+    f32PosInf()
+  } else if (extent == 0.0f32) {
+    if (otherIsFixed) { f32PosInf() } else { parentAvailable }
+  } else {
+    0.0f32
+  }
+
+private fun setViewboxOptions(
+  ui: &mut Ui,
+  stretch: StretchMode,
+  direction: StretchDirection,
+  alignX: F32,
+  alignY: F32,
+  available: Size
+) {
+  if (ui.containerStack.len == 0u64) { return }
+  val topIndex = ui.containerStack.len - 1u64
+  val top = ui.containerStack[topIndex].share()
+  val viewbox = top.viewboxData
+  if (viewbox == null) { return }
+  ui.containerStack[topIndex] = top.copy(
+    absoluteData = top.absoluteData.share(),
+    relativeData = top.relativeData.share(),
+    viewboxData = Some(
+      viewbox.copy(
+        stretch = stretch,
+        direction = direction,
+        alignX = alignX,
+        alignY = alignY,
+        availableWidth = available.width,
+        availableHeight = available.height
+      )
+    )
+  )
+}
+
+// Map live pointer coordinates through previous frame's Viewbox inverse transform
+// so immediate-mode interactive checks inside `body` (e.g. button hover/slider drag)
+// agree with `arenaHitTestImpl` and respect clipped bounds.
+// Returns whether the pointer was mapped and has to be restored after the body.
+private fun mapPointerIntoViewbox(ui: &mut Ui, viewboxNodeId: U64): Bool {
+  if (isPointerAway(ui)) { return false }
+  val previousIndex = arenaFindByNodeId(ui.previousArena, viewboxNodeId)
+  if (previousIndex == NODE_NONE || previousIndex.toU64() >= ui.previousArena.nodes.len) {
+    return false
+  }
+  val node = ui.previousArena.nodes[previousIndex.toU64()]
+  if ((node.flags & NODE_FLAG_TRANSFORM) == 0u32) { return false }
+  val scale = bitsToF32(node.transformScaleBits)
+  val translateX = bitsToF32(node.transformTranslateXBits)
+  val translateY = bitsToF32(node.transformTranslateYBits)
+  if (
+    !(f32IsFinite(scale) && scale > 0.0f32 && f32IsFinite(translateX) && f32IsFinite(translateY))
+  ) {
+    return false
+  }
+  val clips = (node.flags & NODE_FLAG_CLIP) != 0u32
+  val position =
+    if (clips && !clipShowsPointer(ui, viewboxNodeId, Some(rectFromBits(node.boundsBits)))) {
+      pointerAway()
+    } else {
+      Point((ui.st.pointerX - translateX) / scale, (ui.st.pointerY - translateY) / scale)
+    }
+  uiPutPointer(ui.st, position)
+  true
+}
+
+impl Ui {
+  fun viewbox(
+    &mut this,
+    id: String,
+    width: F32 = 0.0f32,
+    height: F32 = 0.0f32,
+    stretch: StretchMode? = null,
+    direction: StretchDirection? = null,
+    alignX: F32 = 0.5f32,
+    alignY: F32 = 0.5f32,
+    clip: Bool = true,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val effectiveStretch = stretch ?: StretchMode.Uniform
+    val effectiveDirection = direction ?: StretchDirection.Both
+    val effectiveId = if (id.len > 0u64) { id.share() } else { "viewbox" }
+    val widthPositive = f32IsFinite(width) && width > 0.0f32
+    val heightPositive = f32IsFinite(height) && height > 0.0f32
+    val viewboxAvailableWidth = viewboxAvailExtent(width, heightPositive, availableWidth())
+    val viewboxAvailableHeight = viewboxAvailExtent(height, widthPositive, availableHeight())
+    val initialWidth = if (widthPositive) { width } else { 0.0f32 }
+    val initialHeight = if (heightPositive) { height } else { 0.0f32 }
+    val spanStart = sceneBeginSpan(this.scene)
+    val viewboxNodeId = uiBeginContainer(
+      this,
+      effectiveId,
+      ContainerSpec(
+        kind = ContainerKind.Viewbox,
+        width = initialWidth,
+        height = initialHeight,
+        clip = clip
+      )
+    )
+    setViewboxOptions(
+      this,
+      effectiveStretch,
+      effectiveDirection,
+      alignX,
+      alignY,
+      Size(viewboxAvailableWidth, viewboxAvailableHeight)
+    )
+    val containerArenaIndex = currentArenaParent()
+    val savedPointer = Point(this.st.pointerX, this.st.pointerY)
+    val pointerTransformed = mapPointerIntoViewbox(this, viewboxNodeId)
+
+    body(this)
+
+    if (pointerTransformed) {
+      uiPutPointer(this.st, savedPointer)
+    }
+    val _ = uiEndContainer(this, true)
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+}

@@ -1,0 +1,846 @@
+package cuju.testing.clever
+
+// Transactional `PaintSinkRecorder` batch validation and retained node tree transition engine.
+
+@noabort
+private fun psBufContainsU64(buffer: &Buf<U64>, target: U64): Bool {
+  for (i in 0u64 until buffer.len) {
+    if (psU64ValAt(buffer, i) == target) { return true }
+  }
+  false
+}
+
+@noabort
+private fun psBufRetainNeq(buffer: &Buf<U64>, dropId: U64): Buf<U64> {
+  var output = Buf<U64>()
+  for (i in 0u64 until buffer.len) {
+    val value = psU64ValAt(buffer, i)
+    if (value != dropId) {
+      output.push(value)
+    }
+  }
+  output
+}
+
+@noabort
+private fun psHoldsNode(nodeIndex: &Map<U64, U64>, nodes: &Buf<PsNode>, nodeId: U64): Bool {
+  val maybeSlot = nodeIndex.get(nodeId)
+  if (maybeSlot == null) { return false }
+  psNodeAt(nodes, maybeSlot).alive
+}
+
+@noabort
+private fun psSubtreeContainsAny(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<PsNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  targets: &Buf<U64>
+): Bool {
+  if (targets.len == 0u64) { return false }
+  if (psBufContainsU64(targets, rootId)) { return true }
+  val maybeRootSlot = nodeIndex.get(rootId)
+  if (maybeRootSlot == null) { return false }
+  if (!psNodeAt(nodes, maybeRootSlot).alive) { return false }
+
+  var stack = Buf<U64>()
+  var visited = Set<U64>()
+  visited.add(rootId)
+  stack.push(rootId)
+  // Every stack push inserts a distinct alive node from `nodes`, so total pops <= nodes.len.
+  val exactBound = nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val top = stack.pop()
+    if (top == null) { break }
+    val maybeSlot = nodeIndex.get(top)
+    if (maybeSlot != null) {
+      val node = psNodeAt(nodes, maybeSlot)
+      if (node.alive) {
+        val children = psListU64ToBuf(u64Values, u64NextLinks, node.childHead)
+        for (i in 0u64 until children.len) {
+          val childId = psU64ValAt(children, i)
+          if (psBufContainsU64(targets, childId)) { return true }
+          if (!visited.contains(childId)) {
+            val maybeChildSlot = nodeIndex.get(childId)
+            if (maybeChildSlot != null) {
+              if (psNodeAt(nodes, maybeChildSlot).alive) {
+                visited.add(childId)
+                stack.push(childId)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+@noabort
+private fun psMarkSubtreeDead(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<PsNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  startId: U64
+) {
+  val maybeStartSlot = nodeIndex.get(startId)
+  if (maybeStartSlot == null) { return }
+  val startSlot = maybeStartSlot
+  val startNode = psNodeAt(nodes, startSlot)
+  if (!startNode.alive) { return }
+
+  var headStack = Buf<U32>()
+  if (startNode.childHead != PS_NONE) {
+    headStack.push(startNode.childHead)
+  }
+  psSetNode(
+    nodes,
+    startSlot,
+    startNode.copy(
+      alive = false,
+      childHead = PS_NONE,
+      childTail = PS_NONE,
+      previousHead = PS_NONE,
+      previousTail = PS_NONE
+    )
+  )
+
+  // Every push transitions one distinct node in `nodes` from alive -> dead, so pops <= nodes.len.
+  val exactBound = nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val maybeHead = headStack.pop()
+    if (maybeHead == null) { break }
+    val children = psListU64ToBuf(u64Values, u64NextLinks, maybeHead)
+    for (i in 0u64 until children.len) {
+      val childId = psU64ValAt(children, i)
+      val maybeChildSlot = nodeIndex.get(childId)
+      if (maybeChildSlot != null) {
+        val childSlot = maybeChildSlot
+        val child = psNodeAt(nodes, childSlot)
+        if (child.alive) {
+          if (child.childHead != PS_NONE) {
+            headStack.push(child.childHead)
+          }
+          psSetNode(
+            nodes,
+            childSlot,
+            child.copy(
+              alive = false,
+              childHead = PS_NONE,
+              childTail = PS_NONE,
+              previousHead = PS_NONE,
+              previousTail = PS_NONE
+            )
+          )
+        }
+      }
+    }
+  }
+}
+
+@noabort
+private fun psDetachNode(
+  rootChildren: &mut Buf<U64>,
+  rootPreviousChildren: &mut Buf<U64>,
+  nodes: &mut Buf<PsNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &mut Buf<U32>,
+  nodeId: U64
+) {
+  rootChildren = psBufRetainNeq(rootChildren, nodeId)
+  rootPreviousChildren = psBufRetainNeq(rootPreviousChildren, nodeId)
+  for (slot in 0u64 until nodes.len) {
+    val node = psNodeAt(nodes, slot)
+    val (childHead, childTail) = psListU64RetainNeq(u64Values, u64NextLinks, node.childHead, nodeId)
+    val (previousHead, previousTail) =
+      psListU64RetainNeq(u64Values, u64NextLinks, node.previousHead, nodeId)
+    psSetNode(
+      nodes,
+      slot,
+      node.copy(
+        childHead = childHead,
+        childTail = childTail,
+        previousHead = previousHead,
+        previousTail = previousTail
+      )
+    )
+  }
+}
+
+@noabort
+private fun psShiftAndTouchRetainedSubtree(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<PsNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  newXBits: U32,
+  newYBits: U32,
+  frameId: U64
+) {
+  val maybeRootSlot = nodeIndex.get(rootId)
+  if (maybeRootSlot == null) { return }
+  val rootSlot = maybeRootSlot
+  val root = psNodeAt(nodes, rootSlot)
+  val newX = F32.fromBits(newXBits)
+  val newY = F32.fromBits(newYBits)
+  val dx = newX - F32.fromBits(root.xBits)
+  val dy = newY - F32.fromBits(root.yBits)
+  val rootChildren = psListU64ToBuf(u64Values, u64NextLinks, root.childHead)
+  psSetNode(
+    nodes,
+    rootSlot,
+    root.copy(
+      xBits = newXBits,
+      yBits = newYBits,
+      lastVisitedFrame = frameId,
+      retainCount = root.retainCount +% 1u64
+    )
+  )
+
+  var visited = Set<U64>()
+  visited.add(rootId)
+  var stack = Buf<U64>()
+  for (i in 0u64 until rootChildren.len) {
+    val childId = psU64ValAt(rootChildren, i)
+    if (!visited.contains(childId)) {
+      val maybeChildSlot = nodeIndex.get(childId)
+      if (maybeChildSlot != null) {
+        if (psNodeAt(nodes, maybeChildSlot).alive) {
+          visited.add(childId)
+          stack.push(childId)
+        }
+      }
+    }
+  }
+
+  // Every stack push inserts a distinct alive node from `nodes`, so total pops <= nodes.len.
+  val exactBound = nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val top = stack.pop()
+    if (top == null) { break }
+    val childId = top
+    val maybeChildSlot = nodeIndex.get(childId)
+    if (maybeChildSlot != null) {
+      val childSlot = maybeChildSlot
+      val child = psNodeAt(nodes, childSlot)
+      if (child.alive) {
+        val childXBits = (F32.fromBits(child.xBits) + dx).toBits()
+        val childYBits = (F32.fromBits(child.yBits) + dy).toBits()
+        val grandchildren = psListU64ToBuf(u64Values, u64NextLinks, child.childHead)
+        psSetNode(
+          nodes,
+          childSlot,
+          child.copy(xBits = childXBits, yBits = childYBits, lastVisitedFrame = frameId)
+        )
+        for (i in 0u64 until grandchildren.len) {
+          val grandchildId = psU64ValAt(grandchildren, i)
+          if (!visited.contains(grandchildId)) {
+            val maybeGrandchildSlot = nodeIndex.get(grandchildId)
+            if (maybeGrandchildSlot != null) {
+              if (psNodeAt(nodes, maybeGrandchildSlot).alive) {
+                visited.add(grandchildId)
+                stack.push(grandchildId)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@noabort
+private fun psMarkUnvisitedDead(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<PsNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  nodeIds: &Buf<U64>,
+  frameId: U64
+) {
+  for (i in 0u64 until nodeIds.len) {
+    val nodeId = psU64ValAt(nodeIds, i)
+    val maybeSlot = nodeIndex.get(nodeId)
+    val visited = if (maybeSlot != null) {
+      psNodeAt(nodes, maybeSlot).lastVisitedFrame == frameId
+    } else {
+      false
+    }
+    if (!visited) {
+      psMarkSubtreeDead(nodeIndex, nodes, u64Values, u64NextLinks, nodeId)
+    }
+  }
+}
+
+@noabort
+private fun psRecordOpOnCurrent(
+  nodeStack: &Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<PsNode>,
+  u32Values: &mut Buf<U32>,
+  u32NextLinks: &mut Buf<U32>,
+  rootOperationIndices: &mut Buf<U32>,
+  operationIndex: U32
+) {
+  if (nodeStack.len > 0u64) {
+    val topId = psU64ValAt(nodeStack, nodeStack.len -% 1u64)
+    val maybeSlot = nodeIndex.get(topId)
+    if (maybeSlot != null) {
+      val slot = maybeSlot
+      val node = psNodeAt(nodes, slot)
+      val (nextHead, nextTail) =
+        psListU32Push(
+          u32Values,
+          u32NextLinks,
+          node.operationHead,
+          node.operationTail,
+          operationIndex
+        )
+      psSetNode(
+        nodes,
+        slot,
+        node.copy(
+          operationCount = node.operationCount +% 1u32,
+          operationHead = nextHead,
+          operationTail = nextTail
+        )
+      )
+    }
+  } else {
+    rootOperationIndices.push(operationIndex)
+  }
+}
+
+@noabort
+private fun psLinkChildNode(
+  nodeStack: &Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<PsNode>,
+  u64Values: &mut Buf<U64>,
+  u64NextLinks: &mut Buf<U32>,
+  rootChildren: &mut Buf<U64>,
+  sawRootStructure: &mut Bool,
+  nodeId: U64
+) {
+  if (nodeStack.len > 0u64) {
+    val parentId = psU64ValAt(nodeStack, nodeStack.len -% 1u64)
+    val maybeSlot = nodeIndex.get(parentId)
+    if (maybeSlot != null) {
+      val slot = maybeSlot
+      val parent = psNodeAt(nodes, slot)
+      val (nextHead, nextTail) =
+        psListU64Push(u64Values, u64NextLinks, parent.childHead, parent.childTail, nodeId)
+      psSetNode(nodes, slot, parent.copy(childHead = nextHead, childTail = nextTail))
+    }
+  } else {
+    sawRootStructure = true
+    rootChildren.push(nodeId)
+  }
+}
+
+@noabort
+private fun psFmtMismatchErr(operationName: &String, index: U32, openLabel: &String): Bytes {
+  var bytes = Bytes()
+  psPushAscii(bytes, "PaintOp::")
+  psPushAscii(bytes, operationName)
+  psPushAscii(bytes, " at index ")
+  psPushU64Dec(bytes, index.toU64())
+  psPushAscii(bytes, " mismatches open ")
+  psPushAscii(bytes, openLabel)
+  psPushAscii(bytes, " scope")
+  bytes
+}
+
+@noabort
+private fun psFmtUnbalancedErr(operationName: &String, index: U32): Bytes {
+  var bytes = Bytes()
+  psPushAscii(bytes, "unbalanced PaintOp::")
+  psPushAscii(bytes, operationName)
+  psPushAscii(bytes, " at index ")
+  psPushU64Dec(bytes, index.toU64())
+  bytes
+}
+
+@noabort
+private fun psFmtUnclosedErr(openLabel: &String, depth: U64): Bytes {
+  var bytes = Bytes()
+  psPushAscii(bytes, "unclosed PaintOp::")
+  psPushAscii(bytes, openLabel)
+  psPushAscii(bytes, " scope at end of batch (depth=")
+  psPushU64Dec(bytes, depth)
+  psPushAscii(bytes, ")")
+  bytes
+}
+
+@noabort
+private fun psFmtResetInScopeErr(index: U32, openLabel: &String, depth: U64): Bytes {
+  var bytes = Bytes()
+  psPushAscii(bytes, "PaintOp::Reset at index ")
+  psPushU64Dec(bytes, index.toU64())
+  psPushAscii(bytes, " inside open ")
+  psPushAscii(bytes, openLabel)
+  psPushAscii(bytes, " scope (depth=")
+  psPushU64Dec(bytes, depth)
+  psPushAscii(bytes, ")")
+  bytes
+}
+
+@noabort
+private fun psFmtNodeErr(
+  operationName: &String,
+  nodeId: U64,
+  index: U32,
+  tail: &String,
+  appendId: Bool
+): Bytes {
+  var bytes = Bytes()
+  psPushAscii(bytes, "PaintOp::")
+  psPushAscii(bytes, operationName)
+  psPushAscii(bytes, "(")
+  psPushU64Dec(bytes, nodeId)
+  psPushAscii(bytes, ") at index ")
+  psPushU64Dec(bytes, index.toU64())
+  psPushAscii(bytes, tail)
+  if (appendId) {
+    psPushU64Dec(bytes, nodeId)
+  }
+  bytes
+}
+
+@noabort
+fun applyBatchImpl(stateWire: &Slice<U8>, batchWire: &Slice<U8>): Bytes {
+  var rootPreviousChildren = Buf<U64>()
+  var discardedPrevious = Buf<U64>()
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<PsNode>()
+  var stringPool = Bytes()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+  var u32Values = Buf<U32>()
+  var u32NextLinks = Buf<U32>()
+
+  val (stateOk, decoded) = psDecodeState(
+    stateWire,
+    rootPreviousChildren,
+    discardedPrevious,
+    nodeIndex,
+    nodes,
+    stringPool,
+    u64Values,
+    u64NextLinks
+  )
+  if (!stateOk) {
+    var error = Bytes()
+    psPushAscii(error, "malformed recorder state wire")
+    return psEncodeError(error)
+  }
+
+  var position: U64 = 0u64
+  val (countOk, operationCount) = psReadU32(batchWire, position)
+  if (!countOk) {
+    var error = Bytes()
+    psPushAscii(error, "malformed paint op batch wire")
+    return psEncodeError(error)
+  }
+
+  val frameId = decoded.frameCount +% 1u64
+  var resetCount = decoded.resetCount
+  var beginNodeCount: U64 = 0u64
+  var retainNodeCount: U64 = 0u64
+  var dropNodeCount: U64 = 0u64
+  var totalBeginCount = decoded.totalBeginCount
+  var totalRetainCount = decoded.totalRetainCount
+  var totalDropCount = decoded.totalDropCount
+  var hasLastClear = decoded.hasLastClear
+  var lastClear = decoded.lastClear
+
+  var rootChildren = Buf<U64>()
+  var rootOperationIndices = Buf<U32>()
+
+  var scopeTags = Bytes()
+  var scopeNodeIds = Buf<U64>()
+  var nodeStack = Buf<U64>()
+  var sawRootStructure = false
+  var hasResetInBatch = false
+  var lastResetOperationIndex: U32 = 0u32
+
+  for (indexU64 in 0u64 until operationCount.toU64()) {
+    val index = indexU64.truncU32()
+    val (tagOk, tag) = psReadU8(batchWire, position)
+    if (!tagOk) {
+      var error = Bytes()
+      psPushAscii(error, "truncated paint op batch wire")
+      return psEncodeError(error)
+    }
+
+    if (tag == PS_OP_RESET) {
+      if (scopeTags.len > 0u64) {
+        val topTag = psBytesU8(scopeTags, scopeTags.len -% 1u64)
+        val label = psScopeLabel(topTag)
+        val message = psFmtResetInScopeErr(index, label, scopeTags.len)
+        return psEncodeError(message)
+      }
+      resetCount = resetCount +% 1u64
+      rootChildren = Buf<U64>()
+      rootPreviousChildren = Buf<U64>()
+      rootOperationIndices = Buf<U32>()
+      nodeIndex = Map<U64, U64>()
+      nodes = Buf<PsNode>()
+      stringPool = Bytes()
+      u64Values = Buf<U64>()
+      u64NextLinks = Buf<U32>()
+      u32Values = Buf<U32>()
+      u32NextLinks = Buf<U32>()
+      sawRootStructure = false
+      hasResetInBatch = true
+      lastResetOperationIndex = index
+    } else if (tag == PS_OP_FRAME_CLEAR) {
+      val (rgba8Ok, rgba8) = psReadU32(batchWire, position)
+      val (scaleOk, scaleBits) = psReadU32(batchWire, position)
+      val (widthOk, widthPixels) = psReadU32(batchWire, position)
+      val (heightOk, heightPixels) = psReadU32(batchWire, position)
+      if (!rgba8Ok || !scaleOk || !widthOk || !heightOk) {
+        var error = Bytes()
+        psPushAscii(error, "truncated FrameClear wire")
+        return psEncodeError(error)
+      }
+      hasLastClear = true
+      lastClear = PsClear(rgba8, scaleBits, widthPixels, heightPixels)
+    } else if (tag == PS_OP_BEGIN_NODE) {
+      val (nodeIdOk, nodeId) = psReadU64(batchWire, position)
+      val (xOk, xBits) = psReadU32(batchWire, position)
+      val (yOk, yBits) = psReadU32(batchWire, position)
+      val (widthOk, widthBits) = psReadU32(batchWire, position)
+      val (heightOk, heightBits) = psReadU32(batchWire, position)
+      val (testIdOk, testIdOffset, testIdLength) =
+        psReadStrIntoPool(batchWire, position, stringPool)
+      if (!nodeIdOk || !xOk || !yOk || !widthOk || !heightOk || !testIdOk) {
+        var error = Bytes()
+        psPushAscii(error, "truncated BeginNode wire")
+        return psEncodeError(error)
+      }
+      if (psBufContainsU64(nodeStack, nodeId)) {
+        val message =
+          psFmtNodeErr("BeginNode", nodeId, index, " cannot nest inside active ancestor ", true)
+        return psEncodeError(message)
+      }
+      beginNodeCount = beginNodeCount +% 1u64
+      totalBeginCount = totalBeginCount +% 1u64
+      psLinkChildNode(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        rootChildren,
+        sawRootStructure,
+        nodeId
+      )
+
+      val maybeSlot = nodeIndex.get(nodeId)
+      if (maybeSlot != null) {
+        val slot = maybeSlot
+        val existing = psNodeAt(nodes, slot)
+        psSetNode(
+          nodes,
+          slot,
+          PsNode(
+            nodeId,
+            testIdOffset,
+            testIdLength,
+            xBits,
+            yBits,
+            widthBits,
+            heightBits,
+            true,
+            frameId,
+            existing.beginCount +% 1u64,
+            existing.retainCount,
+            0u32,
+            true,
+            PS_NONE,
+            PS_NONE,
+            PS_NONE,
+            PS_NONE,
+            existing.childHead,
+            existing.childTail
+          )
+        )
+      } else {
+        val slot = nodes.len
+        nodes.push(
+          PsNode(
+            nodeId,
+            testIdOffset,
+            testIdLength,
+            xBits,
+            yBits,
+            widthBits,
+            heightBits,
+            true,
+            frameId,
+            1u64,
+            0u64,
+            0u32,
+            true,
+            PS_NONE,
+            PS_NONE,
+            PS_NONE,
+            PS_NONE,
+            PS_NONE,
+            PS_NONE
+          )
+        )
+        nodeIndex.set(nodeId, slot)
+      }
+      nodeStack.push(nodeId)
+      scopeTags.push(PS_SCOPE_NODE)
+      scopeNodeIds.push(nodeId)
+    } else if (tag == PS_OP_END_NODE) {
+      val poppedTag = scopeTags.pop()
+      val poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) {
+        val message = psFmtUnbalancedErr("EndNode", index)
+        return psEncodeError(message)
+      }
+      val kind = poppedTag
+      if (kind != PS_SCOPE_NODE) {
+        val message = psFmtMismatchErr("EndNode", index, psScopeLabel(kind))
+        return psEncodeError(message)
+      }
+      val expectedId = poppedId ?: 0u64
+      val poppedNode = nodeStack.pop()
+      val finishedId = poppedNode ?: expectedId
+      val maybeSlot = nodeIndex.get(finishedId)
+      if (maybeSlot != null) {
+        val slot = maybeSlot
+        val finished = psNodeAt(nodes, slot)
+        val stale = psListU64ToBuf(u64Values, u64NextLinks, finished.previousHead)
+        psSetNode(nodes, slot, finished.copy(previousHead = PS_NONE, previousTail = PS_NONE))
+        psMarkUnvisitedDead(nodeIndex, nodes, u64Values, u64NextLinks, stale, frameId)
+      }
+    } else if (tag == PS_OP_RETAIN_NODE) {
+      val (nodeIdOk, nodeId) = psReadU64(batchWire, position)
+      val (xOk, xBits) = psReadU32(batchWire, position)
+      val (yOk, yBits) = psReadU32(batchWire, position)
+      if (!nodeIdOk || !xOk || !yOk) {
+        var error = Bytes()
+        psPushAscii(error, "truncated RetainNode wire")
+        return psEncodeError(error)
+      }
+      if (psBufContainsU64(nodeStack, nodeId)) {
+        val message =
+          psFmtNodeErr("RetainNode", nodeId, index, " cannot reference active ancestor ", true)
+        return psEncodeError(message)
+      }
+      if (!psHoldsNode(nodeIndex, nodes, nodeId)) {
+        val message =
+          psFmtNodeErr("RetainNode", nodeId, index, " references unknown or dead node", false)
+        return psEncodeError(message)
+      }
+      if (psSubtreeContainsAny(nodeIndex, nodes, u64Values, u64NextLinks, nodeId, nodeStack)) {
+        val message =
+          psFmtNodeErr("RetainNode", nodeId, index, " would create an ancestor cycle", false)
+        return psEncodeError(message)
+      }
+      retainNodeCount = retainNodeCount +% 1u64
+      totalRetainCount = totalRetainCount +% 1u64
+      psLinkChildNode(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        rootChildren,
+        sawRootStructure,
+        nodeId
+      )
+      psShiftAndTouchRetainedSubtree(
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        nodeId,
+        xBits,
+        yBits,
+        frameId
+      )
+    } else if (tag == PS_OP_DROP_NODE) {
+      val (nodeIdOk, nodeId) = psReadU64(batchWire, position)
+      if (!nodeIdOk) {
+        var error = Bytes()
+        psPushAscii(error, "truncated DropNode wire")
+        return psEncodeError(error)
+      }
+      if (psBufContainsU64(nodeStack, nodeId)) {
+        val message =
+          psFmtNodeErr("DropNode", nodeId, index, " cannot drop active open node ", true)
+        return psEncodeError(message)
+      }
+      dropNodeCount = dropNodeCount +% 1u64
+      totalDropCount = totalDropCount +% 1u64
+      psMarkSubtreeDead(nodeIndex, nodes, u64Values, u64NextLinks, nodeId)
+      psDetachNode(rootChildren, rootPreviousChildren, nodes, u64Values, u64NextLinks, nodeId)
+    } else if (tag == PS_OP_PUSH_CLIP) {
+      scopeTags.push(PS_SCOPE_CLIP)
+      scopeNodeIds.push(0u64)
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    } else if (tag == PS_OP_PUSH_LAYER) {
+      scopeTags.push(PS_SCOPE_LAYER)
+      scopeNodeIds.push(0u64)
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    } else if (tag == PS_OP_PUSH_TRANSFORM) {
+      scopeTags.push(PS_SCOPE_TRANSFORM)
+      scopeNodeIds.push(0u64)
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    } else if (tag == PS_OP_POP_CLIP) {
+      val poppedTag = scopeTags.pop()
+      val _poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) {
+        val message = psFmtUnbalancedErr("PopClip", index)
+        return psEncodeError(message)
+      }
+      if (poppedTag != PS_SCOPE_CLIP) {
+        val message = psFmtMismatchErr("PopClip", index, psScopeLabel(poppedTag))
+        return psEncodeError(message)
+      }
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    } else if (tag == PS_OP_POP_LAYER) {
+      val poppedTag = scopeTags.pop()
+      val _poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) {
+        val message = psFmtUnbalancedErr("PopLayer", index)
+        return psEncodeError(message)
+      }
+      if (poppedTag != PS_SCOPE_LAYER) {
+        val message = psFmtMismatchErr("PopLayer", index, psScopeLabel(poppedTag))
+        return psEncodeError(message)
+      }
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    } else if (tag == PS_OP_POP_TRANSFORM) {
+      val poppedTag = scopeTags.pop()
+      val _poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) {
+        val message = psFmtUnbalancedErr("PopTransform", index)
+        return psEncodeError(message)
+      }
+      if (poppedTag != PS_SCOPE_TRANSFORM) {
+        val message = psFmtMismatchErr("PopTransform", index, psScopeLabel(poppedTag))
+        return psEncodeError(message)
+      }
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    } else {
+      psRecordOpOnCurrent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u32Values,
+        u32NextLinks,
+        rootOperationIndices,
+        index
+      )
+    }
+  }
+
+  // Ensure all scopes closed
+  if (scopeTags.len > 0u64) {
+    val topTag = psBytesU8(scopeTags, scopeTags.len -% 1u64)
+    val message = psFmtUnclosedErr(psScopeLabel(topTag), scopeTags.len)
+    return psEncodeError(message)
+  }
+
+  // Settle root children
+  if (sawRootStructure) {
+    psMarkUnvisitedDead(nodeIndex, nodes, u64Values, u64NextLinks, rootPreviousChildren, frameId)
+    rootPreviousChildren = Buf<U64>()
+  } else {
+    var kept = Buf<U64>()
+    for (i in 0u64 until rootPreviousChildren.len) {
+      val id = psU64ValAt(rootPreviousChildren, i)
+      if (psHoldsNode(nodeIndex, nodes, id)) {
+        kept.push(id)
+      }
+    }
+    rootChildren = kept
+    rootPreviousChildren = Buf<U64>()
+  }
+
+  val nextHeader = PsHeader(
+    frameId,
+    resetCount,
+    beginNodeCount,
+    retainNodeCount,
+    dropNodeCount,
+    totalBeginCount,
+    totalRetainCount,
+    totalDropCount,
+    hasLastClear,
+    lastClear
+  )
+  psEncodeOkResult(
+    nextHeader,
+    hasResetInBatch,
+    lastResetOperationIndex,
+    rootChildren,
+    rootPreviousChildren,
+    rootOperationIndices,
+    nodeIndex,
+    nodes,
+    stringPool,
+    u64Values,
+    u64NextLinks,
+    u32Values,
+    u32NextLinks
+  )
+}

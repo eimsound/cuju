@@ -1,0 +1,345 @@
+package cuju.vulkan.clever
+
+// Integer device-pixel rectangle and overflow-safe geometry helpers.
+// Uses pure bit-level IEEE-754 rounding so zero runtime trap sites depend on FFI inputs.
+
+const I32_MIN_I64: I64 = -2147483648i64
+const I32_MAX_I64: I64 = 2147483647i64
+const HALF_I32_MAX_I64: I64 = 1073741823i64
+const I32_MAX_U32: U32 = 2147483647u32
+const COORD_CLAMP_MIN: I32 = -10000000i32
+const COORD_CLAMP_MAX: I32 = 10000000i32
+
+@derive(Eq, Show)
+data PxRect(val x: I32, val y: I32, val width: I32, val height: I32)
+
+fun pxRectToFfi(rectangle: PxRect): FfiPxRect =
+  FfiPxRect(
+    rectangle.x.truncU32(),
+    rectangle.y.truncU32(),
+    rectangle.width.truncU32(),
+    rectangle.height.truncU32()
+  )
+
+fun pxRectFromFfi(rectangle: FfiPxRect): PxRect =
+  PxRect(
+    rectangle.xBits.truncI32(),
+    rectangle.yBits.truncI32(),
+    rectangle.widthBits.truncI32(),
+    rectangle.heightBits.truncI32()
+  )
+
+fun pxRectEmpty(): PxRect = PxRect(0i32, 0i32, 0i32, 0i32)
+
+fun pxRectFromSurface(width: U32, height: U32): PxRect {
+  val clampedWidth = if (width > I32_MAX_U32) { 2147483647i32 } else { width.truncI32() }
+  val clampedHeight = if (height > I32_MAX_U32) { 2147483647i32 } else { height.truncI32() }
+  PxRect(0i32, 0i32, clampedWidth, clampedHeight)
+}
+
+fun pxRectIsEmpty(rectangle: PxRect): Bool = rectangle.width <= 0i32 || rectangle.height <= 0i32
+
+fun minI64(first: I64, second: I64): I64 = if (first < second) { first } else { second }
+
+fun maxI64(first: I64, second: I64): I64 = if (first > second) { first } else { second }
+
+fun clampI64(value: I64, lower: I64, upper: I64): I64 {
+  val clampedLow = if (value < lower) { lower } else { value }
+  if (clampedLow > upper) { upper } else { clampedLow }
+}
+
+fun clampI32(value: I32, lower: I32, upper: I32): I32 {
+  val clampedLow = if (value < lower) { lower } else { value }
+  if (clampedLow > upper) { upper } else { clampedLow }
+}
+
+fun minU64(first: U64, second: U64): U64 = if (first < second) { first } else { second }
+
+fun maxU64(first: U64, second: U64): U64 = if (first > second) { first } else { second }
+
+/// Exact IEEE-754 `floor(value)` clamped to `[lower, upper]` (with `lower >= -2^24`, `upper <= 2^24`),
+/// returning `0i32` for NaN to match Rust's `f32::floor().clamp(lower, upper) as i32`.
+fun f32FloorClampedToI32(value: F32, lower: I32, upper: I32): I32 {
+  val bits = value.toBits()
+  val sign = (bits >> 31u32) & 1u32
+  val exponentBits = (bits >> 23u32) & 0xffu32
+  val fraction = bits & 0x7f_ffffu32
+  if (exponentBits == 0xffu32 && fraction != 0u32) {
+    return 0i32
+  }
+  if ((bits & 0x7fff_ffffu32) == 0u32) {
+    return clampI32(0i32, lower, upper)
+  }
+  if (exponentBits < 127u32) {
+    val result = if (sign == 0u32) { 0i32 } else { -1i32 }
+    return clampI32(result, lower, upper)
+  }
+  if (exponentBits >= 151u32) {
+    return if (sign == 0u32) { upper } else { lower }
+  }
+  val exponent = exponentBits -% 127u32
+  val significand = 0x80_0000u32 | fraction
+  val shift = (23u32 -% exponent) & 31u32
+  val integerMagnitude = significand >> shift
+  val remainderMask = (1u32 << shift) -% 1u32
+  val hasFraction = (significand & remainderMask) != 0u32
+  val result = if (sign == 0u32) {
+    integerMagnitude.truncI32()
+  } else {
+    val magnitude = if (hasFraction) { integerMagnitude +% 1u32 } else { integerMagnitude }
+    0i32 -% magnitude.truncI32()
+  }
+  clampI32(result, lower, upper)
+}
+
+/// Exact IEEE-754 `ceil(value)` clamped to `[lower, upper]` (with `lower >= -2^24`, `upper <= 2^24`),
+/// returning `0i32` for NaN to match Rust's `f32::ceil().clamp(lower, upper) as i32`.
+fun f32CeilClampedToI32(value: F32, lower: I32, upper: I32): I32 {
+  val bits = value.toBits()
+  val sign = (bits >> 31u32) & 1u32
+  val exponentBits = (bits >> 23u32) & 0xffu32
+  val fraction = bits & 0x7f_ffffu32
+  if (exponentBits == 0xffu32 && fraction != 0u32) {
+    return 0i32
+  }
+  if ((bits & 0x7fff_ffffu32) == 0u32) {
+    return clampI32(0i32, lower, upper)
+  }
+  if (exponentBits < 127u32) {
+    val result = if (sign == 0u32) { 1i32 } else { 0i32 }
+    return clampI32(result, lower, upper)
+  }
+  if (exponentBits >= 151u32) {
+    return if (sign == 0u32) { upper } else { lower }
+  }
+  val exponent = exponentBits -% 127u32
+  val significand = 0x80_0000u32 | fraction
+  val shift = (23u32 -% exponent) & 31u32
+  val integerMagnitude = significand >> shift
+  val remainderMask = (1u32 << shift) -% 1u32
+  val hasFraction = (significand & remainderMask) != 0u32
+  val result = if (sign == 0u32) {
+    val magnitude = if (hasFraction) { integerMagnitude +% 1u32 } else { integerMagnitude }
+    magnitude.truncI32()
+  } else {
+    0i32 -% integerMagnitude.truncI32()
+  }
+  clampI32(result, lower, upper)
+}
+
+/// Smallest integer pixel rectangle covering floating-point `[x, y, width, height]`.
+fun pxRectCover(x: F32, y: F32, width: F32, height: F32): PxRect {
+  if (width <= 0.0f32 || height <= 0.0f32) {
+    return pxRectEmpty()
+  }
+  val left = f32FloorClampedToI32(x, COORD_CLAMP_MIN, COORD_CLAMP_MAX)
+  val top = f32FloorClampedToI32(y, COORD_CLAMP_MIN, COORD_CLAMP_MAX)
+  val right = f32CeilClampedToI32(x + width, COORD_CLAMP_MIN, COORD_CLAMP_MAX)
+  val bottom = f32CeilClampedToI32(y + height, COORD_CLAMP_MIN, COORD_CLAMP_MAX)
+  if (right <= left || bottom <= top) {
+    pxRectEmpty()
+  } else {
+    PxRect(left, top, right -% left, bottom -% top)
+  }
+}
+
+fun pxRectIntersect(first: PxRect, second: PxRect): PxRect {
+  if (pxRectIsEmpty(first) || pxRectIsEmpty(second)) {
+    return pxRectEmpty()
+  }
+  val left = maxI64(first.x.toI64(), second.x.toI64())
+  val top = maxI64(first.y.toI64(), second.y.toI64())
+  val right = minI64(
+    first.x.toI64() +% first.width.toI64(),
+    second.x.toI64() +% second.width.toI64()
+  )
+  val bottom = minI64(
+    first.y.toI64() +% first.height.toI64(),
+    second.y.toI64() +% second.height.toI64()
+  )
+  if (right > left && bottom > top) {
+    val clampedX = clampI64(left, I32_MIN_I64, I32_MAX_I64)
+    val clampedY = clampI64(top, I32_MIN_I64, I32_MAX_I64)
+    val clampedWidth = minI64(right -% left, I32_MAX_I64)
+    val clampedHeight = minI64(bottom -% top, I32_MAX_I64)
+    PxRect(
+      clampedX.truncI32(),
+      clampedY.truncI32(),
+      clampedWidth.truncI32(),
+      clampedHeight.truncI32()
+    )
+  } else {
+    pxRectEmpty()
+  }
+}
+
+fun pxRectInflate(rectangle: PxRect, amount: I32): PxRect {
+  if (pxRectIsEmpty(rectangle)) {
+    return pxRectEmpty()
+  }
+  val amountI64 = amount.toI64()
+  var left = clampI64(rectangle.x.toI64() -% amountI64, I32_MIN_I64, I32_MAX_I64)
+  var top = clampI64(rectangle.y.toI64() -% amountI64, I32_MIN_I64, I32_MAX_I64)
+  var right =
+    clampI64(rectangle.x.toI64() +% rectangle.width.toI64() +% amountI64, I32_MIN_I64, I32_MAX_I64)
+  var bottom =
+    clampI64(rectangle.y.toI64() +% rectangle.height.toI64() +% amountI64, I32_MIN_I64, I32_MAX_I64)
+
+  val negativeHalf = 0i64 -% HALF_I32_MAX_I64
+  if (right -% left > I32_MAX_I64) {
+    left = maxI64(left, negativeHalf)
+    right = minI64(right, HALF_I32_MAX_I64)
+  }
+  if (bottom -% top > I32_MAX_I64) {
+    top = maxI64(top, negativeHalf)
+    bottom = minI64(bottom, HALF_I32_MAX_I64)
+  }
+
+  if (right > left && bottom > top) {
+    PxRect(left.truncI32(), top.truncI32(), (right -% left).truncI32(), (bottom -% top).truncI32())
+  } else {
+    pxRectEmpty()
+  }
+}
+
+fun pxRectUnion(first: PxRect, second: PxRect): PxRect {
+  var left = minI64(first.x.toI64(), second.x.toI64())
+  var top = minI64(first.y.toI64(), second.y.toI64())
+  var right = maxI64(
+    first.x.toI64() +% first.width.toI64(),
+    second.x.toI64() +% second.width.toI64()
+  )
+  var bottom = maxI64(
+    first.y.toI64() +% first.height.toI64(),
+    second.y.toI64() +% second.height.toI64()
+  )
+  val negativeHalf = 0i64 -% HALF_I32_MAX_I64
+  if (right -% left > I32_MAX_I64) {
+    left = maxI64(left, negativeHalf)
+    right = minI64(right, HALF_I32_MAX_I64)
+  }
+  if (bottom -% top > I32_MAX_I64) {
+    top = maxI64(top, negativeHalf)
+    bottom = minI64(bottom, HALF_I32_MAX_I64)
+  }
+  val clampedX = clampI64(left, I32_MIN_I64, I32_MAX_I64)
+  val clampedY = clampI64(top, I32_MIN_I64, I32_MAX_I64)
+  val clampedWidth = clampI64(right -% left, 0i64, I32_MAX_I64)
+  val clampedHeight = clampI64(bottom -% top, 0i64, I32_MAX_I64)
+  PxRect(
+    clampedX.truncI32(),
+    clampedY.truncI32(),
+    clampedWidth.truncI32(),
+    clampedHeight.truncI32()
+  )
+}
+
+fun pxRectOverlapsOrTouches(first: PxRect, second: PxRect): Bool =
+  first.x.toI64() <= (second.x.toI64() +% second.width.toI64()) &&
+  second.x.toI64() <= (first.x.toI64() +% first.width.toI64()) &&
+  first.y.toI64() <= (second.y.toI64() +% second.height.toI64()) &&
+  second.y.toI64() <= (first.y.toI64() +% first.height.toI64())
+
+fun pxRectArea(rectangle: PxRect): U64 {
+  val width = if (rectangle.width > 0i32) { rectangle.width.truncU32().toU64() } else { 0u64 }
+  val height = if (rectangle.height > 0i32) { rectangle.height.truncU32().toU64() } else { 0u64 }
+  width *% height
+}
+
+fun pxRectClampDamage(x: I32, y: I32, width: U32, height: U32, viewport: PxRect): PxRect {
+  if (width == 0u32 || height == 0u32 || pxRectIsEmpty(viewport)) {
+    return pxRectEmpty()
+  }
+  val rectangleX = x.toI64()
+  val rectangleY = y.toI64()
+  val rectangleWidth = width.toU64().truncI64()
+  val rectangleHeight = height.toU64().truncI64()
+  val viewportX = viewport.x.toI64()
+  val viewportY = viewport.y.toI64()
+  val viewportRight = viewportX +% viewport.width.toI64()
+  val viewportBottom = viewportY +% viewport.height.toI64()
+  val left = maxI64(rectangleX, viewportX)
+  val top = maxI64(rectangleY, viewportY)
+  val right = minI64(rectangleX +% rectangleWidth, viewportRight)
+  val bottom = minI64(rectangleY +% rectangleHeight, viewportBottom)
+  if (right > left && bottom > top) {
+    val clampedX = clampI64(left, I32_MIN_I64, I32_MAX_I64)
+    val clampedY = clampI64(top, I32_MIN_I64, I32_MAX_I64)
+    val clampedWidth = minI64(right -% left, I32_MAX_I64)
+    val clampedHeight = minI64(bottom -% top, I32_MAX_I64)
+    PxRect(
+      clampedX.truncI32(),
+      clampedY.truncI32(),
+      clampedWidth.truncI32(),
+      clampedHeight.truncI32()
+    )
+  } else {
+    pxRectEmpty()
+  }
+}
+
+fun roundUpGranularity(value: U32, granularity: U32): U32 {
+  if (granularity == 0u32) { return value }
+  val granularityU64 = granularity.toU64()
+  val remainder = value.toU64() % granularityU64
+  val output = if (remainder == 0u64) {
+    value.toU64()
+  } else {
+    value.toU64() +% (granularityU64 -% remainder)
+  }
+  if (output > 4294967295u64) { 4294967295u32 } else { output.truncU32() }
+}
+
+test "PxRect cover, intersect, inflate, union, and overflow safety" {
+  checkEq(pxRectCover(1.2f32, 2.7f32, 3.1f32, 4.4f32), PxRect(1i32, 2i32, 4i32, 6i32))
+  checkEq(pxRectCover(-1.2f32, -0.25f32, 2.0f32, 0.5f32), PxRect(-2i32, -1i32, 3i32, 2i32))
+  checkEq(
+    pxRectCover(-1.0e7f32, -1.0e7f32, 2.0e7f32, 2.0e7f32),
+    PxRect(-10000000i32, -10000000i32, 20000000i32, 20000000i32)
+  )
+  check(pxRectIsEmpty(pxRectCover(1.0f32, 2.0f32, 0.0f32, 5.0f32)))
+  check(pxRectIsEmpty(pxRectCover(1.0f32, 2.0f32, 5.0f32, -1.0f32)))
+
+  // Floor/ceil boundary checks including negatives, zero, inf, NaN
+  checkEq(f32FloorClampedToI32(-0.0f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), 0i32)
+  checkEq(f32CeilClampedToI32(-0.0f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), 0i32)
+  checkEq(f32FloorClampedToI32(-1.0f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), -1i32)
+  checkEq(f32CeilClampedToI32(-1.0f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), -1i32)
+  checkEq(f32FloorClampedToI32(-0.25f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), -1i32)
+  checkEq(f32CeilClampedToI32(-0.25f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), 0i32)
+  checkEq(f32FloorClampedToI32(0.25f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), 0i32)
+  checkEq(f32CeilClampedToI32(0.25f32, COORD_CLAMP_MIN, COORD_CLAMP_MAX), 1i32)
+  checkEq(
+    f32FloorClampedToI32(F32.fromBits(0x7fc0_0000u32), COORD_CLAMP_MIN, COORD_CLAMP_MAX),
+    0i32
+  )
+  checkEq(
+    f32FloorClampedToI32(F32.fromBits(0x7f80_0000u32), COORD_CLAMP_MIN, COORD_CLAMP_MAX),
+    COORD_CLAMP_MAX
+  )
+  checkEq(
+    f32CeilClampedToI32(F32.fromBits(0xff80_0000u32), COORD_CLAMP_MIN, COORD_CLAMP_MAX),
+    COORD_CLAMP_MIN
+  )
+
+  val surface = pxRectFromSurface(100u32, 70u32)
+  checkEq(surface, PxRect(0i32, 0i32, 100i32, 70i32))
+
+  val huge = PxRect(2147483642i32, 2147483642i32, 100i32, 100i32)
+  check(pxRectIsEmpty(pxRectIntersect(huge, surface)))
+
+  val inflated = pxRectInflate(PxRect(10i32, 10i32, 20i32, 20i32), 2147483647i32)
+  check(!pxRectIsEmpty(inflated))
+  checkEq(pxRectIntersect(inflated, surface), surface)
+
+  val shrunk = pxRectInflate(PxRect(10i32, 10i32, 20i32, 20i32), -10i32)
+  check(pxRectIsEmpty(shrunk))
+
+  val union = pxRectUnion(PxRect(10i32, 20i32, 30i32, 40i32), PxRect(25i32, 5i32, 50i32, 10i32))
+  checkEq(union, PxRect(10i32, 5i32, 65i32, 55i32))
+
+  val clampedMaximum = pxRectClampDamage(-10i32, -10i32, 4294967295u32, 4294967295u32, surface)
+  checkEq(clampedMaximum, surface)
+  checkEq(roundUpGranularity(70u32, 64u32), 128u32)
+  checkEq(roundUpGranularity(64u32, 64u32), 64u32)
+}

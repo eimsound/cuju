@@ -1,0 +1,192 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Graphics page: SVG paths, and the damage tracker and atlas allocator on sample data.
+
+// SVG paths rendered on Page 3 (parsed, flattened at 1/16px, triangulated / stroked via src/core/render/path/)
+internal fun svgStarPath(): String =
+  "M16 2 L20 11 L30 12 L22 19 L24 29 L16 24 L8 29 L10 19 L2 12 L12 11 Z"
+
+private fun svgShieldPath(): String =
+  "M16 2 C24 2 29 6 29 14 C29 22 23 27 16 30 C9 27 3 22 3 14 C3 6 8 2 16 2 Z"
+
+internal fun svgWavePath(): String =
+  "M3 18 Q10 4 16 16 T29 14"
+
+private fun fmtDamageAtlas(
+  damageRectangleCount: U32,
+  isFullDamage: Bool,
+  atlasCount: U32,
+  atlasGenerationValue: U32
+): String =
+  "Damage rects: $damageRectangleCount (full=$isFullDamage) | Atlas allocs: $atlasCount (gen=$atlasGenerationValue)"
+
+impl Ui {
+  // SVG Vector Helper (GPU PathFill triangles + PaintSink DefinePath/DrawPath)
+  fun svgGraphic(
+    &mut this,
+    id: String,
+    pathId: U32,
+    svgData: String,
+    width: F32,
+    height: F32,
+    colorRgba8: U32,
+    isStroke: Bool,
+    strokeWidth: F32,
+    alternativeText: String
+  ) {
+    val nodeId = childId(id)
+    val clampedWidth = f32Max(1.0f32, width)
+    val clampedHeight = f32Max(1.0f32, height)
+    val bounds = allocRect(clampedWidth, clampedHeight)
+    val color = if (colorRgba8 != 0u32) { colorRgba8 } else { theme().accent }
+    val viewbox = Rect(0.0f32, 0.0f32, 32.0f32, 32.0f32)
+    val svgScale = f32Min(clampedWidth, clampedHeight) / 32.0f32
+
+    val commands = svgPathParse(svgData)
+    val contours =
+      pathFlattenCommands(commands, bounds.x, bounds.y, svgScale, PATH_FLATTEN_TOLERANCE)
+    val triangulated = if (isStroke) {
+      pathStrokeToFill(contours, strokeWidth, LineCap.Round, LineJoin.Round, 4.0f32)
+    } else {
+      pathTriangulateFill(contours)
+    }
+    val drawBounds =
+      if (triangulated.bounds.width > 0.0f32 && triangulated.bounds.height > 0.0f32) {
+        triangulated.bounds
+      } else {
+        bounds
+      }
+    val svgBytes = svgData.utf8
+
+    val propertiesHash = widgetIdMixU64(nodeId, pathId.toU64())
+    val appearanceHash = color.toU64()
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    if (triangulated.vertices.len > 0u64) {
+      paintVectorPath(
+        pathId,
+        viewbox,
+        svgBytes,
+        drawBounds,
+        isStroke,
+        strokeWidth,
+        color,
+        triangulated.vertices
+      )
+    }
+    if (opened) { endPaintNode() }
+    val finalSpan = endSceneSpan(spanStart)
+    markFullRebuild()
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, finalSpan)
+
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Path,
+      NODE_FLAG_VISIBLE,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      NODE_NONE
+    )
+    recordChildMeta(arenaIndex, finalSpan)
+    pushA11yNode(nodeId, A11yRole.Image, 0u32, bounds, alternativeText, "")
+  }
+
+  // Page 3: Vector Graphics & SVG Paths
+  fun pageGraphics(&mut this, contentWidth: F32) {
+    val palette = theme()
+    label(
+      "gallery.vec.heading",
+      "Vector Graphics & SVG Paths",
+      fontSize = palette.fontSizeSubtitle,
+      bold = true
+    )
+
+    // Use Align.Start so SVG PathVertexCmd coordinates stay exact without Pass-2 shift
+    row(Style(id = "gallery.vec.svg_row", gap = 14.0f32, align = Align.Start)) {
+      svgGraphic(
+        "gallery.svg.star",
+        101u32,
+        svgStarPath(),
+        52.0f32,
+        52.0f32,
+        palette.accent,
+        false,
+        1.5f32,
+        "SVG Star"
+      )
+      svgGraphic(
+        "gallery.svg.shield",
+        102u32,
+        svgShieldPath(),
+        52.0f32,
+        52.0f32,
+        palette.success,
+        false,
+        1.5f32,
+        "SVG Curved Shield"
+      )
+      svgGraphic(
+        "gallery.svg.wave",
+        103u32,
+        svgWavePath(),
+        52.0f32,
+        52.0f32,
+        palette.warning,
+        true,
+        2.5f32,
+        "SVG Stroked Wave"
+      )
+    }
+
+    // src/core/render/{damage,atlas}/ run on sample data, inside a rounded shadow card
+    var damageTracker = damageTrackerNew(640i32, 480i32)
+    damageTrackerBeginFrame(damageTracker, 640i32, 480i32)
+    damageTrackerRecordRect(damageTracker, IntRect(16i32, 16i32, 128i32, 96i32))
+    val damageResult = damageTrackerEndFrame(damageTracker)
+    val damageRectangleCount = damageResult.rectangles.len.truncU32()
+
+    var atlas = atlasNew(512u32, 512u32)
+    val firstAllocation = atlasAlloc(atlas, 1u64, 48u32, 48u32, 1u64)
+    val secondAllocation = atlasAlloc(atlas, 2u64, 64u32, 32u32, 1u64)
+    val firstAllocated =
+      firstAllocation.status == AtlasStatus.Allocated || firstAllocation.status == AtlasStatus.Hit
+    val secondAllocated =
+      secondAllocation.status == AtlasStatus.Allocated || secondAllocation.status == AtlasStatus.Hit
+    val atlasCount =
+      (if (firstAllocated) { 1u32 } else { 0u32 }) +% (if (secondAllocated) { 1u32 } else { 0u32 })
+    val atlasGenerationValue = atlasGeneration(atlas).truncU32()
+    val isFullDamage = damageResult.kind == DamageKind.Full
+
+    val cardWidth = f32Max(180.0f32, contentWidth - 32.0f32)
+    box(
+      "gallery.vec.shadow_card",
+      Style(
+        bg = palette.surfaceSecondary,
+        border = palette.border,
+        borderWidth = palette.borderWidth,
+        radius = palette.radiusCard,
+        pad = 10.0f32,
+        gap = 4.0f32,
+        width = cardWidth,
+        height = 64.0f32,
+        shadowSigma = 6.0f32
+      )
+    ) {
+      label(
+        "gallery.vec.card_title",
+        "DamageTracker & AtlasAllocator (Sample Data)",
+        fontSize = palette.fontSizeCaption,
+        bold = true
+      )
+      val summary =
+        fmtDamageAtlas(damageRectangleCount, isFullDamage, atlasCount, atlasGenerationValue)
+      label("gallery.vec.card_stats", summary, fontSize = palette.fontSizeBody, muted = true)
+    }
+  }
+}

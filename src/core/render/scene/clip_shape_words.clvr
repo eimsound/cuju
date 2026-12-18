@@ -1,0 +1,46 @@
+package cuju
+
+import self.core.foundation.*
+
+// The clip shapes of a scene as plain words, for the codecs that carry a scene between steps.
+
+const CLIP_SHAPE_WORDS: U64 = 6u64
+
+fun sceneClipShapeWords(scene: &GpuScene): Buf<U32> {
+  var output = Buf<U32>.withCapacity(scene.clipShapes.len * CLIP_SHAPE_WORDS)
+  for (i in 0u64 until scene.clipShapes.len) {
+    val shape = scene.clipShapes[i]
+    output.push(shape.around)
+    output.push(f32ToBits(shape.bounds.x))
+    output.push(f32ToBits(shape.bounds.y))
+    output.push(f32ToBits(shape.bounds.width))
+    output.push(f32ToBits(shape.bounds.height))
+    output.push(shape.overlayDepth)
+  }
+  output
+}
+
+/// Null unless there is a shape for each of `clipCount` clips.
+fun clipShapesFromWords(words: &Buf<U32>, clipCount: U64): Buf<ClipShape>? {
+  if (words.len % CLIP_SHAPE_WORDS != 0u64 || words.len / CLIP_SHAPE_WORDS != clipCount) {
+    return null
+  }
+  var output = Buf<ClipShape>.withCapacity(clipCount)
+  for (i in 0u64 until clipCount) {
+    val base = i *% CLIP_SHAPE_WORDS
+    val around = words.get(base) ?: return null
+    val xBits = words.get(base +% 1u64) ?: return null
+    val yBits = words.get(base +% 2u64) ?: return null
+    val widthBits = words.get(base +% 3u64) ?: return null
+    val heightBits = words.get(base +% 4u64) ?: return null
+    val overlayDepth = words.get(base +% 5u64) ?: return null
+    output.push(
+      ClipShape(
+        around,
+        Rect(bitsToF32(xBits), bitsToF32(yBits), bitsToF32(widthBits), bitsToF32(heightBits)),
+        overlayDepth
+      )
+    )
+  }
+  output
+}

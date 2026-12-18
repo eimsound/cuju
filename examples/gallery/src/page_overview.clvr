@@ -1,0 +1,204 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Overview page: counter, menu and memo summary.
+
+private fun fmtMemoSummary(menuSelection: U32, localeVersion: U32, rtl: Bool): String =
+  "Menu selection: #$menuSelection | Locale: v$localeVersion | RTL: $rtl"
+
+private fun fmtCounter(countValue: I32): String = "Count: $countValue"
+
+// Counter buttons and, when there is room, the menu button; returns where the menu opens from.
+private fun overviewActions(ui: &mut Ui, model: &mut GalleryModel, compact: Bool): Rect {
+  var menuAnchor = Rect(16.0f32, 120.0f32, 72.0f32, 30.0f32)
+  val buttonHeight = if (compact) { 26.0f32 } else { 32.0f32 }
+  val buttonWidth = if (compact) { 36.0f32 } else { 52.0f32 }
+
+  ui.row(Style(id = "gallery.overview.actions", gap = 6.0f32, align = Align.Center)) {
+    {
+      val _ = button("gallery.btn.dec", "-", width = buttonWidth, height = buttonHeight) {
+        model = model.copy(counter = model.counter -% 1i32, clickCount = model.clickCount +% 1u32)
+      }
+    }
+    {
+      val _ = button(
+        "gallery.btn.inc",
+        "+",
+        primary = true,
+        width = buttonWidth,
+        height = buttonHeight
+      ) {
+        model = model.copy(counter = model.counter +% 1i32, clickCount = model.clickCount +% 1u32)
+      }
+    }
+    if (!compact) {
+      val menuButtonWidth = 76.0f32
+      val menuOrigin = peekNextOriginForWidth(menuButtonWidth)
+      menuAnchor = Rect(menuOrigin.x, menuOrigin.y, menuButtonWidth, buttonHeight)
+      val _ = button("gallery.btn.menu", "Menu", width = menuButtonWidth, height = buttonHeight) {
+        model = model.copy(menuOpen = !model.menuOpen)
+      }
+    }
+  }
+  menuAnchor
+}
+
+// Memoized retained panel: hashes ONLY stable application state (not per-frame M/P/R stats)
+// so `gallery.memo.info` reliably hits ReuseMemo across hover, +/- clicks, and idle frames.
+private fun overviewMemoPanel(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  model: &GalleryModel,
+  contentWidth: F32
+) {
+  val stableFlags =
+    (if (model.rtlPreview) { 1u64 } else { 0u64 }) |
+    (model.themeOverride.discriminant.toU64() << 1u64)
+  val memoHash = widgetIdMixU64(
+    widgetIdMixU64(model.menuSelection.toU64(), model.localeVersion.toU64()),
+    stableFlags
+  )
+  val informationWidth = f32Max(180.0f32, contentWidth - 24.0f32)
+  ui.memo("gallery.memo.info", true, memoHash) {
+    box(
+      "gallery.memo.box",
+      Style(
+        bg = palette.surfaceSecondary,
+        border = palette.border,
+        borderWidth = palette.borderWidth,
+        radius = palette.radiusControl,
+        pad = 8.0f32,
+        gap = 4.0f32,
+        width = informationWidth,
+        height = 50.0f32,
+        clip = true
+      )
+    ) {
+      label(
+        "gallery.memo.title",
+        "Retained Subtree (Memoized)",
+        fontSize = palette.fontSizeCaption,
+        bold = true,
+        muted = true
+      )
+      label(
+        "gallery.memo.stats",
+        fmtMemoSummary(model.menuSelection, model.localeVersion, model.rtlPreview),
+        fontSize = palette.fontSizeBody
+      )
+    }
+  }
+}
+
+private fun overviewThemeButton(
+  ui: &mut Ui,
+  model: &mut GalleryModel,
+  id: String,
+  text: String,
+  choice: GalleryThemeOverride,
+  width: F32
+) {
+  val active = model.themeOverride == choice
+  val _ = ui.button(id, text, primary = active, width = width, height = 28.0f32) {
+    model = model.copy(themeOverride = choice)
+  }
+}
+
+private fun overviewThemeRow(ui: &mut Ui, model: &mut GalleryModel, contentWidth: F32) {
+  val buttonWidth = if (contentWidth < 420.0f32) { 64.0f32 } else { 92.0f32 }
+  ui.row(Style(id = "gallery.overview.themes", gap = 6.0f32, align = Align.Center)) {
+    overviewThemeButton(
+      this,
+      model,
+      "gallery.theme.system",
+      "System",
+      GalleryThemeOverride.System,
+      buttonWidth
+    )
+    overviewThemeButton(
+      this,
+      model,
+      "gallery.theme.light",
+      "Light",
+      GalleryThemeOverride.Light,
+      buttonWidth
+    )
+    overviewThemeButton(
+      this,
+      model,
+      "gallery.theme.dark",
+      "Dark",
+      GalleryThemeOverride.Dark,
+      buttonWidth
+    )
+    overviewThemeButton(
+      this,
+      model,
+      "gallery.theme.hc",
+      "High Contrast",
+      GalleryThemeOverride.HighContrast,
+      buttonWidth + 14.0f32
+    )
+  }
+}
+
+// Real xdg_popup / PlatformCmd.OpenPopup menu with selectable items
+private fun overviewMenuPopup(ui: &mut Ui, model: &mut GalleryModel, anchor: Rect) {
+  var switchedPageFromMenu = false
+  val dismissed =
+    ui.menu("gallery.menu.popup", model.menuOpen, anchor, 176.0f32, 100.0f32) {
+      {
+        val _ = menuItem("gallery.menu.inc10", "Add +10") {
+          model = model.copy(
+            counter = model.counter +% 10i32,
+            clickCount = model.clickCount +% 1u32,
+            menuOpen = false,
+            menuSelection = 1u32
+          )
+        }
+      }
+      {
+        val _ = menuItem("gallery.menu.reset", "Reset Counter") {
+          model = model.copy(counter = 0i32, menuOpen = false, menuSelection = 2u32)
+        }
+      }
+      {
+        val _ = menuItem("gallery.menu.goto_controls", "Open Controls") {
+          model = model.copy(
+            activePage = GalleryPage.Controls,
+            menuOpen = false,
+            controlsFlyoutOpen = false,
+            menuSelection = 3u32
+          )
+          switchedPageFromMenu = true
+        }
+      }
+    }
+  if (switchedPageFromMenu) {
+    galleryCloseActivePopup(ui)
+  }
+  if (dismissed) {
+    model = model.copy(menuOpen = false)
+  }
+}
+
+impl Ui {
+  // Page 0: Overview & Counter
+  fun pageOverview(&mut this, model: &mut GalleryModel, contentWidth: F32, compact: Bool) {
+    val palette = theme()
+    label(
+      "gallery.counter.label",
+      fmtCounter(model.counter),
+      fontSize = palette.fontSizeSubtitle,
+      bold = true
+    )
+    val menuAnchor = overviewActions(this, model, compact)
+    if (compact) { return }
+    overviewMemoPanel(this, palette, model, contentWidth)
+    overviewThemeRow(this, model, contentWidth)
+    overviewMenuPopup(this, model, menuAnchor)
+  }
+}

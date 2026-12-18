@@ -1,0 +1,917 @@
+package cuju.testing.clever
+
+// Plain-scalar data model, arena lists, and binary wire codecs for `UiInspector`.
+
+const IN_NONE: U32 = 0xFFFF_FFFFu32
+
+const IN_STATUS_REBUILT: U8 = 0u8
+const IN_STATUS_RETAINED: U8 = 1u8
+
+const IN_ERR_UNBALANCED: U8 = 0u8
+const IN_ERR_INVALID_RETAIN: U8 = 1u8
+const IN_ERR_INVALID_DROP: U8 = 2u8
+
+// Incoming PaintOp wire tags
+const IN_POP_RESET: U8 = 0u8
+const IN_POP_BEGIN_NODE: U8 = 1u8
+const IN_POP_END_NODE: U8 = 2u8
+const IN_POP_RETAIN_NODE: U8 = 3u8
+const IN_POP_DROP_NODE: U8 = 4u8
+const IN_POP_PUSH_CLIP: U8 = 5u8
+const IN_POP_POP_CLIP: U8 = 6u8
+const IN_POP_PUSH_LAYER: U8 = 7u8
+const IN_POP_POP_LAYER: U8 = 8u8
+const IN_POP_PUSH_TRANSFORM: U8 = 9u8
+const IN_POP_POP_TRANSFORM: U8 = 10u8
+const IN_POP_FILL_QUAD: U8 = 11u8
+const IN_POP_DRAW_SHADOW: U8 = 12u8
+const IN_POP_DRAW_UNDERLINE: U8 = 13u8
+const IN_POP_DRAW_GLYPH_SPAN: U8 = 14u8
+const IN_POP_DRAW_PATH: U8 = 15u8
+const IN_POP_DRAW_IMAGE: U8 = 16u8
+const IN_POP_PLACE_TEXT_FIELD: U8 = 17u8
+const IN_POP_IGNORE: U8 = 18u8
+
+// Incoming A11yDiffOp wire tags
+const IN_A11Y_SET_ROOT: U8 = 0u8
+const IN_A11Y_UPSERT_NODE: U8 = 1u8
+const IN_A11Y_REMOVE_NODE: U8 = 2u8
+const IN_A11Y_SET_FOCUS: U8 = 3u8
+
+data InDamageRect(
+  val x: I32,
+  val y: I32,
+  val width: U32,
+  val height: U32
+)
+
+data InHeatEntry(
+  val x: I32,
+  val y: I32,
+  val width: U32,
+  val height: U32,
+  val heatBits: U32,
+  val hits: U32,
+  val lastFrameId: U64
+)
+
+data InMetrics(
+  val frameId: U64,
+  val frameTimeMillisecondsBits: U32,
+  val viewportWidth: U32,
+  val viewportHeight: U32,
+  val totalNodes: U64,
+  val retainedNodes: U64,
+  val rebuiltNodes: U64,
+  val droppedNodes: U64,
+  val retainRatioBits: U32,
+  val damageRectangleCount: U64,
+  val damageAreaRatioBits: U32,
+  val isFullDamage: Bool
+)
+
+data InA11yEntry(
+  val nodeId: U64,
+  val role: U32,
+  val flags: U32,
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32,
+  val labelOffset: U32,
+  val labelLength: U32,
+  val valueOffset: U32,
+  val valueLength: U32
+)
+
+/// Combined `InspectorNode` + `NodeLocalState` stored flat in `Buf<InNode>`.
+data InNode(
+  val nodeId: U64,
+  val hasParent: Bool,
+  val parentId: U64,
+  val testIdOffset: U32,
+  val testIdLength: U32,
+  val boundsXBits: U32,
+  val boundsYBits: U32,
+  val boundsWidthBits: U32,
+  val boundsHeightBits: U32,
+  val hasClip: Bool,
+  val clipXBits: U32,
+  val clipYBits: U32,
+  val clipWidthBits: U32,
+  val clipHeightBits: U32,
+  val transformDepth: U64,
+  val layerDepth: U64,
+  val status: U8,
+  val lastFrameId: U64,
+  val rebuildCount: U64,
+  val retainCount: U64,
+  val quads: U64,
+  val shadows: U64,
+  val underlines: U64,
+  val textRuns: U64,
+  val paths: U64,
+  val images: U64,
+  val nativeTextFields: U64,
+  val spanHead: U32,
+  val spanTail: U32,
+  val childHead: U32,
+  val childTail: U32,
+  val hasRole: Bool,
+  val role: U32,
+  val a11yFlags: U32,
+  val labelOffset: U32,
+  val labelLength: U32,
+  val valueOffset: U32,
+  val valueLength: U32,
+  val focused: Bool,
+  val paintOriginXBits: U32,
+  val paintOriginYBits: U32,
+  val hasLocalClip: Bool,
+  val localClipXBits: U32,
+  val localClipYBits: U32,
+  val localClipWidthBits: U32,
+  val localClipHeightBits: U32,
+  val relativeTransformDepth: U64,
+  val relativeLayerDepth: U64
+)
+
+/// Plain-scalar header decoded from / encoded to `UiInspector` wire state.
+data InStateHeader(
+  val hasA11yRoot: Bool,
+  val a11yRootId: U64,
+  val hasA11yFocus: Bool,
+  val a11yFocusId: U64,
+  val heatDecayBits: U32,
+  val heatStepBits: U32,
+  val minimumHeatBits: U32,
+  val maximumHeatEntries: U32,
+  val metrics: InMetrics
+)
+
+@noabort
+internal fun inEmptyMetrics(): InMetrics =
+  InMetrics(0u64, 0u32, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u32, 0u64, 0u32, false)
+
+@noabort
+internal fun inEmptyHeader(): InStateHeader =
+  InStateHeader(
+    false,
+    0u64,
+    false,
+    0u64,
+    (0.82f32).toBits(),
+    (0.35f32).toBits(),
+    (0.02f32).toBits(),
+    256u32,
+    inEmptyMetrics()
+  )
+
+@noabort
+internal fun inEmptyNode(): InNode =
+  InNode(
+    0u64,
+    false,
+    0u64,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    false,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u64,
+    0u64,
+    IN_STATUS_REBUILT,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    IN_NONE,
+    IN_NONE,
+    IN_NONE,
+    IN_NONE,
+    false,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    false,
+    0u32,
+    0u32,
+    false,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u64,
+    0u64
+  )
+
+@noabort
+internal fun inNodeAt(nodes: &Buf<InNode>, slot: U64): InNode =
+  if (slot < nodes.len) { nodes[slot] } else { inEmptyNode() }
+
+@noabort
+internal fun inSetNode(nodes: &mut Buf<InNode>, slot: U64, node: InNode) {
+  if (slot < nodes.len) {
+    nodes[slot] = node
+  }
+}
+
+@noabort
+internal fun inA11yAt(entries: &Buf<InA11yEntry>, slot: U64): InA11yEntry =
+  if (slot < entries.len) {
+    entries[slot]
+  } else {
+    InA11yEntry(0u64, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+@noabort
+internal fun inSetA11y(entries: &mut Buf<InA11yEntry>, slot: U64, entry: InA11yEntry) {
+  if (slot < entries.len) {
+    entries[slot] = entry
+  }
+}
+
+@noabort
+internal fun inHeatAt(entries: &Buf<InHeatEntry>, index: U64): InHeatEntry =
+  if (index < entries.len) {
+    entries[index]
+  } else {
+    InHeatEntry(0i32, 0i32, 0u32, 0u32, 0u32, 0u32, 0u64)
+  }
+
+@noabort
+internal fun inSetHeat(entries: &mut Buf<InHeatEntry>, index: U64, entry: InHeatEntry) {
+  if (index < entries.len) {
+    entries[index] = entry
+  }
+}
+
+@noabort
+internal fun inDmgAt(rectangles: &Buf<InDamageRect>, index: U64): InDamageRect =
+  if (index < rectangles.len) { rectangles[index] } else { InDamageRect(0i32, 0i32, 0u32, 0u32) }
+
+@noabort
+internal fun inU64At(buffer: &Buf<U64>, index: U64): U64 =
+  if (index < buffer.len) { buffer[index] } else { 0u64 }
+
+@noabort
+internal fun inU32At(buffer: &Buf<U32>, index: U64): U32 =
+  if (index < buffer.len) { buffer[index] } else { IN_NONE }
+
+@noabort
+internal fun inSetU32(buffer: &mut Buf<U32>, index: U64, value: U32) {
+  if (index < buffer.len) {
+    buffer[index] = value
+  }
+}
+
+@noabort
+internal fun inNodeTotalPrims(node: &InNode): U64 =
+  node.quads +%
+  node.shadows +%
+  node.underlines +%
+  node.textRuns +%
+  node.paths +%
+  node.images +%
+  node.nativeTextFields
+
+// ---- Arena list operations -----------------------------------------------------------------
+
+@noabort
+internal fun inU64ListPush(
+  values: &mut Buf<U64>,
+  nextLinks: &mut Buf<U32>,
+  head: U32,
+  tail: U32,
+  value: U64
+): (U32, U32) {
+  val index = values.len.truncU32()
+  values.push(value)
+  nextLinks.push(IN_NONE)
+  if (head == IN_NONE) {
+    (index, index)
+  } else {
+    inSetU32(nextLinks, tail.toU64(), index)
+    (head, index)
+  }
+}
+
+@noabort
+internal fun inU64ListToBuf(values: &Buf<U64>, nextLinks: &Buf<U32>, head: U32): Buf<U64> {
+  var output = Buf<U64>()
+  var current = head
+  for (_step in 0u64 until values.len) {
+    if (current == IN_NONE) { break }
+    val currentU64 = current.toU64()
+    if (currentU64 >= values.len) { break }
+    output.push(inU64At(values, currentU64))
+    current = inU32At(nextLinks, currentU64)
+  }
+  output
+}
+
+@noabort
+internal fun inU64ListRetainNeq(
+  values: &Buf<U64>,
+  nextLinks: &mut Buf<U32>,
+  head: U32,
+  dropId: U64
+): (U32, U32) {
+  var newHead = IN_NONE
+  var newTail = IN_NONE
+  var current = head
+  for (_step in 0u64 until values.len) {
+    if (current == IN_NONE) { break }
+    val currentU64 = current.toU64()
+    if (currentU64 >= values.len) { break }
+    val next = inU32At(nextLinks, currentU64)
+    val value = inU64At(values, currentU64)
+    if (value != dropId) {
+      inSetU32(nextLinks, currentU64, IN_NONE)
+      if (newHead == IN_NONE) {
+        newHead = current
+        newTail = current
+      } else {
+        inSetU32(nextLinks, newTail.toU64(), current)
+        newTail = current
+      }
+    }
+    current = next
+  }
+  (newHead, newTail)
+}
+
+@noabort
+internal fun inSpanListPush(
+  offsets: &mut Buf<U32>,
+  lengths: &mut Buf<U32>,
+  nextLinks: &mut Buf<U32>,
+  head: U32,
+  tail: U32,
+  offset: U32,
+  length: U32
+): (U32, U32) {
+  val index = offsets.len.truncU32()
+  offsets.push(offset)
+  lengths.push(length)
+  nextLinks.push(IN_NONE)
+  if (head == IN_NONE) {
+    (index, index)
+  } else {
+    inSetU32(nextLinks, tail.toU64(), index)
+    (head, index)
+  }
+}
+
+@noabort
+internal fun inSpanListCount(offsets: &Buf<U32>, nextLinks: &Buf<U32>, head: U32): U32 {
+  var count: U32 = 0u32
+  var current = head
+  for (_step in 0u64 until offsets.len) {
+    if (current == IN_NONE) { break }
+    val currentU64 = current.toU64()
+    if (currentU64 >= offsets.len) { break }
+    count = count +% 1u32
+    current = inU32At(nextLinks, currentU64)
+  }
+  count
+}
+
+// ---- Full UiInspector state wire decoder & encoder -----------------------------------------
+
+@noabort
+internal fun inReadMetrics(wire: &Slice<U8>, position: &mut U64): (Bool, InMetrics) {
+  val (frameIdOk, frameId) = inReadU64(wire, position)
+  val (frameTimeOk, frameTimeBits) = inReadU32(wire, position)
+  val (viewportWidthOk, viewportWidth) = inReadU32(wire, position)
+  val (viewportHeightOk, viewportHeight) = inReadU32(wire, position)
+  val (totalNodesOk, totalNodes) = inReadU64(wire, position)
+  val (retainedNodesOk, retainedNodes) = inReadU64(wire, position)
+  val (rebuiltNodesOk, rebuiltNodes) = inReadU64(wire, position)
+  val (droppedNodesOk, droppedNodes) = inReadU64(wire, position)
+  val (retainRatioOk, retainRatioBits) = inReadU32(wire, position)
+  val (damageCountOk, damageRectangleCount) = inReadU64(wire, position)
+  val (damageRatioOk, damageRatioBits) = inReadU32(wire, position)
+  val (fullDamageOk, fullDamageByte) = inReadU8(wire, position)
+  if (
+    !frameIdOk ||
+      !frameTimeOk ||
+      !viewportWidthOk ||
+      !viewportHeightOk ||
+      !totalNodesOk ||
+      !retainedNodesOk ||
+      !rebuiltNodesOk ||
+      !droppedNodesOk ||
+      !retainRatioOk ||
+      !damageCountOk ||
+      !damageRatioOk ||
+      !fullDamageOk
+  ) {
+    return (false, inEmptyMetrics())
+  }
+  (
+    true,
+    InMetrics(
+      frameId,
+      frameTimeBits,
+      viewportWidth,
+      viewportHeight,
+      totalNodes,
+      retainedNodes,
+      rebuiltNodes,
+      droppedNodes,
+      retainRatioBits,
+      damageRectangleCount,
+      damageRatioBits,
+      fullDamageByte != 0u8
+    )
+  )
+}
+
+@noabort
+internal fun inPushMetrics(output: &mut Buf<U8>, metrics: &InMetrics) {
+  inPushLe64(output, metrics.frameId)
+  inPushLe32(output, metrics.frameTimeMillisecondsBits)
+  inPushLe32(output, metrics.viewportWidth)
+  inPushLe32(output, metrics.viewportHeight)
+  inPushLe64(output, metrics.totalNodes)
+  inPushLe64(output, metrics.retainedNodes)
+  inPushLe64(output, metrics.rebuiltNodes)
+  inPushLe64(output, metrics.droppedNodes)
+  inPushLe32(output, metrics.retainRatioBits)
+  inPushLe64(output, metrics.damageRectangleCount)
+  inPushLe32(output, metrics.damageAreaRatioBits)
+  output.push(if (metrics.isFullDamage) { 1u8 } else { 0u8 })
+}
+
+@noabort
+internal fun inDecodeState(
+  wire: &Slice<U8>,
+  rootChildren: &mut Buf<U64>,
+  nodeIndex: &mut Map<U64, U64>,
+  nodes: &mut Buf<InNode>,
+  a11yIndex: &mut Map<U64, U64>,
+  a11yEntries: &mut Buf<InA11yEntry>,
+  heatEntries: &mut Buf<InHeatEntry>,
+  stringPool: &mut Buf<U8>,
+  u64Values: &mut Buf<U64>,
+  u64NextLinks: &mut Buf<U32>,
+  spanOffsets: &mut Buf<U32>,
+  spanLengths: &mut Buf<U32>,
+  spanNextLinks: &mut Buf<U32>
+): (Bool, InStateHeader) {
+  var position: U64 = 0u64
+  val (hasRootOk, hasRootByte) = inReadU8(wire, position)
+  val (rootIdOk, rootId) = inReadU64(wire, position)
+  val (hasFocusOk, hasFocusByte) = inReadU8(wire, position)
+  val (focusIdOk, focusId) = inReadU64(wire, position)
+  val (heatDecayOk, heatDecayBits) = inReadU32(wire, position)
+  val (heatStepOk, heatStepBits) = inReadU32(wire, position)
+  val (minimumHeatOk, minimumHeatBits) = inReadU32(wire, position)
+  val (maximumEntriesOk, maximumHeatEntries) = inReadU32(wire, position)
+  val (metricsOk, metrics) = inReadMetrics(wire, position)
+  if (
+    !hasRootOk ||
+      !rootIdOk ||
+      !hasFocusOk ||
+      !focusIdOk ||
+      !heatDecayOk ||
+      !heatStepOk ||
+      !minimumHeatOk ||
+      !maximumEntriesOk ||
+      !metricsOk
+  ) {
+    return (false, inEmptyHeader())
+  }
+
+  // root_children
+  val (rootChildrenCountOk, rootChildrenCount) = inReadU32(wire, position)
+  if (!rootChildrenCountOk) { return (false, inEmptyHeader()) }
+  if (position > wire.len || (wire.len -% position) < rootChildrenCount.toU64() *% 8u64) {
+    return (false, inEmptyHeader())
+  }
+  for (_index in 0u64 until rootChildrenCount.toU64()) {
+    val (childOk, id) = inReadU64(wire, position)
+    if (!childOk) { return (false, inEmptyHeader()) }
+    rootChildren.push(id)
+  }
+
+  // nodes
+  val (nodeCountOk, nodeCount) = inReadU32(wire, position)
+  if (!nodeCountOk) { return (false, inEmptyHeader()) }
+  for (_index in 0u64 until nodeCount.toU64()) {
+    val (nodeIdOk, nodeId) = inReadU64(wire, position)
+    val (hasParentOk, hasParentByte) = inReadU8(wire, position)
+    val (parentIdOk, parentId) = inReadU64(wire, position)
+    val (testIdOk, testIdOffset, testIdLength) = inReadStrIntoPool(wire, position, stringPool)
+    val (boundsXOk, boundsX) = inReadU32(wire, position)
+    val (boundsYOk, boundsY) = inReadU32(wire, position)
+    val (boundsWidthOk, boundsWidth) = inReadU32(wire, position)
+    val (boundsHeightOk, boundsHeight) = inReadU32(wire, position)
+    val (hasClipOk, hasClipByte) = inReadU8(wire, position)
+    val (clipXOk, clipX) = inReadU32(wire, position)
+    val (clipYOk, clipY) = inReadU32(wire, position)
+    val (clipWidthOk, clipWidth) = inReadU32(wire, position)
+    val (clipHeightOk, clipHeight) = inReadU32(wire, position)
+    val (transformDepthOk, transformDepth) = inReadU64(wire, position)
+    val (layerDepthOk, layerDepth) = inReadU64(wire, position)
+    val (statusOk, status) = inReadU8(wire, position)
+    val (lastFrameIdOk, lastFrameId) = inReadU64(wire, position)
+    val (rebuildCountOk, rebuildCount) = inReadU64(wire, position)
+    val (retainCountOk, retainCount) = inReadU64(wire, position)
+    val (quadsOk, quads) = inReadU64(wire, position)
+    val (shadowsOk, shadows) = inReadU64(wire, position)
+    val (underlinesOk, underlines) = inReadU64(wire, position)
+    val (textRunsOk, textRuns) = inReadU64(wire, position)
+    val (pathsOk, paths) = inReadU64(wire, position)
+    val (imagesOk, images) = inReadU64(wire, position)
+    val (nativeFieldsOk, nativeFields) = inReadU64(wire, position)
+    if (
+      !nodeIdOk ||
+        !hasParentOk ||
+        !parentIdOk ||
+        !testIdOk ||
+        !boundsXOk ||
+        !boundsYOk ||
+        !boundsWidthOk ||
+        !boundsHeightOk ||
+        !hasClipOk ||
+        !clipXOk ||
+        !clipYOk ||
+        !clipWidthOk ||
+        !clipHeightOk ||
+        !transformDepthOk ||
+        !layerDepthOk ||
+        !statusOk ||
+        !lastFrameIdOk ||
+        !rebuildCountOk ||
+        !retainCountOk ||
+        !quadsOk ||
+        !shadowsOk ||
+        !underlinesOk ||
+        !textRunsOk ||
+        !pathsOk ||
+        !imagesOk ||
+        !nativeFieldsOk
+    ) {
+      return (false, inEmptyHeader())
+    }
+
+    val (spanCountOk, spanCount) = inReadU32(wire, position)
+    if (!spanCountOk) { return (false, inEmptyHeader()) }
+    var spanHead = IN_NONE
+    var spanTail = IN_NONE
+    for (_spanIndex in 0u64 until spanCount.toU64()) {
+      val (spanOk, spanOffset, spanLength) = inReadStrIntoPool(wire, position, stringPool)
+      if (!spanOk) { return (false, inEmptyHeader()) }
+      val (nextHead, nextTail) =
+        inSpanListPush(
+          spanOffsets,
+          spanLengths,
+          spanNextLinks,
+          spanHead,
+          spanTail,
+          spanOffset,
+          spanLength
+        )
+      spanHead = nextHead
+      spanTail = nextTail
+    }
+
+    val (childCountOk, childCount) = inReadU32(wire, position)
+    if (!childCountOk) { return (false, inEmptyHeader()) }
+    if (position > wire.len || (wire.len -% position) < childCount.toU64() *% 8u64) {
+      return (false, inEmptyHeader())
+    }
+    var childHead = IN_NONE
+    var childTail = IN_NONE
+    for (_childIndex in 0u64 until childCount.toU64()) {
+      val (childOk, childId) = inReadU64(wire, position)
+      if (!childOk) { return (false, inEmptyHeader()) }
+      val (nextHead, nextTail) =
+        inU64ListPush(u64Values, u64NextLinks, childHead, childTail, childId)
+      childHead = nextHead
+      childTail = nextTail
+    }
+
+    val (hasRoleOk, hasRoleByte) = inReadU8(wire, position)
+    val (roleOk, role) = inReadU32(wire, position)
+    val (a11yFlagsOk, a11yFlags) = inReadU32(wire, position)
+    val (labelOk, labelOffset, labelLength) = inReadStrIntoPool(wire, position, stringPool)
+    val (valueOk, valueOffset, valueLength) = inReadStrIntoPool(wire, position, stringPool)
+    val (focusedOk, focusedByte) = inReadU8(wire, position)
+    val (paintOriginXOk, paintOriginX) = inReadU32(wire, position)
+    val (paintOriginYOk, paintOriginY) = inReadU32(wire, position)
+    val (hasLocalClipOk, hasLocalClipByte) = inReadU8(wire, position)
+    val (localClipXOk, localClipX) = inReadU32(wire, position)
+    val (localClipYOk, localClipY) = inReadU32(wire, position)
+    val (localClipWidthOk, localClipWidth) = inReadU32(wire, position)
+    val (localClipHeightOk, localClipHeight) = inReadU32(wire, position)
+    val (relativeTransformOk, relativeTransformDepth) = inReadU64(wire, position)
+    val (relativeLayerOk, relativeLayerDepth) = inReadU64(wire, position)
+    if (
+      !hasRoleOk ||
+        !roleOk ||
+        !a11yFlagsOk ||
+        !labelOk ||
+        !valueOk ||
+        !focusedOk ||
+        !paintOriginXOk ||
+        !paintOriginYOk ||
+        !hasLocalClipOk ||
+        !localClipXOk ||
+        !localClipYOk ||
+        !localClipWidthOk ||
+        !localClipHeightOk ||
+        !relativeTransformOk ||
+        !relativeLayerOk
+    ) {
+      return (false, inEmptyHeader())
+    }
+
+    val slot = nodes.len
+    nodes.push(
+      InNode(
+        nodeId,
+        hasParentByte != 0u8,
+        parentId,
+        testIdOffset,
+        testIdLength,
+        boundsX,
+        boundsY,
+        boundsWidth,
+        boundsHeight,
+        hasClipByte != 0u8,
+        clipX,
+        clipY,
+        clipWidth,
+        clipHeight,
+        transformDepth,
+        layerDepth,
+        status,
+        lastFrameId,
+        rebuildCount,
+        retainCount,
+        quads,
+        shadows,
+        underlines,
+        textRuns,
+        paths,
+        images,
+        nativeFields,
+        spanHead,
+        spanTail,
+        childHead,
+        childTail,
+        hasRoleByte != 0u8,
+        role,
+        a11yFlags,
+        labelOffset,
+        labelLength,
+        valueOffset,
+        valueLength,
+        focusedByte != 0u8,
+        paintOriginX,
+        paintOriginY,
+        hasLocalClipByte != 0u8,
+        localClipX,
+        localClipY,
+        localClipWidth,
+        localClipHeight,
+        relativeTransformDepth,
+        relativeLayerDepth
+      )
+    )
+    nodeIndex.set(nodeId, slot)
+  }
+
+  // a11y_entries
+  val (a11yCountOk, a11yCount) = inReadU32(wire, position)
+  if (!a11yCountOk) { return (false, inEmptyHeader()) }
+  for (_index in 0u64 until a11yCount.toU64()) {
+    val (nodeIdOk, nodeId) = inReadU64(wire, position)
+    val (roleOk, role) = inReadU32(wire, position)
+    val (flagsOk, flags) = inReadU32(wire, position)
+    val (boundsXOk, boundsX) = inReadU32(wire, position)
+    val (boundsYOk, boundsY) = inReadU32(wire, position)
+    val (boundsWidthOk, boundsWidth) = inReadU32(wire, position)
+    val (boundsHeightOk, boundsHeight) = inReadU32(wire, position)
+    val (labelOk, labelOffset, labelLength) = inReadStrIntoPool(wire, position, stringPool)
+    val (valueOk, valueOffset, valueLength) = inReadStrIntoPool(wire, position, stringPool)
+    if (
+      !nodeIdOk ||
+        !roleOk ||
+        !flagsOk ||
+        !boundsXOk ||
+        !boundsYOk ||
+        !boundsWidthOk ||
+        !boundsHeightOk ||
+        !labelOk ||
+        !valueOk
+    ) {
+      return (false, inEmptyHeader())
+    }
+    val slot = a11yEntries.len
+    a11yEntries.push(
+      InA11yEntry(
+        nodeId,
+        role,
+        flags,
+        boundsX,
+        boundsY,
+        boundsWidth,
+        boundsHeight,
+        labelOffset,
+        labelLength,
+        valueOffset,
+        valueLength
+      )
+    )
+    a11yIndex.set(nodeId, slot)
+  }
+
+  // heatmap entries
+  val (heatCountOk, heatCount) = inReadU32(wire, position)
+  if (!heatCountOk) { return (false, inEmptyHeader()) }
+  if (position > wire.len || (wire.len -% position) < heatCount.toU64() *% 32u64) {
+    return (false, inEmptyHeader())
+  }
+  for (_index in 0u64 until heatCount.toU64()) {
+    val (xOk, x) = inReadI32(wire, position)
+    val (yOk, y) = inReadI32(wire, position)
+    val (widthOk, width) = inReadU32(wire, position)
+    val (heightOk, height) = inReadU32(wire, position)
+    val (heatBitsOk, heatBits) = inReadU32(wire, position)
+    val (hitsOk, hits) = inReadU32(wire, position)
+    val (lastFrameIdOk, lastFrameId) = inReadU64(wire, position)
+    if (!xOk || !yOk || !widthOk || !heightOk || !heatBitsOk || !hitsOk || !lastFrameIdOk) {
+      return (false, inEmptyHeader())
+    }
+    heatEntries.push(InHeatEntry(x, y, width, height, heatBits, hits, lastFrameId))
+  }
+
+  (
+    true,
+    InStateHeader(
+      hasRootByte != 0u8,
+      rootId,
+      hasFocusByte != 0u8,
+      focusId,
+      heatDecayBits,
+      heatStepBits,
+      minimumHeatBits,
+      maximumHeatEntries,
+      metrics
+    )
+  )
+}
+
+@noabort
+internal fun inEncodeOkState(
+  header: &InStateHeader,
+  rootChildren: &Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  a11yIndex: &Map<U64, U64>,
+  a11yEntries: &Buf<InA11yEntry>,
+  heatEntries: &Buf<InHeatEntry>,
+  stringPool: &Bytes,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  spanOffsets: &Buf<U32>,
+  spanLengths: &Buf<U32>,
+  spanNextLinks: &Buf<U32>
+): Bytes {
+  var output = Bytes()
+  output.push(0u8) // status = OK
+  output.push(if (header.hasA11yRoot) { 1u8 } else { 0u8 })
+  inPushLe64(output, header.a11yRootId)
+  output.push(if (header.hasA11yFocus) { 1u8 } else { 0u8 })
+  inPushLe64(output, header.a11yFocusId)
+  inPushLe32(output, header.heatDecayBits)
+  inPushLe32(output, header.heatStepBits)
+  inPushLe32(output, header.minimumHeatBits)
+  inPushLe32(output, header.maximumHeatEntries)
+  inPushMetrics(output, header.metrics)
+
+  inPushU64List(output, rootChildren)
+
+  inPushLe32(output, nodeIndex.len.truncU32())
+  for ((_key, slot) in nodeIndex) {
+    val node = inNodeAt(nodes, slot)
+    inPushLe64(output, node.nodeId)
+    output.push(if (node.hasParent) { 1u8 } else { 0u8 })
+    inPushLe64(output, node.parentId)
+    inPushLpPoolSpan(output, stringPool, node.testIdOffset, node.testIdLength)
+    inPushLe32(output, node.boundsXBits)
+    inPushLe32(output, node.boundsYBits)
+    inPushLe32(output, node.boundsWidthBits)
+    inPushLe32(output, node.boundsHeightBits)
+    output.push(if (node.hasClip) { 1u8 } else { 0u8 })
+    inPushLe32(output, node.clipXBits)
+    inPushLe32(output, node.clipYBits)
+    inPushLe32(output, node.clipWidthBits)
+    inPushLe32(output, node.clipHeightBits)
+    inPushLe64(output, node.transformDepth)
+    inPushLe64(output, node.layerDepth)
+    output.push(node.status)
+    inPushLe64(output, node.lastFrameId)
+    inPushLe64(output, node.rebuildCount)
+    inPushLe64(output, node.retainCount)
+    inPushLe64(output, node.quads)
+    inPushLe64(output, node.shadows)
+    inPushLe64(output, node.underlines)
+    inPushLe64(output, node.textRuns)
+    inPushLe64(output, node.paths)
+    inPushLe64(output, node.images)
+    inPushLe64(output, node.nativeTextFields)
+
+    val spanCount = inSpanListCount(spanOffsets, spanNextLinks, node.spanHead)
+    inPushLe32(output, spanCount)
+    var currentSpan = node.spanHead
+    for (_span in 0u64 until spanOffsets.len) {
+      if (currentSpan == IN_NONE) { break }
+      val currentU64 = currentSpan.toU64()
+      if (currentU64 >= spanOffsets.len) { break }
+      inPushLpPoolSpan(
+        output,
+        stringPool,
+        inU32At(spanOffsets, currentU64),
+        inU32At(spanLengths, currentU64)
+      )
+      currentSpan = inU32At(spanNextLinks, currentU64)
+    }
+
+    val childList = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+    inPushU64List(output, childList)
+
+    output.push(if (node.hasRole) { 1u8 } else { 0u8 })
+    inPushLe32(output, node.role)
+    inPushLe32(output, node.a11yFlags)
+    inPushLpPoolSpan(output, stringPool, node.labelOffset, node.labelLength)
+    inPushLpPoolSpan(output, stringPool, node.valueOffset, node.valueLength)
+    output.push(if (node.focused) { 1u8 } else { 0u8 })
+    inPushLe32(output, node.paintOriginXBits)
+    inPushLe32(output, node.paintOriginYBits)
+    output.push(if (node.hasLocalClip) { 1u8 } else { 0u8 })
+    inPushLe32(output, node.localClipXBits)
+    inPushLe32(output, node.localClipYBits)
+    inPushLe32(output, node.localClipWidthBits)
+    inPushLe32(output, node.localClipHeightBits)
+    inPushLe64(output, node.relativeTransformDepth)
+    inPushLe64(output, node.relativeLayerDepth)
+  }
+
+  inPushLe32(output, a11yIndex.len.truncU32())
+  for ((_key, slot) in a11yIndex) {
+    val entry = inA11yAt(a11yEntries, slot)
+    inPushLe64(output, entry.nodeId)
+    inPushLe32(output, entry.role)
+    inPushLe32(output, entry.flags)
+    inPushLe32(output, entry.boundsXBits)
+    inPushLe32(output, entry.boundsYBits)
+    inPushLe32(output, entry.boundsWidthBits)
+    inPushLe32(output, entry.boundsHeightBits)
+    inPushLpPoolSpan(output, stringPool, entry.labelOffset, entry.labelLength)
+    inPushLpPoolSpan(output, stringPool, entry.valueOffset, entry.valueLength)
+  }
+
+  inPushLe32(output, heatEntries.len.truncU32())
+  for (i in 0u64 until heatEntries.len) {
+    val entry = inHeatAt(heatEntries, i)
+    inPushLe32(output, entry.x.truncU32())
+    inPushLe32(output, entry.y.truncU32())
+    inPushLe32(output, entry.width)
+    inPushLe32(output, entry.height)
+    inPushLe32(output, entry.heatBits)
+    inPushLe32(output, entry.hits)
+    inPushLe64(output, entry.lastFrameId)
+  }
+  output
+}
+
+@noabort
+internal fun inEncodeError(errorKind: U8, index: U32, nodeId: U64, message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(1u8) // status = Error
+  output.push(errorKind)
+  inPushLe32(output, index)
+  inPushLe64(output, nodeId)
+  inPushLpBytes(output, message)
+  output
+}

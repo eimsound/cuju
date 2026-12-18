@@ -1,0 +1,46 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Virtual list page: 1000 virtualized rows.
+
+private fun fmtListItem(index: U32): String = "Item #$index - Virtualized Cuju Row"
+
+private fun fmtListRange(startIndex: U32, endIndex: U32): String =
+  "Visible window: $startIndex..$endIndex / 1000"
+
+impl Ui {
+  // Page 4: Virtual List
+  fun pageVirtualList(&mut this, contentWidth: F32, cardHeight: F32) {
+    val palette = theme()
+    label(
+      "gallery.list.heading",
+      "Virtual List (1,000 Items)",
+      fontSize = palette.fontSizeSubtitle,
+      bold = true
+    )
+
+    val listWidth = f32Max(180.0f32, contentWidth - 32.0f32)
+    val listHeight = f32Max(80.0f32, cardHeight - 84.0f32)
+    val visibleRange = virtualList("gallery.vlist", 1000u32, 26.0f32, listWidth, listHeight, 2u32) {
+      val rowBackground =
+        if ((it & 1u32) == 0u32) { palette.card } else { palette.surfaceSecondary }
+      box(
+        "row",
+        Style(
+          bg = rowBackground,
+          radius = 2.0f32,
+          pad = 4.0f32,
+          width = f32Max(120.0f32, listWidth - 12.0f32),
+          height = 26.0f32
+        )
+      ) {
+        label("item", fmtListItem(it), fontSize = palette.fontSizeBody)
+      }
+    }
+    val rangeText = fmtListRange(visibleRange.startIndex, visibleRange.endIndex)
+    label("gallery.vlist.range", rangeText, fontSize = palette.fontSizeCaption, muted = true)
+  }
+}

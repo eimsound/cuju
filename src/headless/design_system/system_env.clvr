@@ -1,0 +1,182 @@
+package cuju
+
+import self.core.*
+
+// SystemEnv: design-system-agnostic environment signals, their binary codec and epoch hash.
+
+internal const SYSTEM_ENV_MAGIC: U32 = 0x5345_4e56u32
+internal const SYSTEM_ENV_VERSION: U32 = 1u32
+internal const SYSTEM_ENV_MAX_LOCALE_TAG_LEN: U64 = 256u64
+
+internal const SYSTEM_ENV_FLAG_REDUCED_MOTION: U8 = 1u8
+internal const SYSTEM_ENV_FLAG_HIGH_CONTRAST: U8 = 2u8
+internal const SYSTEM_ENV_FLAG_RTL: U8 = 4u8
+
+data SystemEnv(
+  val themeMode: ThemeMode,
+  val accentColorRgba8: U32,
+  val reducedMotion: Bool,
+  val highContrast: Bool,
+  val scale: F32,
+  val isRtl: Bool,
+  val localeVersion: U32,
+  val localeTag: String
+)
+
+fun systemEnvDefault(): SystemEnv = SystemEnv(
+  themeMode = ThemeMode.Light,
+  accentColorRgba8 = 0u32,
+  reducedMotion = false,
+  highContrast = false,
+  scale = 1.0f32,
+  isRtl = false,
+  localeVersion = 1u32,
+  localeTag = "en"
+)
+
+fun systemEnvEq(left: &SystemEnv, right: &SystemEnv): Bool =
+  left.themeMode == right.themeMode &&
+  left.accentColorRgba8 == right.accentColorRgba8 &&
+  left.reducedMotion == right.reducedMotion &&
+  left.highContrast == right.highContrast &&
+  f32ToBits(validScale(left.scale)) == f32ToBits(validScale(right.scale)) &&
+  left.isRtl == right.isRtl &&
+  left.localeVersion == right.localeVersion &&
+  left.localeTag.utf8 == right.localeTag.utf8
+
+@noabort
+internal fun packSystemEnvFlags(reducedMotion: Bool, highContrast: Bool, isRtl: Bool): U8 {
+  val reducedMotionFlag = if (reducedMotion) { SYSTEM_ENV_FLAG_REDUCED_MOTION } else { 0u8 }
+  val highContrastFlag = if (highContrast) { SYSTEM_ENV_FLAG_HIGH_CONTRAST } else { 0u8 }
+  val rtlFlag = if (isRtl) { SYSTEM_ENV_FLAG_RTL } else { 0u8 }
+  reducedMotionFlag | highContrastFlag | rtlFlag
+}
+
+@noabort
+fun normalizeThemeMode(themeMode: ThemeMode, highContrast: Bool): ThemeMode =
+  if (highContrast || themeMode == ThemeMode.HighContrast) {
+    ThemeMode.HighContrast
+  } else if (themeMode == ThemeMode.Dark) {
+    ThemeMode.Dark
+  } else {
+    ThemeMode.Light
+  }
+
+fun encodeSystemEnv(output: &mut Buf<U8>, environment: &SystemEnv) {
+  val effectiveMode = normalizeThemeMode(environment.themeMode, environment.highContrast)
+  val flags = packSystemEnvFlags(
+    environment.reducedMotion,
+    environment.highContrast || effectiveMode == ThemeMode.HighContrast,
+    environment.isRtl
+  )
+  writeU32Le(output, SYSTEM_ENV_MAGIC)
+  writeU32Le(output, SYSTEM_ENV_VERSION)
+  writeU32Le(output, effectiveMode.discriminant)
+  writeU32Le(output, environment.accentColorRgba8)
+  writeU8(output, flags)
+  writeF32Bits(output, validScale(environment.scale))
+  writeU32Le(output, environment.localeVersion)
+  writeBytesPrefixed(output, environment.localeTag.utf8)
+}
+
+fun decodeSystemEnv(bytes: &Bytes, offset: U64 = 0u64): SystemEnv? {
+  if (offset > bytes.len || bytes.len -% offset < 29u64) { return null }
+  val magic = readU32Le(bytes, offset) ?: return null
+  if (magic != SYSTEM_ENV_MAGIC) { return null }
+  val version = readU32Le(bytes, offset +% 4u64) ?: return null
+  if (version != SYSTEM_ENV_VERSION) { return null }
+  val rawMode = readU32Le(bytes, offset +% 8u64) ?: return null
+  val parsedMode = ThemeMode.fromDiscriminant(rawMode) ?: return null
+  val accent = readU32Le(bytes, offset +% 12u64) ?: return null
+  val flags = readU8(bytes, offset +% 16u64) ?: return null
+  val rawScale = readF32Bits(bytes, offset +% 17u64) ?: return null
+  val localeVersion = readU32Le(bytes, offset +% 21u64) ?: return null
+  val tagSpan = readBytesPrefixed(bytes, offset +% 25u64) ?: return null
+  if (tagSpan.length > SYSTEM_ENV_MAX_LOCALE_TAG_LEN) { return null }
+  if (tagSpan.offset +% tagSpan.length != bytes.len) { return null }
+  val tagBytes = sliceBytes(bytes, tagSpan)
+  if (!isValidUtf8(tagBytes)) { return null }
+  val tagString = String.fromUtf8(tagBytes) ?: return null
+  val reducedMotion = (flags & SYSTEM_ENV_FLAG_REDUCED_MOTION) != 0u8
+  val highContrast =
+    (flags & SYSTEM_ENV_FLAG_HIGH_CONTRAST) != 0u8 || parsedMode == ThemeMode.HighContrast
+  val isRtl = (flags & SYSTEM_ENV_FLAG_RTL) != 0u8
+  val effectiveMode = normalizeThemeMode(parsedMode, highContrast)
+  Some(
+    SystemEnv(
+      themeMode = effectiveMode,
+      accentColorRgba8 = accent,
+      reducedMotion = reducedMotion,
+      highContrast = highContrast,
+      scale = validScale(rawScale),
+      isRtl = isRtl,
+      localeVersion = localeVersion,
+      localeTag = tagString
+    )
+  )
+}
+
+@noabort
+internal fun systemEnvEpochWords(
+  themeMode: ThemeMode,
+  accentColorRgba8: U32,
+  flags: U8,
+  scaleBits: U32,
+  localeVersion: U32,
+  localeTagHash: U64
+): U64 {
+  val modeHash =
+    widgetIdMixU64(
+      DESIGN_ENV_SLOT_ID,
+      themeMode.discriminant.toU64() | (accentColorRgba8.toU64() << 32u64)
+    )
+  val scaleHash = widgetIdMixU64(modeHash, scaleBits.toU64() | (localeVersion.toU64() << 32u64))
+  val flagsHash = widgetIdMixU64(scaleHash, flags.toU64())
+  val finalHash = widgetIdMixU64(flagsHash, localeTagHash)
+  if (finalHash == 0u64) { 1u64 } else { finalHash }
+}
+
+fun systemEnvEpoch(environment: &SystemEnv): U64 {
+  val effectiveMode = normalizeThemeMode(environment.themeMode, environment.highContrast)
+  val flags = packSystemEnvFlags(
+    environment.reducedMotion,
+    environment.highContrast || effectiveMode == ThemeMode.HighContrast,
+    environment.isRtl
+  )
+  val scaleBits = f32ToBits(validScale(environment.scale))
+  val tagHash = widgetIdMixTag(FNV1A_OFFSET_64, environment.localeTag)
+  systemEnvEpochWords(
+    effectiveMode,
+    environment.accentColorRgba8,
+    flags,
+    scaleBits,
+    environment.localeVersion,
+    tagHash
+  )
+}
+
+law normalizeThemeMode_valid(mode: ThemeMode):
+  normalizeThemeMode(mode, true) == ThemeMode.HighContrast
+  proof by simp
+
+law packSystemEnvFlags_roundtrip(reducedMotion: Bool, highContrast: Bool, rtl: Bool):
+  {
+    val packedFlags = packSystemEnvFlags(reducedMotion, highContrast, rtl)
+    ((packedFlags & SYSTEM_ENV_FLAG_REDUCED_MOTION) != 0u8) == reducedMotion &&
+      ((packedFlags & SYSTEM_ENV_FLAG_HIGH_CONTRAST) != 0u8) == highContrast &&
+      ((packedFlags & SYSTEM_ENV_FLAG_RTL) != 0u8) == rtl
+  }
+  proof by bv
+
+law systemEnvEpochWords_nonzero(
+  mode: ThemeMode,
+  accent: U32,
+  flags: U8,
+  scaleBits: U32,
+  localeVersion: U32,
+  tagHash: U64
+):
+  systemEnvEpochWords(mode, accent, flags, scaleBits, localeVersion, tagHash) != 0u64
+  proof by
+    cases mode
+    simp

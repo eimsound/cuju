@@ -1,0 +1,12 @@
+[package]
+name = "cuju-host-abi"
+version = "0.1.0"
+edition = "2024"
+# Not inherited (it is also built from `cuju-host-bridge`'s workspace): keep these three in
+# step with `[workspace.package]` in `native/Cargo.toml`.
+rust-version = "1.95.0"
+license = "MIT"
+publish = false
+description = "Shared #![no_std] C ABI constants and symbol names for cuju-host, cuju-host-bridge, and cuju-cli"
+
+[dependencies]

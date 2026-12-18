@@ -1,0 +1,914 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.text.unicode.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Full inter-frame codec for `UiRuntime` (retaining memo tables, arena transforms, scene, paint sink, a11y, and tile hashes).
+
+const UI_RUNTIME_FULL_MAGIC: U32 = 0x5549_5246u32
+
+const UI_RUNTIME_FULL_VERSION: U32 = 2u32
+
+private const MEMO_ENTRY_WIRE_BYTES: U64 = 121u64
+
+private const MEMO_SNAPSHOT_MIN_WIRE_BYTES: U64 = 179u64
+
+private const ARENA_NODE_WIRE_BYTES: U64 = 84u64
+
+private const A11Y_NODE_MIN_WIRE_BYTES: U64 = 52u64
+
+private fun takeU8(bytes: &Bytes, cursor: &mut U64): U8? {
+  if (cursor >= bytes.len) { return null }
+  val value = bytes.get(cursor) ?: return null
+  cursor = cursor + 1u64
+  value
+}
+
+private fun takeU32(bytes: &Bytes, cursor: &mut U64): U32? {
+  if (cursor > bytes.len || 4u64 > bytes.len - cursor) { return null }
+  val value = readU32Le(bytes, cursor) ?: return null
+  cursor = cursor + 4u64
+  value
+}
+
+private fun takeU64(bytes: &Bytes, cursor: &mut U64): U64? {
+  if (cursor > bytes.len || 8u64 > bytes.len - cursor) { return null }
+  val value = readU64Le(bytes, cursor) ?: return null
+  cursor = cursor + 8u64
+  value
+}
+
+private fun takeI32(bytes: &Bytes, cursor: &mut U64): I32? {
+  val bits = takeU32(bytes, cursor) ?: return null
+  bitsToI32(bits)
+}
+
+private fun takeF32(bytes: &Bytes, cursor: &mut U64): F32? {
+  val bits = takeU32(bytes, cursor) ?: return null
+  bitsToF32(bits)
+}
+
+private fun takeBytes(bytes: &Bytes, cursor: &mut U64): Bytes? {
+  val encodedLength = takeU32(bytes, cursor) ?: return null
+  val length = encodedLength.toU64()
+  if (cursor > bytes.len || length > bytes.len - cursor) { return null }
+  val output = bytes.sub(cursor, length).toBuf()
+  cursor = cursor + length
+  output
+}
+
+private fun takeString(bytes: &Bytes, cursor: &mut U64): String? {
+  val rawBytes = takeBytes(bytes, cursor) ?: return null
+  String.fromUtf8(rawBytes)
+}
+
+private fun writeU64Buffer(output: &mut Buf<U8>, buffer: &Buf<U64>) {
+  writeU32Le(output, buffer.len.truncU32())
+  for (index in 0u64 until buffer.len) {
+    val value = buffer.get(index) ?: 0u64
+    writeU64Le(output, value)
+  }
+}
+
+private fun readU64Buffer(bytes: &Bytes, cursor: &mut U64): Buf<U64>? {
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > (bytes.len - cursor) / 8u64) { return null }
+  var output = Buf<U64>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val value = takeU64(bytes, cursor) ?: return null
+    output.push(value)
+  }
+  output
+}
+
+private fun writeU32Buffer(output: &mut Buf<U8>, buffer: &Buf<U32>) {
+  writeU32Le(output, buffer.len.truncU32())
+  for (index in 0u64 until buffer.len) {
+    val value = buffer.get(index) ?: 0u32
+    writeU32Le(output, value)
+  }
+}
+
+private fun readU32Buffer(bytes: &Bytes, cursor: &mut U64): Buf<U32>? {
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > (bytes.len - cursor) / 4u64) { return null }
+  var output = Buf<U32>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val value = takeU32(bytes, cursor) ?: return null
+    output.push(value)
+  }
+  output
+}
+
+private fun writePaintScopeBuffer(output: &mut Buf<U8>, buffer: &Buf<PaintScopeKind>) {
+  writeU32Le(output, buffer.len.truncU32())
+  for (index in 0u64 until buffer.len) {
+    val scopeKind = buffer.get(index) ?: PaintScopeKind.Node
+    writeU8(output, scopeKind.discriminant)
+  }
+}
+
+private fun readPaintScopeBuffer(bytes: &Bytes, cursor: &mut U64): Buf<PaintScopeKind>? {
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > bytes.len - cursor) { return null }
+  var output = Buf<PaintScopeKind>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val rawDiscriminant = takeU8(bytes, cursor) ?: return null
+    val scopeKind = PaintScopeKind.fromDiscriminant(rawDiscriminant) ?: return null
+    output.push(scopeKind)
+  }
+  output
+}
+
+private fun writeRectBits(output: &mut Buf<U8>, rectangleBits: RectBits) {
+  writeU32Le(output, rectangleBits.xBits)
+  writeU32Le(output, rectangleBits.yBits)
+  writeU32Le(output, rectangleBits.wBits)
+  writeU32Le(output, rectangleBits.hBits)
+}
+
+private fun readRectBits(bytes: &Bytes, cursor: &mut U64): RectBits? {
+  val xBits = takeU32(bytes, cursor) ?: return null
+  val yBits = takeU32(bytes, cursor) ?: return null
+  val widthBits = takeU32(bytes, cursor) ?: return null
+  val heightBits = takeU32(bytes, cursor) ?: return null
+  RectBits(xBits = xBits, yBits = yBits, wBits = widthBits, hBits = heightBits)
+}
+
+private fun writePrimitiveSpan(output: &mut Buf<U8>, span: PrimitiveSpan) {
+  writeU32Le(output, span.clipStart)
+  writeU32Le(output, span.clipEnd)
+  writeU32Le(output, span.quadStart)
+  writeU32Le(output, span.quadEnd)
+  writeU32Le(output, span.shadowStart)
+  writeU32Le(output, span.shadowEnd)
+  writeU32Le(output, span.underlineStart)
+  writeU32Le(output, span.underlineEnd)
+  writeU32Le(output, span.monoStart)
+  writeU32Le(output, span.monoEnd)
+  writeU32Le(output, span.polyStart)
+  writeU32Le(output, span.polyEnd)
+  writeU32Le(output, span.layerStart)
+  writeU32Le(output, span.layerEnd)
+  writeU32Le(output, span.pathFillStart)
+  writeU32Le(output, span.pathFillEnd)
+  writeU32Le(output, span.pathVertStart)
+  writeU32Le(output, span.pathVertEnd)
+}
+
+private fun readPrimitiveSpan(bytes: &Bytes, cursor: &mut U64): PrimitiveSpan? {
+  val clipStart = takeU32(bytes, cursor) ?: return null
+  val clipEnd = takeU32(bytes, cursor) ?: return null
+  val quadStart = takeU32(bytes, cursor) ?: return null
+  val quadEnd = takeU32(bytes, cursor) ?: return null
+  val shadowStart = takeU32(bytes, cursor) ?: return null
+  val shadowEnd = takeU32(bytes, cursor) ?: return null
+  val underlineStart = takeU32(bytes, cursor) ?: return null
+  val underlineEnd = takeU32(bytes, cursor) ?: return null
+  val monochromeStart = takeU32(bytes, cursor) ?: return null
+  val monochromeEnd = takeU32(bytes, cursor) ?: return null
+  val polychromeStart = takeU32(bytes, cursor) ?: return null
+  val polychromeEnd = takeU32(bytes, cursor) ?: return null
+  val layerStart = takeU32(bytes, cursor) ?: return null
+  val layerEnd = takeU32(bytes, cursor) ?: return null
+  val pathFillStart = takeU32(bytes, cursor) ?: return null
+  val pathFillEnd = takeU32(bytes, cursor) ?: return null
+  val pathVertexStart = takeU32(bytes, cursor) ?: return null
+  val pathVertexEnd = takeU32(bytes, cursor) ?: return null
+  PrimitiveSpan(
+    clipStart = clipStart,
+    clipEnd = clipEnd,
+    quadStart = quadStart,
+    quadEnd = quadEnd,
+    shadowStart = shadowStart,
+    shadowEnd = shadowEnd,
+    underlineStart = underlineStart,
+    underlineEnd = underlineEnd,
+    monoStart = monochromeStart,
+    monoEnd = monochromeEnd,
+    polyStart = polychromeStart,
+    polyEnd = polychromeEnd,
+    layerStart = layerStart,
+    layerEnd = layerEnd,
+    pathFillStart = pathFillStart,
+    pathFillEnd = pathFillEnd,
+    pathVertStart = pathVertexStart,
+    pathVertEnd = pathVertexEnd
+  )
+}
+
+private fun writeMemoTable(output: &mut Buf<U8>, memoTable: &MemoTable) {
+  writeU32Le(output, memoTable.entries.len.truncU32())
+  for (index in 0u64 until memoTable.entries.len) {
+    val entryOption = memoTable.entries.get(index)
+    if (entryOption != null) {
+      val entry = entryOption
+      writeU64Le(output, entry.nodeId)
+      writeU64Le(output, entry.propsHash)
+      writeU64Le(output, entry.appearanceHash)
+      writeU64Le(output, entry.envEpoch)
+      writeRectBits(output, entry.boundsBits)
+      writePrimitiveSpan(output, entry.span)
+      writeU8(output, if (entry.alive) { 1u8 } else { 0u8 })
+    }
+  }
+}
+
+private fun readMemoTable(bytes: &Bytes, cursor: &mut U64): MemoTable? {
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > (bytes.len - cursor) / MEMO_ENTRY_WIRE_BYTES) { return null }
+  var entries = Buf<MemoEntry>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val nodeId = takeU64(bytes, cursor) ?: return null
+    val propertiesHash = takeU64(bytes, cursor) ?: return null
+    val appearanceHash = takeU64(bytes, cursor) ?: return null
+    val environmentEpoch = takeU64(bytes, cursor) ?: return null
+    val boundsBits = readRectBits(bytes, cursor) ?: return null
+    val span = readPrimitiveSpan(bytes, cursor) ?: return null
+    val alive = (takeU8(bytes, cursor) ?: return null) != 0u8
+    entries.push(
+      MemoEntry(
+        nodeId = nodeId,
+        propsHash = propertiesHash,
+        appearanceHash = appearanceHash,
+        envEpoch = environmentEpoch,
+        boundsBits = boundsBits,
+        span = span,
+        alive = alive
+      )
+    )
+  }
+  MemoTable(entries = entries, indexTable = Buf<U64>())
+}
+
+private fun writeMemoSnapshots(output: &mut Buf<U8>, snapshots: &Buf<UiMemoSnap>) {
+  writeU32Le(output, snapshots.len.truncU32())
+  for (index in 0u64 until snapshots.len) {
+    val snapshotOption = snapshots.get(index)
+    if (snapshotOption != null) {
+      val snapshot = snapshotOption.share()
+      writeU64Le(output, snapshot.nodeId)
+      writeU64Le(output, snapshot.propsHash)
+      writeU64Le(output, snapshot.envEpoch)
+      writeU32Le(output, snapshot.themeMode.discriminant)
+      writeU8(output, if (snapshot.isRtl) { 1u8 } else { 0u8 })
+      writeU32Le(output, snapshot.localeVersion)
+      writeU32Le(output, snapshot.scrollBarMode.discriminant)
+      writeU8(output, if (snapshot.alwaysRebuild) { 1u8 } else { 0u8 })
+      writeU32Le(output, snapshot.availWBits)
+      writeU32Le(output, snapshot.availHBits)
+      writeU32Le(output, snapshot.originXBits)
+      writeU32Le(output, snapshot.originYBits)
+      writeU32Le(output, snapshot.widthBits)
+      writeU32Le(output, snapshot.heightBits)
+      writePrimitiveSpan(output, snapshot.sceneSpan)
+      writeU32Le(output, snapshot.arenaStart)
+      writeU32Le(output, snapshot.arenaEnd)
+      writeU32Le(output, snapshot.a11yStart)
+      writeU32Le(output, snapshot.a11yEnd)
+      writeU64Buffer(output, snapshot.focusIds)
+      writeU64Buffer(output, snapshot.slotIds)
+      writeU64Le(output, snapshot.slotDigest)
+      writeU8(output, if (snapshot.alive) { 1u8 } else { 0u8 })
+      writeU32Le(output, snapshot.inputMark)
+      writeU64Le(output, snapshot.focusId)
+    }
+  }
+}
+
+private fun readMemoSnapshots(bytes: &Bytes, cursor: &mut U64): Buf<UiMemoSnap>? {
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > (bytes.len - cursor) / MEMO_SNAPSHOT_MIN_WIRE_BYTES) {
+    return null
+  }
+  var snapshots = Buf<UiMemoSnap>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val nodeId = takeU64(bytes, cursor) ?: return null
+    val propertiesHash = takeU64(bytes, cursor) ?: return null
+    val environmentEpoch = takeU64(bytes, cursor) ?: return null
+    val themeModeDiscriminant = takeU32(bytes, cursor) ?: return null
+    val themeMode = ThemeMode.fromDiscriminant(themeModeDiscriminant) ?: return null
+    val isRtl = (takeU8(bytes, cursor) ?: return null) != 0u8
+    val localeVersion = takeU32(bytes, cursor) ?: return null
+    val scrollBarModeDiscriminant = takeU32(bytes, cursor) ?: return null
+    val scrollBarMode = ScrollBarMode.fromDiscriminant(scrollBarModeDiscriminant) ?: return null
+    val alwaysRebuild = (takeU8(bytes, cursor) ?: return null) != 0u8
+    val availableWidthBits = takeU32(bytes, cursor) ?: return null
+    val availableHeightBits = takeU32(bytes, cursor) ?: return null
+    val originXBits = takeU32(bytes, cursor) ?: return null
+    val originYBits = takeU32(bytes, cursor) ?: return null
+    val widthBits = takeU32(bytes, cursor) ?: return null
+    val heightBits = takeU32(bytes, cursor) ?: return null
+    val sceneSpan = readPrimitiveSpan(bytes, cursor) ?: return null
+    val arenaStart = takeU32(bytes, cursor) ?: return null
+    val arenaEnd = takeU32(bytes, cursor) ?: return null
+    val a11yStart = takeU32(bytes, cursor) ?: return null
+    val a11yEnd = takeU32(bytes, cursor) ?: return null
+    val focusIds = readU64Buffer(bytes, cursor) ?: return null
+    val slotIds = readU64Buffer(bytes, cursor) ?: return null
+    val slotDigest = takeU64(bytes, cursor) ?: return null
+    val alive = (takeU8(bytes, cursor) ?: return null) != 0u8
+    val inputMark = takeU32(bytes, cursor) ?: return null
+    val focusId = takeU64(bytes, cursor) ?: return null
+    snapshots.push(
+      UiMemoSnap(
+        nodeId = nodeId,
+        propsHash = propertiesHash,
+        envEpoch = environmentEpoch,
+        themeMode = themeMode,
+        isRtl = isRtl,
+        localeVersion = localeVersion,
+        scrollBarMode = scrollBarMode,
+        alwaysRebuild = alwaysRebuild,
+        availWBits = availableWidthBits,
+        availHBits = availableHeightBits,
+        originXBits = originXBits,
+        originYBits = originYBits,
+        widthBits = widthBits,
+        heightBits = heightBits,
+        sceneSpan = sceneSpan,
+        arenaStart = arenaStart,
+        arenaEnd = arenaEnd,
+        a11yStart = a11yStart,
+        a11yEnd = a11yEnd,
+        focusIds = focusIds,
+        slotIds = slotIds,
+        slotDigest = slotDigest,
+        alive = alive,
+        inputMark = inputMark,
+        focusId = focusId
+      )
+    )
+  }
+  snapshots
+}
+
+private fun writeArena(output: &mut Buf<U8>, arena: &UiArena) {
+  writeU32Le(output, arena.root)
+  writeU32Le(output, arena.nodes.len.truncU32())
+  for (index in 0u64 until arena.nodes.len) {
+    val nodeOption = arena.nodes.get(index)
+    if (nodeOption != null) {
+      val node = nodeOption
+      writeU64Le(output, node.nodeId)
+      writeU32Le(output, node.parent)
+      writeU32Le(output, node.firstChild)
+      writeU32Le(output, node.lastChild)
+      writeU32Le(output, node.nextSibling)
+      writeU32Le(output, node.depth)
+      writeU32Le(output, node.kind.discriminant)
+      writeU32Le(output, node.flags)
+      writeU64Le(output, node.propsHash)
+      writeU64Le(output, node.appearanceHash)
+      writeRectBits(output, node.boundsBits)
+      writeU32Le(output, node.paintSpanIdx)
+      writeU32Le(output, node.transformScaleBits)
+      writeU32Le(output, node.transformTranslateXBits)
+      writeU32Le(output, node.transformTranslateYBits)
+    }
+  }
+}
+
+private fun readArena(bytes: &Bytes, cursor: &mut U64): UiArena? {
+  val root = takeU32(bytes, cursor) ?: return null
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > (bytes.len - cursor) / ARENA_NODE_WIRE_BYTES) { return null }
+  var nodes = Buf<UiNode>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val nodeId = takeU64(bytes, cursor) ?: return null
+    val parent = takeU32(bytes, cursor) ?: return null
+    val firstChild = takeU32(bytes, cursor) ?: return null
+    val lastChild = takeU32(bytes, cursor) ?: return null
+    val nextSibling = takeU32(bytes, cursor) ?: return null
+    val depth = takeU32(bytes, cursor) ?: return null
+    val kindDiscriminant = takeU32(bytes, cursor) ?: return null
+    val kind = NodeKind.fromDiscriminant(kindDiscriminant) ?: return null
+    val flags = takeU32(bytes, cursor) ?: return null
+    val propertiesHash = takeU64(bytes, cursor) ?: return null
+    val appearanceHash = takeU64(bytes, cursor) ?: return null
+    val boundsBits = readRectBits(bytes, cursor) ?: return null
+    val paintSpanIndex = takeU32(bytes, cursor) ?: return null
+    val transformScaleBits = takeU32(bytes, cursor) ?: return null
+    val transformTranslateXBits = takeU32(bytes, cursor) ?: return null
+    val transformTranslateYBits = takeU32(bytes, cursor) ?: return null
+    nodes.push(
+      UiNode(
+        nodeId = nodeId,
+        parent = parent,
+        firstChild = firstChild,
+        lastChild = lastChild,
+        nextSibling = nextSibling,
+        depth = depth,
+        kind = kind,
+        flags = flags,
+        propsHash = propertiesHash,
+        appearanceHash = appearanceHash,
+        boundsBits = boundsBits,
+        paintSpanIdx = paintSpanIndex,
+        transformScaleBits = transformScaleBits,
+        transformTranslateXBits = transformTranslateXBits,
+        transformTranslateYBits = transformTranslateYBits
+      )
+    )
+  }
+  UiArena(nodes = nodes, root = root, indexTable = Buf<U64>())
+}
+
+private fun writeGpuSceneFull(output: &mut Buf<U8>, scene: &GpuScene) {
+  var stream = Bytes()
+  val _ = sceneSerialize(scene, stream)
+  writeBytesPrefixed(output, stream)
+  writeU32Buffer(output, scene.clipStack)
+  writeU32Buffer(output, scene.layerStack)
+  writeU32Buffer(output, scene.orders.layerSeqs)
+  writeU32Le(output, scene.nextLayerId)
+  writeF32Bits(output, scene.scale)
+  writeF32Bits(output, scene.viewportW)
+  writeF32Bits(output, scene.viewportH)
+  writeU32Buffer(output, sceneClipShapeWords(scene))
+}
+
+private fun readSceneClips(stream: &Bytes, offset: &mut U64, count: U32): Buf<ClipCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / CLIP_CMD_BYTES) { return null }
+  var commands = Buf<ClipCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readClipCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + CLIP_CMD_BYTES
+  }
+  commands
+}
+
+private fun readSceneQuads(stream: &Bytes, offset: &mut U64, count: U32): Buf<QuadCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / QUAD_CMD_BYTES) { return null }
+  var commands = Buf<QuadCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readQuadCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + QUAD_CMD_BYTES
+  }
+  commands
+}
+
+private fun readSceneShadows(stream: &Bytes, offset: &mut U64, count: U32): Buf<ShadowCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / SHADOW_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<ShadowCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readShadowCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + SHADOW_CMD_BYTES
+  }
+  commands
+}
+
+private fun readSceneUnderlines(stream: &Bytes, offset: &mut U64, count: U32): Buf<UnderlineCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / UNDERLINE_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<UnderlineCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readUnderlineCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + UNDERLINE_CMD_BYTES
+  }
+  commands
+}
+
+private fun readSceneMonochromeSprites(
+  stream: &Bytes,
+  offset: &mut U64,
+  count: U32
+): Buf<MonoSpriteCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / MONO_SPRITE_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<MonoSpriteCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readMonoSpriteCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + MONO_SPRITE_CMD_BYTES
+  }
+  commands
+}
+
+private fun readScenePolychromeSprites(
+  stream: &Bytes,
+  offset: &mut U64,
+  count: U32
+): Buf<PolySpriteCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / POLY_SPRITE_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<PolySpriteCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readPolySpriteCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + POLY_SPRITE_CMD_BYTES
+  }
+  commands
+}
+
+private fun readSceneLayers(stream: &Bytes, offset: &mut U64, count: U32): Buf<LayerCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / LAYER_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<LayerCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readLayerCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + LAYER_CMD_BYTES
+  }
+  commands
+}
+
+private fun readScenePathFills(stream: &Bytes, offset: &mut U64, count: U32): Buf<PathFillCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / PATH_FILL_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<PathFillCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readPathFillCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + PATH_FILL_CMD_BYTES
+  }
+  commands
+}
+
+private fun readScenePathVertices(
+  stream: &Bytes,
+  offset: &mut U64,
+  count: U32
+): Buf<PathVertexCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / PATH_VERTEX_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<PathVertexCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readPathVertexCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + PATH_VERTEX_CMD_BYTES
+  }
+  commands
+}
+
+private fun readSceneDamageRectangles(
+  stream: &Bytes,
+  offset: &mut U64,
+  count: U32
+): Buf<DamageRectCmd>? {
+  if (offset > stream.len || count.toU64() > (stream.len - offset) / DAMAGE_RECT_CMD_BYTES) {
+    return null
+  }
+  var commands = Buf<DamageRectCmd>.withCapacity(count.toU64())
+  for (_ in 0u32 until count) {
+    val command = readDamageRectCmd(stream, offset) ?: return null
+    commands.push(command)
+    offset = offset + DAMAGE_RECT_CMD_BYTES
+  }
+  commands
+}
+
+private fun readGpuSceneFull(bytes: &Bytes, cursor: &mut U64): GpuScene? {
+  val stream = takeBytes(bytes, cursor) ?: return null
+  val header = readSceneHeader(stream, 0u64) ?: return null
+  if (header.magic != CUJU_SCENE_MAGIC || header.version != CUJU_SCENE_VERSION) { return null }
+  var streamOffset = SCENE_HEADER_BYTES
+
+  val clips = readSceneClips(stream, streamOffset, header.clipCount) ?: return null
+  val quads = readSceneQuads(stream, streamOffset, header.quadCount) ?: return null
+  val shadows = readSceneShadows(stream, streamOffset, header.shadowCount) ?: return null
+  val underlines = readSceneUnderlines(stream, streamOffset, header.underlineCount) ?: return null
+  val monochromeSprites =
+    readSceneMonochromeSprites(stream, streamOffset, header.monoSpriteCount) ?: return null
+  val polychromeSprites =
+    readScenePolychromeSprites(stream, streamOffset, header.polySpriteCount) ?: return null
+  val layers = readSceneLayers(stream, streamOffset, header.layerCount) ?: return null
+  val pathFills = readScenePathFills(stream, streamOffset, header.pathFillCount) ?: return null
+  val pathVertices =
+    readScenePathVertices(stream, streamOffset, header.pathVertexCount) ?: return null
+  val damageRectangles =
+    readSceneDamageRectangles(stream, streamOffset, header.damageRectCount) ?: return null
+  if (streamOffset != stream.len) { return null }
+
+  val clipStack = readU32Buffer(bytes, cursor) ?: return null
+  val layerStack = readU32Buffer(bytes, cursor) ?: return null
+  val orderSequences = readU32Buffer(bytes, cursor) ?: return null
+  val nextLayerId = takeU32(bytes, cursor) ?: return null
+  val scale = takeF32(bytes, cursor) ?: return null
+  val viewportWidth = takeF32(bytes, cursor) ?: return null
+  val viewportHeight = takeF32(bytes, cursor) ?: return null
+  val clipShapeWords = readU32Buffer(bytes, cursor) ?: return null
+  val clipShapes = clipShapesFromWords(clipShapeWords, clips.len) ?: return null
+  GpuScene(
+    clips = clips,
+    quads = quads,
+    shadows = shadows,
+    underlines = underlines,
+    monoSprites = monochromeSprites,
+    polySprites = polychromeSprites,
+    layers = layers,
+    pathFills = pathFills,
+    pathVertices = pathVertices,
+    damageRects = damageRectangles,
+    clipStack = clipStack,
+    layerStack = layerStack,
+    orders = OrderTracker(layerSeqs = orderSequences),
+    nextLayerId = nextLayerId,
+    scale = validScale(scale),
+    viewportW = viewportWidth,
+    viewportH = viewportHeight,
+    clipShapes = clipShapes,
+    unplaced = Buf<U32>(),
+    overlayDepth = 0u32
+  )
+}
+
+private fun writePaintSinkState(output: &mut Buf<U8>, paintSink: &PaintSink) {
+  writePaintScopeBuffer(output, paintSink.scopeStack)
+  writeU64Buffer(output, paintSink.activeNodeIds)
+  writeU32Le(output, paintSink.nodeDepth)
+  writeU32Le(output, paintSink.clipDepth)
+  writeU32Le(output, paintSink.layerDepth)
+  writeU32Le(output, paintSink.transformDepth)
+  writeU32Le(output, paintSink.beginCount)
+  writeU32Le(output, paintSink.retainCount)
+  writeU32Le(output, paintSink.dropCount)
+  writeU32Le(output, paintSink.opCount)
+  writeU64Buffer(output, paintSink.prevLiveIds)
+  writeU64Buffer(output, paintSink.prevLiveParents)
+  writeU64Buffer(output, paintSink.currLiveIds)
+  writeU64Buffer(output, paintSink.currLiveParents)
+  writeU64Buffer(output, paintSink.pendingDropIds)
+}
+
+private fun readPaintSinkState(bytes: &Bytes, cursor: &mut U64): PaintSink? {
+  val scopeStack = readPaintScopeBuffer(bytes, cursor) ?: return null
+  val activeNodeIds = readU64Buffer(bytes, cursor) ?: return null
+  val nodeDepth = takeU32(bytes, cursor) ?: return null
+  val clipDepth = takeU32(bytes, cursor) ?: return null
+  val layerDepth = takeU32(bytes, cursor) ?: return null
+  val transformDepth = takeU32(bytes, cursor) ?: return null
+  val beginCount = takeU32(bytes, cursor) ?: return null
+  val retainCount = takeU32(bytes, cursor) ?: return null
+  val dropCount = takeU32(bytes, cursor) ?: return null
+  val operationCount = takeU32(bytes, cursor) ?: return null
+  val previousLiveIds = readU64Buffer(bytes, cursor) ?: return null
+  val previousLiveParents = readU64Buffer(bytes, cursor) ?: return null
+  val currentLiveIds = readU64Buffer(bytes, cursor) ?: return null
+  val currentLiveParents = readU64Buffer(bytes, cursor) ?: return null
+  val pendingDropIds = readU64Buffer(bytes, cursor) ?: return null
+  PaintSink(
+    scopeStack = scopeStack,
+    activeNodeIds = activeNodeIds,
+    nodeDepth = nodeDepth,
+    clipDepth = clipDepth,
+    layerDepth = layerDepth,
+    transformDepth = transformDepth,
+    beginCount = beginCount,
+    retainCount = retainCount,
+    dropCount = dropCount,
+    opCount = operationCount,
+    prevLiveIds = previousLiveIds,
+    prevLiveParents = previousLiveParents,
+    currLiveIds = currentLiveIds,
+    currLiveParents = currentLiveParents,
+    pendingDropIds = pendingDropIds
+  )
+}
+
+private fun writeA11yTree(output: &mut Buf<U8>, tree: &A11yTree) {
+  writeU64Le(output, tree.rootId)
+  writeU64Le(output, tree.focusId)
+  writeU32Le(output, tree.nodes.len.truncU32())
+  for (index in 0u64 until tree.nodes.len) {
+    val nodeOption = tree.nodes.get(index)
+    if (nodeOption != null) {
+      val node = nodeOption.share()
+      writeU64Le(output, node.nodeId)
+      writeU64Le(output, node.parentId)
+      writeU32Le(output, node.role.discriminant)
+      writeU32Le(output, node.flags)
+      writeRectBits(output, node.boundsBits)
+      val labelUtf8 = node.label.utf8
+      writeBytesPrefixed(output, labelUtf8)
+      val valueUtf8 = node.value.utf8
+      writeBytesPrefixed(output, valueUtf8)
+      writeU64Buffer(output, node.children)
+    }
+  }
+}
+
+private fun readA11yTree(bytes: &Bytes, cursor: &mut U64): A11yTree? {
+  val rootId = takeU64(bytes, cursor) ?: return null
+  val focusId = takeU64(bytes, cursor) ?: return null
+  val count = (takeU32(bytes, cursor) ?: return null).toU64()
+  if (cursor > bytes.len || count > (bytes.len - cursor) / A11Y_NODE_MIN_WIRE_BYTES) {
+    return null
+  }
+  var nodes = Buf<A11yNode>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val nodeId = takeU64(bytes, cursor) ?: return null
+    val parentId = takeU64(bytes, cursor) ?: return null
+    val roleDiscriminant = takeU32(bytes, cursor) ?: return null
+    val role = A11yRole.fromDiscriminant(roleDiscriminant) ?: return null
+    val flags = takeU32(bytes, cursor) ?: return null
+    val boundsBits = readRectBits(bytes, cursor) ?: return null
+    val label = takeString(bytes, cursor) ?: return null
+    val value = takeString(bytes, cursor) ?: return null
+    val children = readU64Buffer(bytes, cursor) ?: return null
+    nodes.push(
+      A11yNode(
+        nodeId = nodeId,
+        parentId = parentId,
+        role = role,
+        flags = flags,
+        boundsBits = boundsBits,
+        label = label,
+        value = value,
+        children = children
+      )
+    )
+  }
+  A11yTree(nodes = nodes, rootId = rootId, focusId = focusId, indexTable = Buf<U64>())
+}
+
+/// Encodes the full inter-frame state of `runtime` into `output`, preserving retained trees,
+/// scene commands, arena node transforms, memo caches, paint sink state, accessibility tree,
+/// and partial-damage tile hashes.
+fun encodeUiRuntimeFull(output: &mut Buf<U8>, runtime: &UiRuntime) {
+  writeU32Le(output, UI_RUNTIME_FULL_MAGIC)
+  writeU32Le(output, UI_RUNTIME_FULL_VERSION)
+
+  var snapshotBytes = Bytes()
+  encodeUiRuntime(snapshotBytes, runtime, sameHost = true)
+  writeBytesPrefixed(output, snapshotBytes)
+
+  writeU64Le(output, runtime.prevEnv.frameId)
+  writeU32Le(output, runtime.prevEnv.widthPx)
+  writeU32Le(output, runtime.prevEnv.heightPx)
+  writeU32Le(output, runtime.prevEnv.scaleBits)
+  writeU32Le(output, runtime.prevEnv.themeEpoch)
+  writeU64Le(output, runtime.envEpoch)
+  writeU32Le(output, runtime.prevRenderMode)
+  writeU64Le(output, runtime.hoveredId)
+  writeU64Le(output, runtime.activeId)
+  writeU64Le(output, runtime.prevTimestampMs)
+  writeF32Bits(output, runtime.pointerX)
+  writeF32Bits(output, runtime.pointerY)
+  writeU32Le(output, runtime.pointerButtons)
+  writeU32Le(output, runtime.prevLocaleVersion)
+  writeU8(output, if (runtime.prevRtl) { 1u8 } else { 0u8 })
+  writeU32Le(output, runtime.prevScrollBarMode.discriminant)
+  writeU32Le(output, runtime.prevFontEpoch)
+  writeU32Le(output, runtime.prevUserScaleBits)
+  writeU8(output, if (runtime.fontConfigSynced) { 1u8 } else { 0u8 })
+
+  writeU64Buffer(output, runtime.prevFocusOrder)
+  writeMemoTable(output, runtime.memoTable)
+  writeMemoSnapshots(output, runtime.memoSnaps)
+  writeArena(output, runtime.prevArena)
+  writeGpuSceneFull(output, runtime.prevScene)
+  writePaintSinkState(output, runtime.prevPaintSink)
+  writeA11yTree(output, runtime.prevA11y)
+  writeU64Le(output, runtime.settledFocusId)
+  writeU8(output, if (runtime.settling) { 1u8 } else { 0u8 })
+  writeU64Buffer(output, runtime.heldClips)
+  writeU64Buffer(output, runtime.pointerPopups)
+  writeI32Le(output, runtime.prevTileCols)
+  writeI32Le(output, runtime.prevTileRows)
+  writeU64Buffer(output, runtime.prevTileHashes)
+}
+
+/// Decodes a full inter-frame `UiRuntime` starting at `offset` in `bytes` and consuming through
+/// the end of `bytes`. Returns `null` on bad magic/version, truncation, corruption, or trailing bytes.
+fun decodeUiRuntimeFull(bytes: &Bytes, offset: U64): UiRuntime? {
+  var cursor = offset
+  val magic = takeU32(bytes, cursor) ?: return null
+  val version = takeU32(bytes, cursor) ?: return null
+  if (magic != UI_RUNTIME_FULL_MAGIC || version != UI_RUNTIME_FULL_VERSION) {
+    return null
+  }
+
+  val snapshotBytes = takeBytes(bytes, cursor) ?: return null
+  val baseRuntime = decodeUiRuntime(snapshotBytes, 0u64) ?: return null
+
+  val environmentFrameId = takeU64(bytes, cursor) ?: return null
+  val environmentWidthPixels = takeU32(bytes, cursor) ?: return null
+  val environmentHeightPixels = takeU32(bytes, cursor) ?: return null
+  val environmentScaleBits = takeU32(bytes, cursor) ?: return null
+  val environmentThemeEpoch = takeU32(bytes, cursor) ?: return null
+  val environmentEpoch = takeU64(bytes, cursor) ?: return null
+  val previousRenderMode = takeU32(bytes, cursor) ?: return null
+  val hoveredId = takeU64(bytes, cursor) ?: return null
+  val activeId = takeU64(bytes, cursor) ?: return null
+  val previousTimestampMilliseconds = takeU64(bytes, cursor) ?: return null
+  val pointerX = takeF32(bytes, cursor) ?: return null
+  val pointerY = takeF32(bytes, cursor) ?: return null
+  val pointerButtons = takeU32(bytes, cursor) ?: return null
+  val previousLocaleVersion = takeU32(bytes, cursor) ?: return null
+  val previousRtl = (takeU8(bytes, cursor) ?: return null) != 0u8
+  val previousScrollBarDiscriminant = takeU32(bytes, cursor) ?: return null
+  val previousScrollBarMode =
+    ScrollBarMode.fromDiscriminant(previousScrollBarDiscriminant) ?: return null
+  val previousFontEpoch = takeU32(bytes, cursor) ?: return null
+  val previousUserScaleBits = takeU32(bytes, cursor) ?: return null
+  val fontConfigurationSynchronized = (takeU8(bytes, cursor) ?: return null) != 0u8
+
+  val previousFocusOrder = readU64Buffer(bytes, cursor) ?: return null
+  val memoTable = readMemoTable(bytes, cursor) ?: return null
+  val memoSnapshots = readMemoSnapshots(bytes, cursor) ?: return null
+  val previousArena = readArena(bytes, cursor) ?: return null
+  val previousScene = readGpuSceneFull(bytes, cursor) ?: return null
+  val previousPaintSink = readPaintSinkState(bytes, cursor) ?: return null
+  val previousA11y = readA11yTree(bytes, cursor) ?: return null
+  val settledFocusId = takeU64(bytes, cursor) ?: return null
+  val settling = (takeU8(bytes, cursor) ?: return null) != 0u8
+  val heldClips = readU64Buffer(bytes, cursor) ?: return null
+  val pointerPopups = readU64Buffer(bytes, cursor) ?: return null
+  val previousTileColumns = takeI32(bytes, cursor) ?: return null
+  val previousTileRows = takeI32(bytes, cursor) ?: return null
+  val previousTileHashes = readU64Buffer(bytes, cursor) ?: return null
+  if (cursor != bytes.len) { return null }
+
+  // Every field is spelled out explicitly so adding a field to `UiRuntime` fails to compile here
+  // until it is explicitly handled in this inter-frame codec.
+  Some(
+    UiRuntime(
+      slotTable = baseRuntime.slotTable.share(),
+      memoTable = memoTable,
+      memoSnaps = memoSnapshots,
+      prevArena = previousArena,
+      prevScene = previousScene,
+      prevPaintSink = previousPaintSink,
+      prevA11y = previousA11y,
+      prevEnv = FrameEnv(
+        frameId = environmentFrameId,
+        widthPx = environmentWidthPixels,
+        heightPx = environmentHeightPixels,
+        scaleBits = environmentScaleBits,
+        themeEpoch = environmentThemeEpoch
+      ),
+      envEpoch = environmentEpoch,
+      prevRenderMode = previousRenderMode,
+      hoveredId = hoveredId,
+      activeId = activeId,
+      focusedId = baseRuntime.focusedId,
+      focusVisible = baseRuntime.focusVisible,
+      lastInputWasKeyboard = baseRuntime.lastInputWasKeyboard,
+      prevTimestampMs = previousTimestampMilliseconds,
+      pointerX = pointerX,
+      pointerY = pointerY,
+      pointerButtons = pointerButtons,
+      prevFocusOrder = previousFocusOrder,
+      themeMode = baseRuntime.themeMode,
+      themeEpoch = baseRuntime.themeEpoch,
+      accentRgba8 = baseRuntime.accentRgba8,
+      reducedMotion = baseRuntime.reducedMotion,
+      localeVersion = baseRuntime.localeVersion,
+      prevLocaleVersion = previousLocaleVersion,
+      isRtl = baseRuntime.isRtl,
+      prevRtl = previousRtl,
+      prevImeActive = baseRuntime.prevImeActive,
+      prevImeRect = baseRuntime.prevImeRect,
+      clipboardText = baseRuntime.clipboardText.share(),
+      openPopupId = baseRuntime.openPopupId,
+      windowFocused = baseRuntime.windowFocused,
+      nextFrameId = baseRuntime.nextFrameId,
+      widthPx = baseRuntime.widthPx,
+      heightPx = baseRuntime.heightPx,
+      scaleBits = baseRuntime.scaleBits,
+      userScaleBits = baseRuntime.userScaleBits,
+      prevUserScaleBits = f32ToBits(validUserScale(bitsToF32(previousUserScaleBits))),
+      scrollBarMode = baseRuntime.scrollBarMode,
+      prevScrollBarMode = previousScrollBarMode,
+      fontFamily = baseRuntime.fontFamily.share(),
+      monoFontFamily = baseRuntime.monoFontFamily.share(),
+      fontScaleBits = baseRuntime.fontScaleBits,
+      fontEpoch = baseRuntime.fontEpoch,
+      prevFontEpoch = previousFontEpoch,
+      fontConfigSynced = fontConfigurationSynchronized,
+      monoAdvances = baseRuntime.monoAdvances,
+      systemAccentRgba8 = baseRuntime.systemAccentRgba8,
+      systemReducedMotion = baseRuntime.systemReducedMotion,
+      settledFocusId = settledFocusId,
+      settling = settling,
+      heldClips = heldClips,
+      pointerPopups = pointerPopups,
+      boldAdvances = baseRuntime.boldAdvances.share(),
+      regularAdvances = baseRuntime.regularAdvances.share(),
+      prevTileCols = previousTileColumns,
+      prevTileRows = previousTileRows,
+      prevTileHashes = previousTileHashes,
+      memoSnapshotsIndex = Buf<U64>(),
+      lastCursorShape = baseRuntime.lastCursorShape
+    )
+  )
+}

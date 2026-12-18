@@ -1,0 +1,513 @@
+package cuju.i18n
+
+import self.pure.*
+import i18n.*
+
+// =============================================================================
+// Cuju L10nFormatter Adapter (ADR-014)
+// Implements `i18n.L10nFormatter` with lightweight locale-aware number
+// separators, optional custom separator overrides, optional host `Intl.*`/OS
+// pre-formatted lookup cache (`HostFormatCache`), and RTL Bidi-safe UI helpers.
+// Zero CLDR database bloat, zero floating-point math, zero OS API coupling.
+// =============================================================================
+
+fun numberSepGroup(style: NumberSepStyle): String = when (style) {
+  NumberSepStyle.CommaDot -> ","
+  NumberSepStyle.DotComma -> "."
+  NumberSepStyle.SpaceComma -> " "
+  NumberSepStyle.ApostropheDot -> "'"
+}
+
+fun numberSepDecimal(style: NumberSepStyle): String = when (style) {
+  NumberSepStyle.CommaDot -> "."
+  NumberSepStyle.DotComma -> ","
+  NumberSepStyle.SpaceComma -> ","
+  NumberSepStyle.ApostropheDot -> "."
+}
+
+// Resolves lightweight grouping/decimal separator presets by delegating BCP-47
+// parsing to `i18n.parseLocale` (zero manual subtag parsing), checking
+// region-specific overrides before falling back to language defaults.
+fun resolveNumberSepStyle(localeTag: &String): NumberSepStyle {
+  val parsed = parseLocale(localeTag)
+  val locale = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return NumberSepStyle.CommaDot
+  }
+  val language = locale.language.share()
+  val region = locale.region.share()
+
+  // Swiss locales use apostrophe grouping and dot decimal separator
+  if (region == "CH" && (language == "de" || language == "fr" || language == "it")) {
+    return NumberSepStyle.ApostropheDot
+  }
+  // North/Central American Spanish regions use comma grouping and dot decimal
+  if (
+    language == "es" &&
+      (
+        region == "MX" ||
+          region == "US" ||
+          region == "PR" ||
+          region == "GT" ||
+          region == "HN" ||
+          region == "NI" ||
+          region == "PA" ||
+          region == "SV" ||
+          region == "DO"
+      )
+  ) {
+    return NumberSepStyle.CommaDot
+  }
+
+  if (
+    language == "de" ||
+      language == "es" ||
+      language == "it" ||
+      language == "pt" ||
+      language == "nl" ||
+      language == "tr" ||
+      language == "da" ||
+      language == "el" ||
+      language == "id" ||
+      language == "ro" ||
+      language == "vi"
+  ) {
+    return NumberSepStyle.DotComma
+  }
+  if (
+    language == "fr" ||
+      language == "ru" ||
+      language == "pl" ||
+      language == "sv" ||
+      language == "fi" ||
+      language == "cs" ||
+      language == "sk" ||
+      language == "uk" ||
+      language == "hu" ||
+      language == "nb" ||
+      language == "nn" ||
+      language == "no" ||
+      language == "bg"
+  ) {
+    return NumberSepStyle.SpaceComma
+  }
+  NumberSepStyle.CommaDot
+}
+
+internal fun resolveBasicFormatter(
+  localeTag: &String,
+  customGroupSeparator: &String,
+  customDecimalSeparator: &String,
+  useCustomSeparator: Bool,
+): BasicFormatter {
+  if (effectiveUseCustomSep(useCustomSeparator, customDecimalSeparator.len > 0u64)) {
+    return BasicFormatter(customGroupSeparator.share(), customDecimalSeparator.share())
+  }
+  val style = resolveNumberSepStyle(localeTag)
+  BasicFormatter(numberSepGroup(style), numberSepDecimal(style))
+}
+
+// -----------------------------------------------------------------------------
+// 1. Host Format Cache Seam (Native Shell `Intl.*` / OS Formatter Injection)
+// -----------------------------------------------------------------------------
+
+@derive(Show)
+data HostFormatEntry(
+  val key: String,
+  val formatted: String,
+)
+
+data HostFormatCache(
+  val entries: Buf<HostFormatEntry>,
+)
+
+fun hostFormatCacheEmpty(): HostFormatCache = HostFormatCache(Buf<HostFormatEntry>())
+
+private fun numberStyleTag(style: NumberStyle): U64 = when (style) {
+  NumberStyle.Decimal -> 0u64
+  NumberStyle.Currency -> 1u64
+  NumberStyle.Percent -> 2u64
+}
+
+private fun currencyDisplayTag(display: CurrencyDisplay): U64 = when (display) {
+  CurrencyDisplay.Symbol -> 0u64
+  CurrencyDisplay.Code -> 1u64
+  CurrencyDisplay.Name -> 2u64
+}
+
+private fun dateTimeStyleTag(style: DateTimeStyle): U64 = when (style) {
+  DateTimeStyle.None -> 0u64
+  DateTimeStyle.Full -> 1u64
+  DateTimeStyle.Long -> 2u64
+  DateTimeStyle.Medium -> 3u64
+  DateTimeStyle.Short -> 4u64
+}
+
+private fun textWidthTag(width: TextWidth): U64 = when (width) {
+  TextWidth.None -> 0u64
+  TextWidth.Narrow -> 1u64
+  TextWidth.Short -> 2u64
+  TextWidth.Long -> 3u64
+}
+
+private fun numericStyleTag(style: NumericStyle): U64 = when (style) {
+  NumericStyle.None -> 0u64
+  NumericStyle.Numeric -> 1u64
+  NumericStyle.TwoDigit -> 2u64
+}
+
+private fun monthStyleTag(style: MonthStyle): U64 = when (style) {
+  MonthStyle.None -> 0u64
+  MonthStyle.Numeric -> 1u64
+  MonthStyle.TwoDigit -> 2u64
+  MonthStyle.Narrow -> 3u64
+  MonthStyle.Short -> 4u64
+  MonthStyle.Long -> 5u64
+}
+
+private fun canonicalLocaleKey(locale: &String): String {
+  val parsed = parseLocale(locale)
+  when (parsed) {
+    is Ok -> parsed.value.toTag()
+    is Err -> locale.share()
+  }
+}
+
+fun hostNumberCacheKey(
+  locale: &String,
+  value: &DecimalValue,
+  options: &NumberFormatOptions,
+): String {
+  val canonicalLocale = canonicalLocaleKey(locale)
+  val canonicalLocaleLength = canonicalLocale.utf8.len
+  val currency = options.currency.share()
+  val currencyLength = currency.utf8.len
+  val negativeFlag: U64 = if (value.negative) { 1u64 } else { 0u64 }
+  val useGroupingFlag: U64 = if (options.useGrouping) { 1u64 } else { 0u64 }
+  val hasMaximumFractionDigitsFlag: U64 =
+    if (options.hasMaximumFractionDigits) { 1u64 } else { 0u64 }
+  buildString {
+    add("N|")
+    addU64(canonicalLocaleLength)
+    add(":")
+    add(canonicalLocale)
+    add("|")
+    addU64(negativeFlag)
+    add("|")
+    addU64(value.integerPart)
+    add("|")
+    addU64(value.fractionalDigits)
+    add("|")
+    addU64(value.scale.toU64())
+    add("|")
+    addU64(numberStyleTag(options.style))
+    add("|")
+    addU64(useGroupingFlag)
+    add("|")
+    addU64(options.minimumIntegerDigits.toU64())
+    add("|")
+    addU64(options.minimumFractionDigits.toU64())
+    add("|")
+    addU64(options.maximumFractionDigits.toU64())
+    add("|")
+    addU64(hasMaximumFractionDigitsFlag)
+    add("|")
+    addU64(currencyLength)
+    add(":")
+    add(currency)
+    add("|")
+    addU64(currencyDisplayTag(options.currencyDisplay))
+  }
+}
+
+fun hostDateTimeCacheKey(
+  locale: &String,
+  value: &DateTimeValue,
+  options: &DateTimeFormatOptions,
+): String {
+  val canonicalLocale = canonicalLocaleKey(locale)
+  val canonicalLocaleLength = canonicalLocale.utf8.len
+  val hour12Flag: U64 = if (options.hour12) { 1u64 } else { 0u64 }
+  val hasHour12Flag: U64 = if (options.hasHour12) { 1u64 } else { 0u64 }
+  buildString {
+    add("D|")
+    addU64(canonicalLocaleLength)
+    add(":")
+    add(canonicalLocale)
+    add("|")
+    addI64(value.year.toI64())
+    add("|")
+    addU64(value.month.toU64())
+    add("|")
+    addU64(value.day.toU64())
+    add("|")
+    addU64(value.hour.toU64())
+    add("|")
+    addU64(value.minute.toU64())
+    add("|")
+    addU64(value.second.toU64())
+    add("|")
+    addI64(value.offsetMinutes.toI64())
+    add("|")
+    addU64(dateTimeStyleTag(options.dateStyle))
+    add("|")
+    addU64(dateTimeStyleTag(options.timeStyle))
+    add("|")
+    addU64(hour12Flag)
+    add("|")
+    addU64(hasHour12Flag)
+    add("|")
+    addU64(textWidthTag(options.weekday))
+    add("|")
+    addU64(textWidthTag(options.era))
+    add("|")
+    addU64(numericStyleTag(options.year))
+    add("|")
+    addU64(monthStyleTag(options.month))
+    add("|")
+    addU64(numericStyleTag(options.day))
+    add("|")
+    addU64(numericStyleTag(options.hour))
+    add("|")
+    addU64(numericStyleTag(options.minute))
+    add("|")
+    addU64(numericStyleTag(options.second))
+    add("|")
+    addU64(textWidthTag(options.timeZoneName))
+  }
+}
+
+impl HostFormatCache {
+  fun len(&this): U64 = this.entries.len
+
+  fun lookup(&this, key: &String): String? {
+    for (i in 0u64 until this.entries.len) {
+      if (this.entries[i].key == key) {
+        return Some(this.entries[i].formatted.share())
+      }
+    }
+    null
+  }
+
+  fun put(&mut this, key: String, formatted: String) {
+    var next = this.entries.share()
+    var updated = false
+    for (i in 0u64 until next.len) {
+      if (!updated && next[i].key == key) {
+        next[i] = HostFormatEntry(key.share(), formatted.share())
+        updated = true
+      }
+    }
+    if (!updated) {
+      next.push(HostFormatEntry(key, formatted))
+    }
+    this = HostFormatCache(next)
+  }
+
+  fun putNumber(
+    &mut this,
+    locale: &String,
+    value: &DecimalValue,
+    options: &NumberFormatOptions,
+    formatted: String,
+  ) {
+    val cacheKey = hostNumberCacheKey(locale, value, options)
+    put(cacheKey, formatted)
+  }
+
+  fun putDateTime(
+    &mut this,
+    locale: &String,
+    value: &DateTimeValue,
+    options: &DateTimeFormatOptions,
+    formatted: String,
+  ) {
+    val cacheKey = hostDateTimeCacheKey(locale, value, options)
+    put(cacheKey, formatted)
+  }
+
+  fun clear(&mut this) {
+    this = hostFormatCacheEmpty()
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 2. CujuL10nFormatter (`impl L10nFormatter`)
+// -----------------------------------------------------------------------------
+
+data CujuL10nFormatter(
+  val useCustomSeparator: Bool,
+  val customGroupSeparator: String,
+  val customDecimalSeparator: String,
+  val hostCache: HostFormatCache,
+)
+
+fun cujuL10nFormatter(): CujuL10nFormatter = CujuL10nFormatter(
+  useCustomSeparator = false,
+  customGroupSeparator = "",
+  customDecimalSeparator = "",
+  hostCache = hostFormatCacheEmpty(),
+)
+
+fun cujuL10nFormatterWithSep(
+  groupSeparator: String,
+  decimalSeparator: String,
+): CujuL10nFormatter =
+  CujuL10nFormatter(
+    useCustomSeparator = decimalSeparator.len > 0u64,
+    customGroupSeparator = groupSeparator,
+    customDecimalSeparator = decimalSeparator,
+    hostCache = hostFormatCacheEmpty(),
+  )
+
+fun cujuL10nFormatterWithCache(cache: HostFormatCache): CujuL10nFormatter = CujuL10nFormatter(
+  useCustomSeparator = false,
+  customGroupSeparator = "",
+  customDecimalSeparator = "",
+  hostCache = cache,
+)
+
+impl CujuL10nFormatter {
+  fun withCustomSeparators(
+    &this,
+    groupSeparator: String,
+    decimalSeparator: String,
+  ): CujuL10nFormatter =
+    CujuL10nFormatter(
+      useCustomSeparator = decimalSeparator.len > 0u64,
+      customGroupSeparator = groupSeparator,
+      customDecimalSeparator = decimalSeparator,
+      hostCache = this.hostCache.share(),
+    )
+
+  fun withHostCache(&this, cache: HostFormatCache): CujuL10nFormatter = CujuL10nFormatter(
+    useCustomSeparator = this.useCustomSeparator,
+    customGroupSeparator = this.customGroupSeparator.share(),
+    customDecimalSeparator = this.customDecimalSeparator.share(),
+    hostCache = cache,
+  )
+}
+
+impl L10nFormatter for CujuL10nFormatter {
+  fun formatNumber(
+    &this,
+    locale: &String,
+    value: &DecimalValue,
+    options: &NumberFormatOptions,
+  ): String {
+    if (this.hostCache.entries.len > 0u64) {
+      val key = hostNumberCacheKey(locale, value, options)
+      val hit = this.hostCache.lookup(key)
+      if (hit != null) { return hit }
+    }
+    val basicFormatter = resolveBasicFormatter(
+      locale,
+      this.customGroupSeparator,
+      this.customDecimalSeparator,
+      this.useCustomSeparator,
+    )
+    basicFormatter.formatNumber(locale, value, options)
+  }
+
+  fun formatDateTime(
+    &this,
+    locale: &String,
+    value: &DateTimeValue,
+    options: &DateTimeFormatOptions,
+  ): String {
+    if (this.hostCache.entries.len > 0u64) {
+      val key = hostDateTimeCacheKey(locale, value, options)
+      val hit = this.hostCache.lookup(key)
+      if (hit != null) { return hit }
+    }
+    val basicFormatter = resolveBasicFormatter(
+      locale,
+      this.customGroupSeparator,
+      this.customDecimalSeparator,
+      this.useCustomSeparator,
+    )
+    basicFormatter.formatDateTime(locale, value, options)
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Bidi-Safe UI Formatting Helpers (Generic over `L10nFormatter`)
+// -----------------------------------------------------------------------------
+
+private fun isolateFormattedForRtl(raw: String, uiIsRtl: Bool): String =
+  if (uiIsRtl) { isolateDir(raw, TextDirection.Ltr) } else { raw }
+
+fun <F: L10nFormatter> formatNumberForUi(
+  formatter: &F,
+  locale: &String,
+  value: &DecimalValue,
+  options: &NumberFormatOptions,
+  uiIsRtl: Bool,
+): String = isolateFormattedForRtl(formatter.formatNumber(locale, value, options), uiIsRtl)
+
+// Formats a currency amount for UI display with Bidi isolation when `uiIsRtl`.
+// Defaults to 2 fractional digits (`fractionDigits = 2u8`); pass `fractionDigits = 0u8`
+// for zero-decimal currencies such as JPY/KRW, or call `formatNumberForUi` for
+// full `NumberFormatOptions` control.
+fun <F: L10nFormatter> formatCurrencyForUi(
+  formatter: &F,
+  locale: &String,
+  value: &DecimalValue,
+  currency: &String,
+  display: CurrencyDisplay,
+  uiIsRtl: Bool,
+  fractionDigits: U8 = 2u8,
+): String {
+  val options = defaultNumberFormatOptions().copy(
+    style = NumberStyle.Currency,
+    minimumFractionDigits = fractionDigits,
+    maximumFractionDigits = fractionDigits,
+    hasMaximumFractionDigits = true,
+    currency = currency.share(),
+    currencyDisplay = display,
+  )
+  isolateFormattedForRtl(formatter.formatNumber(locale, value, options), uiIsRtl)
+}
+
+fun <F: L10nFormatter> formatPercentForUi(
+  formatter: &F,
+  locale: &String,
+  value: &DecimalValue,
+  fractionDigits: U8,
+  uiIsRtl: Bool,
+): String {
+  val options = defaultNumberFormatOptions().copy(
+    style = NumberStyle.Percent,
+    minimumFractionDigits = fractionDigits,
+    maximumFractionDigits = fractionDigits,
+    hasMaximumFractionDigits = true,
+  )
+  isolateFormattedForRtl(formatter.formatNumber(locale, value, options), uiIsRtl)
+}
+
+fun <F: L10nFormatter> formatDateTimeForUi(
+  formatter: &F,
+  locale: &String,
+  value: &DateTimeValue,
+  options: &DateTimeFormatOptions,
+  uiIsRtl: Bool,
+): String = isolateFormattedForRtl(formatter.formatDateTime(locale, value, options), uiIsRtl)
+
+// -----------------------------------------------------------------------------
+// 4. Smoke Test
+// -----------------------------------------------------------------------------
+
+// The sections live in smoke.clvr; the entry stays here because it is run by file path.
+export fun formatterSmoke(): I32 {
+  val separators = formatterSmokeSeparators()
+  if (separators != 1i32) { return separators }
+  val currency = formatterSmokeCurrencyAndPercent()
+  if (currency != 1i32) { return currency }
+  val negatives = formatterSmokeNegatives()
+  if (negatives != 1i32) { return negatives }
+  val dateTime = formatterSmokeDateTimeAndCustomSeparators()
+  if (dateTime != 1i32) { return dateTime }
+  val rtl = formatterSmokeRtlIsolation()
+  if (rtl != 1i32) { return rtl }
+  formatterSmokeHostCache()
+}

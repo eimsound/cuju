@@ -1,0 +1,45 @@
+Cuju
+Copyright (c) 2026 Cuju contributors
+
+Cuju's own code is licensed under the MIT License (LICENSE). The material listed in
+THIRD-PARTY-NOTICES.md keeps its own license.
+
+This product includes material derived from Fuju (https://github.com/eimsound/Fuju),
+licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt). The Cuju
+contributors modified this material, and it remains under the Apache License 2.0:
+
+  - shaders/wgsl/cuju.wgsl and shaders/wgsl/storage.wgsl, derived from Fuju's
+    shaders/wgsl/Fuju.wgsl and shaders/wgsl/Fuju.storage.wgsl and modified for Cuju;
+
+  - the shader code that Cuju's build scripts generate from those two files and embed in
+    Cuju's native libraries and in the applications built with them: SPIR-V (cuju-vulkan,
+    which cuju-android also uses), HLSL source and, when fxc is available at build time,
+    HLSL bytecode (cuju-windows), and Metal source and, when the Metal toolchain is
+    available at build time, Metal libraries (cuju-macos, cuju-ios);
+
+  - Clever translations of functions of shaders/wgsl/cuju.wgsl, adapted to a CPU renderer,
+    in native/cuju-testing/clever/src/software_renderer/ (color.clvr, composite.clvr,
+    geometry.clvr, path.clvr, quad.clvr, sdf.clvr, shadow.clvr, sprite.clvr and
+    underline.clvr; each file's header names the translated functions);
+
+  - Rust and Clever ports of Fuju C# functions (each file's header and section 1.5 of
+    THIRD-PARTY-NOTICES.md name the ported functions):
+      * blur tap generation, backdrop blur planning/orchestration, pooled offscreen target
+        management, CPU frame/layer orchestration, 4x MSAA CPU path rasterization, path
+        coverage shelf packing and draw batching in
+        native/cuju-vulkan/clever/src/{blur,batch}.clvr,
+        native/cuju-vulkan/src/renderer/{composite_pass,targets}.rs,
+        native/cuju-testing/clever/src/software_renderer/{composite,path,scene}.clvr,
+        native/cuju-testing/src/software_renderer/{mod,frame,composite}.rs,
+        native/cuju-windows/src/{shaders,d3d11}.rs,
+        native/cuju-macos/src/{shaders,metal}.rs, and
+        native/cuju-ios/src/{shaders,metal}.rs;
+      * Android fonts.xml parsing in native/cuju-android/src/fonts_xml.rs;
+      * Wayland clipboard offer-bitmask tracking in native/cuju-wayland/src/clipboard.rs;
+      * relative-panel constraint solving in src/core/layout/relative.clvr and undo-history
+        coalescing in src/core/text/edit/{document_edit,line_bytes}.clvr.
+
+Fuju's NOTICE file reads:
+
+  Fuju
+  Copyright 2026 Tryanks

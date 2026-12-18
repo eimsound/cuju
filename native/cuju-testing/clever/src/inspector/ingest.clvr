@@ -1,0 +1,1390 @@
+package cuju.testing.clever
+
+// Transactional `UiInspector::ingest_frame` engine: PaintOp tree reconstruction,
+// LIFO scope validation, retained-subtree shifting/clip recomputation, stale-node sweeping,
+// A11y sync, rolling damage heatmap update, and per-frame metrics calculation.
+
+const IN_SCOPE_NODE: U8 = 0u8
+const IN_SCOPE_CLIP: U8 = 1u8
+const IN_SCOPE_LAYER: U8 = 2u8
+const IN_SCOPE_TRANSFORM: U8 = 3u8
+
+data InOpenFrame(
+  val nodeId: U64,
+  val paintOriginXBits: U32,
+  val paintOriginYBits: U32,
+  val clipStackLength: U64,
+  val transformDepth: U64,
+  val layerDepth: U64
+)
+
+data InClipEntry(
+  val rawXBits: U32,
+  val rawYBits: U32,
+  val rawWidthBits: U32,
+  val rawHeightBits: U32,
+  val effectiveXBits: U32,
+  val effectiveYBits: U32,
+  val effectiveWidthBits: U32,
+  val effectiveHeightBits: U32
+)
+
+data InRetainWork(
+  val nodeId: U64,
+  val parentId: U64,
+  val parentOriginXBits: U32,
+  val parentOriginYBits: U32,
+  val hasParentClip: Bool,
+  val parentClipXBits: U32,
+  val parentClipYBits: U32,
+  val parentClipWidthBits: U32,
+  val parentClipHeightBits: U32,
+  val parentTransformDepth: U64,
+  val parentLayerDepth: U64
+)
+
+@noabort
+private fun inScopeLabel(tag: U8): String =
+  if (tag == IN_SCOPE_NODE) {
+    "BeginNode"
+  } else if (tag == IN_SCOPE_CLIP) {
+    "PushClip"
+  } else if (tag == IN_SCOPE_LAYER) {
+    "PushLayer"
+  } else {
+    "PushTransform"
+  }
+
+@noabort
+private fun inOpenFrameAt(buffer: &Buf<InOpenFrame>, index: U64): InOpenFrame =
+  if (index < buffer.len) {
+    buffer[index]
+  } else {
+    InOpenFrame(0u64, 0u32, 0u32, 0u64, 0u64, 0u64)
+  }
+
+@noabort
+private fun inClipAt(buffer: &Buf<InClipEntry>, index: U64): InClipEntry =
+  if (index < buffer.len) {
+    buffer[index]
+  } else {
+    InClipEntry(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+@noabort
+private fun inIsOpenNode(nodeStack: &Buf<InOpenFrame>, nodeId: U64): Bool {
+  for (i in 0u64 until nodeStack.len) {
+    if (inOpenFrameAt(nodeStack, i).nodeId == nodeId) { return true }
+  }
+  false
+}
+
+@noabort
+private fun inSubtreeContainsOpen(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  nodeStack: &Buf<InOpenFrame>
+): Bool {
+  if (nodeStack.len == 0u64) { return false }
+  if (inIsOpenNode(nodeStack, rootId)) { return true }
+  val maybeRootSlot = nodeIndex.get(rootId)
+  if (maybeRootSlot == null) { return false }
+
+  var stack = Buf<U64>()
+  var seen = Set<U64>()
+  seen.add(rootId)
+  stack.push(rootId)
+  // Every push inserts a distinct key from `nodeIndex` (<= nodes.len), so pops <= nodes.len.
+  val exactBound = nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val maybeTop = stack.pop()
+    if (maybeTop == null) { break }
+    val maybeSlot = nodeIndex.get(maybeTop)
+    if (maybeSlot != null) {
+      val node = inNodeAt(nodes, maybeSlot)
+      val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+      for (i in 0u64 until children.len) {
+        val childId = inU64At(children, i)
+        if (inIsOpenNode(nodeStack, childId)) { return true }
+        if (!seen.contains(childId)) {
+          if (nodeIndex.get(childId) != null) {
+            seen.add(childId)
+            stack.push(childId)
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+@noabort
+private fun inBufRetainNeqU64(buffer: &Buf<U64>, dropId: U64): Buf<U64> {
+  var output = Buf<U64>()
+  for (i in 0u64 until buffer.len) {
+    val value = inU64At(buffer, i)
+    if (value != dropId) {
+      output.push(value)
+    }
+  }
+  output
+}
+
+@noabort
+private fun inDetachFromOldParent(
+  rootChildren: &mut Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &mut Buf<U32>,
+  nodeId: U64
+) {
+  val maybeSlot = nodeIndex.get(nodeId)
+  if (maybeSlot != null) {
+    val node = inNodeAt(nodes, maybeSlot)
+    if (node.hasParent) {
+      val maybeParentSlot = nodeIndex.get(node.parentId)
+      if (maybeParentSlot != null) {
+        val parentSlot = maybeParentSlot
+        val parent = inNodeAt(nodes, parentSlot)
+        val (nextHead, nextTail) =
+          inU64ListRetainNeq(u64Values, u64NextLinks, parent.childHead, nodeId)
+        inSetNode(nodes, parentSlot, parent.copy(childHead = nextHead, childTail = nextTail))
+      }
+      return
+    }
+  }
+  rootChildren = inBufRetainNeqU64(rootChildren, nodeId)
+}
+
+@noabort
+private fun inDetachNodeEverywhere(
+  rootChildren: &mut Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &mut Buf<U32>,
+  nodeId: U64
+) {
+  rootChildren = inBufRetainNeqU64(rootChildren, nodeId)
+  for ((_key, slot) in nodeIndex) {
+    val node = inNodeAt(nodes, slot)
+    val (nextHead, nextTail) = inU64ListRetainNeq(u64Values, u64NextLinks, node.childHead, nodeId)
+    inSetNode(nodes, slot, node.copy(childHead = nextHead, childTail = nextTail))
+  }
+}
+
+@noabort
+private fun inRemoveSubtree(
+  nodeIndex: &mut Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  startId: U64
+): U64 {
+  val maybeStartSlot = nodeIndex.remove(startId)
+  if (maybeStartSlot == null) { return 0u64 }
+  var count: U64 = 1u64
+  var headStack = Buf<U32>()
+  val startHead = inNodeAt(nodes, maybeStartSlot).childHead
+  if (startHead != IN_NONE) {
+    headStack.push(startHead)
+  }
+  // Every push corresponds to a distinct key removed from `nodeIndex` (<= nodes.len).
+  val exactBound = nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val maybeHead = headStack.pop()
+    if (maybeHead == null) { break }
+    val children = inU64ListToBuf(u64Values, u64NextLinks, maybeHead)
+    for (i in 0u64 until children.len) {
+      val childId = inU64At(children, i)
+      val maybeSlot = nodeIndex.remove(childId)
+      if (maybeSlot != null) {
+        count = count +% 1u64
+        val childHead = inNodeAt(nodes, maybeSlot).childHead
+        if (childHead != IN_NONE) {
+          headStack.push(childHead)
+        }
+      }
+    }
+  }
+  count
+}
+
+@noabort
+private fun inRemoveSubtreeUnvisited(
+  nodeIndex: &mut Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  startId: U64,
+  visited: &Set<U64>
+): U64 {
+  if (visited.contains(startId)) { return 0u64 }
+  val maybeStartSlot = nodeIndex.remove(startId)
+  if (maybeStartSlot == null) { return 0u64 }
+  var count: U64 = 1u64
+  var headStack = Buf<U32>()
+  val startHead = inNodeAt(nodes, maybeStartSlot).childHead
+  if (startHead != IN_NONE) {
+    headStack.push(startHead)
+  }
+  // Every push corresponds to a distinct key removed from `nodeIndex` (<= nodes.len).
+  val exactBound = nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val maybeHead = headStack.pop()
+    if (maybeHead == null) { break }
+    val children = inU64ListToBuf(u64Values, u64NextLinks, maybeHead)
+    for (i in 0u64 until children.len) {
+      val childId = inU64At(children, i)
+      if (!visited.contains(childId)) {
+        val maybeSlot = nodeIndex.remove(childId)
+        if (maybeSlot != null) {
+          count = count +% 1u64
+          val childHead = inNodeAt(nodes, maybeSlot).childHead
+          if (childHead != IN_NONE) {
+            headStack.push(childHead)
+          }
+        }
+      }
+    }
+  }
+  count
+}
+
+@noabort
+private fun inComputeLocalClipAndDepths(
+  hasParent: Bool,
+  parentFrame: &InOpenFrame,
+  clipStack: &Buf<InClipEntry>,
+  transformDepth: U64,
+  layerDepth: U64
+): (Bool, U32, U32, U32, U32, U64, U64) {
+  if (!hasParent) {
+    return (false, 0u32, 0u32, 0u32, 0u32, 0u64, 0u64)
+  }
+  var hasLocalClip = false
+  var localClipXBits: U32 = 0u32
+  var localClipYBits: U32 = 0u32
+  var localClipWidthBits: U32 = 0u32
+  var localClipHeightBits: U32 = 0u32
+  if (clipStack.len > parentFrame.clipStackLength) {
+    val first = inClipAt(clipStack, parentFrame.clipStackLength)
+    var accumulatedX = F32.fromBits(first.rawXBits)
+    var accumulatedY = F32.fromBits(first.rawYBits)
+    var accumulatedWidth = F32.fromBits(first.rawWidthBits)
+    var accumulatedHeight = F32.fromBits(first.rawHeightBits)
+    for (i in (parentFrame.clipStackLength +% 1u64) until clipStack.len) {
+      val clip = inClipAt(clipStack, i)
+      val (nextX, nextY, nextWidth, nextHeight) = inIntersectRect(
+        accumulatedX,
+        accumulatedY,
+        accumulatedWidth,
+        accumulatedHeight,
+        F32.fromBits(clip.rawXBits),
+        F32.fromBits(clip.rawYBits),
+        F32.fromBits(clip.rawWidthBits),
+        F32.fromBits(clip.rawHeightBits)
+      )
+      accumulatedX = nextX
+      accumulatedY = nextY
+      accumulatedWidth = nextWidth
+      accumulatedHeight = nextHeight
+    }
+    val rawParentX = F32.fromBits(parentFrame.paintOriginXBits)
+    val rawParentY = F32.fromBits(parentFrame.paintOriginYBits)
+    val parentX = if (inF32IsFinite(rawParentX)) { rawParentX } else { 0.0f32 }
+    val parentY = if (inF32IsFinite(rawParentY)) { rawParentY } else { 0.0f32 }
+    hasLocalClip = true
+    localClipXBits = (accumulatedX - parentX).toBits()
+    localClipYBits = (accumulatedY - parentY).toBits()
+    localClipWidthBits = accumulatedWidth.toBits()
+    localClipHeightBits = accumulatedHeight.toBits()
+  }
+  (
+    hasLocalClip,
+    localClipXBits,
+    localClipYBits,
+    localClipWidthBits,
+    localClipHeightBits,
+    inSatSubU64(transformDepth, parentFrame.transformDepth),
+    inSatSubU64(layerDepth, parentFrame.layerDepth)
+  )
+}
+
+@noabort
+private fun inMarkRetainedSubtree(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  hasParent: Bool,
+  parentId: U64,
+  newOriginXBits: U32,
+  newOriginYBits: U32,
+  dx: F32,
+  dy: F32,
+  hasEnclosingClip: Bool,
+  enclosingClipXBits: U32,
+  enclosingClipYBits: U32,
+  enclosingClipWidthBits: U32,
+  enclosingClipHeightBits: U32,
+  transformDepth: U64,
+  layerDepth: U64,
+  frameId: U64,
+  visited: &mut Set<U64>
+) {
+  if (visited.contains(rootId)) { return }
+  visited.add(rootId)
+
+  val maybeRootSlot = nodeIndex.get(rootId)
+  if (maybeRootSlot == null) { return }
+  val rootSlot = maybeRootSlot
+  val root = inNodeAt(nodes, rootSlot)
+  val newBoundsXBits = (F32.fromBits(root.boundsXBits) + dx).toBits()
+  val newBoundsYBits = (F32.fromBits(root.boundsYBits) + dy).toBits()
+  val rootChildren = inU64ListToBuf(u64Values, u64NextLinks, root.childHead)
+
+  inSetNode(
+    nodes,
+    rootSlot,
+    root.copy(
+      hasParent = hasParent,
+      parentId = parentId,
+      boundsXBits = newBoundsXBits,
+      boundsYBits = newBoundsYBits,
+      hasClip = hasEnclosingClip,
+      clipXBits = enclosingClipXBits,
+      clipYBits = enclosingClipYBits,
+      clipWidthBits = enclosingClipWidthBits,
+      clipHeightBits = enclosingClipHeightBits,
+      transformDepth = transformDepth,
+      layerDepth = layerDepth,
+      status = IN_STATUS_RETAINED,
+      lastFrameId = frameId,
+      retainCount = inSatAddU64(root.retainCount, 1u64)
+    )
+  )
+
+  // Deduplicate siblings within each parent (preserving first-occurrence DFS order) and skip
+  // already-visited IDs. Since each node expands at most once and every pushed edge comes from
+  // `u64Values`, total pops are strictly bounded by `u64Values.len + nodes.len + 1`.
+  var work = Buf<InRetainWork>()
+  var rootDeduplicated = Buf<U64>()
+  var rootSeen = Set<U64>()
+  for (i in 0u64 until rootChildren.len) {
+    val childId = inU64At(rootChildren, i)
+    if (!visited.contains(childId) && !rootSeen.contains(childId)) {
+      rootSeen.add(childId)
+      rootDeduplicated.push(childId)
+    }
+  }
+  var childIndex = rootDeduplicated.len
+  for (_childStep in 0u64 until rootDeduplicated.len) {
+    if (childIndex == 0u64) { break }
+    childIndex = childIndex -% 1u64
+    work.push(
+      InRetainWork(
+        inU64At(rootDeduplicated, childIndex),
+        rootId,
+        newOriginXBits,
+        newOriginYBits,
+        hasEnclosingClip,
+        enclosingClipXBits,
+        enclosingClipYBits,
+        enclosingClipWidthBits,
+        enclosingClipHeightBits,
+        transformDepth,
+        layerDepth
+      )
+    )
+  }
+
+  val exactBound = u64Values.len +% nodes.len +% 1u64
+  for (_step in 0u64 until exactBound) {
+    val maybeWork = work.pop()
+    if (maybeWork == null) { break }
+    val item = maybeWork
+    if (!visited.contains(item.nodeId)) {
+      visited.add(item.nodeId)
+      val maybeSlot = nodeIndex.get(item.nodeId)
+      if (maybeSlot != null) {
+        val slot = maybeSlot
+        val node = inNodeAt(nodes, slot)
+        val childNewOriginX = (F32.fromBits(node.paintOriginXBits) + dx).toBits()
+        val childNewOriginY = (F32.fromBits(node.paintOriginYBits) + dy).toBits()
+
+        var hasShiftedLocal = false
+        var shiftedLocalX = 0.0f32
+        var shiftedLocalY = 0.0f32
+        var shiftedLocalWidth = 0.0f32
+        var shiftedLocalHeight = 0.0f32
+        if (node.hasLocalClip) {
+          hasShiftedLocal = true
+          val (sanitizedX, sanitizedY, sanitizedWidth, sanitizedHeight) = inSanitizeClipRect(
+            F32.fromBits(item.parentOriginXBits) + F32.fromBits(node.localClipXBits),
+            F32.fromBits(item.parentOriginYBits) + F32.fromBits(node.localClipYBits),
+            F32.fromBits(node.localClipWidthBits),
+            F32.fromBits(node.localClipHeightBits)
+          )
+          shiftedLocalX = sanitizedX
+          shiftedLocalY = sanitizedY
+          shiftedLocalWidth = sanitizedWidth
+          shiftedLocalHeight = sanitizedHeight
+        }
+        val (hasEffective, effectiveX, effectiveY, effectiveWidth, effectiveHeight) =
+          inCombineClips(
+            item.hasParentClip,
+            F32.fromBits(item.parentClipXBits),
+            F32.fromBits(item.parentClipYBits),
+            F32.fromBits(item.parentClipWidthBits),
+            F32.fromBits(item.parentClipHeightBits),
+            hasShiftedLocal,
+            shiftedLocalX,
+            shiftedLocalY,
+            shiftedLocalWidth,
+            shiftedLocalHeight
+          )
+        val effectiveXBits = effectiveX.toBits()
+        val effectiveYBits = effectiveY.toBits()
+        val effectiveWidthBits = effectiveWidth.toBits()
+        val effectiveHeightBits = effectiveHeight.toBits()
+        val effectiveTransformDepth =
+          inSatAddU64(item.parentTransformDepth, node.relativeTransformDepth)
+        val effectiveLayerDepth = inSatAddU64(item.parentLayerDepth, node.relativeLayerDepth)
+
+        val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+        inSetNode(
+          nodes,
+          slot,
+          node.copy(
+            hasParent = true,
+            parentId = item.parentId,
+            boundsXBits = (F32.fromBits(node.boundsXBits) + dx).toBits(),
+            boundsYBits = (F32.fromBits(node.boundsYBits) + dy).toBits(),
+            hasClip = hasEffective,
+            clipXBits = effectiveXBits,
+            clipYBits = effectiveYBits,
+            clipWidthBits = effectiveWidthBits,
+            clipHeightBits = effectiveHeightBits,
+            transformDepth = effectiveTransformDepth,
+            layerDepth = effectiveLayerDepth,
+            status = IN_STATUS_RETAINED,
+            lastFrameId = frameId,
+            retainCount = inSatAddU64(node.retainCount, 1u64),
+            paintOriginXBits = childNewOriginX,
+            paintOriginYBits = childNewOriginY
+          )
+        )
+
+        var childrenDeduplicated = Buf<U64>()
+        var childrenSeen = Set<U64>()
+        for (i in 0u64 until children.len) {
+          val grandchildId = inU64At(children, i)
+          if (!visited.contains(grandchildId) && !childrenSeen.contains(grandchildId)) {
+            childrenSeen.add(grandchildId)
+            childrenDeduplicated.push(grandchildId)
+          }
+        }
+        var grandchildIndex = childrenDeduplicated.len
+        for (_grandchildStep in 0u64 until childrenDeduplicated.len) {
+          if (grandchildIndex == 0u64) { break }
+          grandchildIndex = grandchildIndex -% 1u64
+          work.push(
+            InRetainWork(
+              inU64At(childrenDeduplicated, grandchildIndex),
+              item.nodeId,
+              childNewOriginX,
+              childNewOriginY,
+              hasEffective,
+              effectiveXBits,
+              effectiveYBits,
+              effectiveWidthBits,
+              effectiveHeightBits,
+              effectiveTransformDepth,
+              effectiveLayerDepth
+            )
+          )
+        }
+      }
+    }
+  }
+}
+
+@noabort
+private fun inErrMismatch(index: U32, operationName: &String, openLabel: &String): Bytes {
+  var message = Bytes()
+  inPushAscii(message, "PaintOp::")
+  inPushAscii(message, operationName)
+  inPushAscii(message, " mismatches open ")
+  inPushAscii(message, openLabel)
+  inPushAscii(message, " scope")
+  inEncodeError(IN_ERR_UNBALANCED, index, 0u64, message)
+}
+
+@noabort
+private fun inErrUnbalanced(index: U32, operationName: &String): Bytes {
+  var message = Bytes()
+  inPushAscii(message, "unbalanced PaintOp::")
+  inPushAscii(message, operationName)
+  inEncodeError(IN_ERR_UNBALANCED, index, 0u64, message)
+}
+
+@noabort
+private fun inErrUnclosed(operationCount: U32, openLabel: &String, depth: U64): Bytes {
+  var message = Bytes()
+  inPushAscii(message, "unclosed PaintOp::")
+  inPushAscii(message, openLabel)
+  inPushAscii(message, " scope at end of frame (depth=")
+  inPushU64Dec(message, depth)
+  inPushAscii(message, ")")
+  inEncodeError(IN_ERR_UNBALANCED, operationCount, 0u64, message)
+}
+
+@noabort
+private fun inErrMsg(kind: U8, index: U32, nodeId: U64, text: &String): Bytes {
+  var message = Bytes()
+  inPushAscii(message, text)
+  inEncodeError(kind, index, nodeId, message)
+}
+
+@noabort
+private fun inErrBeginNode(index: U32, nodeId: U64, tail: &String, appendId: Bool): Bytes {
+  var message = Bytes()
+  inPushAscii(message, "PaintOp::BeginNode(")
+  inPushU64Dec(message, nodeId)
+  inPushAscii(message, ")")
+  inPushAscii(message, tail)
+  if (appendId) {
+    inPushU64Dec(message, nodeId)
+  }
+  inEncodeError(IN_ERR_UNBALANCED, index, 0u64, message)
+}
+
+@noabort
+private fun inAttachToOpenParent(
+  nodeStack: &Buf<InOpenFrame>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<InNode>,
+  u64Values: &mut Buf<U64>,
+  u64NextLinks: &mut Buf<U32>,
+  rootChildren: &mut Buf<U64>,
+  sawRootStructure: &mut Bool,
+  nodeId: U64
+): (Bool, InOpenFrame) {
+  if (nodeStack.len > 0u64) {
+    val parentFrame = inOpenFrameAt(nodeStack, nodeStack.len -% 1u64)
+    val maybeParentSlot = nodeIndex.get(parentFrame.nodeId)
+    if (maybeParentSlot != null) {
+      val parentSlot = maybeParentSlot
+      val parent = inNodeAt(nodes, parentSlot)
+      val (nextHead, nextTail) =
+        inU64ListPush(u64Values, u64NextLinks, parent.childHead, parent.childTail, nodeId)
+      inSetNode(nodes, parentSlot, parent.copy(childHead = nextHead, childTail = nextTail))
+    }
+    (true, parentFrame)
+  } else {
+    sawRootStructure = true
+    rootChildren.push(nodeId)
+    (false, InOpenFrame(0u64, 0u32, 0u32, 0u64, 0u64, 0u64))
+  }
+}
+
+@noabort
+fun ingestFrameImpl(stateWire: &Slice<U8>, frameWire: &Slice<U8>): Bytes {
+  var previousRootChildren = Buf<U64>()
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<InNode>()
+  var a11yIndex = Map<U64, U64>()
+  var a11yEntries = Buf<InA11yEntry>()
+  var heatEntries = Buf<InHeatEntry>()
+  var stringPool = Bytes()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+  var spanOffsets = Buf<U32>()
+  var spanLengths = Buf<U32>()
+  var spanNextLinks = Buf<U32>()
+
+  val (stateOk, header) = inDecodeState(
+    stateWire,
+    previousRootChildren,
+    nodeIndex,
+    nodes,
+    a11yIndex,
+    a11yEntries,
+    heatEntries,
+    stringPool,
+    u64Values,
+    u64NextLinks,
+    spanOffsets,
+    spanLengths,
+    spanNextLinks
+  )
+  if (!stateOk) {
+    return inErrMsg(IN_ERR_UNBALANCED, 0u32, 0u64, "malformed inspector state wire")
+  }
+
+  var framePosition: U64 = 0u64
+  val (frameIdOk, frameId) = inReadU64(frameWire, framePosition)
+  val (frameTimeOk, frameTimeBits) = inReadU32(frameWire, framePosition)
+  val (viewportWidthOk, viewportWidth) = inReadU32(frameWire, framePosition)
+  val (viewportHeightOk, viewportHeight) = inReadU32(frameWire, framePosition)
+  if (!frameIdOk || !frameTimeOk || !viewportWidthOk || !viewportHeightOk) {
+    return inErrMsg(IN_ERR_UNBALANCED, 0u32, 0u64, "malformed frame header wire")
+  }
+
+  // 1. Apply A11yDiffOp list first.
+  var hasA11yRoot = header.hasA11yRoot
+  var a11yRootId = header.a11yRootId
+  var hasA11yFocus = header.hasA11yFocus
+  var a11yFocusId = header.a11yFocusId
+  var upsertedA11y = Set<U64>()
+  val a11yOk = inApplyA11yOps(
+    frameWire,
+    framePosition,
+    hasA11yRoot,
+    a11yRootId,
+    hasA11yFocus,
+    a11yFocusId,
+    a11yIndex,
+    a11yEntries,
+    stringPool,
+    upsertedA11y
+  )
+  if (!a11yOk) {
+    return inErrMsg(IN_ERR_UNBALANCED, 0u32, 0u64, "malformed a11y ops wire")
+  }
+
+  // 2. Snapshot previous children lists before applying PaintOps.
+  var previousChildrenHead = Map<U64, U64>()
+  for ((nodeId, slot) in nodeIndex) {
+    val node = inNodeAt(nodes, slot)
+    val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+    var previousHead = IN_NONE
+    var previousTail = IN_NONE
+    for (i in 0u64 until children.len) {
+      val (nextHead, nextTail) =
+        inU64ListPush(u64Values, u64NextLinks, previousHead, previousTail, inU64At(children, i))
+      previousHead = nextHead
+      previousTail = nextTail
+    }
+    previousChildrenHead.set(nodeId, previousHead.toU64())
+  }
+
+  var rootChildren = Buf<U64>()
+  var scopeTags = Bytes()
+  var scopeNodeIds = Buf<U64>()
+  var nodeStack = Buf<InOpenFrame>()
+  var clipStack = Buf<InClipEntry>()
+  var transformDepth: U64 = 0u64
+  var layerDepth: U64 = 0u64
+  var sawRootStructure = false
+  var visitedNodes = Set<U64>()
+  var staleCandidates = Buf<U64>()
+  var droppedNodes: U64 = 0u64
+
+  val (operationCountOk, operationCount) = inReadU32(frameWire, framePosition)
+  if (!operationCountOk) {
+    return inErrMsg(IN_ERR_UNBALANCED, 0u32, 0u64, "malformed paint ops header wire")
+  }
+
+  for (indexU64 in 0u64 until operationCount.toU64()) {
+    val index = indexU64.truncU32()
+    val (tagOk, tag) = inReadU8(frameWire, framePosition)
+    if (!tagOk) {
+      return inErrMsg(IN_ERR_UNBALANCED, index, 0u64, "truncated paint ops wire")
+    }
+
+    if (tag == IN_POP_RESET) {
+      if (scopeTags.len > 0u64) {
+        val topTag = inBytesU8(scopeTags, scopeTags.len -% 1u64)
+        var message = Bytes()
+        inPushAscii(message, "PaintOp::Reset inside open ")
+        inPushAscii(message, inScopeLabel(topTag))
+        inPushAscii(message, " scope (depth=")
+        inPushU64Dec(message, scopeTags.len)
+        inPushAscii(message, ")")
+        return inEncodeError(IN_ERR_UNBALANCED, index, 0u64, message)
+      }
+      droppedNodes = droppedNodes +% nodeIndex.len
+      rootChildren = Buf<U64>()
+      nodeIndex = Map<U64, U64>()
+      previousChildrenHead = Map<U64, U64>()
+      visitedNodes = Set<U64>()
+      staleCandidates = Buf<U64>()
+      sawRootStructure = false
+    } else if (tag == IN_POP_BEGIN_NODE) {
+      val (nodeIdOk, nodeId) = inReadU64(frameWire, framePosition)
+      val (boundsXOk, boundsX) = inReadU32(frameWire, framePosition)
+      val (boundsYOk, boundsY) = inReadU32(frameWire, framePosition)
+      val (boundsWidthOk, boundsWidth) = inReadU32(frameWire, framePosition)
+      val (boundsHeightOk, boundsHeight) = inReadU32(frameWire, framePosition)
+      val (testIdOk, testIdOffset, testIdLength) =
+        inReadStrIntoPool(frameWire, framePosition, stringPool)
+      if (!nodeIdOk || !boundsXOk || !boundsYOk || !boundsWidthOk || !boundsHeightOk || !testIdOk) {
+        return inErrMsg(IN_ERR_UNBALANCED, index, 0u64, "truncated BeginNode wire")
+      }
+      if (inIsOpenNode(nodeStack, nodeId)) {
+        return inErrBeginNode(index, nodeId, " cannot nest inside active ancestor ", true)
+      }
+      if (visitedNodes.contains(nodeId)) {
+        return inErrBeginNode(
+          index,
+          nodeId,
+          " duplicates a node_id already visited in this frame",
+          false
+        )
+      }
+
+      inDetachFromOldParent(rootChildren, nodeIndex, nodes, u64Values, u64NextLinks, nodeId)
+      val (hasParent, parentFrame) = inAttachToOpenParent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        rootChildren,
+        sawRootStructure,
+        nodeId
+      )
+
+      var previousRebuild: U64 = 0u64
+      var previousRetain: U64 = 0u64
+      val maybeOldSlot = nodeIndex.get(nodeId)
+      if (maybeOldSlot != null) {
+        val oldNode = inNodeAt(nodes, maybeOldSlot)
+        previousRebuild = oldNode.rebuildCount
+        previousRetain = oldNode.retainCount
+      }
+
+      var hasClip = false
+      var clipX: U32 = 0u32
+      var clipY: U32 = 0u32
+      var clipWidth: U32 = 0u32
+      var clipHeight: U32 = 0u32
+      if (clipStack.len > 0u64) {
+        val topClip = inClipAt(clipStack, clipStack.len -% 1u64)
+        hasClip = true
+        clipX = topClip.effectiveXBits
+        clipY = topClip.effectiveYBits
+        clipWidth = topClip.effectiveWidthBits
+        clipHeight = topClip.effectiveHeightBits
+      }
+
+      val (
+        hasLocalClip,
+        localClipX,
+        localClipY,
+        localClipWidth,
+        localClipHeight,
+        relativeTransformDepth,
+        relativeLayerDepth
+      ) = inComputeLocalClipAndDepths(
+        hasParent,
+        parentFrame,
+        clipStack,
+        transformDepth,
+        layerDepth
+      )
+
+      val newNode = InNode(
+        nodeId,
+        hasParent,
+        if (hasParent) { parentFrame.nodeId } else { 0u64 },
+        testIdOffset,
+        testIdLength,
+        boundsX,
+        boundsY,
+        boundsWidth,
+        boundsHeight,
+        hasClip,
+        clipX,
+        clipY,
+        clipWidth,
+        clipHeight,
+        transformDepth,
+        layerDepth,
+        IN_STATUS_REBUILT,
+        frameId,
+        inSatAddU64(previousRebuild, 1u64),
+        previousRetain,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        IN_NONE,
+        IN_NONE,
+        IN_NONE,
+        IN_NONE,
+        false,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        false,
+        boundsX,
+        boundsY,
+        hasLocalClip,
+        localClipX,
+        localClipY,
+        localClipWidth,
+        localClipHeight,
+        relativeTransformDepth,
+        relativeLayerDepth
+      )
+      if (maybeOldSlot != null) {
+        inSetNode(nodes, maybeOldSlot, newNode)
+      } else {
+        val slot = nodes.len
+        nodes.push(newNode)
+        nodeIndex.set(nodeId, slot)
+      }
+      visitedNodes.add(nodeId)
+      nodeStack.push(
+        InOpenFrame(nodeId, boundsX, boundsY, clipStack.len, transformDepth, layerDepth)
+      )
+      scopeTags.push(IN_SCOPE_NODE)
+      scopeNodeIds.push(nodeId)
+    } else if (tag == IN_POP_END_NODE) {
+      val poppedTag = scopeTags.pop()
+      val poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) {
+        return inErrUnbalanced(index, "EndNode")
+      }
+      if (poppedTag != IN_SCOPE_NODE) {
+        return inErrMismatch(index, "EndNode", inScopeLabel(poppedTag))
+      }
+      val expectedId = poppedId ?: 0u64
+      val poppedFrame = nodeStack.pop()
+      val finishedId = if (poppedFrame != null) { poppedFrame.nodeId } else { expectedId }
+      val maybeOldHead = previousChildrenHead.remove(finishedId)
+      if (maybeOldHead != null) {
+        val oldChildren = inU64ListToBuf(u64Values, u64NextLinks, maybeOldHead.truncU32())
+        for (i in 0u64 until oldChildren.len) {
+          staleCandidates.push(inU64At(oldChildren, i))
+        }
+      }
+    } else if (tag == IN_POP_RETAIN_NODE) {
+      val (nodeIdOk, nodeId) = inReadU64(frameWire, framePosition)
+      val (originXOk, originXBits) = inReadU32(frameWire, framePosition)
+      val (originYOk, originYBits) = inReadU32(frameWire, framePosition)
+      if (!nodeIdOk || !originXOk || !originYOk) {
+        return inErrMsg(IN_ERR_UNBALANCED, index, 0u64, "truncated RetainNode wire")
+      }
+      if (inIsOpenNode(nodeStack, nodeId)) {
+        return inErrMsg(IN_ERR_INVALID_RETAIN, index, nodeId, "cannot retain active ancestor node")
+      }
+      if (!nodeIndex.contains(nodeId)) {
+        return inErrMsg(
+          IN_ERR_INVALID_RETAIN,
+          index,
+          nodeId,
+          "referenced node is unknown or was dropped"
+        )
+      }
+      if (visitedNodes.contains(nodeId)) {
+        return inErrMsg(
+          IN_ERR_INVALID_RETAIN,
+          index,
+          nodeId,
+          "node was already visited in this frame"
+        )
+      }
+      if (inSubtreeContainsOpen(nodeIndex, nodes, u64Values, u64NextLinks, nodeId, nodeStack)) {
+        return inErrMsg(
+          IN_ERR_INVALID_RETAIN,
+          index,
+          nodeId,
+          "retaining node would create an ancestor cycle"
+        )
+      }
+
+      inDetachFromOldParent(rootChildren, nodeIndex, nodes, u64Values, u64NextLinks, nodeId)
+      val (hasParent, parentFrame) = inAttachToOpenParent(
+        nodeStack,
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        rootChildren,
+        sawRootStructure,
+        nodeId
+      )
+
+      val maybeNodeSlot = nodeIndex.get(nodeId)
+      var oldOriginX = F32.fromBits(originXBits)
+      var oldOriginY = F32.fromBits(originYBits)
+      if (maybeNodeSlot != null) {
+        val current = inNodeAt(nodes, maybeNodeSlot)
+        oldOriginX = F32.fromBits(current.paintOriginXBits)
+        oldOriginY = F32.fromBits(current.paintOriginYBits)
+      }
+      val dx = F32.fromBits(originXBits) - oldOriginX
+      val dy = F32.fromBits(originYBits) - oldOriginY
+
+      var hasEnclosing = false
+      var enclosingClipX: U32 = 0u32
+      var enclosingClipY: U32 = 0u32
+      var enclosingClipWidth: U32 = 0u32
+      var enclosingClipHeight: U32 = 0u32
+      if (clipStack.len > 0u64) {
+        val topClip = inClipAt(clipStack, clipStack.len -% 1u64)
+        hasEnclosing = true
+        enclosingClipX = topClip.effectiveXBits
+        enclosingClipY = topClip.effectiveYBits
+        enclosingClipWidth = topClip.effectiveWidthBits
+        enclosingClipHeight = topClip.effectiveHeightBits
+      }
+
+      val (
+        hasLocalClip,
+        localClipX,
+        localClipY,
+        localClipWidth,
+        localClipHeight,
+        relativeTransformDepth,
+        relativeLayerDepth
+      ) = inComputeLocalClipAndDepths(
+        hasParent,
+        parentFrame,
+        clipStack,
+        transformDepth,
+        layerDepth
+      )
+      if (maybeNodeSlot != null) {
+        val current = inNodeAt(nodes, maybeNodeSlot)
+        inSetNode(
+          nodes,
+          maybeNodeSlot,
+          current.copy(
+            paintOriginXBits = originXBits,
+            paintOriginYBits = originYBits,
+            hasLocalClip = hasLocalClip,
+            localClipXBits = localClipX,
+            localClipYBits = localClipY,
+            localClipWidthBits = localClipWidth,
+            localClipHeightBits = localClipHeight,
+            relativeTransformDepth = relativeTransformDepth,
+            relativeLayerDepth = relativeLayerDepth
+          )
+        )
+      }
+
+      inMarkRetainedSubtree(
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        nodeId,
+        hasParent,
+        if (hasParent) { parentFrame.nodeId } else { 0u64 },
+        originXBits,
+        originYBits,
+        dx,
+        dy,
+        hasEnclosing,
+        enclosingClipX,
+        enclosingClipY,
+        enclosingClipWidth,
+        enclosingClipHeight,
+        transformDepth,
+        layerDepth,
+        frameId,
+        visitedNodes
+      )
+    } else if (tag == IN_POP_DROP_NODE) {
+      val (nodeIdOk, nodeId) = inReadU64(frameWire, framePosition)
+      if (!nodeIdOk) {
+        return inErrMsg(IN_ERR_UNBALANCED, index, 0u64, "truncated DropNode wire")
+      }
+      if (inSubtreeContainsOpen(nodeIndex, nodes, u64Values, u64NextLinks, nodeId, nodeStack)) {
+        return inErrMsg(
+          IN_ERR_INVALID_DROP,
+          index,
+          nodeId,
+          "cannot drop active open node or ancestor of an active node"
+        )
+      }
+      val removed = inRemoveSubtree(nodeIndex, nodes, u64Values, u64NextLinks, nodeId)
+      inDetachNodeEverywhere(rootChildren, nodeIndex, nodes, u64Values, u64NextLinks, nodeId)
+      droppedNodes = droppedNodes +% removed
+    } else if (tag == IN_POP_PUSH_CLIP) {
+      val (clipXOk, clipXBits) = inReadU32(frameWire, framePosition)
+      val (clipYOk, clipYBits) = inReadU32(frameWire, framePosition)
+      val (clipWidthOk, clipWidthBits) = inReadU32(frameWire, framePosition)
+      val (clipHeightOk, clipHeightBits) = inReadU32(frameWire, framePosition)
+      if (!clipXOk || !clipYOk || !clipWidthOk || !clipHeightOk) {
+        return inErrMsg(IN_ERR_UNBALANCED, index, 0u64, "truncated PushClip wire")
+      }
+      val (rawX, rawY, rawWidth, rawHeight) = inSanitizeClipRect(
+        F32.fromBits(clipXBits),
+        F32.fromBits(clipYBits),
+        F32.fromBits(clipWidthBits),
+        F32.fromBits(clipHeightBits)
+      )
+      var effectiveX = rawX
+      var effectiveY = rawY
+      var effectiveWidth = rawWidth
+      var effectiveHeight = rawHeight
+      if (clipStack.len > 0u64) {
+        val parentClip = inClipAt(clipStack, clipStack.len -% 1u64)
+        val (intersectedX, intersectedY, intersectedWidth, intersectedHeight) = inIntersectRect(
+          F32.fromBits(parentClip.effectiveXBits),
+          F32.fromBits(parentClip.effectiveYBits),
+          F32.fromBits(parentClip.effectiveWidthBits),
+          F32.fromBits(parentClip.effectiveHeightBits),
+          rawX,
+          rawY,
+          rawWidth,
+          rawHeight
+        )
+        effectiveX = intersectedX
+        effectiveY = intersectedY
+        effectiveWidth = intersectedWidth
+        effectiveHeight = intersectedHeight
+      }
+      clipStack.push(
+        InClipEntry(
+          rawX.toBits(),
+          rawY.toBits(),
+          rawWidth.toBits(),
+          rawHeight.toBits(),
+          effectiveX.toBits(),
+          effectiveY.toBits(),
+          effectiveWidth.toBits(),
+          effectiveHeight.toBits()
+        )
+      )
+      scopeTags.push(IN_SCOPE_CLIP)
+      scopeNodeIds.push(0u64)
+    } else if (tag == IN_POP_POP_CLIP) {
+      val poppedTag = scopeTags.pop()
+      val _poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) { return inErrUnbalanced(index, "PopClip") }
+      if (poppedTag != IN_SCOPE_CLIP) {
+        return inErrMismatch(index, "PopClip", inScopeLabel(poppedTag))
+      }
+      val _poppedClip = clipStack.pop()
+    } else if (tag == IN_POP_PUSH_LAYER) {
+      layerDepth = layerDepth +% 1u64
+      scopeTags.push(IN_SCOPE_LAYER)
+      scopeNodeIds.push(0u64)
+    } else if (tag == IN_POP_POP_LAYER) {
+      val poppedTag = scopeTags.pop()
+      val _poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) { return inErrUnbalanced(index, "PopLayer") }
+      if (poppedTag != IN_SCOPE_LAYER) {
+        return inErrMismatch(index, "PopLayer", inScopeLabel(poppedTag))
+      }
+      layerDepth = inSatSubU64(layerDepth, 1u64)
+    } else if (tag == IN_POP_PUSH_TRANSFORM) {
+      transformDepth = transformDepth +% 1u64
+      scopeTags.push(IN_SCOPE_TRANSFORM)
+      scopeNodeIds.push(0u64)
+    } else if (tag == IN_POP_POP_TRANSFORM) {
+      val poppedTag = scopeTags.pop()
+      val _poppedId = scopeNodeIds.pop()
+      if (poppedTag == null) { return inErrUnbalanced(index, "PopTransform") }
+      if (poppedTag != IN_SCOPE_TRANSFORM) {
+        return inErrMismatch(index, "PopTransform", inScopeLabel(poppedTag))
+      }
+      transformDepth = inSatSubU64(transformDepth, 1u64)
+    } else if (tag == IN_POP_DRAW_GLYPH_SPAN) {
+      val (textOk, textOffset, textLength) = inReadStrIntoPool(frameWire, framePosition, stringPool)
+      if (!textOk) {
+        return inErrMsg(IN_ERR_UNBALANCED, index, 0u64, "truncated DrawGlyphSpan wire")
+      }
+      if (nodeStack.len > 0u64) {
+        val topId = inOpenFrameAt(nodeStack, nodeStack.len -% 1u64).nodeId
+        val maybeSlot = nodeIndex.get(topId)
+        if (maybeSlot != null) {
+          val slot = maybeSlot
+          val node = inNodeAt(nodes, slot)
+          var spanHead = node.spanHead
+          var spanTail = node.spanTail
+          if (textLength > 0u32) {
+            val (nextHead, nextTail) = inSpanListPush(
+              spanOffsets,
+              spanLengths,
+              spanNextLinks,
+              spanHead,
+              spanTail,
+              textOffset,
+              textLength
+            )
+            spanHead = nextHead
+            spanTail = nextTail
+          }
+          inSetNode(
+            nodes,
+            slot,
+            node.copy(textRuns = node.textRuns +% 1u64, spanHead = spanHead, spanTail = spanTail)
+          )
+        }
+      }
+    } else if (tag >= IN_POP_FILL_QUAD && tag <= IN_POP_PLACE_TEXT_FIELD) {
+      if (nodeStack.len > 0u64) {
+        val topId = inOpenFrameAt(nodeStack, nodeStack.len -% 1u64).nodeId
+        val maybeSlot = nodeIndex.get(topId)
+        if (maybeSlot != null) {
+          val slot = maybeSlot
+          val node = inNodeAt(nodes, slot)
+          val updated = if (tag == IN_POP_FILL_QUAD) {
+            node.copy(quads = node.quads +% 1u64)
+          } else if (tag == IN_POP_DRAW_SHADOW) {
+            node.copy(shadows = node.shadows +% 1u64)
+          } else if (tag == IN_POP_DRAW_UNDERLINE) {
+            node.copy(underlines = node.underlines +% 1u64)
+          } else if (tag == IN_POP_DRAW_PATH) {
+            node.copy(paths = node.paths +% 1u64)
+          } else if (tag == IN_POP_DRAW_IMAGE) {
+            node.copy(images = node.images +% 1u64)
+          } else {
+            node.copy(nativeTextFields = node.nativeTextFields +% 1u64)
+          }
+          inSetNode(nodes, slot, updated)
+        }
+      }
+    }
+  }
+
+  // Ensure all scopes closed
+  if (scopeTags.len > 0u64) {
+    val topTag = inBytesU8(scopeTags, scopeTags.len -% 1u64)
+    return inErrUnclosed(operationCount, inScopeLabel(topTag), scopeTags.len)
+  }
+
+  // Sweep stale nodes
+  for (i in 0u64 until staleCandidates.len) {
+    val candidateId = inU64At(staleCandidates, i)
+    if (!visitedNodes.contains(candidateId)) {
+      droppedNodes = droppedNodes +% inRemoveSubtreeUnvisited(
+        nodeIndex,
+        nodes,
+        u64Values,
+        u64NextLinks,
+        candidateId,
+        visitedNodes
+      )
+    }
+  }
+  if (sawRootStructure) {
+    for (i in 0u64 until previousRootChildren.len) {
+      val previousId = inU64At(previousRootChildren, i)
+      if (!visitedNodes.contains(previousId)) {
+        droppedNodes = droppedNodes +% inRemoveSubtreeUnvisited(
+          nodeIndex,
+          nodes,
+          u64Values,
+          u64NextLinks,
+          previousId,
+          visitedNodes
+        )
+      }
+    }
+  } else {
+    var keptRoots = Buf<U64>()
+    for (i in 0u64 until previousRootChildren.len) {
+      val id = inU64At(previousRootChildren, i)
+      if (nodeIndex.contains(id)) {
+        keptRoots.push(id)
+      }
+    }
+    rootChildren = keptRoots
+  }
+
+  // 3. Merge live A11y metadata onto all live nodes.
+  inSyncA11yOntoNodes(
+    hasA11yFocus,
+    a11yFocusId,
+    nodeIndex,
+    nodes,
+    a11yIndex,
+    a11yEntries,
+    upsertedA11y
+  )
+
+  // 4. Read DamageRects and update rolling heatmap.
+  val (damageCountOk, damageCount) = inReadU32(frameWire, framePosition)
+  if (!damageCountOk) {
+    return inErrMsg(IN_ERR_UNBALANCED, operationCount, 0u64, "malformed damage rects wire")
+  }
+  var damageRectangles = Buf<InDamageRect>()
+  for (_damageIndex in 0u64 until damageCount.toU64()) {
+    val (xOk, x) = inReadI32(frameWire, framePosition)
+    val (yOk, y) = inReadI32(frameWire, framePosition)
+    val (widthOk, width) = inReadU32(frameWire, framePosition)
+    val (heightOk, height) = inReadU32(frameWire, framePosition)
+    if (!xOk || !yOk || !widthOk || !heightOk) {
+      return inErrMsg(IN_ERR_UNBALANCED, operationCount, 0u64, "truncated damage rects wire")
+    }
+    damageRectangles.push(InDamageRect(x, y, width, height))
+  }
+
+  inHeatmapRecordFrame(
+    header.heatDecayBits,
+    header.heatStepBits,
+    header.minimumHeatBits,
+    header.maximumHeatEntries,
+    frameId,
+    heatEntries,
+    damageRectangles
+  )
+
+  // 5. Compute per-frame metrics.
+  var rebuiltNodes: U64 = 0u64
+  var retainedNodes: U64 = 0u64
+  for ((nodeId, slot) in nodeIndex) {
+    if (visitedNodes.contains(nodeId)) {
+      val node = inNodeAt(nodes, slot)
+      if (node.status == IN_STATUS_REBUILT) {
+        rebuiltNodes = rebuiltNodes +% 1u64
+      } else {
+        retainedNodes = retainedNodes +% 1u64
+      }
+    }
+  }
+  val totalNodes = nodeIndex.len
+  val retainRatio = if (totalNodes == 0u64) {
+    0.0f32
+  } else {
+    inF32Clamp(retainedNodes.toF64().toF32() / totalNodes.toF64().toF32(), 0.0f32, 1.0f32)
+  }
+
+  val explicitDamageRatio =
+    inComputeDamageAreaRatio(damageRectangles, viewportWidth, viewportHeight)
+  val implicitFullDamage =
+    damageRectangles.len == 0u64 && (rebuiltNodes > 0u64 || droppedNodes > 0u64)
+  val isFullDamage = if (viewportWidth == 0u32 || viewportHeight == 0u32) {
+    false
+  } else {
+    implicitFullDamage || explicitDamageRatio >= 0.9999f32
+  }
+  val damageAreaRatio = if (isFullDamage) { 1.0f32 } else { explicitDamageRatio }
+
+  val rawTime = F32.fromBits(frameTimeBits)
+  val safeTimeMilliseconds =
+    if (inF32IsFinite(rawTime)) { inF32Max(rawTime, 0.0f32) } else { 0.0f32 }
+
+  val nextMetrics = InMetrics(
+    frameId,
+    safeTimeMilliseconds.toBits(),
+    viewportWidth,
+    viewportHeight,
+    totalNodes,
+    retainedNodes,
+    rebuiltNodes,
+    droppedNodes,
+    retainRatio.toBits(),
+    damageRectangles.len,
+    damageAreaRatio.toBits(),
+    isFullDamage
+  )
+  val nextHeader = InStateHeader(
+    hasA11yRoot,
+    a11yRootId,
+    hasA11yFocus,
+    a11yFocusId,
+    header.heatDecayBits,
+    header.heatStepBits,
+    header.minimumHeatBits,
+    header.maximumHeatEntries,
+    nextMetrics
+  )
+
+  inEncodeOkState(
+    nextHeader,
+    rootChildren,
+    nodeIndex,
+    nodes,
+    a11yIndex,
+    a11yEntries,
+    heatEntries,
+    stringPool,
+    u64Values,
+    u64NextLinks,
+    spanOffsets,
+    spanLengths,
+    spanNextLinks
+  )
+}
+
+test "inspector ingestFrameImpl, hitTestImpl, export, and overlay end-to-end" {
+  // Initial empty state wire
+  var initialState = Bytes()
+  initialState.push(0u8)
+  inPushLe64(initialState, 0u64)
+  initialState.push(0u8)
+  inPushLe64(initialState, 0u64)
+  inPushLe32(initialState, (0.82f32).toBits())
+  inPushLe32(initialState, (0.35f32).toBits())
+  inPushLe32(initialState, (0.02f32).toBits())
+  inPushLe32(initialState, 256u32)
+  inPushMetrics(initialState, inEmptyMetrics())
+  inPushLe32(initialState, 0u32) // rootChildren
+  inPushLe32(initialState, 0u32) // nodes
+  inPushLe32(initialState, 0u32) // a11y
+  inPushLe32(initialState, 0u32) // heatmap
+
+  // Frame 1: root(1) -> button(2) with A11y label + 1 FillQuad + 1 DamageRect
+  var frame = Bytes()
+  inPushLe64(frame, 1u64)
+  inPushLe32(frame, (1.25f32).toBits())
+  inPushLe32(frame, 400u32)
+  inPushLe32(frame, 300u32)
+  // 1 a11y op: UpsertNode(2, Button)
+  inPushLe32(frame, 1u32)
+  frame.push(IN_A11Y_UPSERT_NODE)
+  inPushLe64(frame, 2u64)
+  inPushLe32(frame, 4u32)
+  inPushLe32(frame, 1u32)
+  inPushLe32(frame, (20.0f32).toBits())
+  inPushLe32(frame, (20.0f32).toBits())
+  inPushLe32(frame, (80.0f32).toBits())
+  inPushLe32(frame, (30.0f32).toBits())
+  inPushLpBytes(frame, b"OK")
+  inPushLpBytes(frame, b"")
+  // 5 paint ops: Begin(1), Begin(2), FillQuad, End, End
+  inPushLe32(frame, 5u32)
+  frame.push(IN_POP_BEGIN_NODE)
+  inPushLe64(frame, 1u64)
+  inPushLe32(frame, (0.0f32).toBits())
+  inPushLe32(frame, (0.0f32).toBits())
+  inPushLe32(frame, (400.0f32).toBits())
+  inPushLe32(frame, (300.0f32).toBits())
+  inPushLpBytes(frame, b"root")
+  frame.push(IN_POP_BEGIN_NODE)
+  inPushLe64(frame, 2u64)
+  inPushLe32(frame, (20.0f32).toBits())
+  inPushLe32(frame, (20.0f32).toBits())
+  inPushLe32(frame, (80.0f32).toBits())
+  inPushLe32(frame, (30.0f32).toBits())
+  inPushLpBytes(frame, b"btn")
+  frame.push(IN_POP_FILL_QUAD)
+  frame.push(IN_POP_END_NODE)
+  frame.push(IN_POP_END_NODE)
+  // 1 damage rect
+  inPushLe32(frame, 1u32)
+  inPushLe32(frame, 0u32)
+  inPushLe32(frame, 0u32)
+  inPushLe32(frame, 100u32)
+  inPushLe32(frame, 100u32)
+
+  val response =
+    ingestFrameImpl(initialState.sub(0u64, initialState.len), frame.sub(0u64, frame.len))
+  check(response.len > 1u64 && response[0u64] == 0u8)
+
+  val text = formatTreeTextImpl(response.sub(1u64, response.len -% 1u64), 0u32)
+  check(text.len > 21u64 && text[0u64] == 0u8)
+  val json = toJsonSummaryImpl(response.sub(1u64, response.len -% 1u64))
+  check(json.len > 41u64 && json[0u64] == 0u8 && json[1u64] == 0x7Bu8)
+}

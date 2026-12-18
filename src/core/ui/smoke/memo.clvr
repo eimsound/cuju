@@ -1,0 +1,538 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Memoization smoke: shifted and nested memo parity, invalidation and slot retention.
+
+// Shifted `memo` under scale = 2.0 maintains exact uiStepFast == uiStepNaive
+internal fun uiSmokeHidpiShiftedMemo(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var fastRuntime = uiRuntimeNew(1600u32, 1200u32, 2.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(1600u32, 1200u32, 2.0f32, ThemeMode.Light)
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformCommands = Bytes()
+  var naiveA11yBytes = Bytes()
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(gap = 4.0f32, pad = 10.0f32)) {
+        val _ = allocRect(100.0f32, 20.0f32)
+        memo("hidpi_memo", true, 555u64) {
+          val _ = scrollView("m_sv", 120.0f32, 50.0f32, 4.0f32, 4.0f32) {
+            val rectangle = allocRect(100.0f32, 20.0f32)
+            val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32)
+          }
+        }
+      }
+    }
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      column(Style(gap = 4.0f32, pad = 10.0f32)) {
+        val _ = allocRect(100.0f32, 20.0f32)
+        memo("hidpi_memo", true, 555u64) {
+          val _ = scrollView("m_sv", 120.0f32, 50.0f32, 4.0f32, 4.0f32) {
+            val rectangle = allocRect(100.0f32, 20.0f32)
+            val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32)
+          }
+        }
+      }
+    }
+  }
+  val secondFastFrame = uiStepFast(
+    fastRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 10.0f32)) {
+      val _ = allocRect(100.0f32, 44.0f32)
+      memo("hidpi_memo", true, 555u64) {
+        val _ = scrollView("m_sv", 120.0f32, 50.0f32, 4.0f32, 4.0f32) {
+          val rectangle = allocRect(100.0f32, 20.0f32)
+          val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32)
+        }
+      }
+    }
+  }
+  val _ = uiStepNaive(
+    naiveRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    naiveSceneBytes,
+    naivePaintBytes,
+    naivePlatformCommands,
+    naiveA11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 10.0f32)) {
+      val _ = allocRect(100.0f32, 44.0f32)
+      memo("hidpi_memo", true, 555u64) {
+        val _ = scrollView("m_sv", 120.0f32, 50.0f32, 4.0f32, 4.0f32) {
+          val rectangle = allocRect(100.0f32, 20.0f32)
+          val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32)
+        }
+      }
+    }
+  }
+  if (
+    secondFastFrame.memoHits != 0u32 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 62u32
+  }
+
+  1u32
+}
+
+// Regression MF-3: mid-frame setLocaleVersion/setRtl, 70-frame slot retention, wheel scroll in memo, withTheme/withDirection invalidation
+internal fun uiSmokeMidFrameEnvChange(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var environmentRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var afterRan = false
+  var beforeRan = false
+  val _ = uiStepFast(
+    environmentRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("m_before", true, 101u64) {
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+      memo("m_after", true, 102u64) {
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  val localeChangeFrame = uiStepFast(
+    environmentRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("m_before", true, 101u64) {
+        beforeRan = true
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+      setLocaleVersion(2u32)
+      memo("m_after", true, 102u64) {
+        afterRan = true
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  if (!localeChangeFrame.isBoundary || !afterRan || beforeRan) { return 70u32 }
+  beforeRan = false
+  afterRan = false
+  val localeFollowupFrame = uiStepFast(
+    environmentRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("m_before", true, 101u64) {
+        beforeRan = true
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+      memo("m_after", true, 102u64) {
+        afterRan = true
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  if (
+    !localeFollowupFrame.isBoundary || !beforeRan || !afterRan ||
+      localeFollowupFrame.memoHits != 0u32
+  ) {
+    return 71u32
+  }
+
+  // Mid-frame setRtl triggers same-frame + next-frame boundary
+  afterRan = false
+  val rtlChangeFrame = uiStepFast(
+    environmentRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("m_before", true, 101u64) {
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+      setRtl(true)
+      memo("m_after", true, 102u64) {
+        afterRan = true
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  if (!rtlChangeFrame.isBoundary || !afterRan) { return 72u32 }
+  val rtlFollowupFrame = uiStepFast(
+    environmentRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("m_before", true, 101u64) {
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+      memo("m_after", true, 102u64) {
+        val rectangle = allocRect(80.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  if (!rtlFollowupFrame.isBoundary || rtlFollowupFrame.memoHits != 0u32) { return 73u32 }
+
+  1u32
+}
+
+// 70 consecutive idle memo frames retain inner SlotTable state (MF-3)
+internal fun uiSmokeMemoSlotRetention(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var slotRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  {
+    val _ = uiStepFast(
+      slotRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(gap = 4.0f32, pad = 8.0f32)) {
+        memo("slot_memo", true, 888u64) {
+          { val _ = rememberI32("persisted_k", 0i32) }
+          saveI32("persisted_k", 999i32)
+          val rectangle = allocRect(60.0f32, 20.0f32)
+          val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+        }
+      }
+    }
+  }
+  for (idleStep in 0u32 until 70u32) {
+    { val _ = idleStep }
+    val idleResult = uiStepFast(
+      slotRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(gap = 4.0f32, pad = 8.0f32)) {
+        memo("slot_memo", true, 888u64) {
+          val rectangle = allocRect(60.0f32, 20.0f32)
+          val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+        }
+      }
+    }
+    if (idleResult.memoHits == 0u32) { return 74u32 }
+  }
+  var retainedAfter70 = -1i32
+  val _ = uiStepFast(
+    slotRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("slot_memo", false, 889u64) {
+        retainedAfter70 = rememberI32("persisted_k", -1i32)
+        val rectangle = allocRect(60.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+      }
+    }
+  }
+  if (retainedAfter70 != 999i32) { return 75u32 }
+
+  1u32
+}
+
+// Wheel scroll inside memo scrolls inner scrollView + withTheme/withDirection invalidation (MF-3)
+internal fun uiSmokeMemoScrollAndScopes(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var memoScrollViewRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var memoScrollPosition = 0.0f32
+  val _ = uiStepFast(
+    memoScrollViewRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("sv_memo", true, 321u64) {
+        memoScrollPosition = scrollView("inner_memo_sv", 200.0f32, 60.0f32, 4.0f32, 4.0f32) {
+          repeat(6u32) {
+            { val _ = it }
+            val _ = allocRect(180.0f32, 24.0f32)
+          }
+        }
+      }
+    }
+  }
+  var memoScrollEvent = Bytes()
+  encodeInputEvent(memoScrollEvent, InputEvent.Scroll(40.0f32, 30.0f32, 0.0f32, 24.0f32, 0u32))
+  val scrollResult = uiStepFast(
+    memoScrollViewRuntime,
+    memoScrollEvent,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      memo("sv_memo", true, 321u64) {
+        memoScrollPosition = scrollView("inner_memo_sv", 200.0f32, 60.0f32, 4.0f32, 4.0f32) {
+          repeat(6u32) {
+            { val _ = it }
+            val _ = allocRect(180.0f32, 24.0f32)
+          }
+        }
+      }
+    }
+  }
+  if (scrollResult.memoHits != 0u32 || !(memoScrollPosition > 0.0f32)) { return 76u32 }
+
+  // withTheme & withDirection invalidate memo
+  var scopedThemeMode = ThemeMode.Light
+  var scopedRtl = false
+  val themeResult = uiStepFast(
+    memoScrollViewRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      withTheme(ThemeMode.Dark) {
+        memo("sv_memo", true, 321u64) {
+          scopedThemeMode = this.st.themeMode
+          val rectangle = allocRect(60.0f32, 20.0f32)
+          val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+        }
+      }
+    }
+  }
+  if (themeResult.memoHits != 0u32 || scopedThemeMode != ThemeMode.Dark) { return 77u32 }
+  val directionResult = uiStepFast(
+    memoScrollViewRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 4.0f32, pad = 8.0f32)) {
+      withTheme(ThemeMode.Dark) {
+        withDirection(true) {
+          memo("sv_memo", true, 321u64) {
+            scopedRtl = this.st.isRtl
+            val rectangle = allocRect(60.0f32, 20.0f32)
+            val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0u32, 0.0f32, 2.0f32)
+          }
+        }
+      }
+    }
+  }
+  if (directionResult.memoHits != 0u32 || !scopedRtl) { return 78u32 }
+
+  1u32
+}
+
+// Regression R2-MF-1: Nested memo inside Pass-2-shifted centered column has zero drift across Frames 1-3
+internal fun uiSmokeNestedMemoNoDrift(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformCommands = Bytes()
+  var naiveA11yBytes = Bytes()
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var baseX = -1.0f32
+  for (stepIndex in 0u32 until 3u32) {
+    {
+      val _ = uiStepFast(
+        fastRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        sceneBytes,
+        paintBytes,
+        platformCommands,
+        a11yBytes
+      ) {
+        column(Style(id = "col", gap = 8.0f32, align = Align.Center, width = 400.0f32)) {
+          row(Style(gap = 8.0f32, align = Align.Center)) {
+            memo("m", true, 1u64) {
+              val rectangle = allocRect(100.0f32, 24.0f32)
+              val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32)
+            }
+          }
+        }
+      }
+    }
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      column(Style(id = "col", gap = 8.0f32, align = Align.Center, width = 400.0f32)) {
+        row(Style(gap = 8.0f32, align = Align.Center)) {
+          memo("m", true, 1u64) {
+            val rectangle = allocRect(100.0f32, 24.0f32)
+            val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0u32, 0.0f32, 4.0f32)
+          }
+        }
+      }
+    }
+    if (
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+        !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena) ||
+        fastRuntime.prevScene.quads.len < 2u64
+    ) {
+      return 82u32
+    }
+    val currentX = bitsToF32(fastRuntime.prevScene.quads[1u64].boundsX)
+    if (stepIndex == 0u32) {
+      if (currentX < 100.0f32) { return 83u32 }
+      baseX = currentX
+    } else if ((currentX - baseX).abs() > 1.0e-3f32) {
+      return 84u32
+    }
+  }
+
+  1u32
+}
+
+// Moving a child to its arranged place keeps its memo entry and moves the recorded bounds with it
+internal fun uiSmokeMovedChildKeepsMemo(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var kept = false
+  var moved = false
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    var leafId = 0u64
+    var painted = rectZero()
+    row(Style(id = "mv_row", width = 200.0f32, justify = Justify.End)) {
+      leafId = childId("leaf")
+      painted = allocRect(40.0f32, 20.0f32)
+      val node = pushArenaNode(
+        leafId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE,
+        leafId,
+        0u64,
+        painted,
+        NODE_NONE
+      )
+      recordMemoEntry(leafId, leafId, 0u64, painted, primitiveSpanEmpty())
+      recordChildMeta(node, primitiveSpanEmpty())
+    }
+    val entry = memoTableGet(this.memoTable, leafId)
+    if (entry != null) {
+      val memoEntry = entry
+      kept = true
+      moved = rectFromBits(memoEntry.boundsBits).x == painted.x + 160.0f32
+    }
+  }
+  if (!kept) { return 255u32 }
+  if (!moved) { return 256u32 }
+  1u32
+}

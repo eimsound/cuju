@@ -1,0 +1,213 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.basic.*
+
+// Exported C / Rust host ABI (`native/cuju-abi`) and input preprocessing. The self-test lives in
+// `gallery_smoke.clvr`, a separate entry this file never reaches, so app builds do not compile it.
+
+const RENDER_MODE_LOW_BYTE_MASK: U32 = 0xffu32
+
+/// 64-byte zero-padding FFI header matching `cuju_platform::FrameHeader`.
+/// Declared locally so `clever rust --trap=return` emits `pub struct FrameHeader` directly.
+data FrameHeader(
+  val frameId: U64,
+  val nextFrameDelayMs: U64,
+  val protocolVersion: U32,
+  val renderMode: U32,
+  val flags: U32,
+  val clearColorRgba8: U32,
+  val clipCount: U32,
+  val quadCount: U32,
+  val shadowCount: U32,
+  val underlineCount: U32,
+  val monoSpriteCount: U32,
+  val polySpriteCount: U32,
+  val layerCount: U32,
+  val pathFillCount: U32
+)
+
+private fun formatGalleryTitle(clickCount: U32): String =
+  if (clickCount == 0u32) {
+    "Cuju Gallery"
+  } else {
+    "Cuju Gallery (clicks=$clickCount)"
+  }
+
+private fun preprocessInputEvents(
+  rawInput: &Bytes,
+  model: &mut GalleryModel
+): Bytes {
+  var filtered = Bytes.withCapacity(rawInput.len)
+  var offset = 0u64
+  while (offset < rawInput.len) decreases (rawInput.len - offset) {
+    val decoded = decodeInputEvent(rawInput, offset) ?: break
+    val recordLength = decoded.nextOffset - offset
+    val event = decoded.event.share()
+    var rewritten = false
+    when (event) {
+      is InputEvent.Appearance -> {
+        val systemMode = uiThemeModePack(event.dark != 0u32, event.highContrast != 0u32)
+        model = model.copy(systemThemeMode = systemMode)
+        if (model.themeOverride != GalleryThemeOverride.System) {
+          val desired = galleryDesiredThemeMode(model)
+          val overrideDark = if (desired == ThemeMode.Dark) { 1u32 } else { 0u32 }
+          val overrideHighContrast = if (desired == ThemeMode.HighContrast) { 1u32 } else { 0u32 }
+          encodeInputEvent(
+            filtered,
+            InputEvent.Appearance(
+              overrideDark,
+              overrideHighContrast,
+              event.reducedMotion,
+              event.accentRgba8
+            )
+          )
+          rewritten = true
+        }
+      }
+      else -> {}
+    }
+    if (!rewritten) {
+      filtered.append(rawInput.sub(offset, recordLength))
+    }
+    offset = decoded.nextOffset
+  }
+  filtered
+}
+
+export fun cuju_abi_version(): U32 = CUJU_PROTOCOL_VERSION
+
+export fun cuju_add(left: U32, right: U32): U32 = left + right
+
+/// Causes Clever to emit the host heap ABI (`clv_bytes_new`, `clv_bytes_data`, `clv_bytes_len`, `clv_drop`).
+export fun cuju_bytes_empty(): Bytes = Bytes()
+
+export fun cuju_init(
+  widthPixels: U32,
+  heightPixels: U32,
+  scaleBits: U32,
+  darkMode: U32,
+  stateOutput: &mut Buf<U8>
+): U32 {
+  val scale = validScale(bitsToF32(scaleBits))
+  val effectiveWidth = if (widthPixels > 0u32) { widthPixels } else { 800u32 }
+  val effectiveHeight = if (heightPixels > 0u32) { heightPixels } else { 600u32 }
+  val themeMode = if (darkMode != 0u32) { ThemeMode.Dark } else { ThemeMode.Light }
+  val model = galleryModelDefault(darkMode)
+  val runtime = uiRuntimeNew(effectiveWidth, effectiveHeight, scale, themeMode)
+  val state = GalleryState(model, runtime)
+  writeGallerySnapshot(state, stateOutput)
+  0u32
+}
+
+export fun cuju_step(
+  stateInput: &Slice<U8>,
+  inputBytes: &Slice<U8>,
+  renderMode: U32,
+  outputHeader: &mut FrameHeader,
+  stateOutput: &mut Buf<U8>,
+  outputSceneBytes: &mut Buf<U8>,
+  outputPaintSinkBytes: &mut Buf<U8>,
+  outputPlatformCommands: &mut Buf<U8>,
+  outputA11yBytes: &mut Buf<U8>
+): U32 {
+  val baseMode = renderMode & RENDER_MODE_LOW_BYTE_MASK
+  if (baseMode > RenderMode.PaintSink.discriminant) {
+    // Deterministically trap on unsupported render modes so host trap recovery is exercised.
+    val trap: U32? = null
+    val _ = trap!!
+  }
+
+  val parsed = readGalleryStateSlice(stateInput)
+  if (parsed == null) {
+    return 1u32
+  }
+  val galleryState = parsed
+  var model = galleryState.model.share()
+  var runtime = galleryState.runtime.share()
+
+  val rawInput = gallerySliceToBytes(inputBytes)
+  val filteredInput = preprocessInputEvents(rawInput, model)
+  galleryRuntimeSetThemeMode(runtime, galleryDesiredThemeMode(model))
+
+  val previousClicks = model.clickCount
+  val previousThemeOverride = model.themeOverride
+  val needInitialTitle = !model.titleEmitted
+
+  val result = uiStepFast(
+    runtime,
+    filteredInput,
+    renderMode,
+    outputSceneBytes,
+    outputPaintSinkBytes,
+    outputPlatformCommands,
+    outputA11yBytes
+  ) {
+    galleryRoot(model, true)
+  }
+
+  val clicksChanged = model.clickCount != previousClicks
+  if (needInitialTitle || clicksChanged) {
+    val title = formatGalleryTitle(model.clickCount)
+    encodePlatformCmd(outputPlatformCommands, PlatformCmd.SetTitle(title.utf8))
+    model = model.copy(titleEmitted = true)
+  }
+
+  val themeOverrideChanged = model.themeOverride != previousThemeOverride
+  if (themeOverrideChanged) {
+    galleryRuntimeSetThemeMode(runtime, galleryDesiredThemeMode(model))
+  }
+
+  model = model.copy(
+    lastMemoHits = result.memoHits,
+    lastPatchHits = result.patchHits,
+    lastFullRebuilds = result.fullRebuilds,
+    lastDroppedNodes = result.droppedNodes,
+    lastA11yOperations = result.a11yOperations
+  )
+
+  val header = result.header
+  val nextDelay = if (themeOverrideChanged) { 0u64 } else { header.nextFrameDelayMs }
+  outputHeader = FrameHeader(
+    frameId = header.frameId,
+    nextFrameDelayMs = nextDelay,
+    protocolVersion = header.protocolVersion,
+    renderMode = header.renderMode,
+    flags = header.flags,
+    clearColorRgba8 = header.clearColorRgba8,
+    clipCount = header.clipCount,
+    quadCount = header.quadCount,
+    shadowCount = header.shadowCount,
+    underlineCount = header.underlineCount,
+    monoSpriteCount = header.monoSpriteCount,
+    polySpriteCount = header.polySpriteCount,
+    layerCount = header.layerCount,
+    pathFillCount = header.pathFillCount
+  )
+
+  val nextState = GalleryState(model, runtime)
+  writeGalleryFull(nextState, stateOutput)
+  0u32
+}
+
+export fun cuju_save_state(stateInput: &Slice<U8>, output: &mut Buf<U8>): U32 {
+  val parsed = readGalleryStateSlice(stateInput)
+  if (parsed == null) {
+    output.clear()
+    return 1u32
+  }
+  val galleryState = parsed
+  writeGallerySnapshot(galleryState, output)
+  0u32
+}
+
+export fun cuju_load_state(stateData: &Slice<U8>, stateOutput: &mut Buf<U8>): U32 {
+  val parsed = readGalleryStateSlice(stateData)
+  if (parsed == null) {
+    stateOutput.clear()
+    return 1u32
+  }
+  val galleryState = parsed
+  writeGallerySnapshot(galleryState, stateOutput)
+  0u32
+}

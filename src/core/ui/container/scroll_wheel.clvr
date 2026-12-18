@@ -1,0 +1,132 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Wheel input of a scroll view and the hand-over to the scroller around it.
+
+// What else scrolls under the wheel inside a scroll view.
+@derive(Eq)
+internal enum NestedScroller {
+  None,
+  Inline,
+  Popup
+}
+
+// Whether `node` starts a layer of its own above `parent`, outside the parent's clip.
+internal fun leavesParentLayer(node: &UiNode, parent: &UiNode): Bool =
+  node.kind == NodeKind.Popup ||
+  ((node.flags & NODE_FLAG_OVERLAY) != 0u32 && (parent.flags & NODE_FLAG_OVERLAY) == 0u32)
+
+private fun isScroller(node: &UiNode): Bool =
+  (node.flags & NODE_FLAG_VISIBLE) != 0u32 &&
+  (node.kind == NodeKind.Scroll ||
+      ((node.flags & NODE_FLAG_SCROLLABLE) != 0u32 && (node.flags & NODE_FLAG_DISABLED) == 0u32))
+
+// How the node at `index`, under (`x`, `y`), is nested in `outerIndex`.
+private fun nestingAt(
+  arena: &UiArena,
+  outerIndex: U32,
+  index: U32,
+  x: F32,
+  y: F32
+): NestedScroller {
+  var node = arena.nodes[index.toU64()]
+  var nesting = NestedScroller.Inline
+  var steps = node.depth
+  while (node.parent != NODE_NONE && steps > 0u32) decreases (steps) {
+    val parent = arena.nodes[node.parent.toU64()]
+    if (leavesParentLayer(node, parent)) { nesting = NestedScroller.Popup }
+    if (node.parent == outerIndex) { return nesting }
+    val clips = (parent.flags & NODE_FLAG_CLIP) != 0u32
+    if (
+      clips && nesting == NestedScroller.Inline &&
+        !rectContains(rectFromBits(parent.boundsBits), x, y)
+    ) {
+      return NestedScroller.None
+    }
+    node = parent
+    steps = steps -% 1u32
+  }
+  NestedScroller.None
+}
+
+internal fun nestedScrollerAt(
+  arena: &UiArena,
+  outerNodeId: U64,
+  x: F32,
+  y: F32
+): NestedScroller {
+  val outerIndex = arenaFindByNodeId(arena, outerNodeId)
+  if (outerIndex == NODE_NONE) { return NestedScroller.None }
+  var found = NestedScroller.None
+  for (i in 0u64 until arena.nodes.len) {
+    val node = arena.nodes[i]
+    if (isScroller(node) && rectContains(rectFromBits(node.boundsBits), x, y)) {
+      val nesting = nestingAt(arena, outerIndex, i.truncU32(), x, y)
+      if (nesting == NestedScroller.Popup) { return nesting }
+      if (nesting == NestedScroller.Inline) { found = nesting }
+    }
+  }
+  found
+}
+
+// Part of the node that was visible last frame, after its ancestors clipped it.
+internal fun prevVisibleRect(ui: &Ui, nodeId: U64): Rect? {
+  val index = arenaFindByNodeId(ui.previousArena, nodeId)
+  if (index == NODE_NONE) { return null }
+  var node = ui.previousArena.nodes[index.toU64()]
+  var rectangle = rectFromBits(node.boundsBits)
+  var steps = node.depth
+  while (node.parent != NODE_NONE && steps > 0u32) decreases (steps) {
+    val parent = ui.previousArena.nodes[node.parent.toU64()]
+    if (leavesParentLayer(node, parent)) { break }
+    if ((parent.flags & NODE_FLAG_CLIP) != 0u32) {
+      rectangle = rectIntersect(rectangle, rectFromBits(parent.boundsBits))
+    }
+    node = parent
+    steps = steps -% 1u32
+  }
+  Some(rectangle)
+}
+
+private fun finiteOrZero(value: F32): F32 = if (f32IsFinite(value)) { value } else { 0.0f32 }
+
+// Scrolls by the wheel over `hitRectangle`. At its limit the view leaves the event to an outer scroller.
+internal fun takeScrollWheel(
+  ui: &mut Ui,
+  nodeId: U64,
+  hitRectangle: Rect,
+  state: &mut ScrollState
+) {
+  if (
+    !ui.input.hasScroll || ui.st.scrollConsumed ||
+      !rectContains(hitRectangle, ui.input.scrollX, ui.input.scrollY)
+  ) {
+    return
+  }
+  val delta = ui.wheelDelta()
+  val dx = if (ui.st.isRtl) { -delta.x } else { delta.x }
+  val current = clampToScrollLimit(state, state.offset)
+  val next = clampToScrollLimit(state, Point(current.x + dx, current.y + delta.y))
+  if (!samePoint(next, current)) {
+    state = state.copy(offset = next)
+    cancelScrollMotion(ui, nodeId)
+    ui.markScrollConsumed()
+  }
+}
+
+impl Ui {
+  /// Portion of `nodeId` that was visible last frame after ancestor clipping, or `null` if absent.
+  fun previousVisibleRect(&this, nodeId: U64): Rect? = prevVisibleRect(this, nodeId)
+
+  /// This frame's wheel or trackpad movement. Shift turns a vertical wheel sideways.
+  fun wheelDelta(&this): Point {
+    val dx = finiteOrZero(this.input.scrollDeltaX)
+    val dy = finiteOrZero(this.input.scrollDeltaY)
+    val shift = (this.input.pointerModifiers & MOD_SHIFT) != 0u32
+    if (shift && dx == 0.0f32) { Point(dy, 0.0f32) } else { Point(dx, dy) }
+  }
+}

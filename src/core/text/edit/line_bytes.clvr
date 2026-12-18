@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: `taBytesStartsWord` is ported from `UndoHistory.StartsWord` in
+// `src/Fuju/Controls/UndoHistory.cs` of Fuju (https://github.com/eimsound/Fuju; Fuju's NOTICE
+// reads "Fuju / Copyright 2026 Tryanks"), modified (translated from C# to Clever by the Cuju
+// contributors) and remaining under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`).
+// Other code in this file is offered under the MIT License. See `NOTICE` and section 1.5 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju
+
+import self.core.protocol.*
+
+// Newline normalization and byte-slice helpers behind per-line document storage.
+
+@noabort
+private fun taIsAsciiSpace(byte: U8): Bool =
+  byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 || byte == 11u8 || byte == 12u8
+
+internal fun taNormalizeNewlines(source: &Bytes): Bytes {
+  var needsNormalization = false
+  var i = 0u64
+  while (i < source.len) decreases (source.len -% i) {
+    if (source[i] == 13u8) {
+      needsNormalization = true
+      break
+    }
+    i = i +% 1u64
+  }
+  if (!needsNormalization) {
+    var output = Bytes.withCapacity(source.len)
+    if (source.len > 0u64) {
+      output.append(source.sub(0u64, source.len))
+    }
+    return output
+  }
+  var output = Bytes.withCapacity(source.len)
+  var j = 0u64
+  while (j < source.len) decreases (source.len -% j) {
+    val byte = source[j]
+    if (byte == 13u8) {
+      output.push(10u8)
+      val next = j +% 1u64
+      if (next < source.len && source[next] == 10u8) {
+        j = next +% 1u64
+      } else {
+        j = next
+      }
+    } else {
+      output.push(byte)
+      j = j +% 1u64
+    }
+  }
+  output
+}
+
+internal fun taCopyBytes(source: &Bytes): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  if (source.len > 0u64) {
+    output.append(source.sub(0u64, source.len))
+  }
+  output
+}
+
+internal fun taAppendSlice(output: &mut Buf<U8>, source: &Bytes, start: U64, length: U64) {
+  if (length == 0u64 || start >= source.len) { return }
+  val available = source.len -% start
+  val take = if (length <= available) { length } else { available }
+  if (take > 0u64) {
+    output.append(source.sub(start, take))
+  }
+}
+
+internal fun taBytesStartsWord(before: &Bytes, added: &Bytes): Bool {
+  if (before.len == 0u64 || added.len == 0u64) { return false }
+  val previousLast = before[before.len -% 1u64]
+  val nextFirst = added[0u64]
+  taIsAsciiSpace(nextFirst) && !taIsAsciiSpace(previousLast)
+}
+
+internal fun taBytesContainsNewline(bytes: &Bytes): Bool {
+  var i = 0u64
+  while (i < bytes.len) decreases (bytes.len -% i) {
+    if (bytes[i] == 10u8) { return true }
+    i = i +% 1u64
+  }
+  false
+}
+
+internal fun taSplitLinesRaw(utf8: &Bytes): Buf<Bytes> {
+  var lines = Buf<Bytes>()
+  var lineStart = 0u64
+  var i = 0u64
+  while (i < utf8.len) decreases (utf8.len -% i) {
+    if (utf8[i] == 10u8) {
+      lines.push(sliceBytes(utf8, ByteSpan(lineStart, i -% lineStart)))
+      lineStart = i +% 1u64
+    }
+    i = i +% 1u64
+  }
+  lines.push(sliceBytes(utf8, ByteSpan(lineStart, utf8.len -% lineStart)))
+  lines
+}

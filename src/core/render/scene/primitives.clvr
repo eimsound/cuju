@@ -1,0 +1,313 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Appending drawable primitives to a scene.
+
+fun scenePushQuad(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  background: ColorF32,
+  borderColor: ColorF32,
+  borderWidths: Edges,
+  radii: CornerRadii
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  if (sceneIsCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.Quad)
+  val index = scene.quads.len.truncU32()
+  scene.quads.push(
+    QuadCmd(
+      order = order,
+      clip = clipId,
+      layer = layerId,
+      reserved1 = 0u32,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      backgroundRed = f32ToBits(background.r),
+      backgroundGreen = f32ToBits(background.g),
+      backgroundBlue = f32ToBits(background.b),
+      backgroundAlpha = f32ToBits(background.a),
+      borderColorRed = f32ToBits(borderColor.r),
+      borderColorGreen = f32ToBits(borderColor.g),
+      borderColorBlue = f32ToBits(borderColor.b),
+      borderColorAlpha = f32ToBits(borderColor.a),
+      radiusTopLeft = f32ToBits(radii.topLeft),
+      radiusTopRight = f32ToBits(radii.topRight),
+      radiusBottomRight = f32ToBits(radii.bottomRight),
+      radiusBottomLeft = f32ToBits(radii.bottomLeft),
+      borderWidthLeft = f32ToBits(borderWidths.left),
+      borderWidthTop = f32ToBits(borderWidths.top),
+      borderWidthRight = f32ToBits(borderWidths.right),
+      borderWidthBottom = f32ToBits(borderWidths.bottom)
+    )
+  )
+  index
+}
+
+fun scenePushShadow(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  radii: CornerRadii,
+  shapeBounds: Rect,
+  shapeRadii: CornerRadii,
+  color: ColorF32,
+  sigma: F32,
+  inset: U32
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  val cullBounds = if (inset != 0u32) {
+    bounds
+  } else {
+    val margin = f32Max(0.0f32, sigma) * 3.0f32 + 1.0f32
+    Rect(
+      shapeBounds.x - margin,
+      shapeBounds.y - margin,
+      shapeBounds.width + margin * 2.0f32,
+      shapeBounds.height + margin * 2.0f32
+    )
+  }
+  if (sceneIsCulledByClip(scene, cullBounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.Shadow)
+  val index = scene.shadows.len.truncU32()
+  scene.shadows.push(
+    ShadowCmd(
+      order = order,
+      clip = clipId,
+      layer = layerId,
+      inset = inset,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      radiusTopLeft = f32ToBits(radii.topLeft),
+      radiusTopRight = f32ToBits(radii.topRight),
+      radiusBottomRight = f32ToBits(radii.bottomRight),
+      radiusBottomLeft = f32ToBits(radii.bottomLeft),
+      shadowX = f32ToBits(shapeBounds.x),
+      shadowY = f32ToBits(shapeBounds.y),
+      shadowWidth = f32ToBits(shapeBounds.width),
+      shadowHeight = f32ToBits(shapeBounds.height),
+      shadowRadiusTopLeft = f32ToBits(shapeRadii.topLeft),
+      shadowRadiusTopRight = f32ToBits(shapeRadii.topRight),
+      shadowRadiusBottomRight = f32ToBits(shapeRadii.bottomRight),
+      shadowRadiusBottomLeft = f32ToBits(shapeRadii.bottomLeft),
+      colorRed = f32ToBits(color.r),
+      colorGreen = f32ToBits(color.g),
+      colorBlue = f32ToBits(color.b),
+      colorAlpha = f32ToBits(color.a),
+      sigma = f32ToBits(sigma),
+      reserved0 = 0u32,
+      reserved1 = 0u32,
+      reserved2 = 0u32
+    )
+  )
+  index
+}
+
+fun scenePushUnderline(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  color: ColorF32,
+  thickness: F32,
+  amplitude: F32,
+  wavelength: F32,
+  wavy: U32
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  if (sceneIsCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.Underline)
+  val index = scene.underlines.len.truncU32()
+  scene.underlines.push(
+    UnderlineCmd(
+      order = order,
+      clip = clipId,
+      wavy = wavy,
+      layer = layerId,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      colorRed = f32ToBits(color.r),
+      colorGreen = f32ToBits(color.g),
+      colorBlue = f32ToBits(color.b),
+      colorAlpha = f32ToBits(color.a),
+      thickness = f32ToBits(thickness),
+      amplitude = f32ToBits(amplitude),
+      wavelength = f32ToBits(wavelength),
+      reserved0 = 0u32
+    )
+  )
+  index
+}
+
+fun scenePushMonoSprite(
+  scene: &mut GpuScene,
+  textureId: U32,
+  bounds: Rect,
+  color: ColorF32,
+  sourceX: F32,
+  sourceY: F32,
+  sourceWidth: F32,
+  sourceHeight: F32
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  if (sceneIsGlyphCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.MonoSprite)
+  val index = scene.monoSprites.len.truncU32()
+  scene.monoSprites.push(
+    MonoSpriteCmd(
+      order = order,
+      clip = clipId,
+      textureId = textureId,
+      layer = layerId,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      colorRed = f32ToBits(color.r),
+      colorGreen = f32ToBits(color.g),
+      colorBlue = f32ToBits(color.b),
+      colorAlpha = f32ToBits(color.a),
+      sourceX = f32ToBits(sourceX),
+      sourceY = f32ToBits(sourceY),
+      sourceWidth = f32ToBits(sourceWidth),
+      sourceHeight = f32ToBits(sourceHeight)
+    )
+  )
+  index
+}
+
+fun scenePushPolySprite(
+  scene: &mut GpuScene,
+  textureId: U32,
+  bounds: Rect,
+  sourceX: F32,
+  sourceY: F32,
+  sourceWidth: F32,
+  sourceHeight: F32,
+  radii: CornerRadii,
+  tint: ColorF32,
+  nearest: U32
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  if (sceneIsCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.PolySprite)
+  val index = scene.polySprites.len.truncU32()
+  scene.polySprites.push(
+    PolySpriteCmd(
+      order = order,
+      clip = clipId,
+      textureId = textureId,
+      layer = layerId,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      sourceX = f32ToBits(sourceX),
+      sourceY = f32ToBits(sourceY),
+      sourceWidth = f32ToBits(sourceWidth),
+      sourceHeight = f32ToBits(sourceHeight),
+      radiusTopLeft = f32ToBits(radii.topLeft),
+      radiusTopRight = f32ToBits(radii.topRight),
+      radiusBottomRight = f32ToBits(radii.bottomRight),
+      radiusBottomLeft = f32ToBits(radii.bottomLeft),
+      tintRed = f32ToBits(tint.r),
+      tintGreen = f32ToBits(tint.g),
+      tintBlue = f32ToBits(tint.b),
+      tintAlpha = f32ToBits(tint.a),
+      nearest = nearest,
+      reserved0 = 0u32,
+      reserved1 = 0u32,
+      reserved2 = 0u32
+    )
+  )
+  index
+}
+
+fun scenePushLayerComposite(
+  scene: &mut GpuScene,
+  sourceLayer: U32,
+  bounds: Rect,
+  radii: CornerRadii,
+  contentBounds: Rect,
+  opacity: F32,
+  backdropSigma: F32,
+  flags: U32
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  if (sceneIsCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.Layer)
+  val index = scene.layers.len.truncU32()
+  scene.layers.push(
+    LayerCmd(
+      order = order,
+      clip = clipId,
+      layer = layerId,
+      source = sourceLayer,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      radiusTopLeft = f32ToBits(radii.topLeft),
+      radiusTopRight = f32ToBits(radii.topRight),
+      radiusBottomRight = f32ToBits(radii.bottomRight),
+      radiusBottomLeft = f32ToBits(radii.bottomLeft),
+      contentBoundsX = f32ToBits(contentBounds.x),
+      contentBoundsY = f32ToBits(contentBounds.y),
+      contentBoundsWidth = f32ToBits(contentBounds.width),
+      contentBoundsHeight = f32ToBits(contentBounds.height),
+      opacity = f32ToBits(opacity),
+      backdropSigma = f32ToBits(backdropSigma),
+      flags = flags,
+      reserved0 = 0u32
+    )
+  )
+  index
+}
+
+fun scenePushPathFill(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  color: ColorF32,
+  fillRule: U32,
+  vertices: &Buf<PathVertexCmd>
+): U32 {
+  val clipId = sceneCurrentClip(scene)
+  if (sceneIsCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val layerId = sceneCurrentLayer(scene)
+  val order = sceneAllocOrder(scene, layerId, PrimRank.PathFill)
+  val vertexStart = scene.pathVertices.len.truncU32()
+  val index = scene.pathFills.len.truncU32()
+  for (i in 0u64 until vertices.len) {
+    scene.pathVertices.push(vertices[i])
+  }
+  scene.pathFills.push(
+    PathFillCmd(
+      order = order,
+      clip = clipId,
+      vertexCount = vertices.len.truncU32(),
+      layer = layerId,
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      colorRed = f32ToBits(color.r),
+      colorGreen = f32ToBits(color.g),
+      colorBlue = f32ToBits(color.b),
+      colorAlpha = f32ToBits(color.a),
+      fillRule = fillRule,
+      vertexStart = vertexStart
+    )
+  )
+  index
+}

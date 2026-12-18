@@ -1,0 +1,560 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Frame sequence smoke: GPU and PaintSink frames over one runtime, hot-reload codec and input routing.
+
+private data SmokeButton(val id: U64, val rectangle: Rect)
+
+// A focusable 100x32 button node named `item` in the current id scope.
+private fun uiSmokeButtonNode(ui: &mut Ui, appearanceHash: U64): SmokeButton {
+  val id = ui.childId("item")
+  val rectangle = ui.allocRect(100.0f32, 32.0f32)
+  val _ = ui.pushArenaNode(
+    id,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+    id,
+    appearanceHash,
+    rectangle,
+    NODE_NONE
+  )
+  ui.registerFocusable(id, false)
+  SmokeButton(id, rectangle)
+}
+
+private fun uiSmokeLabeledButton(
+  ui: &mut Ui,
+  appearanceHash: U64,
+  label: String,
+  fill: U32
+): U64 {
+  val button = uiSmokeButtonNode(ui, appearanceHash)
+  ui.pushA11yNode(
+    button.id,
+    A11yRole.Button,
+    A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE,
+    button.rectangle,
+    label,
+    ""
+  )
+  val _ = ui.paintQuad(button.rectangle, fill, 0x0000_000fu32, 1.0f32, 4.0f32)
+  button.id
+}
+
+// Body of the `static_box` memo.
+private fun uiSmokeStaticBox(ui: &mut Ui) {
+  ui.box(
+    "inner_box",
+    Style(
+      pad = 8.0f32,
+      gap = 8.0f32,
+      bg = 0xffff_ffb3u32,
+      border = 0x0000_000fu32,
+      borderWidth = 1.0f32,
+      radius = 8.0f32,
+      shadowSigma = 4.0f32
+    )
+  ) {
+    val rectangle = allocRect(120.0f32, 24.0f32)
+    val _ = paintQuad(rectangle, 0xeeee_eeffu32, 0x0000_000fu32, 1.0f32, 4.0f32)
+  }
+}
+
+// Keyboard and pointer focus between the two buttons of frame 1
+private fun uiSmokeFocusFrames(
+  runtime: &mut UiRuntime,
+  firstButtonId: U64,
+  secondButtonId: U64
+): U32 {
+  // Frame 2: Tab key moves focus to firstButtonId; memo hits on static_box
+  var tabEvent = Bytes()
+  encodeInputEvent(tabEvent, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  var memoRan = false
+  val tabFrame = uiSmokeFrame(runtime, tabEvent) {
+    column(Style(gap = 10.0f32, pad = 16.0f32)) {
+      row(Style(gap = 8.0f32, align = Align.Center)) {
+        key(10u64) {
+          val _ = uiSmokeButtonNode(this, 1u64)
+        }
+        key(20u64) {
+          val _ = uiSmokeButtonNode(this, 2u64)
+        }
+      }
+      memo("static_box", true, 777u64) {
+        memoRan = true
+        uiSmokeStaticBox(this)
+      }
+    }
+  }
+  if (
+    tabFrame.isBoundary || runtime.focusedId != firstButtonId || tabFrame.memoHits == 0u32 ||
+      memoRan
+  ) {
+    return 20u32
+  }
+
+  // Frame 3: Shift+Tab wraps focus to secondButtonId; pointer down inside firstButtonId captures pointer
+  var shiftTabEvent = Bytes()
+  encodeInputEvent(shiftTabEvent, InputEvent.KeyDown(KEY_TAB, MOD_SHIFT, 0u32))
+  encodeInputEvent(shiftTabEvent, InputEvent.PointerMove(40.0f32, 28.0f32, 0u32))
+  encodeInputEvent(
+    shiftTabEvent,
+    InputEvent.PointerDown(40.0f32, 28.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  var capturedId = 0u64
+  val shiftTabFrame = uiSmokeFrame(runtime, shiftTabEvent) {
+    capturedId = this.st.activeId
+    column(Style(gap = 10.0f32, pad = 16.0f32)) {
+      val rectangle = allocRect(100.0f32, 32.0f32)
+      val _ = paintQuad(rectangle, 0x0067_c0ffu32, 0x0000_000fu32, 1.0f32, 4.0f32)
+    }
+  }
+  if (
+    shiftTabFrame.isBoundary || capturedId != firstButtonId || runtime.focusedId != secondButtonId
+  ) {
+    return 30u32
+  }
+
+  1u32
+}
+
+// Frame 1: Initial GPU Scene build with containers, key, remember*, memo, focusables
+internal fun uiSmokeGpuFrames(runtime: &mut UiRuntime): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var savedCounter = 0i32
+  var savedFlag = false
+  var savedFloat = 0.0f32
+  var savedBytesLength = 0u64
+  var firstButtonId = 0u64
+  var secondButtonId = 0u64
+  val firstFrame = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 10.0f32, pad = 16.0f32)) {
+      val initialCounter = rememberI32("counter", 42i32)
+      saveI32("counter", initialCounter + 1i32)
+      savedCounter = rememberI32("counter", 0i32)
+      val initialFlag = rememberBool("flag", true)
+      savedFlag = initialFlag
+      val initialFloat = rememberF32("ratio", 0.75f32)
+      savedFloat = initialFloat
+      val initialBytes = rememberBytes("blob", b"abc")
+      savedBytesLength = initialBytes.len
+
+      row(Style(gap = 8.0f32, align = Align.Center)) {
+        key(10u64) {
+          firstButtonId = uiSmokeLabeledButton(this, 1u64, "One", 0x0067_c0ffu32)
+        }
+        key(20u64) {
+          secondButtonId = uiSmokeLabeledButton(this, 2u64, "Two", 0xffff_ffb3u32)
+        }
+      }
+
+      memo("static_box", true, 777u64) {
+        uiSmokeStaticBox(this)
+      }
+    }
+  }
+  if (
+    !firstFrame.isBoundary || savedCounter != 43i32 || !savedFlag || savedFloat != 0.75f32 ||
+      savedBytesLength != 3u64
+  ) {
+    return 10u32
+  }
+  if (firstButtonId == 0u64 || secondButtonId == 0u64 || firstButtonId == secondButtonId) {
+    return 11u32
+  }
+  if (sceneBytes.len < SCENE_HEADER_BYTES || firstFrame.header.quadCount < 3u32) { return 12u32 }
+  if (runtime.prevFocusOrder.len != 2u64) { return 13u32 }
+  uiSmokeFocusFrames(runtime, firstButtonId, secondButtonId)
+}
+
+// Frame 4: Switch to PaintSink mode (boundary -> Reset + FrameClear + balanced Begin/EndNode)
+internal fun uiSmokePaintSinkFrames(runtime: &mut UiRuntime): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val fourthFrame = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 8.0f32, pad = 12.0f32)) {
+      memo("ps_memo", true, 55u64) {
+        val rectangle = allocRect(100.0f32, 24.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0x0000_000fu32, 1.0f32, 4.0f32)
+      }
+    }
+  }
+  if (!fourthFrame.isBoundary || !psIsBalanced(runtime.prevPaintSink) || paintBytes.len == 0u64) {
+    return 40u32
+  }
+
+  // Frame 5: PaintSink idle frame -> RetainNode emitted for ps_memo
+  val fifthFrame = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 8.0f32, pad = 12.0f32)) {
+      memo("ps_memo", true, 55u64) {
+        val rectangle = allocRect(100.0f32, 24.0f32)
+        val _ = paintQuad(rectangle, 0xffff_ffb3u32, 0x0000_000fu32, 1.0f32, 4.0f32)
+      }
+    }
+  }
+  if (
+    fifthFrame.isBoundary || !psIsBalanced(runtime.prevPaintSink) || fifthFrame.memoHits == 0u32
+  ) {
+    return 41u32
+  }
+
+  1u32
+}
+
+// Frame 6: RTL row, withTheme, scrollView wheel scroll, and popup open/dismiss
+internal fun uiSmokeScrollPopupFrames(runtime: &mut UiRuntime): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var rtlFirstX = 0.0f32
+  var rtlSecondX = 0.0f32
+  var darkModeInScope = ThemeMode.Light
+  var scrollPosition = 0.0f32
+  var popupDismissed = false
+  val anchorRectangle = Rect(20.0f32, 20.0f32, 80.0f32, 24.0f32)
+  val sixthFrame = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 8.0f32, pad = 12.0f32)) {
+      withDirection(true) {
+        row(Style(gap = 8.0f32, align = Align.Center)) {
+          val firstRectangle = allocRect(60.0f32, 24.0f32)
+          val secondRectangle = allocRect(60.0f32, 24.0f32)
+          rtlFirstX = firstRectangle.x
+          rtlSecondX = secondRectangle.x
+        }
+      }
+      withTheme(ThemeMode.Dark) {
+        darkModeInScope = this.st.themeMode
+      }
+      scrollPosition = scrollView("sv1", 200.0f32, 60.0f32, 4.0f32, 4.0f32) {
+        repeat(6u32) {
+          { val _ = it }
+          val _ = allocRect(180.0f32, 24.0f32)
+        }
+      }
+      popupDismissed =
+        popup("pop1", true, anchorRectangle, 140.0f32, 80.0f32, PopupPlacement.Below) {
+          val _ = allocRect(120.0f32, 24.0f32)
+        }
+    }
+  }
+  if (
+    !(rtlFirstX > rtlSecondX) || darkModeInScope != ThemeMode.Dark || scrollPosition != 0.0f32 ||
+      popupDismissed || platformCommands.len == 0u64 || !sixthFrame.isBoundary
+  ) {
+    return 45u32
+  }
+
+  // Frame 7: Escape light-dismisses the popup
+  var escapeEvent = Bytes()
+  encodeInputEvent(escapeEvent, InputEvent.KeyDown(KEY_ESCAPE, 0u32, 0u32))
+  val seventhFrame = uiStepFast(
+    runtime,
+    escapeEvent,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 8.0f32, pad = 12.0f32)) {
+      withDirection(true) {
+        row(Style(gap = 8.0f32, align = Align.Center)) {
+          { val _ = allocRect(60.0f32, 24.0f32) }
+          val _ = allocRect(60.0f32, 24.0f32)
+        }
+      }
+      scrollPosition = scrollView("sv1", 200.0f32, 60.0f32, 4.0f32, 4.0f32) {
+        repeat(6u32) {
+          { val _ = it }
+          val _ = allocRect(180.0f32, 24.0f32)
+        }
+      }
+      popupDismissed =
+        popup("pop1", true, anchorRectangle, 140.0f32, 80.0f32, PopupPlacement.Below) {
+          val _ = allocRect(120.0f32, 24.0f32)
+        }
+    }
+  }
+  // Frame 8: Scroll wheel inside scrollView, which takes it again now that the popup is gone
+  var scrollEvent = Bytes()
+  encodeInputEvent(scrollEvent, InputEvent.Scroll(40.0f32, 60.0f32, 0.0f32, 30.0f32, 0u32))
+  val eighthFrame = uiStepFast(
+    runtime,
+    scrollEvent,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    column(Style(gap = 8.0f32, pad = 12.0f32)) {
+      withDirection(true) {
+        row(Style(gap = 8.0f32, align = Align.Center)) {
+          { val _ = allocRect(60.0f32, 24.0f32) }
+          val _ = allocRect(60.0f32, 24.0f32)
+        }
+      }
+      scrollPosition = scrollView("sv1", 200.0f32, 60.0f32, 4.0f32, 4.0f32) {
+        repeat(6u32) {
+          { val _ = it }
+          val _ = allocRect(180.0f32, 24.0f32)
+        }
+      }
+    }
+  }
+  if (
+    seventhFrame.isBoundary || eighthFrame.isBoundary || !(scrollPosition > 0.0f32) ||
+      !popupDismissed
+  ) {
+    return 46u32
+  }
+
+  1u32
+}
+
+// Hot-reload serialization round-trip preserves SlotTable, focus & IME state
+internal fun uiSmokeRuntimeCodec(runtime: &mut UiRuntime): U32 {
+  var runtimeWire = Bytes()
+  encodeUiRuntime(runtimeWire, runtime)
+  val decodedOption = decodeUiRuntime(runtimeWire, 0u64)
+  if (decodedOption == null) { return 50u32 }
+  val decodedRuntime = decodedOption
+  if (
+    decodedRuntime.focusedId != runtime.focusedId ||
+      slotTableLen(decodedRuntime.slotTable) != slotTableLen(runtime.slotTable)
+  ) {
+    return 51u32
+  }
+
+  // Regression (Finding 2): a deserialized/manually constructed MemoTable(entries), SlotTable(entries),
+  // and UiArena(nodes, root) with empty IdIndex must be indexed once in `uiBeginFrame` so lookups are O(1).
+  var unindexedMemoEntries = Buf<MemoEntry>()
+  for (i in 0u64 until 64u64) {
+    unindexedMemoEntries.push(
+      MemoEntry(
+        nodeId = 0x1000u64 +% i,
+        propsHash = i +% 1u64,
+        appearanceHash = i +% 2u64,
+        envEpoch = runtime.envEpoch,
+        boundsBits = rectToBits(Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32)),
+        span = primitiveSpanEmpty(),
+        alive = true
+      )
+    )
+  }
+  val unindexedMemo = MemoTable(unindexedMemoEntries)
+  val unindexedSlots = SlotTable(runtime.slotTable.entries.share())
+  val unindexedArena = UiArena(runtime.prevArena.nodes.share(), runtime.prevArena.root)
+  if (
+    idIndexLen(unindexedMemo.indexTable) != 0u64 ||
+      idIndexLen(unindexedSlots.indexTable) != 0u64 ||
+      idIndexLen(unindexedArena.indexTable) != 0u64
+  ) {
+    return 55u32
+  }
+  val decodedLikeRuntime = runtime.copy(
+    slotTable = unindexedSlots,
+    memoTable = unindexedMemo,
+    prevArena = unindexedArena,
+    prevScene = runtime.prevScene.share(),
+    prevPaintSink = runtime.prevPaintSink.share(),
+    prevA11y = runtime.prevA11y.share()
+  )
+  val indexedUi =
+    uiBeginFrame(decodedLikeRuntime, Bytes(), RenderMode.GpuScene.discriminant, true, true, false)
+  if (idIndexLen(indexedUi.previousMemoTable.indexTable) != 64u64) { return 56u32 }
+  if (idIndexLen(indexedUi.memoTable.indexTable) != 64u64) { return 57u32 }
+  if (
+    runtime.slotTable.entries.len > 0u64 && idIndexLen(indexedUi.slotTable.indexTable) == 0u64
+  ) {
+    return 58u32
+  }
+  if (
+    runtime.prevArena.nodes.len > 0u64 && idIndexLen(indexedUi.previousArena.indexTable) == 0u64
+  ) {
+    return 59u32
+  }
+  val gotEntry = memoTableGet(indexedUi.previousMemoTable, 0x103fu64) ?: return 60u32
+  if (gotEntry.propsHash != 64u64) { return 61u32 }
+
+  // Regression (Finding 3): preserved prevTileCols/prevTileRows/prevTileHashes avoid the
+  // prevScene re-hash fallback in `uiEndFrame` even when `prevScene` is empty.
+  var tileHashRuntime = uiRuntimeNew(320u32, 200u32, 1.0f32, ThemeMode.Light)
+  var tileHashScene = Bytes()
+  var tileHashPaint = Bytes()
+  var tileHashPlatform = Bytes()
+  var tileHashA11y = Bytes()
+  val _ = uiStepFast(
+    tileHashRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    tileHashScene,
+    tileHashPaint,
+    tileHashPlatform,
+    tileHashA11y
+  ) {
+    val _ = allocRect(80.0f32, 24.0f32)
+  }
+  if (
+    tileHashRuntime.prevTileCols <= 0i32 || tileHashRuntime.prevTileRows <= 0i32 ||
+      tileHashRuntime.prevTileHashes.len == 0u64
+  ) {
+    return 62u32
+  }
+  var tileHashWithoutPreviousScene = tileHashRuntime.copy(
+    slotTable = tileHashRuntime.slotTable.share(),
+    memoTable = tileHashRuntime.memoTable.share(),
+    prevArena = tileHashRuntime.prevArena.share(),
+    prevScene = sceneNewPhysical(320u32, 200u32, 1.0f32),
+    prevPaintSink = tileHashRuntime.prevPaintSink.share(),
+    prevA11y = tileHashRuntime.prevA11y.share()
+  )
+  val secondTileHashFrame = uiStepFast(
+    tileHashWithoutPreviousScene,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    tileHashScene,
+    tileHashPaint,
+    tileHashPlatform,
+    tileHashA11y
+  ) {
+    val _ = allocRect(80.0f32, 24.0f32)
+  }
+  if ((secondTileHashFrame.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32) { return 63u32 }
+
+  1u32
+}
+
+// Regression NIT-4 & NIT-7: Multi-Scroll accumulation, KeyDown+KeyUp separation, OpenPopup light_dismiss
+internal fun uiSmokeInputAccumulation(runtime: &mut UiRuntime): U32 {
+  var multipleEvent = Bytes()
+  encodeInputEvent(multipleEvent, InputEvent.Scroll(30.0f32, 30.0f32, 2.0f32, 10.0f32, 0u32))
+  encodeInputEvent(multipleEvent, InputEvent.Scroll(30.0f32, 30.0f32, 3.0f32, 15.0f32, 0u32))
+  encodeInputEvent(multipleEvent, InputEvent.KeyDown(KEY_ENTER, MOD_CONTROL, 0u32))
+  encodeInputEvent(multipleEvent, InputEvent.KeyUp(KEY_ESCAPE, 0u32))
+  val multipleUi =
+    uiBeginFrame(runtime, multipleEvent, RenderMode.GpuScene.discriminant, true, true, false)
+  if (
+    !multipleUi.input.hasScroll || (multipleUi.input.scrollDeltaX - 5.0f32).abs() > 1.0e-3f32 ||
+      (multipleUi.input.scrollDeltaY - 25.0f32).abs() > 1.0e-3f32 || !multipleUi.input.keyDown ||
+      multipleUi.input.keyDownCode != KEY_ENTER ||
+      multipleUi.input.keyDownModifiers != MOD_CONTROL ||
+      !multipleUi.input.keyUp || multipleUi.input.keyUpCode != KEY_ESCAPE
+  ) {
+    return 52u32
+  }
+  // Verify RENDER_FLAG_DISABLE_MEMO / RENDER_FLAG_DISABLE_PATCH honored directly in uiBeginFrame (MF-3)
+  val noMemoUi =
+    uiBeginFrame(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant | RENDER_FLAG_DISABLE_MEMO,
+      true,
+      true,
+      false
+    )
+  val noPatchUi =
+    uiBeginFrame(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant | RENDER_FLAG_DISABLE_PATCH,
+      true,
+      true,
+      false
+    )
+  if (
+    noMemoUi.st.retainedConfiguration.useMemo || noPatchUi.st.retainedConfiguration.usePatch
+  ) {
+    return 53u32
+  }
+
+  1u32
+}
+
+// Verify OpenPopup emits POPUP_FLAG_LIGHT_DISMISS (NIT-7)
+internal fun uiSmokePopupLightDismiss(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val anchorRectangle = Rect(20.0f32, 20.0f32, 80.0f32, 24.0f32)
+  var popupRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val _ = uiStepFast(
+    popupRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    val _ = popup("p_ld", true, anchorRectangle, 120.0f32, 60.0f32, PopupPlacement.Below) {
+      val _ = allocRect(100.0f32, 20.0f32)
+    }
+  }
+  var sawLightDismiss = false
+  var platformOffset = 0u64
+  while (platformOffset < platformCommands.len) decreases (platformCommands.len - platformOffset) {
+    val decoded = decodePlatformCmd(platformCommands, platformOffset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.OpenPopup -> {
+        if ((command.placement & POPUP_FLAG_LIGHT_DISMISS) != 0u32) {
+          sawLightDismiss = true
+        }
+      }
+      else -> {}
+    }
+    platformOffset = decoded.nextOffset
+  }
+  if (!sawLightDismiss) { return 54u32 }
+
+  1u32
+}

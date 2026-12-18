@@ -1,0 +1,177 @@
+package cuju
+
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Diffing two accessibility trees into wire operations.
+
+@derive(Eq)
+data A11yDiffStats(
+  val resetEmitted: Bool,
+  val removedCount: U32,
+  val upsertedCount: U32,
+  val rootChanged: Bool,
+  val focusChanged: Bool,
+  val totalOperations: U32
+)
+
+@noabort
+fun a11yShouldUpsert(forceReset: Bool, hasPrevious: Bool, nodeEqual: Bool): Bool =
+  forceReset || !hasPrevious || !nodeEqual
+
+@noabort
+fun a11yRootFocusOpKind(
+  forceReset: Bool,
+  previousRoot: U64,
+  currentRoot: U64,
+  previousFocus: U64,
+  currentFocus: U64
+): A11yOp? =
+  if (forceReset || previousRoot != currentRoot) {
+    Some(A11yOp.SetRoot)
+  } else if (previousFocus != currentFocus) {
+    Some(A11yOp.SetFocus)
+  } else {
+    null
+  }
+
+@noabort
+fun a11yCountTotalOps(removed: U32, upserted: U32, rootOperationKind: A11yOp?): U64 =
+  removed.toU64() + upserted.toU64() + (if (rootOperationKind != null) { 1u64 } else { 0u64 })
+
+private fun a11yBuildLocalIndex(tree: &A11yTree): Buf<U64> {
+  var table = Buf<U64>()
+  for (i in 0u64 until tree.nodes.len) {
+    val id = tree.nodes[i].nodeId
+    if (idIndexGet(table, id) == NODE_NONE) {
+      idIndexSet(table, id, i.truncU32())
+    }
+  }
+  table
+}
+
+private fun a11yLookupWithFallback(
+  tree: &A11yTree,
+  localTable: &Buf<U64>,
+  nodeId: U64
+): U32 {
+  if (idIndexLen(localTable) > 0u64) {
+    return idIndexGet(localTable, nodeId)
+  }
+  a11yFindNode(tree, nodeId)
+}
+
+fun a11yComputeDiff(
+  previous: &A11yTree,
+  current: &A11yTree,
+  forceReset: Bool,
+  outputBytes: &mut Buf<U8>
+): A11yDiffStats {
+  var removedCount = 0u32
+  var upsertedCount = 0u32
+  val previousTable =
+    if (previous.nodes.len > 16u64 && idIndexLen(previous.indexTable) != previous.nodes.len) {
+      a11yBuildLocalIndex(previous)
+    } else {
+      Buf<U64>()
+    }
+  val currentTable =
+    if (current.nodes.len > 16u64 && idIndexLen(current.indexTable) != current.nodes.len) {
+      a11yBuildLocalIndex(current)
+    } else {
+      Buf<U64>()
+    }
+
+  // 1. Emit RemoveNode for nodes present in previous but absent in current
+  for (i in 0u64 until previous.nodes.len) {
+    val oldId = previous.nodes[i].nodeId
+    if (a11yLookupWithFallback(current, currentTable, oldId) == NODE_NONE) {
+      encodeA11yDiffOp(outputBytes, A11yDiffOp.RemoveNode(oldId))
+      removedCount = removedCount +% 1u32
+    }
+  }
+
+  // 2. Emit UpsertNode for added or modified nodes (or all nodes on forceReset)
+  for (i in 0u64 until current.nodes.len) {
+    val currentId = current.nodes[i].nodeId
+    val previousIndex = a11yLookupWithFallback(previous, previousTable, currentId)
+    val hasPrevious = previousIndex != NODE_NONE && previousIndex.toU64() < previous.nodes.len
+    val isEqual = hasPrevious && a11yNodeEq(previous.nodes[previousIndex.toU64()], current.nodes[i])
+    if (a11yShouldUpsert(forceReset, hasPrevious, isEqual)) {
+      val node = current.nodes[i].share()
+      encodeA11yDiffOp(
+        outputBytes,
+        A11yDiffOp.UpsertNode(
+          nodeId = node.nodeId,
+          parentId = node.parentId,
+          role = node.role,
+          nodeFlags = node.flags,
+          bounds = rectFromBits(node.boundsBits),
+          children = node.children.share(),
+          label = a11yCopyBytes(node.label.utf8),
+          value = a11yCopyBytes(node.value.utf8)
+        )
+      )
+      upsertedCount = upsertedCount +% 1u32
+    }
+  }
+
+  // 3. Emit SetRoot (updates both root & focus) or SetFocus when changed
+  val rootOperation = a11yRootFocusOpKind(
+    forceReset,
+    previous.rootId,
+    current.rootId,
+    previous.focusId,
+    current.focusId
+  )
+  if (rootOperation == Some(A11yOp.SetRoot)) {
+    encodeA11yDiffOp(outputBytes, A11yDiffOp.SetRoot(current.rootId, current.focusId))
+  } else if (rootOperation == Some(A11yOp.SetFocus)) {
+    encodeA11yDiffOp(outputBytes, A11yDiffOp.SetFocus(current.focusId))
+  }
+
+  val totalOperations = a11yCountTotalOps(removedCount, upsertedCount, rootOperation).truncU32()
+  A11yDiffStats(
+    resetEmitted = forceReset,
+    removedCount = removedCount,
+    upsertedCount = upsertedCount,
+    rootChanged = forceReset || previous.rootId != current.rootId,
+    focusChanged = forceReset || previous.focusId != current.focusId,
+    totalOperations = totalOperations
+  )
+}
+
+law a11yShouldUpsert_unchanged_skips(): !a11yShouldUpsert(false, true, true)
+  proof by simp
+
+law a11yShouldUpsert_reset_forces(hasPrevious: Bool, nodeEqual: Bool):
+  a11yShouldUpsert(true, hasPrevious, nodeEqual)
+  proof by simp
+
+law a11yRootFocusOpKind_unchanged_is_zero(rootId: U64, focusId: U64):
+  a11yRootFocusOpKind(false, rootId, rootId, focusId, focusId) == null
+  proof by simp
+
+law a11yRootFocusOpKind_root_or_reset(
+  forceReset: Bool,
+  previousRoot: U64,
+  currentRoot: U64,
+  previousFocus: U64,
+  currentFocus: U64
+):
+  (!forceReset && previousRoot == currentRoot) ||
+  a11yRootFocusOpKind(forceReset, previousRoot, currentRoot, previousFocus, currentFocus) ==
+  Some(A11yOp.SetRoot)
+  proof by simp
+
+law a11yRootFocusOpKind_focus_only(rootId: U64, previousFocus: U64, currentFocus: U64):
+  previousFocus == currentFocus ||
+  a11yRootFocusOpKind(false, rootId, rootId, previousFocus, currentFocus) == Some(A11yOp.SetFocus)
+  proof by simp
+
+law a11yCountTotalOps_zero_when_idle(): a11yCountTotalOps(0u32, 0u32, null) == 0u64
+  proof by simp
+
+law a11yCountTotalOps_monotone(removed: U32, upserted: U32, rootOperation: A11yOp?):
+  a11yCountTotalOps(removed, upserted, rootOperation) >= removed.toU64() + upserted.toU64()
+  proof by simp

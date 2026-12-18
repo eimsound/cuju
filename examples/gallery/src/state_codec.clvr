@@ -1,0 +1,136 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+
+// State encoders / decoders: the app model, `Snapshot` for hot reload and `Full` between steps.
+
+const GALLERY_STATE_MAGIC: U32 = 0x4355_4753u32
+const GALLERY_STATE_VERSION: U32 = 4u32
+
+@derive(Eq, Show)
+enum GalleryStateKind: U32 {
+  Snapshot = 1,
+  Full = 2
+}
+
+private fun writeGalleryModel(output: &mut Buf<U8>, model: &GalleryModel) {
+  writeU32Le(output, model.activePage.discriminant)
+  writeI32Le(output, model.counter)
+  writeU32Le(output, model.clickCount)
+  val flags =
+    (if (model.toggleOn) { 1u32 } else { 0u32 }) |
+    (if (model.twoStateChecked) { 2u32 } else { 0u32 }) |
+    (if (model.rtlPreview) { 4u32 } else { 0u32 }) |
+    (if (model.menuOpen) { 8u32 } else { 0u32 }) |
+    (if (model.controlsFlyoutOpen) { 16u32 } else { 0u32 }) |
+    (if (model.maximized) { 32u32 } else { 0u32 }) |
+    (if (model.titleEmitted) { 64u32 } else { 0u32 })
+  writeU32Le(output, flags)
+  writeU32Le(output, model.threeStateCheck.discriminant)
+  writeF32Bits(output, model.sliderValue)
+  writeU32Le(output, model.themeOverride.discriminant)
+  writeU32Le(output, model.systemThemeMode.discriminant)
+  writeU32Le(output, model.localeVersion)
+  writeU32Le(output, model.menuSelection)
+  writeU32Le(output, model.lastMemoHits)
+  writeU32Le(output, model.lastPatchHits)
+  writeU32Le(output, model.lastFullRebuilds)
+  writeU32Le(output, model.lastDroppedNodes)
+  writeU32Le(output, model.lastA11yOperations)
+  val textUtf8 = model.textValue.utf8
+  writeBytesPrefixed(output, textUtf8)
+}
+
+private fun readGalleryModel(bytes: &Bytes, cursor: &mut U64): GalleryModel? {
+  val activePage = gTakeU32(bytes, cursor) ?: return null
+  val counter = gTakeI32(bytes, cursor) ?: return null
+  val clickCount = gTakeU32(bytes, cursor) ?: return null
+  val flags = gTakeU32(bytes, cursor) ?: return null
+  val threeStateCheck = gTakeU32(bytes, cursor) ?: return null
+  val sliderValue = gTakeF32(bytes, cursor) ?: return null
+  val themeOverride = gTakeU32(bytes, cursor) ?: return null
+  val systemThemeMode = gTakeU32(bytes, cursor) ?: return null
+  val localeVersion = gTakeU32(bytes, cursor) ?: return null
+  val menuSelection = gTakeU32(bytes, cursor) ?: return null
+  val lastMemoHits = gTakeU32(bytes, cursor) ?: return null
+  val lastPatchHits = gTakeU32(bytes, cursor) ?: return null
+  val lastFullRebuilds = gTakeU32(bytes, cursor) ?: return null
+  val lastDroppedNodes = gTakeU32(bytes, cursor) ?: return null
+  val lastA11yOperations = gTakeU32(bytes, cursor) ?: return null
+  val textValue = gTakeString(bytes, cursor) ?: return null
+  Some(
+    GalleryModel(
+      activePage = GalleryPage.fromDiscriminant(activePage) ?: GalleryPage.Overview,
+      counter = counter,
+      clickCount = clickCount,
+      toggleOn = (flags & 1u32) != 0u32,
+      twoStateChecked = (flags & 2u32) != 0u32,
+      threeStateCheck = CheckState.fromDiscriminant(threeStateCheck) ?: CheckState.Unchecked,
+      sliderValue = clampF32(sliderValue, 0.0f32, 100.0f32),
+      themeOverride =
+        GalleryThemeOverride.fromDiscriminant(themeOverride) ?: GalleryThemeOverride.System,
+      systemThemeMode = ThemeMode.fromDiscriminant(systemThemeMode) ?: ThemeMode.Light,
+      rtlPreview = (flags & 4u32) != 0u32,
+      localeVersion = if (localeVersion == 0u32) { 1u32 } else { localeVersion },
+      menuOpen = (flags & 8u32) != 0u32,
+      controlsFlyoutOpen = (flags & 16u32) != 0u32,
+      menuSelection = menuSelection,
+      maximized = (flags & 32u32) != 0u32,
+      textValue = textValue,
+      lastMemoHits = lastMemoHits,
+      lastPatchHits = lastPatchHits,
+      lastFullRebuilds = lastFullRebuilds,
+      lastDroppedNodes = lastDroppedNodes,
+      lastA11yOperations = lastA11yOperations,
+      titleEmitted = (flags & 64u32) != 0u32
+    )
+  )
+}
+
+fun writeGallerySnapshot(state: &GalleryState, output: &mut Buf<U8>) {
+  output.clear()
+  writeU32Le(output, GALLERY_STATE_MAGIC)
+  writeU32Le(output, GALLERY_STATE_VERSION)
+  writeU32Le(output, GalleryStateKind.Snapshot.discriminant)
+  writeGalleryModel(output, state.model)
+  var runtimeBytes = Bytes()
+  encodeUiRuntime(runtimeBytes, state.runtime)
+  writeBytesPrefixed(output, runtimeBytes)
+}
+
+fun writeGalleryFull(state: &GalleryState, output: &mut Buf<U8>) {
+  output.clear()
+  writeU32Le(output, GALLERY_STATE_MAGIC)
+  writeU32Le(output, GALLERY_STATE_VERSION)
+  writeU32Le(output, GalleryStateKind.Full.discriminant)
+  writeGalleryModel(output, state.model)
+  encodeUiRuntimeFull(output, state.runtime)
+}
+
+fun readGalleryStateBytes(bytes: &Bytes): GalleryState? {
+  var cursor = 0u64
+  val magic = gTakeU32(bytes, cursor) ?: return null
+  val version = gTakeU32(bytes, cursor) ?: return null
+  val kindRaw = gTakeU32(bytes, cursor) ?: return null
+  val kind = GalleryStateKind.fromDiscriminant(kindRaw) ?: return null
+  if (magic != GALLERY_STATE_MAGIC || version != GALLERY_STATE_VERSION) {
+    return null
+  }
+  val model = readGalleryModel(bytes, cursor) ?: return null
+
+  if (kind == GalleryStateKind.Snapshot) {
+    val runtimeBytes = gTakeBytes(bytes, cursor) ?: return null
+    val baseRuntime = decodeUiRuntime(runtimeBytes, 0u64) ?: return null
+    if (cursor != bytes.len) { return null }
+    return Some(GalleryState(model, baseRuntime))
+  }
+
+  val fullRuntime = decodeUiRuntimeFull(bytes, cursor) ?: return null
+  Some(GalleryState(model, fullRuntime))
+}
+
+fun readGalleryStateSlice(slice: &Slice<U8>): GalleryState? {
+  val bytes = gallerySliceToBytes(slice)
+  readGalleryStateBytes(bytes)
+}

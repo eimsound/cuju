@@ -1,0 +1,220 @@
+package cuju.cli.clever
+
+// FFI entry points exported to `native/cuju-cli` via `cuju-clever-build`.
+// All inputs are zero-copy `&Slice<U8>` or scalar integer types; all variable-length
+// outputs use compact binary wire `Bytes` (never bare F32/F64).
+
+// --- Validation & default name derivation (`validate.clvr`) ---
+
+export fun cuju_cli_default_app_id_for_name(name: &Slice<U8>): Bytes =
+  defaultAppIdForNameBytes(name)
+
+export fun cuju_cli_sanitize_clever_package_name(name: &Slice<U8>): Bytes =
+  sanitizeCleverPackageNameBytes(name)
+
+export fun cuju_cli_validate_app_id(appId: &Slice<U8>): Bytes =
+  validateAppIdWire(appId)
+
+export fun cuju_cli_validate_safe_relative_path(field: &Slice<U8>, raw: &Slice<U8>): Bytes =
+  validateSafeRelativePathWire(field, raw)
+
+export fun cuju_cli_validate_clever_package_name(packageName: &Slice<U8>): Bytes =
+  validateCleverPackageNameWire(packageName)
+
+export fun cuju_cli_validate_locale_tag(tag: &Slice<U8>): Bytes =
+  validateLocaleTagWire(tag)
+
+// --- Manifest parsing (`toml.clvr` + `manifest.clvr`) ---
+
+export fun cuju_cli_parse_cuju_manifest(source: &Slice<U8>): Bytes =
+  parseCujuManifestWire(source)
+
+export fun cuju_cli_parse_clever_manifest(source: &Slice<U8>): Bytes =
+  parseCleverManifestWire(source)
+
+// --- CLI argument parsing & help/version formatting (`cli.clvr`) ---
+
+export fun cuju_cli_help_text(version: &Slice<U8>): Bytes =
+  helpTextBytes(version)
+
+export fun cuju_cli_subcommand_help(command: &Slice<U8>, version: &Slice<U8>): Bytes =
+  subcommandHelpBytes(command, version)
+
+export fun cuju_cli_version_text(version: &Slice<U8>): Bytes =
+  versionTextBytes(version)
+
+export fun cuju_cli_parse_args(argumentsWire: &Slice<U8>, version: &Slice<U8>): Bytes =
+  parseArgsWire(argumentsWire, version)
+
+// --- Codegen escaping (`codegen_escape.clvr`) ---
+
+export fun cuju_cli_escape_toml_str(text: &Slice<U8>): Bytes =
+  escapeTomlStrBytes(text)
+
+export fun cuju_cli_escape_web_json_str(text: &Slice<U8>): Bytes =
+  escapeWebJsonStrBytes(text)
+
+export fun cuju_cli_escape_css_str(text: &Slice<U8>): Bytes =
+  escapeCssStrBytes(text)
+
+// --- Codegen source detection & module derivation (`codegen_detect.clvr`) ---
+
+export fun cuju_cli_project_has_clever_main(source: &Slice<U8>): U8 =
+  projectHasCleverMainU8(source)
+
+export fun cuju_cli_derive_app_import_module(
+  appPackage: &Slice<U8>,
+  entryRelativePath: &Slice<U8>
+): Bytes =
+  deriveAppImportModuleWire(appPackage, entryRelativePath)
+
+// --- Codegen starter templates (`codegen_starter.clvr`) ---
+
+export fun cuju_cli_render_starter_main_clvr(
+  packageName: &Slice<U8>,
+  appTitle: &Slice<U8>,
+  darkMode: U8
+): Bytes =
+  renderStarterMainClvrBytes(packageName, appTitle, darkMode)
+
+export fun cuju_cli_render_starter_main_clvr_with_app_id(
+  packageName: &Slice<U8>,
+  appTitle: &Slice<U8>,
+  appId: &Slice<U8>,
+  darkMode: U8
+): Bytes =
+  renderStarterMainClvrWithAppIdBytes(packageName, appTitle, appId, darkMode)
+
+export fun cuju_cli_render_starter_cuju_toml(name: &Slice<U8>, appId: &Slice<U8>): Bytes =
+  renderStarterCujuTomlBytes(name, appId)
+
+export fun cuju_cli_render_starter_clever_toml(
+  packageName: &Slice<U8>,
+  cujuPath: &Slice<U8>
+): Bytes =
+  renderStarterCleverTomlBytes(packageName, cujuPath)
+
+// --- Codegen desktop packaging (`codegen_desktop.clvr`) ---
+
+export fun cuju_cli_normalize_apple_bundle_version(rawVersion: &Slice<U8>): Bytes =
+  normalizeAppleBundleVersionBytes(rawVersion)
+
+export fun cuju_cli_generate_desktop_entry(wire: &Slice<U8>): Bytes =
+  generateDesktopEntryBytes(wire)
+
+export fun cuju_cli_generate_macos_info_plist(wire: &Slice<U8>): Bytes =
+  generateMacosInfoPlistBytes(wire)
+
+export fun cuju_cli_generate_windows_manifest(wire: &Slice<U8>): Bytes =
+  generateWindowsManifestBytes(wire)
+
+// --- Codegen ABI shim & entry shim (`codegen_abi_shim.clvr`) ---
+
+export fun cuju_cli_render_abi_shim_clvr(appPackage: &Slice<U8>, appTitle: &Slice<U8>): Bytes =
+  renderAbiShimClvrBytes(appPackage, appTitle)
+
+export fun cuju_cli_render_abi_shim_clvr_with_config(
+  appPackage: &Slice<U8>,
+  appTitle: &Slice<U8>,
+  defaultWidth: U32,
+  defaultHeight: U32
+): Bytes =
+  renderAbiShimClvrWithConfigBytes(appPackage, appTitle, defaultWidth, defaultHeight)
+
+export fun cuju_cli_render_abi_shim_state_clvr(appPackage: &Slice<U8>): Bytes =
+  renderAbiShimStateClvrBytes(appPackage)
+
+export fun cuju_cli_render_app_config_clvr(wire: &Slice<U8>): Bytes =
+  renderAppConfigClvrBytes(wire)
+
+export fun cuju_cli_render_entry_shim_clvr(wire: &Slice<U8>): Bytes =
+  renderEntryShimClvrBytes(wire)
+
+export fun cuju_cli_render_shim_clever_toml(wire: &Slice<U8>): Bytes =
+  renderShimCleverTomlBytes(wire)
+
+// --- Codegen assets (`codegen_assets.clvr`) ---
+
+export fun cuju_cli_asset_const_name(logicalPath: &Slice<U8>): Bytes =
+  assetConstNameBytes(logicalPath)
+
+export fun cuju_cli_generate_assets_clever_source(wire: &Slice<U8>): Bytes =
+  generateAssetsCleverSourceBytes(wire)
+
+export fun cuju_cli_generate_assets_manifest_json(wire: &Slice<U8>): Bytes =
+  generateAssetsManifestJsonBytes(wire)
+
+export fun cuju_cli_encode_asset_bundle_header(assetCount: U64): Bytes =
+  encodeAssetBundleHeaderWire(assetCount)
+
+export fun cuju_cli_encode_asset_bundle_entry_prefix(
+  assetId: U32,
+  kind: U32,
+  contentHash: U64,
+  logicalPath: &Slice<U8>,
+  dataLength: U64
+): Bytes =
+  encodeAssetBundleEntryPrefixWire(assetId, kind, contentHash, logicalPath, dataLength)
+
+// --- Locale helpers (`locale.clvr`) ---
+
+export fun cuju_cli_is_rtl_locale(locale: &Slice<U8>): U8 =
+  isRtlLocaleU8(locale)
+
+// --- Web build page & hashing (`web_page.clvr`) ---
+
+export fun cuju_cli_short_hash(bytes: &Slice<U8>): Bytes =
+  shortHashBytes(bytes)
+
+export fun cuju_cli_render_bootstrap_js(wire: &Slice<U8>): Bytes =
+  renderBootstrapJsBytes(wire)
+
+export fun cuju_cli_render_index_html(wire: &Slice<U8>): Bytes =
+  renderIndexHtmlBytes(wire)
+
+// --- Web build entry & C directive detection (`web_detect.clvr`) ---
+
+export fun cuju_cli_is_direct_abi_source(source: &Slice<U8>): U8 =
+  isDirectAbiSourceU8(source)
+
+export fun cuju_cli_scan_wasm_c_directives(source: &Slice<U8>): Bytes =
+  scanWasmCDirectivesBytes(source)
+
+// --- Web build assets (`web_assets.clvr`) ---
+
+export fun cuju_cli_encode_url_path_segments(relativePath: &Slice<U8>): Bytes =
+  encodeUrlPathSegmentsBytes(relativePath)
+
+export fun cuju_cli_hashed_asset_rel_path(logicalPath: &Slice<U8>, shortHash: &Slice<U8>): Bytes =
+  hashedAssetRelPathBytes(logicalPath, shortHash)
+
+export fun cuju_cli_render_web_assets_manifest_json(wire: &Slice<U8>): Bytes =
+  renderWebAssetsManifestJsonBytes(wire)
+
+export fun cuju_cli_render_fonts_css(wire: &Slice<U8>): Bytes =
+  renderFontsCssWire(wire)
+
+// --- Web build HTTP dev server (`web_http.clvr`) ---
+
+export fun cuju_cli_mime_type_tag(path: &Slice<U8>): U8 =
+  mimeTypeTag(path)
+
+export fun cuju_cli_find_http_header_end(buffer: &Slice<U8>): U64 =
+  findHttpHeaderEndU64(buffer)
+
+export fun cuju_cli_request_line_exceeds_limit(buffer: &Slice<U8>, maxLength: U64): U8 =
+  requestLineExceedsLimitU8(buffer, maxLength)
+
+export fun cuju_cli_parse_http_request_line(headerBytes: &Slice<U8>): Bytes =
+  parseHttpRequestLineWire(headerBytes)
+
+export fun cuju_cli_sanitize_http_request_path(rawTarget: &Slice<U8>): Bytes =
+  sanitizeHttpRequestPathWire(rawTarget)
+
+export fun cuju_cli_format_http_response_header(
+  status: U16,
+  reason: &Slice<U8>,
+  contentType: &Slice<U8>,
+  contentLength: U64
+): Bytes =
+  formatHttpResponseHeaderBytes(status, reason, contentType, contentLength)

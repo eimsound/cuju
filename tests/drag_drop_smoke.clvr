@@ -1,0 +1,304 @@
+import cuju.*
+
+// Drag and drop: payload codec, 4px threshold, hover, kind filtering, drop, cancel and external files.
+
+private fun evTick(timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrMove(x: F32, y: F32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrDown(
+  x: F32,
+  y: F32,
+  modifiers: U32,
+  clicks: U32,
+  timestampMilliseconds: U64
+): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun evPtrUp(x: F32, y: F32, modifiers: U32, timestampMilliseconds: U64): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, modifiers))
+  encodeInputEvent(bytes, InputEvent.PointerUp(x, y, PointerButton.Primary, modifiers))
+  encodeInputEvent(bytes, InputEvent.Tick(timestampMilliseconds))
+  bytes
+}
+
+private fun testDragPayloadCodec(): I32 {
+  // Payload codec roundtrip for all 4 kinds + malformed rejection
+  val textPayload = DragDropPayload.Text("Hello Cuju")
+  val urlPayload = DragDropPayload.Url("https://cleverlang.org", "CleverLang")
+  var filesBuffer = Buf<String>()
+  filesBuffer.push("/example/doc.md")
+  filesBuffer.push("/example/pic.png")
+  val filesPayload = DragDropPayload.Files(filesBuffer)
+  val customPayload = DragDropPayload.Custom("dev.cuju.card", x"cafebabe")
+
+  var encodedText = Bytes()
+  encodeDragDropPayload(encodedText, textPayload)
+  val decodedText = decodeDragDropPayload(encodedText) ?: return 401i32
+  if (!dragPayloadEq(textPayload, decodedText)) { return 402i32 }
+
+  var encodedUrl = Bytes()
+  encodeDragDropPayload(encodedUrl, urlPayload)
+  val decodedUrl = decodeDragDropPayload(encodedUrl) ?: return 403i32
+  if (!dragPayloadEq(urlPayload, decodedUrl)) { return 404i32 }
+
+  var encodedFiles = Bytes()
+  encodeDragDropPayload(encodedFiles, filesPayload)
+  val decodedFiles = decodeDragDropPayload(encodedFiles) ?: return 405i32
+  if (!dragPayloadEq(filesPayload, decodedFiles)) { return 406i32 }
+
+  var encodedCustom = Bytes()
+  encodeDragDropPayload(encodedCustom, customPayload)
+  val decodedCustom = decodeDragDropPayload(encodedCustom) ?: return 407i32
+  if (!dragPayloadEq(customPayload, decodedCustom)) { return 408i32 }
+
+  if (decodeDragDropPayload(x"010203") != null) { return 409i32 }
+  0i32
+}
+
+// What one frame of the drag page reported.
+private data DragStep(
+  val source: DragSourceResult,
+  val url: DropTargetResult,
+  val text: DropTargetResult,
+  val nextFrameDelayMilliseconds: U64,
+  val paintSinkLength: U64
+)
+
+private fun idleDropResult(): DropTargetResult =
+  DropTargetResult(DropTargetEventKind.None, false, false, DRAG_EFFECT_NONE, 0.0f32, 0.0f32, null)
+
+// One frame of the drag page. `runtime` and `dragDrop` carry the session across frames; the output buffers are
+// cleared by every step, so fresh ones are equivalent. Column:
+//   [0..40]    dragSource "src_text" (200x40)
+//   [48..148]  dropTarget "dst_url"  (200x100) accepts ONLY URL
+//   [156..256] dropTarget "dst_text" (200x100) accepts Text & Files
+private fun dragFrameWith(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState,
+  input: &Bytes,
+  renderMode: U32,
+  label: &String,
+  sourceEffects: U32,
+  textEffects: U32
+): DragStep {
+  var source = DragSourceResult(false, false, DRAG_EFFECT_NONE, false)
+  var url = idleDropResult()
+  var text = idleDropResult()
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val frame = uiStepFast(
+    runtime,
+    input,
+    renderMode,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommandBytes,
+    a11yBytes
+  ) {
+    dragDropBeginFrame(dragDrop, this)
+    column(Style(id = "dd_col", gap = 8.0f32)) {
+      source = dragSource(
+        "src_text",
+        dragDrop,
+        sourceEffects,
+        { DragDropPayload.Text(label.share()) },
+        200.0f32,
+        40.0f32
+      ) { innerUi, _ -> val _ = innerUi.allocRect(180.0f32, 32.0f32) }
+      url = dropTarget(
+        "dst_url",
+        dragDrop,
+        DRAG_EFFECT_COPY,
+        DRAG_KIND_URL,
+        "",
+        DropTargetStyle(width = 200.0f32, height = 100.0f32)
+      ) { innerUi, dragOver -> }
+      text = dropTarget(
+        "dst_text",
+        dragDrop,
+        textEffects,
+        DRAG_KIND_TEXT | DRAG_KIND_FILES,
+        "",
+        DropTargetStyle(width = 200.0f32, height = 100.0f32)
+      ) { innerUi, dragOver -> }
+    }
+    dragDropEndFrame(dragDrop, this, true)
+  }
+  DragStep(source, url, text, frame.header.nextFrameDelayMs, paintSinkBytes.len)
+}
+
+// A GPU-scene frame whose source and text target both allow Copy | Move.
+private fun dragFrame(
+  runtime: &mut UiRuntime,
+  dragDrop: &mut DragDropState,
+  input: &Bytes,
+  label: &String
+): DragStep =
+  dragFrameWith(
+    runtime,
+    dragDrop,
+    input,
+    RenderMode.GpuScene.discriminant,
+    label,
+    DRAG_EFFECT_COPY | DRAG_EFFECT_MOVE,
+    DRAG_EFFECT_COPY | DRAG_EFFECT_MOVE
+  )
+
+private fun testDragStartThreshold(runtime: &mut UiRuntime, dragDrop: &mut DragDropState): I32 {
+  // Frame 0: initial layout
+  val _ = dragFrame(runtime, dragDrop, evTick(6000u64), "Dragged Card")
+
+  // Frame 1: PointerDown on dragSource (50, 20) -> PendingThreshold (NOT Dragging yet!)
+  val downFrame =
+    dragFrame(runtime, dragDrop, evPtrDown(50.0f32, 20.0f32, 0u32, 1u32, 6016u64), "Dragged Card")
+  if (dragDrop.phase != DragPhase.PendingThreshold || downFrame.source.isDragging) { return 410i32 }
+
+  // Frame 2: Small move 2px (52, 20) -> still below 4px threshold!
+  val smallMoveFrame =
+    dragFrame(runtime, dragDrop, evPtrMove(52.0f32, 20.0f32, 0u32, 6032u64), "Dragged Card")
+  if (dragDrop.phase != DragPhase.PendingThreshold || smallMoveFrame.source.isDragging) {
+    return 411i32
+  }
+  0i32
+}
+
+private fun testDragHoverAndDrop(runtime: &mut UiRuntime, dragDrop: &mut DragDropState): I32 {
+  // Frame 3: Move over URL-only target (80, 90) -> exceeds 4px threshold, Dragging=true, URL target REJECTS Text!
+  val urlHoverFrame =
+    dragFrame(runtime, dragDrop, evPtrMove(80.0f32, 90.0f32, 0u32, 6048u64), "Dragged Card")
+  if (dragDrop.phase != DragPhase.Dragging || !urlHoverFrame.source.isDragging) { return 412i32 }
+  if (urlHoverFrame.url.accepted || urlHoverFrame.url.isDragOver) { return 413i32 }
+
+  // Frame 4: Move over Text target (80, 200) -> urlDrop leaves, textDrop enters & accepts with DragOver=true
+  val textHoverFrame =
+    dragFrame(runtime, dragDrop, evPtrMove(80.0f32, 200.0f32, MOD_SHIFT, 6064u64), "Dragged Card")
+  if (textHoverFrame.url.event != DropTargetEventKind.Leave) { return 414i32 }
+  if (
+    textHoverFrame.text.event != DropTargetEventKind.Enter || !textHoverFrame.text.isDragOver ||
+      !textHoverFrame.text.accepted || textHoverFrame.text.resolvedEffect != DRAG_EFFECT_MOVE
+  ) {
+    return 415i32
+  }
+
+  // Frame 5: PointerUp over Text target (80, 200) -> Drop event delivers payload & schedules completion frame!
+  val dropFrame =
+    dragFrame(runtime, dragDrop, evPtrUp(80.0f32, 200.0f32, MOD_SHIFT, 6080u64), "Dragged Card")
+  if (dropFrame.text.event != DropTargetEventKind.Drop || dragDrop.phase != DragPhase.Idle) {
+    return 416i32
+  }
+  if (dropFrame.nextFrameDelayMilliseconds != 0u64) { return 423i32 }
+  val dropped = dropFrame.text.droppedPayload.share() ?: return 417i32
+  if (!dragPayloadEq(dropped, DragDropPayload.Text("Dragged Card"))) { return 418i32 }
+  0i32
+}
+
+private fun testDragCompletionOneShot(runtime: &mut UiRuntime, dragDrop: &mut DragDropState): I32 {
+  // Frame 5b: Follow-up tick frame delivers DragSourceResult.completed (Move, !cancelled)
+  val completionFrame = dragFrame(runtime, dragDrop, evTick(6088u64), "Dragged Card")
+  if (
+    !completionFrame.source.completed || completionFrame.source.effect != DRAG_EFFECT_MOVE ||
+      completionFrame.source.cancelled
+  ) {
+    return 424i32
+  }
+
+  // Frame 5c: Next tick confirms completion is one-shot (cleared after delivery)
+  val followUpFrame = dragFrame(runtime, dragDrop, evTick(6092u64), "Dragged Card")
+  if (followUpFrame.source.completed) { return 425i32 }
+  0i32
+}
+
+private fun testDragCancelledDrop(runtime: &mut UiRuntime, dragDrop: &mut DragDropState): I32 {
+  // Cancelled drop (release over refused URL target) delivers completed && cancelled
+  {
+    val _ = dragFrame(
+      runtime,
+      dragDrop,
+      evPtrDown(50.0f32, 20.0f32, 0u32, 1u32, 6093u64),
+      "Cancelled Card"
+    )
+  }
+  {
+    val _ =
+      dragFrame(runtime, dragDrop, evPtrMove(80.0f32, 90.0f32, 0u32, 6094u64), "Cancelled Card")
+  }
+  val releaseFrame =
+    dragFrame(runtime, dragDrop, evPtrUp(80.0f32, 90.0f32, 0u32, 6095u64), "Cancelled Card")
+  if (releaseFrame.nextFrameDelayMilliseconds != 0u64) { return 426i32 }
+  val cancelledFrame = dragFrame(runtime, dragDrop, evTick(6095u64), "Cancelled Card")
+  if (
+    !cancelledFrame.source.completed || !cancelledFrame.source.cancelled ||
+      cancelledFrame.source.effect != DRAG_EFFECT_NONE
+  ) {
+    return 427i32
+  }
+  0i32
+}
+
+private fun testExternalFilesDrop(runtime: &mut UiRuntime, dragDrop: &mut DragDropState): I32 {
+  // External EffectEventKind.FilesDropped bridge into DropTarget
+  val externalEvent = effectEventFilesDropped(0u64, "/tmp/alpha.txt\n/tmp/beta.png\r\n")
+  if (!dragDropBridgeEffectEvent(dragDrop, externalEvent, 80.0f32, 200.0f32)) { return 419i32 }
+  val externalDropFrame = dragFrameWith(
+    runtime,
+    dragDrop,
+    evTick(6096u64),
+    RenderMode.PaintSink.discriminant,
+    "x",
+    DRAG_EFFECT_COPY,
+    DRAG_EFFECT_COPY
+  )
+  if (
+    externalDropFrame.text.event != DropTargetEventKind.Drop ||
+      externalDropFrame.paintSinkLength == 0u64
+  ) {
+    return 420i32
+  }
+  val externalPayload = externalDropFrame.text.droppedPayload.share() ?: return 421i32
+  var expectedFiles = Buf<String>()
+  expectedFiles.push("/tmp/alpha.txt")
+  expectedFiles.push("/tmp/beta.png")
+  if (!dragPayloadEq(externalPayload, DragDropPayload.Files(expectedFiles))) { return 422i32 }
+  0i32
+}
+
+private fun testDragLifecycle(): I32 {
+  // Interactive DragSource -> DropTarget lifecycle
+  var runtime = uiRuntimeNew(600u32, 400u32, 1.0f32, ThemeMode.Light)
+  var dragDrop = dragDropStateNew()
+  val threshold = testDragStartThreshold(runtime, dragDrop)
+  if (threshold != 0i32) { return threshold }
+  val drop = testDragHoverAndDrop(runtime, dragDrop)
+  if (drop != 0i32) { return drop }
+  val completion = testDragCompletionOneShot(runtime, dragDrop)
+  if (completion != 0i32) { return completion }
+  val cancelled = testDragCancelledDrop(runtime, dragDrop)
+  if (cancelled != 0i32) { return cancelled }
+  testExternalFilesDrop(runtime, dragDrop)
+}
+
+export fun dragDropSmoke(): I32 {
+  val codecResult = testDragPayloadCodec()
+  if (codecResult != 0i32) { return codecResult }
+  val lifecycleResult = testDragLifecycle()
+  if (lifecycleResult != 0i32) { return lifecycleResult }
+  1i32
+}

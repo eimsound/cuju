@@ -1,0 +1,165 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.ui.*
+
+// Standalone interactive scrollbar API.
+
+impl Ui {
+  /// Phase 1 of the two-phase reusable Fuju-parity interactive Fluent ScrollBar API.
+  /// Call BEFORE rendering interactive children/rows so pointer presses/drags on the bar
+  /// consume pointer events (preventing underlying click-stealing) and return `nextOffset`
+  /// with 0-frame lag. Pass the returned `InteractiveScrollBarStep` to
+  /// `interactiveScrollBarPaint(...)` AFTER rendering children so the bar registers its
+  /// arena node and paints on top.
+  fun interactiveScrollBarStep(
+    &mut this,
+    id: String,
+    containerRectangle: Rect,
+    scrollOffset: F32,
+    viewportExtent: F32,
+    contentExtent: F32,
+    axis: ScrollBarAxis? = null,
+    style: ScrollbarStyle? = null,
+    enabled: Bool = true,
+    cornerInset: F32 = 0.0f32
+  ): InteractiveScrollBarStep {
+    val disabled = !enabled
+    val effectiveAxis = axis ?: ScrollBarAxis.Vertical
+    val effectiveStyle = style ?: ScrollbarStyle()
+    val maxOffset = f32Max(0.0f32, contentExtent - viewportExtent)
+    val safeOffset = if (f32IsFinite(scrollOffset)) { scrollOffset } else { 0.0f32 }
+    val barNodeId = childId(id)
+    if (!(contentExtent > viewportExtent) || !(viewportExtent > 0.0f32)) {
+      return InteractiveScrollBarStep(
+        barNodeId = barNodeId,
+        containerRectangle = containerRectangle,
+        nextOffset = clampF32(safeOffset, 0.0f32, maxOffset),
+        viewportExtent = viewportExtent,
+        contentExtent = contentExtent,
+        axis = effectiveAxis,
+        style = effectiveStyle,
+        disabled = disabled,
+        cornerInset = cornerInset,
+        active = false,
+        visibility = 0.0f32,
+        extras = 0.0f32,
+        width = 0.0f32,
+        widthAnimating = false,
+        hoverArrow = 0i32,
+        pressedArrow = 0i32,
+        thumbHovered = false,
+        isDragging = false
+      )
+    }
+    val step = uiScrollBarStep(
+      this,
+      SbBar(
+        nodeId = barNodeId,
+        containerRectangle = containerRectangle,
+        scrollOffset = safeOffset,
+        viewportExtent = viewportExtent,
+        contentExtent = contentExtent,
+        axis = effectiveAxis,
+        style = effectiveStyle,
+        disabled = disabled,
+        cornerInset = cornerInset
+      )
+    )
+    InteractiveScrollBarStep(
+      barNodeId = barNodeId,
+      containerRectangle = containerRectangle,
+      nextOffset = step.nextOffset,
+      viewportExtent = viewportExtent,
+      contentExtent = contentExtent,
+      axis = effectiveAxis,
+      style = effectiveStyle,
+      disabled = disabled,
+      cornerInset = cornerInset,
+      active = true,
+      visibility = step.visual.visibility,
+      extras = step.visual.extras,
+      width = step.visual.width,
+      widthAnimating = step.visual.widthAnimating,
+      hoverArrow = step.visual.hoverArrow,
+      pressedArrow = step.visual.pressedArrow,
+      thumbHovered = step.visual.thumbHovered,
+      isDragging = step.visual.isDragging
+    )
+  }
+
+  /// Phase 2 of the two-phase reusable Fuju-parity interactive Fluent ScrollBar API.
+  /// Call AFTER rendering interactive children/rows using the handle returned by
+  /// `interactiveScrollBarStep(...)`. Optionally pass updated `containerRectangle`, `scrollOffset`,
+  /// or `contentExtent` if layout finalized after children ran.
+  fun interactiveScrollBarPaint(
+    &mut this,
+    step: &InteractiveScrollBarStep,
+    containerRectangle: Rect? = null,
+    scrollOffset: F32? = null,
+    contentExtent: F32? = null
+  ) {
+    if (!step.active) { return }
+    val effectiveRectangle = containerRectangle ?: step.containerRectangle
+    val effectiveOffset = scrollOffset ?: step.nextOffset
+    val effectiveContent = contentExtent ?: step.contentExtent
+    if (!(effectiveContent > step.viewportExtent) || !(step.viewportExtent > 0.0f32)) { return }
+    val visual = SbVisual(
+      visibility = step.visibility,
+      extras = step.extras,
+      width = step.width,
+      widthAnimating = step.widthAnimating,
+      hoverArrow = step.hoverArrow,
+      pressedArrow = step.pressedArrow,
+      thumbHovered = step.thumbHovered,
+      isDragging = step.isDragging
+    )
+    uiScrollBarPaint(
+      this,
+      SbBar(
+        nodeId = step.barNodeId,
+        containerRectangle = effectiveRectangle,
+        scrollOffset = effectiveOffset,
+        viewportExtent = step.viewportExtent,
+        contentExtent = effectiveContent,
+        axis = step.axis,
+        style = step.style,
+        disabled = step.disabled,
+        cornerInset = step.cornerInset
+      ),
+      visual
+    )
+  }
+
+  /// Reusable Fuju-parity interactive Fluent ScrollBar (vertical or horizontal)
+  /// overlaid along the outer edge of `containerRectangle`. Handles auto-hide (2s idle -> 83ms fade),
+  /// hover expansion (83ms track/arrows fade + 167ms FastOutSlowIn 2px->6px thumb widen) with
+  /// 500ms contract debounce, proportional thumb dragging, track click paging (0.875 * viewport),
+  /// and arrow button stepping (16px + 500ms/50ms repeat). Returns the updated clamped scroll offset.
+  fun interactiveScrollBar(
+    &mut this,
+    id: String,
+    containerRectangle: Rect,
+    scrollOffset: F32,
+    viewportExtent: F32,
+    contentExtent: F32,
+    axis: ScrollBarAxis? = null,
+    style: ScrollbarStyle? = null,
+    enabled: Bool = true,
+    cornerInset: F32 = 0.0f32
+  ): F32 {
+    val step = interactiveScrollBarStep(
+      id,
+      containerRectangle,
+      scrollOffset,
+      viewportExtent,
+      contentExtent,
+      axis,
+      style,
+      enabled,
+      cornerInset
+    )
+    interactiveScrollBarPaint(step)
+    step.nextOffset
+  }
+}

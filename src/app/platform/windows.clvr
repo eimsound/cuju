@@ -1,0 +1,112 @@
+package cuju
+
+import self.app.effect.*
+import self.core.*
+
+// Multi-window registry with modal parents and matching open / close effects.
+
+@derive(Eq)
+data WindowSpec(
+  val windowId: U64,
+  val title: String,
+  val widthPixels: U32,
+  val heightPixels: U32,
+  val modal: Bool,
+  val parentWindowId: U64
+)
+
+data WindowRegistry(val nextWindowId: U64, val windows: Buf<WindowSpec>)
+
+fun windowRegistryNew(): WindowRegistry = WindowRegistry(1u64, Buf<WindowSpec>())
+
+fun windowRegistryCount(registry: &WindowRegistry): U32 = registry.windows.len.truncU32()
+
+fun windowRegistryOpen(
+  registry: &mut WindowRegistry,
+  title: String,
+  widthPixels: U32,
+  heightPixels: U32,
+  modal: Bool = false,
+  parentWindowId: U64 = 0u64
+): WindowSpec {
+  val windowId = if (registry.nextWindowId == 0u64) { 1u64 } else { registry.nextWindowId }
+  val nextWindowId = effectAllocTaskId(windowId)
+  val specification =
+    WindowSpec(windowId, title, widthPixels, heightPixels, modal, parentWindowId)
+  var windows = registry.windows.share()
+  windows.push(specification.share())
+  registry = WindowRegistry(nextWindowId, windows)
+  specification
+}
+
+fun windowRegistryOpenWithEffect(
+  registry: &mut WindowRegistry,
+  effects: &mut EffectQueue,
+  title: String,
+  widthPixels: U32,
+  heightPixels: U32,
+  modal: Bool = false,
+  parentWindowId: U64 = 0u64
+): WindowSpec {
+  val specification =
+    windowRegistryOpen(registry, title.share(), widthPixels, heightPixels, modal, parentWindowId)
+  val _ = queueOpenWindow(
+    effects,
+    specification.windowId,
+    title,
+    widthPixels,
+    heightPixels,
+    modal,
+    parentWindowId
+  )
+  specification
+}
+
+fun windowRegistryClose(registry: &mut WindowRegistry, windowId: U64): Bool {
+  var kept = Buf<WindowSpec>()
+  var removed = false
+  for (i in 0u64 until registry.windows.len) {
+    val current = registry.windows.get(i)
+    if (current != null) {
+      if (current.windowId == windowId) {
+        removed = true
+      } else {
+        kept.push(current)
+      }
+    }
+  }
+  registry = WindowRegistry(registry.nextWindowId, kept)
+  removed
+}
+
+fun windowRegistryCloseWithEffect(
+  registry: &mut WindowRegistry,
+  effects: &mut EffectQueue,
+  windowId: U64
+): Bool {
+  val removed = windowRegistryClose(registry, windowId)
+  if (removed) {
+    val _ = queueCloseWindow(effects, windowId)
+  }
+  removed
+}
+
+fun windowRegistryFind(registry: &WindowRegistry, windowId: U64): WindowSpec? {
+  for (i in 0u64 until registry.windows.len) {
+    val current = registry.windows.get(i)
+    if (current != null && current.windowId == windowId) {
+      return Some(current)
+    }
+  }
+  null
+}
+
+fun windowRegistryHasModalFor(registry: &WindowRegistry, parentWindowId: U64): Bool {
+  for (i in 0u64 until registry.windows.len) {
+    val current = registry.windows.get(i)
+    if (current != null && current.modal && current.parentWindowId == parentWindowId) {
+      return true
+    }
+  }
+  false
+}

@@ -1,0 +1,577 @@
+package cuju
+
+// Glyph atlas allocator: shelves, free rects, eviction and compaction.
+
+@derive(Eq)
+data AtlasShelf(val y: U32, val height: U32, val cursorX: U32)
+
+@derive(Eq)
+data AtlasFreeRect(val x: U32, val y: U32, val width: U32, val height: U32)
+
+@derive(Eq)
+data AtlasEntry(
+  val id: U32,
+  val key: U64,
+  val x: U32,
+  val y: U32,
+  val width: U32,
+  val height: U32,
+  val lastUsedFrame: U64,
+  val pinned: Bool,
+  val alive: Bool
+)
+
+@derive(Eq)
+data AtlasAllocResult(
+  val status: AtlasStatus,
+  val entryId: U32,
+  val x: U32,
+  val y: U32,
+  val width: U32,
+  val height: U32
+)
+
+data AtlasAllocator(
+  val width: U32,
+  val height: U32,
+  val padding: U32,
+  val nextY: U32,
+  val shelves: Buf<AtlasShelf>,
+  val freeRectangles: Buf<AtlasFreeRect>,
+  val entries: Buf<AtlasEntry>,
+  val nextEntryId: U32,
+  val liveCount: U32,
+  val evictedCount: U32,
+  val generation: U64
+)
+
+fun atlasNew(width: U32, height: U32): AtlasAllocator {
+  val resolvedWidth = if (width == 0u32) { ATLAS_DEFAULT_SIZE } else { width }
+  val resolvedHeight = if (height == 0u32) { ATLAS_DEFAULT_SIZE } else { height }
+  AtlasAllocator(
+    width = resolvedWidth,
+    height = resolvedHeight,
+    padding = ATLAS_PADDING,
+    nextY = ATLAS_PADDING,
+    shelves = Buf<AtlasShelf>(),
+    freeRectangles = Buf<AtlasFreeRect>(),
+    entries = Buf<AtlasEntry>(),
+    nextEntryId = 1u32,
+    liveCount = 0u32,
+    evictedCount = 0u32,
+    generation = 0u64
+  )
+}
+
+fun atlasGeneration(allocator: &AtlasAllocator): U64 = allocator.generation
+
+fun atlasHasProtectedLiveEntries(
+  allocator: &AtlasAllocator,
+  currentFrame: U64,
+  minProtectedFrame: U64
+): Bool {
+  for (i in 0u64 until allocator.entries.len) {
+    val entry = allocator.entries[i]
+    val pinnedFlag = entry.alive && entry.pinned
+    if (atlasEntryIsProtected(
+      entry.lastUsedFrame,
+      currentFrame,
+      minProtectedFrame,
+      pinnedFlag
+    )) {
+      return true
+    }
+  }
+  false
+}
+
+fun atlasGetOrTouch(allocator: &mut AtlasAllocator, key: U64, frameId: U64): AtlasAllocResult {
+  var entries = allocator.entries.share()
+  for (i in 0u64 until entries.len) {
+    val entry = entries[i]
+    if (entry.alive && entry.key == key) {
+      val updatedFrame = if (frameId > entry.lastUsedFrame) { frameId } else { entry.lastUsedFrame }
+      entries[i] = entry.copy(lastUsedFrame = updatedFrame)
+      allocator = allocator.copy(entries = entries)
+      return AtlasAllocResult(
+        AtlasStatus.Hit,
+        entry.id,
+        entry.x,
+        entry.y,
+        entry.width,
+        entry.height
+      )
+    }
+  }
+  AtlasAllocResult(AtlasStatus.Full, 0u32, 0u32, 0u32, 0u32, 0u32)
+}
+
+fun atlasSetPinned(allocator: &mut AtlasAllocator, key: U64, pinned: Bool): Bool {
+  var entries = allocator.entries.share()
+  for (i in 0u64 until entries.len) {
+    val entry = entries[i]
+    if (entry.alive && entry.key == key) {
+      entries[i] = entry.copy(pinned = pinned)
+      allocator = allocator.copy(entries = entries)
+      return true
+    }
+  }
+  false
+}
+
+private fun atlasPlaceOnShelves(
+  shelves: &mut Buf<AtlasShelf>,
+  nextY: &mut U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+): AtlasAllocResult {
+  // Pass 1: Best-fit shelf within height tolerance (waste <= requestedHeight / 4 + 8)
+  val maxToleranceWaste = (requestedHeight >> 2u32) +% 8u32
+  var bestIndex = 0xffff_ffff_ffff_ffffu64
+  var bestWaste = 0xffff_ffffu32
+  for (i in 0u64 until shelves.len) {
+    val shelf = shelves[i]
+    if (
+      shelfCanFit(
+        shelf.cursorX,
+        shelf.y,
+        shelf.height,
+        requestedWidth,
+        requestedHeight,
+        padding,
+        atlasWidth,
+        atlasHeight
+      )
+    ) {
+      val waste = shelf.height -% requestedHeight
+      if (waste <= maxToleranceWaste && waste < bestWaste) {
+        bestWaste = waste
+        bestIndex = i
+      }
+    }
+  }
+
+  if (bestIndex < shelves.len) {
+    val shelf = shelves[bestIndex]
+    val placedX = shelf.cursorX
+    val placedY = shelf.y
+    shelves[bestIndex] =
+      shelf.copy(cursorX = shelfNextCursor(shelf.cursorX, requestedWidth, padding))
+    return AtlasAllocResult(
+      AtlasStatus.Allocated,
+      0u32,
+      placedX,
+      placedY,
+      requestedWidth,
+      requestedHeight
+    )
+  }
+
+  // Pass 2: Open a new shelf if vertical space allows
+  if (
+    shelfCanOpen(nextY, requestedWidth, requestedHeight, padding, atlasWidth, atlasHeight)
+  ) {
+    val placedY = nextY
+    val placedX = padding
+    val nextCursor = shelfNextCursor(placedX, requestedWidth, padding)
+    shelves.push(AtlasShelf(placedY, requestedHeight, nextCursor))
+    nextY = shelfNextY(placedY, requestedHeight, padding)
+    return AtlasAllocResult(
+      AtlasStatus.Allocated,
+      0u32,
+      placedX,
+      placedY,
+      requestedWidth,
+      requestedHeight
+    )
+  }
+
+  // Pass 3: Fallback to any existing shelf that fits (minimum height waste)
+  var fallbackIndex = 0xffff_ffff_ffff_ffffu64
+  var fallbackWaste = 0xffff_ffffu32
+  for (i in 0u64 until shelves.len) {
+    val shelf = shelves[i]
+    if (
+      shelfCanFit(
+        shelf.cursorX,
+        shelf.y,
+        shelf.height,
+        requestedWidth,
+        requestedHeight,
+        padding,
+        atlasWidth,
+        atlasHeight
+      )
+    ) {
+      val waste = shelf.height -% requestedHeight
+      if (waste < fallbackWaste) {
+        fallbackWaste = waste
+        fallbackIndex = i
+      }
+    }
+  }
+
+  if (fallbackIndex < shelves.len) {
+    val shelf = shelves[fallbackIndex]
+    val placedX = shelf.cursorX
+    val placedY = shelf.y
+    shelves[fallbackIndex] =
+      shelf.copy(cursorX = shelfNextCursor(shelf.cursorX, requestedWidth, padding))
+    return AtlasAllocResult(
+      AtlasStatus.Allocated,
+      0u32,
+      placedX,
+      placedY,
+      requestedWidth,
+      requestedHeight
+    )
+  }
+
+  AtlasAllocResult(AtlasStatus.Full, 0u32, 0u32, 0u32, 0u32, 0u32)
+}
+
+private fun atlasPlaceInFreeRects(
+  freeRectangles: &mut Buf<AtlasFreeRect>,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+): AtlasAllocResult {
+  val requestedArea = requestedWidth.toU64() *% requestedHeight.toU64()
+  var bestIndex = 0xffff_ffff_ffff_ffffu64
+  var bestWaste = 0xffff_ffff_ffff_ffffu64
+  for (i in 0u64 until freeRectangles.len) {
+    val freeRectangle = freeRectangles[i]
+    if (
+      atlasFreeSlotCanFit(
+        freeRectangle.x,
+        freeRectangle.y,
+        freeRectangle.width,
+        freeRectangle.height,
+        requestedWidth,
+        requestedHeight,
+        padding,
+        atlasWidth,
+        atlasHeight
+      )
+    ) {
+      val freeArea = freeRectangle.width.toU64() *% freeRectangle.height.toU64()
+      val waste = freeArea -% requestedArea
+      if (waste < bestWaste) {
+        bestWaste = waste
+        bestIndex = i
+      }
+    }
+  }
+
+  if (bestIndex >= freeRectangles.len) {
+    return AtlasAllocResult(AtlasStatus.Full, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+  val chosen = freeRectangles[bestIndex]
+  val lastIndex = freeRectangles.len -% 1u64
+  if (bestIndex < lastIndex && lastIndex < freeRectangles.len) {
+    freeRectangles[bestIndex] = freeRectangles[lastIndex]
+  }
+  freeRectangles.truncate(lastIndex)
+
+  // Guillotine split preserving strict `padding` (1px) separation from the newly placed entry
+  val rightWidth = atlasFreeSlotRightW(chosen.width, requestedWidth, padding)
+  if (rightWidth > 0u32) {
+    freeRectangles.push(
+      AtlasFreeRect(
+        atlasFreeSlotRightX(chosen.x, requestedWidth, padding),
+        chosen.y,
+        rightWidth,
+        requestedHeight
+      )
+    )
+  }
+  val bottomHeight = atlasFreeSlotBottomH(chosen.height, requestedHeight, padding)
+  if (bottomHeight > 0u32) {
+    freeRectangles.push(
+      AtlasFreeRect(
+        chosen.x,
+        atlasFreeSlotBottomY(chosen.y, requestedHeight, padding),
+        chosen.width,
+        bottomHeight
+      )
+    )
+  }
+
+  AtlasAllocResult(
+    AtlasStatus.Allocated,
+    0u32,
+    chosen.x,
+    chosen.y,
+    requestedWidth,
+    requestedHeight
+  )
+}
+
+fun atlasAlloc(
+  allocator: &mut AtlasAllocator,
+  key: U64,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  frameId: U64
+): AtlasAllocResult {
+  // 1. Reject zero-sized or oversize entries FIRST without mutating any entry state
+  if (
+    requestedWidth == 0u32 || requestedHeight == 0u32 ||
+      allocator.padding.toU64() +% requestedWidth.toU64() +% allocator.padding.toU64() >
+      allocator.width.toU64() ||
+      allocator.padding.toU64() +% requestedHeight.toU64() +% allocator.padding.toU64() >
+      allocator.height.toU64()
+  ) {
+    return AtlasAllocResult(AtlasStatus.Invalid, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+  // 2. Scan existing live entry for `key`: only touch `lastUsedFrame` on exact size hit
+  var existingIndex = 0xffff_ffff_ffff_ffffu64
+  for (i in 0u64 until allocator.entries.len) {
+    val entry = allocator.entries[i]
+    if (entry.alive && entry.key == key) {
+      if (entry.width == requestedWidth && entry.height == requestedHeight) {
+        var hitEntries = allocator.entries.share()
+        if (i < hitEntries.len) {
+          val updatedFrame =
+            if (frameId > entry.lastUsedFrame) { frameId } else { entry.lastUsedFrame }
+          hitEntries[i] = entry.copy(lastUsedFrame = updatedFrame)
+          allocator = allocator.copy(entries = hitEntries)
+        }
+        return AtlasAllocResult(
+          AtlasStatus.Hit,
+          entry.id,
+          entry.x,
+          entry.y,
+          entry.width,
+          entry.height
+        )
+      }
+      existingIndex = i
+      break
+    }
+  }
+
+  // 3. Try in-place free-slot reuse first (zero relocation of surviving entries)
+  var freeRectangles = allocator.freeRectangles.share()
+  var shelves = allocator.shelves.share()
+  var nextY = allocator.nextY
+  var placed = atlasPlaceInFreeRects(
+    freeRectangles,
+    requestedWidth,
+    requestedHeight,
+    allocator.padding,
+    allocator.width,
+    allocator.height
+  )
+  if (placed.status != AtlasStatus.Allocated) {
+    // 4. Fallback to shelf allocation
+    placed = atlasPlaceOnShelves(
+      shelves,
+      nextY,
+      requestedWidth,
+      requestedHeight,
+      allocator.padding,
+      allocator.width,
+      allocator.height
+    )
+  }
+  if (placed.status != AtlasStatus.Allocated) {
+    // Leave existing entry completely untouched (preserving its original lastUsedFrame)
+    return AtlasAllocResult(AtlasStatus.Full, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+  val entryId = allocator.nextEntryId
+  var entries = allocator.entries.share()
+  // If key existed with a different size, retire the old slot (alive=false, pinned=false)
+  // while preserving its original lastUsedFrame and rect for safe deferred reclamation.
+  var liveDelta = 1u32
+  if (existingIndex < entries.len) {
+    val oldEntry = entries[existingIndex]
+    if (oldEntry.alive && oldEntry.key == key) {
+      entries[existingIndex] = oldEntry.copy(alive = false, pinned = false)
+      liveDelta = 0u32
+    }
+  }
+  entries.push(
+    AtlasEntry(
+      id = entryId,
+      key = key,
+      x = placed.x,
+      y = placed.y,
+      width = requestedWidth,
+      height = requestedHeight,
+      lastUsedFrame = frameId,
+      pinned = false,
+      alive = true
+    )
+  )
+  allocator = allocator.copy(
+    nextY = nextY,
+    shelves = shelves,
+    freeRectangles = freeRectangles,
+    entries = entries,
+    nextEntryId = entryId +% 1u32,
+    liveCount = allocator.liveCount +% liveDelta
+  )
+  AtlasAllocResult(
+    AtlasStatus.Allocated,
+    entryId,
+    placed.x,
+    placed.y,
+    requestedWidth,
+    requestedHeight
+  )
+}
+
+fun atlasEvictStale(
+  allocator: &mut AtlasAllocator,
+  currentFrame: U64,
+  minProtectedFrame: U64
+): U32 {
+  var freeRectangles = allocator.freeRectangles.share()
+  var keptEntries = Buf<AtlasEntry>()
+  var evicted = 0u32
+  var live = 0u32
+  for (i in 0u64 until allocator.entries.len) {
+    val entry = allocator.entries[i]
+    if (entry.alive) {
+      if (atlasEntryCanEvict(entry.lastUsedFrame, currentFrame, minProtectedFrame, entry.pinned)) {
+        freeRectangles.push(AtlasFreeRect(entry.x, entry.y, entry.width, entry.height))
+        evicted = evicted +% 1u32
+      } else {
+        keptEntries.push(entry)
+        live = live +% 1u32
+      }
+    } else if (atlasRetiredSlotCanReclaim(entry.lastUsedFrame, currentFrame, minProtectedFrame)) {
+      freeRectangles.push(AtlasFreeRect(entry.x, entry.y, entry.width, entry.height))
+      evicted = evicted +% 1u32
+    } else {
+      // Retired resize slot is still in-flight on the GPU: retain until unprotected
+      keptEntries.push(entry.copy(alive = false, pinned = false))
+    }
+  }
+
+  if (live == 0u32 && keptEntries.len == 0u64) {
+    allocator = allocator.copy(
+      nextY = allocator.padding,
+      shelves = Buf<AtlasShelf>(),
+      freeRectangles = Buf<AtlasFreeRect>(),
+      entries = Buf<AtlasEntry>(),
+      liveCount = 0u32,
+      evictedCount = allocator.evictedCount +% evicted
+    )
+  } else {
+    allocator = allocator.copy(
+      freeRectangles = freeRectangles,
+      entries = keptEntries,
+      liveCount = live,
+      evictedCount = allocator.evictedCount +% evicted
+    )
+  }
+  evicted
+}
+
+fun atlasCompact(allocator: &mut AtlasAllocator): Bool {
+  var survivors = Buf<AtlasEntry>()
+  for (i in 0u64 until allocator.entries.len) {
+    val entry = allocator.entries[i]
+    if (entry.alive) {
+      survivors.push(entry)
+    }
+  }
+
+  if (survivors.len == 0u64) {
+    allocator = allocator.copy(
+      nextY = allocator.padding,
+      shelves = Buf<AtlasShelf>(),
+      freeRectangles = Buf<AtlasFreeRect>(),
+      entries = Buf<AtlasEntry>(),
+      liveCount = 0u32
+    )
+    return true
+  }
+
+  // Sort survivors by height descending for tighter shelf packing
+  for (i in 1u64 until survivors.len) {
+    val current = survivors[i]
+    var j = i
+    while (j > 0u64 && survivors[j -% 1u64].height < current.height) decreases (j) {
+      survivors[j] = survivors[j -% 1u64]
+      j = j -% 1u64
+    }
+    survivors[j] = current
+  }
+
+  var newShelves = Buf<AtlasShelf>()
+  var newNextY = allocator.padding
+  var repacked = Buf<AtlasEntry>()
+  var relocated = false
+  for (i in 0u64 until survivors.len) {
+    val entry = survivors[i]
+    val placement = atlasPlaceOnShelves(
+      newShelves,
+      newNextY,
+      entry.width,
+      entry.height,
+      allocator.padding,
+      allocator.width,
+      allocator.height
+    )
+    if (placement.status != AtlasStatus.Allocated) {
+      return false
+    }
+    if (placement.x != entry.x || placement.y != entry.y) {
+      relocated = true
+    }
+    repacked.push(entry.copy(x = placement.x, y = placement.y))
+  }
+
+  val liveCount = repacked.len.truncU32()
+  val nextGeneration = if (relocated) { allocator.generation +% 1u64 } else { allocator.generation }
+  allocator = allocator.copy(
+    nextY = newNextY,
+    shelves = newShelves,
+    freeRectangles = Buf<AtlasFreeRect>(),
+    entries = repacked,
+    liveCount = liveCount,
+    generation = nextGeneration
+  )
+  true
+}
+
+fun atlasTryAllocWithEvict(
+  allocator: &mut AtlasAllocator,
+  key: U64,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  currentFrame: U64,
+  minProtectedFrame: U64
+): AtlasAllocResult {
+  val first = atlasAlloc(allocator, key, requestedWidth, requestedHeight, currentFrame)
+  if (first.status != AtlasStatus.Full) {
+    return first
+  }
+  val evicted = atlasEvictStale(allocator, currentFrame, minProtectedFrame)
+  if (evicted > 0u32) {
+    val afterEvict = atlasAlloc(allocator, key, requestedWidth, requestedHeight, currentFrame)
+    if (afterEvict.status != AtlasStatus.Full) {
+      return afterEvict
+    }
+  }
+  if (
+    atlasTryCompactAllowed(
+      atlasHasProtectedLiveEntries(allocator, currentFrame, minProtectedFrame)
+    )
+  ) {
+    atlasCompact(allocator)
+    return atlasAlloc(allocator, key, requestedWidth, requestedHeight, currentFrame)
+  }
+  first
+}

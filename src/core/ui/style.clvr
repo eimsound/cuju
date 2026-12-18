@@ -1,0 +1,131 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+
+// Theme and scrollbar modes, theme-independent defaults and the container Style record.
+
+// Theme appearance modes
+@derive(Eq, Show)
+enum ThemeMode: U32 {
+  Light = 0,
+  Dark = 1,
+  HighContrast = 2
+}
+
+// Scrollbar display mode (aligned with Fuju ScrollBarMode / Windows 11 DynamicScrollbars)
+@derive(Eq, Show)
+enum ScrollBarMode: U32 {
+  AutoHide = 0,
+  AlwaysShown = 1
+}
+
+// Theme-independent default frame clear colors, typography, focus ring & scrollbar fallbacks
+const DEFAULT_CLEAR_COLOR_LIGHT: U32 = 0xf3f3_f3ffu32
+
+const DEFAULT_CLEAR_COLOR_DARK: U32 = 0x2020_20ffu32
+
+const DEFAULT_CLEAR_COLOR_HC: U32 = 0x0000_00ffu32
+
+const DEFAULT_FOCUS_RING_RGBA8: U32 = 0x0067_c0ffu32
+
+const DEFAULT_SCROLLBAR_THUMB_RGBA8: U32 = 0x0000_0072u32
+
+const FONT_SCALE_MIN: F32 = 0.5f32
+
+const FONT_SCALE_MAX: F32 = 2.5f32
+
+const USER_SCALE_MIN: F32 = 0.5f32
+
+const USER_SCALE_MAX: F32 = 3.0f32
+
+fun validFontScale(scale: F32): F32 =
+  if (f32IsFinite(scale) && scale > 0.0f32) {
+    clampF32(scale, FONT_SCALE_MIN, FONT_SCALE_MAX)
+  } else {
+    1.0f32
+  }
+
+fun validUserScale(scale: F32): F32 =
+  if (f32IsFinite(scale) && scale > 0.0f32) {
+    clampF32(scale, USER_SCALE_MIN, USER_SCALE_MAX)
+  } else {
+    1.0f32
+  }
+
+/// Unified container style options with field defaults.
+/// - Layout containers (`column`, `row`, `stack`, `wrap`, `grid`, `gridTracks`) read `id`, `pad`, `gap`, `rowGap`, `align`, `justify`, `width`, `height`.
+/// - Painted containers (`box`) read `pad`, `gap`, `width`, `height`, `bg`, `border`, `borderWidth`, `radius`, `shadowSigma`, `clip`.
+/// - Both kinds read `minWidth`, `maxWidth`, `minHeight`, `maxHeight` (0 = no limit) and `aspectRatio` (width / height).
+/// - `align`/`justify` default to `null` (resolved to `Align.Start`/`Justify.Start`).
+/// - `rowGap` defaults to `-1.0f32` (resolved to `gap` for `wrap`/`grid`/`gridTracks`).
+data Style(
+  val id: String = "",
+  val pad: F32 = 0.0f32,
+  val gap: F32 = 0.0f32,
+  val align: Align? = null,
+  val justify: Justify? = null,
+  val width: F32 = 0.0f32,
+  val height: F32 = 0.0f32,
+  val bg: U32 = 0u32,
+  val border: U32 = 0u32,
+  val borderWidth: F32 = 0.0f32,
+  val radius: F32 = 0.0f32,
+  val shadowSigma: F32 = 0.0f32,
+  val clip: Bool = false,
+  val rowGap: F32 = -1.0f32,
+  val minWidth: F32 = 0.0f32,
+  val maxWidth: F32 = 0.0f32,
+  val minHeight: F32 = 0.0f32,
+  val maxHeight: F32 = 0.0f32,
+  val aspectRatio: F32 = 0.0f32,
+  val shadowColor: U32 = 0x0000_0040u32,
+  val shadowOffsetY: F32 = 0.0f32
+)
+
+/// Options for `Ui.surface` / `Ui.beginSurface` / `Ui.endSurface`.
+/// Supports explicit or auto-sized dimensions, elevation shadows, borders, rounded clipping,
+/// horizontal or vertical flow, optional `idStack` push, and PaintSink auto-size rewrite.
+data SurfaceStyle(
+  val background: U32 = 0u32,
+  val borderColor: U32 = 0u32,
+  val borderWidth: F32 = 0.0f32,
+  val cornerRadius: F32 = 0.0f32,
+  val shadowColor: U32 = 0u32,
+  val shadowBlur: F32 = 0.0f32,
+  val shadowOffsetY: F32 = 0.0f32,
+  val clipChildren: Bool = false,
+  val padding: F32 = 0.0f32,
+  val gap: F32 = 0.0f32,
+  val align: Align? = null,
+  val justify: Justify? = null,
+  val horizontal: Bool = false,
+  val width: F32 = 0.0f32,
+  val height: F32 = 0.0f32,
+  val minWidth: F32 = 0.0f32,
+  val maxWidth: F32 = 0.0f32,
+  val minHeight: F32 = 0.0f32,
+  val maxHeight: F32 = 0.0f32,
+  val testId: String = "",
+  val pushId: Bool = true,
+  val a11yRole: A11yRole? = null,
+  val a11yLabel: String = "",
+  val appearanceKey: U64 = 0u64
+)
+
+/// Limits on a container's outer size; 0 means no limit, and a minimum wins over a maximum.
+data SizeLimits(
+  val minWidth: F32 = 0.0f32,
+  val maxWidth: F32 = 0.0f32,
+  val minHeight: F32 = 0.0f32,
+  val maxHeight: F32 = 0.0f32
+)
+
+@noabort
+fun defaultClearColorForMode(mode: ThemeMode): U32 =
+  when (mode) {
+    ThemeMode.HighContrast -> DEFAULT_CLEAR_COLOR_HC
+    ThemeMode.Dark -> DEFAULT_CLEAR_COLOR_DARK
+    ThemeMode.Light -> DEFAULT_CLEAR_COLOR_LIGHT
+  }

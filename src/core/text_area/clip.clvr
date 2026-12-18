@@ -1,0 +1,14 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.render.*
+import self.core.ui.*
+
+// Clip scopes for the text viewport in both presentation modes.
+
+internal fun taPushClip(ui: &mut Ui, clipBounds: Rect, radius: F32): ClipGuard =
+  ui.pushClip(clipBounds, f32Max(0.0f32, radius))
+
+internal fun taPopClip(ui: &mut Ui, guard: ClipGuard) {
+  ui.popClip(guard)
+}

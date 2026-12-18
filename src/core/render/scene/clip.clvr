@@ -1,0 +1,295 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Clip, layer and overlay scopes of a scene.
+
+fun sceneIsCulledByClip(scene: &GpuScene, bounds: Rect, clipId: U32): Bool {
+  if (!rectIsFinite(bounds) || bounds.width <= 0.0f32 || bounds.height <= 0.0f32) { return true }
+  val clipIndex = clipId.toU64()
+  if (clipIndex >= scene.clips.len) { return false }
+  val clip = scene.clips[clipIndex]
+  val clipBounds = clipCmdBounds(clip)
+  if (!rectIsFinite(clipBounds)) { return true }
+  val intersection = cutByClip(scene, clipId, clipMapRect(clip, bounds))
+  intersection.width <= 0.0f32 || intersection.height <= 0.0f32
+}
+
+// What clip `clipId` leaves of `bounds`. A container whose place is not known yet may still move
+// sideways: the clips around it only cut above and below. Intersections narrower than `1e-4`
+// physical pixels are treated as empty so float32 drift at exact edge tangency collapses cleanly.
+private fun cutByClip(scene: &GpuScene, clipId: U32, bounds: Rect): Rect {
+  if (clipId.toU64() >= scene.clips.len) { return bounds }
+  val clip = clipCmdBounds(scene.clips[clipId.toU64()])
+  val isAround = scene.unplaced.len > 0u64 && clipId < scene.unplaced[scene.unplaced.len - 1u64]
+  val reach =
+    if (isAround) { Rect(bounds.x, clip.y, bounds.width, clip.height) } else { clip }
+  val intersected = rectIntersect(reach, bounds)
+  if (intersected.width <= 1.0e-4f32 || intersected.height <= 1.0e-4f32) {
+    rectZero()
+  } else {
+    intersected
+  }
+}
+
+/// Gives a clip new bounds, which the clip around it cuts.
+fun sceneResizeClip(scene: &mut GpuScene, clipIndex: U32, bounds: Rect): Bool {
+  val index = clipIndex.toU64()
+  if (index >= scene.clips.len || index >= scene.clipShapes.len) { return false }
+  val existingShape = scene.clipShapes[index]
+  val around = existingShape.around
+  scene.clipShapes[index] = ClipShape(around, bounds, existingShape.overlayDepth)
+  val cut = cutByClip(scene, around, bounds)
+  scene.clips[index] = scene.clips[index].copy(
+    boundsX = f32ToBits(cut.x),
+    boundsY = f32ToBits(cut.y),
+    boundsWidth = f32ToBits(cut.width),
+    boundsHeight = f32ToBits(cut.height)
+  )
+  true
+}
+
+private fun clipHasAncestor(scene: &GpuScene, index: U64, ancestor: U32): Bool {
+  var current = index
+  while (current > ancestor.toU64() && current < scene.clipShapes.len) decreases (current) {
+    val around = scene.clipShapes[current].around
+    if (around == ancestor) { return true }
+    if (around.toU64() >= current) { return false }
+    current = around.toU64()
+  }
+  false
+}
+
+/// Resizes `clipIndex` to `bounds` and re-cuts any descendant clips opened inside it.
+fun sceneRefitClipWithDescendants(scene: &mut GpuScene, clipIndex: U32, bounds: Rect): Bool {
+  val index = clipIndex.toU64()
+  if (index >= scene.clips.len || index >= scene.clipShapes.len) { return false }
+  val before = scene.clips[index]
+  if (!sceneResizeClip(scene, clipIndex, bounds)) { return false }
+  val after = scene.clips[index]
+  if (
+    before.boundsX == after.boundsX && before.boundsY == after.boundsY &&
+      before.boundsWidth == after.boundsWidth && before.boundsHeight == after.boundsHeight
+  ) {
+    return true
+  }
+  for (j in (index +% 1u64) until scene.clipShapes.len) {
+    if (clipHasAncestor(scene, j, clipIndex)) {
+      val childBounds = scene.clipShapes[j].bounds
+      sceneResizeClip(scene, j.truncU32(), childBounds)
+    }
+  }
+  true
+}
+
+/// Appends a recorded clip, cut by the clip around it.
+internal fun sceneAppendClip(scene: &mut GpuScene, clip: &ClipCmd, shape: ClipShape) {
+  val index = scene.clips.len.truncU32()
+  scene.clips.push(clip)
+  scene.clipShapes.push(shape)
+  sceneResizeClip(scene, index, shape.bounds)
+}
+
+// A combining mark has no width of its own: it counts as drawn inside the clip up to both edges.
+internal fun sceneIsGlyphCulledByClip(scene: &GpuScene, bounds: Rect, clipId: U32): Bool {
+  val reach = if (bounds.width == 0.0f32) {
+    Rect(bounds.x - 0.5f32, bounds.y, 1.0f32, bounds.height)
+  } else {
+    bounds
+  }
+  sceneIsCulledByClip(scene, reach, clipId)
+}
+
+fun scenePushClip(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  radii: CornerRadii,
+  transformScale: F32,
+  translateX: F32,
+  translateY: F32,
+  clipFlags: U32
+): U32 {
+  val parentId = sceneCurrentClip(scene)
+  val effectiveBounds = cutByClip(scene, parentId, bounds)
+  val effectiveFlags =
+    if (scene.overlayDepth > 0u32) { clipFlags | CLIP_FLAG_OVERLAY } else { clipFlags }
+  val index = scene.clips.len.truncU32()
+  scene.clips.push(
+    ClipCmd(
+      boundsX = f32ToBits(effectiveBounds.x),
+      boundsY = f32ToBits(effectiveBounds.y),
+      boundsWidth = f32ToBits(effectiveBounds.width),
+      boundsHeight = f32ToBits(effectiveBounds.height),
+      radiusTopLeft = f32ToBits(radii.topLeft),
+      radiusTopRight = f32ToBits(radii.topRight),
+      radiusBottomRight = f32ToBits(radii.bottomRight),
+      radiusBottomLeft = f32ToBits(radii.bottomLeft),
+      transformScale = f32ToBits(transformScale),
+      transformTranslateX = f32ToBits(translateX),
+      transformTranslateY = f32ToBits(translateY),
+      clipFlags = effectiveFlags
+    )
+  )
+  scene.clipShapes.push(ClipShape(parentId, bounds, scene.overlayDepth))
+  scene.clipStack.push(index)
+  index
+}
+
+/// Pushes a clip entry without intersecting against the parent clip bounds.
+/// Used by `Viewbox` while measuring its child at unscaled natural coordinates
+/// so child primitives are not prematurely culled before scale is computed.
+fun scenePushClipUnclipped(
+  scene: &mut GpuScene,
+  bounds: Rect,
+  radii: CornerRadii,
+  transformScale: F32,
+  translateX: F32,
+  translateY: F32,
+  clipFlags: U32
+): U32 {
+  val effectiveFlags =
+    if (scene.overlayDepth > 0u32) { clipFlags | CLIP_FLAG_OVERLAY } else { clipFlags }
+  val index = scene.clips.len.truncU32()
+  scene.clips.push(
+    ClipCmd(
+      boundsX = f32ToBits(bounds.x),
+      boundsY = f32ToBits(bounds.y),
+      boundsWidth = f32ToBits(bounds.width),
+      boundsHeight = f32ToBits(bounds.height),
+      radiusTopLeft = f32ToBits(radii.topLeft),
+      radiusTopRight = f32ToBits(radii.topRight),
+      radiusBottomRight = f32ToBits(radii.bottomRight),
+      radiusBottomLeft = f32ToBits(radii.bottomLeft),
+      transformScale = f32ToBits(transformScale),
+      transformTranslateX = f32ToBits(translateX),
+      transformTranslateY = f32ToBits(translateY),
+      clipFlags = effectiveFlags
+    )
+  )
+  scene.clipShapes.push(ClipShape(sceneCurrentClip(scene), bounds, scene.overlayDepth))
+  scene.clipStack.push(index)
+  index
+}
+
+fun sceneUpdateClipTransform(
+  scene: &mut GpuScene,
+  clipIndex: U32,
+  bounds: Rect,
+  transformScale: F32,
+  translateX: F32,
+  translateY: F32
+): Bool {
+  val index = clipIndex.toU64()
+  if (index >= scene.clips.len) { return false }
+  val clip = scene.clips[index]
+  scene.clips[index] = clip.copy(
+    transformScale = f32ToBits(transformScale),
+    transformTranslateX = f32ToBits(translateX),
+    transformTranslateY = f32ToBits(translateY)
+  )
+  sceneResizeClip(scene, clipIndex, bounds)
+}
+
+/// Composes an enclosing Viewbox's `(scale, translateX, translateY)` transform onto any descendant `ClipCmd`s pushed
+/// during the Viewbox body pass.
+fun sceneTransformDescendantClips(
+  scene: &mut GpuScene,
+  startClipIndex: U32,
+  endClipIndex: U32,
+  scale: F32,
+  translateX: F32,
+  translateY: F32
+) {
+  val limit = minU32(endClipIndex, scene.clipShapes.len.truncU32())
+  for (i in startClipIndex.toU64() until limit.toU64()) {
+    val clip = scene.clips[i]
+    if ((clip.clipFlags & CLIP_FLAG_OVERLAY) == 0u32) {
+      val clipBounds = scene.clipShapes[i].bounds
+      val mapped = Rect(
+        clipBounds.x * scale + translateX,
+        clipBounds.y * scale + translateY,
+        clipBounds.width * scale,
+        clipBounds.height * scale
+      )
+      val rawClipScale = bitsToF32(clip.transformScale)
+      val clipTranslateX = bitsToF32(clip.transformTranslateX)
+      val clipTranslateY = bitsToF32(clip.transformTranslateY)
+      val clipScale =
+        if (rawClipScale == 0.0f32 && clipTranslateX == 0.0f32 && clipTranslateY == 0.0f32) {
+          1.0f32
+        } else {
+          rawClipScale
+        }
+      scene.clips[i] = clip.copy(
+        radiusTopLeft = f32ToBits(bitsToF32(clip.radiusTopLeft) * scale),
+        radiusTopRight = f32ToBits(bitsToF32(clip.radiusTopRight) * scale),
+        radiusBottomRight = f32ToBits(bitsToF32(clip.radiusBottomRight) * scale),
+        radiusBottomLeft = f32ToBits(bitsToF32(clip.radiusBottomLeft) * scale),
+        transformScale = f32ToBits(clipScale * scale),
+        transformTranslateX = f32ToBits(clipTranslateX * scale + translateX),
+        transformTranslateY = f32ToBits(clipTranslateY * scale + translateY)
+      )
+      sceneResizeClip(scene, i.truncU32(), mapped)
+    }
+  }
+}
+
+fun scenePopClip(scene: &mut GpuScene): Bool {
+  if (scene.clipStack.len <= 1u64) { return false }
+  scene.clipStack.truncate(scene.clipStack.len - 1u64)
+  true
+}
+
+fun scenePushLayer(scene: &mut GpuScene): U32 {
+  val layerId = scene.nextLayerId
+  scene.layerStack.push(layerId)
+  orderTrackerCover(scene.orders, layerId)
+  scene = scene.copy(orders = scene.orders.share(), nextLayerId = layerId +% 1u32)
+  layerId
+}
+
+fun scenePopLayer(scene: &mut GpuScene): Bool {
+  if (scene.layerStack.len <= 1u64) { return false }
+  scene.layerStack.truncate(scene.layerStack.len - 1u64)
+  true
+}
+
+/// Begins a top-level overlay Z-bucket: escapes ancestor clips (pushes root clip)
+/// and elevates primitive `order` above normal root-layer content.
+fun sceneBeginOverlay(scene: &mut GpuScene) {
+  scene.clipStack.push(SCENE_CLIP_ROOT)
+  scene = scene.copy(orders = scene.orders.share(), overlayDepth = scene.overlayDepth +% 1u32)
+}
+
+/// Ends a top-level overlay Z-bucket, restoring the previous clip and Z-bucket.
+fun sceneEndOverlay(scene: &mut GpuScene) {
+  if (scene.clipStack.len > 1u64) {
+    scene.clipStack.truncate(scene.clipStack.len - 1u64)
+  }
+  val nextDepth = if (scene.overlayDepth > 0u32) { scene.overlayDepth -% 1u32 } else { 0u32 }
+  scene = scene.copy(orders = scene.orders.share(), overlayDepth = nextDepth)
+}
+
+/// What is recorded until `sceneEndUnplaced` may still be moved sideways into the clips around it:
+/// what is beside them is kept.
+internal fun sceneBeginUnplaced(scene: &mut GpuScene) {
+  scene.unplaced.push(scene.clips.len.truncU32())
+}
+
+internal fun sceneEndUnplaced(scene: &mut GpuScene) {
+  if (scene.unplaced.len == 0u64) { return }
+  val first = scene.unplaced[scene.unplaced.len - 1u64]
+  scene.unplaced.truncate(scene.unplaced.len - 1u64)
+  for (i in first.toU64() until scene.clipShapes.len) {
+    val bounds = scene.clipShapes[i].bounds
+    sceneResizeClip(scene, i.truncU32(), bounds)
+  }
+}
+
+internal fun sceneAllocLayerId(scene: &mut GpuScene): U32 {
+  val layerId = scene.nextLayerId
+  orderTrackerCover(scene.orders, layerId)
+  scene = scene.copy(orders = scene.orders.share(), nextLayerId = layerId +% 1u32)
+  layerId
+}

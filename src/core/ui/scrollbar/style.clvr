@@ -1,0 +1,91 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.ui.*
+
+// Scrollbar geometry and timing constants, style options and the step handle.
+
+// Scrollbar axis orientation
+@derive(Eq, Show)
+enum ScrollBarAxis: U8 {
+  Vertical = 0,
+  Horizontal = 1
+}
+
+// Fuju / WinUI 3 Fluent ScrollBar geometry & timing constants
+const SCROLLBAR_THICKNESS: F32 = 12.0f32
+
+const SCROLLBAR_EDGE_MARGIN: F32 = 1.0f32
+
+const SCROLLBAR_ARROW_LENGTH: F32 = 12.0f32
+
+const SCROLLBAR_ARROW_GLYPH: F32 = 8.0f32
+
+const SCROLLBAR_ARROW_PADDING: F32 = 4.0f32
+
+const SCROLLBAR_THUMB_STROKE: F32 = 3.0f32
+
+const SCROLLBAR_THUMB_THIN: F32 = 2.0f32
+
+const SCROLLBAR_THUMB_EXPANDED: F32 = 6.0f32
+
+const SCROLLBAR_MIN_THUMB: F32 = 30.0f32
+
+const SCROLLBAR_LINE_STEP: F32 = 16.0f32
+
+const SCROLLBAR_PAGE_FRACTION: F32 = 0.875f32
+
+const SCROLLBAR_ARROW_PRESSED_SCALE: F32 = 0.875f32
+
+const SCROLLBAR_TRACK_RADIUS: F32 = 6.0f32
+
+const SCROLLBAR_HIDE_DELAY_MS: U64 = 2000u64
+
+const SCROLLBAR_CONTRACT_DELAY_MS: U64 = 500u64
+
+const SCROLLBAR_FADE_MS: U64 = 83u64
+
+const SCROLLBAR_GROW_MS: U64 = 167u64
+
+const SCROLLBAR_REPEAT_DELAY_MS: U64 = 500u64
+
+const SCROLLBAR_REPEAT_INTERVAL_MS: U64 = 50u64
+
+/// Scrollbar visual & behavior options with Fluent / Windows 11 defaults.
+/// Color fields left at `0u32` resolve automatically from the active `ThemeMode`.
+data ScrollbarStyle(
+  val color: U32 = 0u32,
+  val width: F32 = 6.0f32,
+  val radius: F32 = 3.0f32,
+  val trackColor: U32 = 0u32,
+  val trackStrokeColor: U32 = 0u32,
+  val arrowColor: U32 = 0u32,
+  val arrowHoverColor: U32 = 0u32,
+  val arrowPressedColor: U32 = 0u32,
+  val thumbHoverColor: U32 = 0u32,
+  val thumbPressedColor: U32 = 0u32,
+  val modeOverride: ScrollBarMode? = null
+)
+
+/// Result handle returned by `ui.interactiveScrollBarStep(...)` and passed to
+/// `ui.interactiveScrollBarPaint(...)` for two-phase scrollbar interaction & painting.
+data InteractiveScrollBarStep(
+  val barNodeId: U64,
+  val containerRectangle: Rect,
+  val nextOffset: F32,
+  val viewportExtent: F32,
+  val contentExtent: F32,
+  val axis: ScrollBarAxis,
+  val style: ScrollbarStyle,
+  val disabled: Bool,
+  val cornerInset: F32,
+  val active: Bool,
+  val visibility: F32,
+  val extras: F32,
+  val width: F32,
+  val widthAnimating: Bool,
+  val hoverArrow: I32,
+  val pressedArrow: I32,
+  val thumbHovered: Bool,
+  val isDragging: Bool
+)

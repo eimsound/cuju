@@ -1,0 +1,1054 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever ports of Fuju's path coverage shelf packer and vertex
+// transform (`MIN_PATH_TEX_WIDTH`, `MAX_PATH_LAYERS`, `coveragePackerNew`, `coveragePackerPlace`,
+// `packPathCoverage`, `transformPathVertices`, ported from
+// `src/Fuju/Graphics/PathCoverageLayout.cs`) and draw-order rank / multi-kind batch merge
+// (`primKindRank`, `buildDrawBatches`, ported from `src/Fuju/Graphics/Scene.cs`) of Fuju
+// (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks"). The
+// ported portions are modified (translated from C# to Clever by the Cuju contributors) and remain
+// under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). Other code in this file is
+// offered under the MIT License. See `NOTICE` and section 1.5 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju.vulkan.clever
+
+// Scene primitive sorting, offscreen layer rectangle planning, contiguous draw batching,
+// and path coverage atlas shelf packing. Zero heap allocation, zero input-dependent trap sites.
+
+const PATH_FILL_RULE_EVEN_ODD: U32 = 2u32
+const LAYER_BACKDROP_FLAG: U32 = 2u32
+const MIN_PATH_TEX_WIDTH: U64 = 256u64
+const MAX_PATH_LAYERS: U64 = 64u64
+const MAX_LAYERS: U64 = 1024u64
+
+const PRIM_KIND_QUAD: U32 = 0u32
+const PRIM_KIND_MONO_SPRITE: U32 = 1u32
+const PRIM_KIND_SHADOW: U32 = 2u32
+const PRIM_KIND_UNDERLINE: U32 = 3u32
+const PRIM_KIND_POLY_SPRITE: U32 = 4u32
+const PRIM_KIND_LAYER: U32 = 5u32
+const PRIM_KIND_PATH: U32 = 6u32
+const PRIM_KIND_COUNT: U64 = 7u64
+
+/// Draw rank within identical `(layer, order)` matching `PrimitiveKind::rank`.
+fun primKindRank(kind: U32): U32 = when (kind) {
+  PRIM_KIND_SHADOW -> 0u32
+  PRIM_KIND_QUAD -> 1u32
+  PRIM_KIND_UNDERLINE -> 2u32
+  PRIM_KIND_MONO_SPRITE -> 3u32
+  PRIM_KIND_POLY_SPRITE -> 4u32
+  PRIM_KIND_LAYER -> 5u32
+  PRIM_KIND_PATH -> 6u32
+  else -> 7u32
+}
+
+fun layerPlanEmpty(): LayerPlanFfi =
+  LayerPlanFfi(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+
+fun pathPackResultHidden(): PathPackResult =
+  PathPackResult(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+
+fun primSortKeyLe(first: PrimSortKey, second: PrimSortKey): Bool =
+  first.layer < second.layer || (first.layer == second.layer && first.order <= second.order)
+
+/// Computes a stable sort permutation of `keys` by `(layer, order)` using caller-provided `scratch`.
+/// Returns `0u32` if `keys` is already sorted (caller may copy directly), or `1u32` if
+/// `outputIndices[0..count]` contains the reordered source indices.
+fun sortPrimIndices(
+  keys: &Slice<PrimSortKey>,
+  outputIndices: &mut Slice<U32>,
+  scratch: &mut Slice<U32>
+): U32 {
+  val count = minU64(keys.len, minU64(outputIndices.len, scratch.len))
+  if (count <= 1u64) {
+    if (count == 1u64 && 0u64 < outputIndices.len) {
+      outputIndices[0u64] = 0u32
+    }
+    return 0u32
+  }
+
+  var sorted = true
+  for (i in 1u64 until count) {
+    val previous = i -% 1u64
+    if (previous < keys.len && i < keys.len) {
+      if (!primSortKeyLe(keys[previous], keys[i])) {
+        sorted = false
+        break
+      }
+    }
+  }
+  if (sorted) {
+    return 0u32
+  }
+
+  for (i in 0u64 until count) {
+    if (i < outputIndices.len) {
+      outputIndices[i] = i.truncU32()
+    }
+    if (i < scratch.len) {
+      scratch[i] = 0u32
+    }
+  }
+
+  var width = 1u64
+  for (_ in 0u64 until 64u64) {
+    if (width >= count) {
+      break
+    }
+    var left = 0u64
+    var runBudget = count
+    while (left < count && runBudget > 0u64) decreases (runBudget) {
+      runBudget = runBudget - 1u64
+      val middle = minU64(left +% width, count)
+      val right = minU64(middle +% width, count)
+      var i = left
+      var j = middle
+      for (k in left until right) {
+        val takeLeft = if (i >= middle) {
+          false
+        } else if (j >= right) {
+          true
+        } else {
+          val leftIndex = if (i < outputIndices.len) { outputIndices[i].toU64() } else { 0u64 }
+          val rightIndex = if (j < outputIndices.len) { outputIndices[j].toU64() } else { 0u64 }
+          if (leftIndex < keys.len && rightIndex < keys.len) {
+            primSortKeyLe(keys[leftIndex], keys[rightIndex])
+          } else {
+            true
+          }
+        }
+        if (takeLeft) {
+          if (k < scratch.len && i < outputIndices.len) {
+            scratch[k] = outputIndices[i]
+          }
+          i = i +% 1u64
+        } else {
+          if (k < scratch.len && j < outputIndices.len) {
+            scratch[k] = outputIndices[j]
+          }
+          j = j +% 1u64
+        }
+      }
+      left = right
+    }
+    for (index in 0u64 until count) {
+      if (index < outputIndices.len && index < scratch.len) {
+        outputIndices[index] = scratch[index]
+      }
+    }
+    width = width *% 2u64
+  }
+
+  1u32
+}
+
+/// Computes the referenced layer count (capped at 1024) and offscreen layer bounding rectangles.
+fun planLayerRects(
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  maxPrimitiveLayer: U32,
+  clips: &Slice<ClipBoundsFfi>,
+  layers: &Slice<LayerCompPlanInput>,
+  outputPlans: &mut Slice<LayerPlanFfi>
+): U32 {
+  var maxLayer = maxPrimitiveLayer.toU64()
+  for (i in 0u64 until layers.len) {
+    val composite = layers[i]
+    maxLayer = maxU64(maxLayer, composite.layer.toU64())
+    maxLayer = maxU64(maxLayer, composite.source.toU64())
+  }
+  val rawCount = minU64(maxLayer +% 1u64, MAX_LAYERS)
+  val layerCount = minU64(rawCount, outputPlans.len)
+  if (layerCount == 0u64) {
+    return 0u32
+  }
+
+  val surfaceRectangle = pxRectFromSurface(surfaceWidth, surfaceHeight)
+  val surfaceFfi = pxRectToFfi(surfaceRectangle)
+  if (0u64 < outputPlans.len) {
+    outputPlans[0u64] = LayerPlanFfi(
+      surfaceFfi.xBits,
+      surfaceFfi.yBits,
+      surfaceFfi.widthBits,
+      surfaceFfi.heightBits,
+      0u32,
+      0u32,
+      0u32,
+      0u32
+    )
+  }
+  for (i in 1u64 until layerCount) {
+    if (i < outputPlans.len) {
+      outputPlans[i] = layerPlanEmpty()
+    }
+  }
+
+  for (i in 0u64 until layers.len) {
+    val composite = layers[i]
+    val parent = composite.layer.toU64()
+    val source = composite.source.toU64()
+
+    if (
+      parent < layerCount &&
+        parent < outputPlans.len &&
+        (composite.flags & LAYER_BACKDROP_FLAG) != 0u32
+    ) {
+      val currentPlan = outputPlans[parent]
+      outputPlans[parent] = currentPlan.copy(hasBackdropBlur = 1u32)
+    }
+
+    if (source != 0u64 && source < layerCount && source < outputPlans.len) {
+      val parentRectangle = if (parent < layerCount && parent < outputPlans.len) {
+        val parentPlan = outputPlans[parent]
+        val parsedParent = PxRect(
+          parentPlan.rectangleXBits.truncI32(),
+          parentPlan.rectangleYBits.truncI32(),
+          parentPlan.rectangleWidthBits.truncI32(),
+          parentPlan.rectangleHeightBits.truncI32()
+        )
+        if (!pxRectIsEmpty(parsedParent)) { parsedParent } else { surfaceRectangle }
+      } else {
+        surfaceRectangle
+      }
+
+      val clipRectangle = if (clips.len > 0u64) {
+        val rawIndex = composite.clip.toU64()
+        val clipIndex = if (rawIndex < clips.len) { rawIndex } else { 0u64 }
+        if (clipIndex < clips.len) {
+          val clip = clips[clipIndex]
+          pxRectCover(
+            F32.fromBits(clip.xBits),
+            F32.fromBits(clip.yBits),
+            F32.fromBits(clip.widthBits),
+            F32.fromBits(clip.heightBits)
+          )
+        } else {
+          pxRectCover(-1.0e7f32, -1.0e7f32, 2.0e7f32, 2.0e7f32)
+        }
+      } else {
+        pxRectCover(-1.0e7f32, -1.0e7f32, 2.0e7f32, 2.0e7f32)
+      }
+
+      val boundsRectangle = pxRectCover(
+        F32.fromBits(composite.boundsXBits),
+        F32.fromBits(composite.boundsYBits),
+        F32.fromBits(composite.boundsWidthBits),
+        F32.fromBits(composite.boundsHeightBits)
+      )
+      var rectangle =
+        pxRectIntersect(pxRectIntersect(boundsRectangle, clipRectangle), parentRectangle)
+
+      val contentWidth = F32.fromBits(composite.contentWidthBits)
+      val contentHeight = F32.fromBits(composite.contentHeightBits)
+      if (contentWidth > 0.0f32 && contentHeight > 0.0f32) {
+        val contentRectangle = pxRectCover(
+          F32.fromBits(composite.contentXBits),
+          F32.fromBits(composite.contentYBits),
+          contentWidth,
+          contentHeight
+        )
+        rectangle = pxRectIntersect(rectangle, contentRectangle)
+      }
+
+      val rectangleFfi = pxRectToFfi(rectangle)
+      if (source < outputPlans.len) {
+        val currentSource = outputPlans[source]
+        outputPlans[source] = currentSource.copy(
+          rectangleXBits = rectangleFfi.xBits,
+          rectangleYBits = rectangleFfi.yBits,
+          rectangleWidthBits = rectangleFfi.widthBits,
+          rectangleHeightBits = rectangleFfi.heightBits
+        )
+      }
+    }
+  }
+
+  layerCount.truncU32()
+}
+
+private fun orderRankLt(orderFirst: U32, rankFirst: U32, orderSecond: U32, rankSecond: U32): Bool =
+  orderFirst < orderSecond || (orderFirst == orderSecond && rankFirst < rankSecond)
+
+private fun isTexturedKind(kind: U32): Bool =
+  kind == PRIM_KIND_MONO_SPRITE || kind == PRIM_KIND_POLY_SPRITE
+
+/// Merges sorted per-kind primitive arrays into contiguous per-layer draw batches ordered by
+/// `(order, kind_rank)`. Populates `outputBatches` and updates `batchStart`/`batchCount` in `outputPlans`.
+fun buildDrawBatches(
+  layerCount: U32,
+  kindCounts: &Slice<U32>,
+  items: &Slice<BatchItemKey>,
+  outputBatches: &mut Slice<DrawBatchFfi>,
+  outputPlans: &mut Slice<LayerPlanFfi>
+): U32 {
+  if (kindCounts.len < PRIM_KIND_COUNT) {
+    return 0u32
+  }
+
+  var offsets = [0u64; 7]
+  var counts = [0u64; 7]
+  var cursors = [0u64; 7]
+  var totalItems = 0u64
+  for (k in 0u64 until PRIM_KIND_COUNT) {
+    offsets[k] = totalItems
+    val rawCount = kindCounts[k].toU64()
+    val available = if (totalItems <= items.len) { items.len -% totalItems } else { 0u64 }
+    val clamped = minU64(rawCount, available)
+    counts[k] = clamped
+    totalItems = totalItems +% clamped
+  }
+
+  val effectiveLayers = minU64(layerCount.toU64(), outputPlans.len)
+  var batchCount = 0u64
+
+  for (layerIndex in 0u64 until effectiveLayers) {
+    val layerId = layerIndex.truncU32()
+    val layerBatchStart = batchCount
+
+    var budget = totalItems
+    while (budget > 0u64) decreases (budget) {
+      budget = budget - 1u64
+
+      // Find earliest item in layer `layerId` across all 7 kinds.
+      var found = false
+      var chosenKind = 0u32
+      var chosenOrder = 0u32
+      var chosenRank = 0u32
+
+      for (k in 0u64 until PRIM_KIND_COUNT) {
+        val cursor = cursors[k]
+        if (cursor < counts[k]) {
+          val flat = offsets[k] +% cursor
+          if (flat < items.len) {
+            val item = items[flat]
+            if (item.layer == layerId) {
+              val kind = k.truncU32()
+              val rank = primKindRank(kind)
+              if (!found || orderRankLt(item.order, rank, chosenOrder, chosenRank)) {
+                found = true
+                chosenKind = kind
+                chosenOrder = item.order
+                chosenRank = rank
+              }
+            }
+          }
+        }
+      }
+
+      if (!found) {
+        break
+      }
+
+      // Find earliest item in layer `layerId` among all other kinds.
+      var hasNextOther = false
+      var nextOtherOrder = 0u32
+      var nextOtherRank = 0u32
+      for (k in 0u64 until PRIM_KIND_COUNT) {
+        val kind = k.truncU32()
+        if (kind != chosenKind) {
+          val cursor = cursors[k]
+          if (cursor < counts[k]) {
+            val flat = offsets[k] +% cursor
+            if (flat < items.len) {
+              val item = items[flat]
+              if (item.layer == layerId) {
+                val rank = primKindRank(kind)
+                if (!hasNextOther || orderRankLt(item.order, rank, nextOtherOrder, nextOtherRank)) {
+                  hasNextOther = true
+                  nextOtherOrder = item.order
+                  nextOtherRank = rank
+                }
+              }
+            }
+          }
+        }
+      }
+
+      val chosenKindIndex = chosenKind.toU64()
+      if (chosenKindIndex >= PRIM_KIND_COUNT) {
+        break
+      }
+      val first = cursors[chosenKindIndex]
+      val baseOffset = offsets[chosenKindIndex]
+      val kindLimit = counts[chosenKindIndex]
+      val firstFlat = baseOffset +% first
+      val firstTexture = if (isTexturedKind(chosenKind) && firstFlat < items.len) {
+        items[firstFlat].textureId
+      } else {
+        0u32
+      }
+
+      var end = first +% 1u64
+      if (chosenKind != PRIM_KIND_LAYER) {
+        var scanBudget = if (end < kindLimit) { kindLimit -% end } else { 0u64 }
+        while (end < kindLimit && scanBudget > 0u64) decreases (scanBudget) {
+          scanBudget = scanBudget - 1u64
+          val flat = baseOffset +% end
+          if (flat >= items.len) {
+            break
+          }
+          val item = items[flat]
+          if (item.layer != layerId) {
+            break
+          }
+          if (isTexturedKind(chosenKind) && item.textureId != firstTexture) {
+            break
+          }
+          if (hasNextOther && !orderRankLt(item.order, chosenRank, nextOtherOrder, nextOtherRank)) {
+            break
+          }
+          end = end +% 1u64
+        }
+      }
+
+      cursors[chosenKindIndex] = end
+      val span = end -% first
+
+      if (batchCount < outputBatches.len) {
+        outputBatches[batchCount] = DrawBatchFfi(
+          chosenKind,
+          first.truncU32(),
+          span.truncU32(),
+          firstTexture
+        )
+        batchCount = batchCount +% 1u64
+      }
+    }
+
+    if (layerIndex < outputPlans.len) {
+      val currentPlan = outputPlans[layerIndex]
+      outputPlans[layerIndex] = currentPlan.copy(
+        batchStart = layerBatchStart.truncU32(),
+        batchCount = (batchCount -% layerBatchStart).truncU32()
+      )
+    }
+  }
+
+  batchCount.truncU32()
+}
+
+/// Shelf row packer assigning path coverage rectangles to texture array layers.
+data CoveragePacker(
+  val textureWidth: U64,
+  val limit: U64,
+  val currentX: U64,
+  val currentY: U64,
+  val rowHeight: U64,
+  val currentLayer: U64,
+  val maxHeight: U64,
+  val used: Bool
+)
+
+fun coveragePackerNew(surfaceRectangle: PxRect, maxTextureSize: U32): CoveragePacker {
+  val limit = maxU64(maxTextureSize.toU64(), 1u64)
+  val surfaceWidth = if (surfaceRectangle.width > 0i32) {
+    surfaceRectangle.width.truncU32().toU64()
+  } else {
+    0u64
+  }
+  var textureWidth = MIN_PATH_TEX_WIDTH
+  for (_ in 0u64 until 32u64) {
+    if (textureWidth < surfaceWidth && textureWidth < limit) {
+      val doubled = textureWidth *% 2u64
+      textureWidth = if (doubled > 4294967295u64) { 4294967295u64 } else { doubled }
+    }
+  }
+  textureWidth = minU64(textureWidth, limit)
+  CoveragePacker(textureWidth, limit, 0u64, 0u64, 0u64, 0u64, 0u64, false)
+}
+
+data CoveragePlacement(val placed: Bool, val rectangle: PxRect, val layer: U32)
+
+fun coveragePackerPlace(
+  packer: &mut CoveragePacker,
+  regionWidth: U64,
+  regionHeight: U64
+): CoveragePlacement {
+  if (regionWidth > packer.textureWidth || regionHeight > packer.limit) {
+    return CoveragePlacement(false, pxRectEmpty(), 0u32)
+  }
+
+  var cursorX = packer.currentX
+  var cursorY = packer.currentY
+  var currentRowHeight = packer.rowHeight
+  var layer = packer.currentLayer
+
+  if (cursorX +% regionWidth > packer.textureWidth) {
+    cursorX = 0u64
+    cursorY = cursorY +% currentRowHeight +% 1u64
+    currentRowHeight = 0u64
+  }
+  if (cursorY +% regionHeight > packer.limit) {
+    if (layer +% 1u64 >= MAX_PATH_LAYERS) {
+      // Preserve cursor advance to the new row on exhaustion, matching `batch.rs`.
+      packer = packer.copy(currentX = cursorX, currentY = cursorY, rowHeight = currentRowHeight)
+      return CoveragePlacement(false, pxRectEmpty(), 0u32)
+    }
+    layer = layer +% 1u64
+    cursorX = 0u64
+    cursorY = 0u64
+    currentRowHeight = 0u64
+  }
+
+  val place = PxRect(
+    cursorX.truncI32(),
+    cursorY.truncI32(),
+    regionWidth.truncI32(),
+    regionHeight.truncI32()
+  )
+  val nextX = cursorX +% regionWidth +% 1u64
+  val nextRowHeight = maxU64(currentRowHeight, regionHeight)
+  val nextMaximumHeight = maxU64(packer.maxHeight, cursorY +% nextRowHeight)
+  packer = packer.copy(
+    currentX = nextX,
+    currentY = cursorY,
+    rowHeight = nextRowHeight,
+    currentLayer = layer,
+    maxHeight = nextMaximumHeight,
+    used = true
+  )
+  CoveragePlacement(true, place, layer.truncU32())
+}
+
+private fun defaultClipTransform(): ClipTransformFfi = ClipTransformFfi(
+  (-1.0e7f32).toBits(),
+  (-1.0e7f32).toBits(),
+  2.0e7f32.toBits(),
+  2.0e7f32.toBits(),
+  1.0f32.toBits(),
+  0.0f32.toBits(),
+  0.0f32.toBits(),
+  0u32
+)
+
+/// Packs visible path coverage regions into the 4x MSAA coverage texture array.
+fun packPathCoverage(
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  maxTextureSize: U32,
+  totalInputVertices: U32,
+  clips: &Slice<ClipTransformFfi>,
+  layerPlans: &Slice<LayerPlanFfi>,
+  paths: &Slice<PathPackInput>,
+  outputResults: &mut Slice<PathPackResult>
+): PathAtlasSummary {
+  val count = minU64(paths.len, outputResults.len)
+  if (count == 0u64) {
+    return PathAtlasSummary(0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+  val surfaceRectangle = pxRectFromSurface(surfaceWidth, surfaceHeight)
+  var packer = coveragePackerNew(surfaceRectangle, maxTextureSize)
+  val totalInputU64 = totalInputVertices.toU64()
+  var totalOutputVertices = 0u64
+  var drawCount = 0u64
+
+  for (i in 0u64 until count) {
+    if (i < paths.len && i < outputResults.len) {
+      val path = paths[i]
+      val inputVertexStart = path.inputVertexStart.toU64()
+      val rawCount = path.rawVertexCount.toU64()
+      val evenOdd =
+        if ((path.fillRule & PATH_FILL_RULE_EVEN_ODD) != 0u32) { 1u32 } else { 0u32 }
+
+      val available = if (inputVertexStart <= totalInputU64) {
+        totalInputU64 -% inputVertexStart
+      } else {
+        0u64
+      }
+      val clamped = minU64(rawCount, available)
+      val vertexCount = clamped -% (clamped % 3u64)
+
+      if (vertexCount == 0u64) {
+        outputResults[i] = pathPackResultHidden()
+      } else {
+        val clip = if (clips.len > 0u64) {
+          val rawIndex = path.clip.toU64()
+          val clipIndex = if (rawIndex < clips.len) { rawIndex } else { 0u64 }
+          if (clipIndex < clips.len) { clips[clipIndex] } else { defaultClipTransform() }
+        } else {
+          defaultClipTransform()
+        }
+
+        val scale = F32.fromBits(clip.transform0Bits)
+        val translateX = F32.fromBits(clip.transform1Bits)
+        val translateY = F32.fromBits(clip.transform2Bits)
+        val boundsX = F32.fromBits(path.boundsXBits)
+        val boundsY = F32.fromBits(path.boundsYBits)
+        val boundsWidth = F32.fromBits(path.boundsWidthBits)
+        val boundsHeight = F32.fromBits(path.boundsHeightBits)
+
+        val layerIndex = path.layer.toU64()
+        val targetRectangle = if (layerIndex < layerPlans.len) {
+          val layerPlan = layerPlans[layerIndex]
+          val layerRectangle = PxRect(
+            layerPlan.rectangleXBits.truncI32(),
+            layerPlan.rectangleYBits.truncI32(),
+            layerPlan.rectangleWidthBits.truncI32(),
+            layerPlan.rectangleHeightBits.truncI32()
+          )
+          if (!pxRectIsEmpty(layerRectangle)) { layerRectangle } else { surfaceRectangle }
+        } else {
+          surfaceRectangle
+        }
+
+        val mappedRectangle = pxRectCover(
+          boundsX * scale + translateX,
+          boundsY * scale + translateY,
+          boundsWidth * scale,
+          boundsHeight * scale
+        )
+        val clipRectangle = pxRectCover(
+          F32.fromBits(clip.boundsXBits),
+          F32.fromBits(clip.boundsYBits),
+          F32.fromBits(clip.boundsWidthBits),
+          F32.fromBits(clip.boundsHeightBits)
+        )
+        val region =
+          pxRectIntersect(pxRectIntersect(mappedRectangle, clipRectangle), targetRectangle)
+
+        if (pxRectIsEmpty(region)) {
+          outputResults[i] = pathPackResultHidden()
+        } else {
+          val regionWidth = region.width.truncU32().toU64()
+          val regionHeight = region.height.truncU32().toU64()
+          val placement = coveragePackerPlace(packer, regionWidth, regionHeight)
+          if (!placement.placed) {
+            outputResults[i] = pathPackResultHidden()
+          } else {
+            val place = placement.rectangle
+            val dx = (place.x -% region.x).toF32()
+            val dy = (place.y -% region.y).toF32()
+            val placeFfi = pxRectToFfi(place)
+            outputResults[i] = PathPackResult(
+              1u32,
+              placement.layer,
+              dx.toBits(),
+              dy.toBits(),
+              placeFfi.xBits,
+              placeFfi.yBits,
+              placeFfi.widthBits,
+              placeFfi.heightBits,
+              path.inputVertexStart,
+              totalOutputVertices.truncU32(),
+              vertexCount.truncU32(),
+              evenOdd
+            )
+            totalOutputVertices = totalOutputVertices +% vertexCount
+            drawCount = drawCount +% 1u64
+          }
+        }
+      }
+    }
+  }
+
+  val textureWidth = if (packer.used) { packer.textureWidth.truncU32() } else { 0u32 }
+  val textureHeight = if (packer.used) { maxU64(packer.maxHeight, 1u64).truncU32() } else { 0u32 }
+  val textureLayers = if (packer.used) { (packer.currentLayer +% 1u64).truncU32() } else { 0u32 }
+  PathAtlasSummary(
+    textureWidth,
+    textureHeight,
+    textureLayers,
+    totalOutputVertices.truncU32(),
+    drawCount.truncU32(),
+    0u32
+  )
+}
+
+/// Transforms packed path vertices into coverage-atlas pixel coordinates.
+fun transformPathVertices(
+  paths: &Slice<PathPackInput>,
+  results: &Slice<PathPackResult>,
+  clips: &Slice<ClipTransformFfi>,
+  inputVertices: &Slice<PathVertexInFfi>,
+  outputVertices: &mut Slice<PathVertexOutFfi>
+): U32 {
+  val count = minU64(paths.len, results.len)
+  var written = 0u64
+  for (i in 0u64 until count) {
+    if (i < paths.len && i < results.len) {
+      val result = results[i]
+      if (result.visible != 0u32 && result.vertexCount > 0u32) {
+        val path = paths[i]
+        val clip = if (clips.len > 0u64) {
+          val rawIndex = path.clip.toU64()
+          val clipIndex = if (rawIndex < clips.len) { rawIndex } else { 0u64 }
+          if (clipIndex < clips.len) { clips[clipIndex] } else { defaultClipTransform() }
+        } else {
+          defaultClipTransform()
+        }
+        val scale = F32.fromBits(clip.transform0Bits)
+        val translateX = F32.fromBits(clip.transform1Bits)
+        val translateY = F32.fromBits(clip.transform2Bits)
+        val boundsX = F32.fromBits(path.boundsXBits)
+        val boundsY = F32.fromBits(path.boundsYBits)
+        val dx = F32.fromBits(result.dxBits)
+        val dy = F32.fromBits(result.dyBits)
+        val inputStart = result.inputVertexStart.toU64()
+        val outputStart = result.outputVertexStart.toU64()
+        val vertexCount = result.vertexCount.toU64()
+
+        for (j in 0u64 until vertexCount) {
+          val sourceIndex = inputStart +% j
+          val destinationIndex = outputStart +% j
+          if (sourceIndex < inputVertices.len && destinationIndex < outputVertices.len) {
+            val vertex = inputVertices[sourceIndex]
+            val transformedX = scale * (boundsX + F32.fromBits(vertex.xBits)) + translateX + dx
+            val transformedY = scale * (boundsY + F32.fromBits(vertex.yBits)) + translateY + dy
+            outputVertices[destinationIndex] =
+              PathVertexOutFfi(transformedX.toBits(), transformedY.toBits())
+            written = written +% 1u64
+          }
+        }
+      }
+    }
+  }
+  written.truncU32()
+}
+
+test "stable primitive sorting preserves ties and detects pre-sorted input" {
+  var sortedKeys = Buf<PrimSortKey>()
+  sortedKeys.push(PrimSortKey(0u32, 1u32))
+  sortedKeys.push(PrimSortKey(0u32, 2u32))
+  sortedKeys.push(PrimSortKey(1u32, 0u32))
+  var outputIndices = Buf<U32>()
+  outputIndices.resize(3u64, 0u32)
+  var scratch = Buf<U32>()
+  scratch.resize(3u64, 0u32)
+  checkEq(
+    sortPrimIndices(
+      sortedKeys.sub(0u64, 3u64),
+      outputIndices.sub(0u64, 3u64),
+      scratch.sub(0u64, 3u64)
+    ),
+    0u32
+  )
+
+  var unsorted = Buf<PrimSortKey>()
+  unsorted.push(PrimSortKey(1u32, 5u32)) // 0
+  unsorted.push(PrimSortKey(0u32, 2u32)) // 1
+  unsorted.push(PrimSortKey(0u32, 1u32)) // 2
+  unsorted.push(PrimSortKey(0u32, 2u32)) // 3 (tie with 1 -> must stay after 1)
+  unsorted.push(PrimSortKey(1u32, 5u32)) // 4 (tie with 0 -> must stay after 0)
+  var permutation = Buf<U32>()
+  permutation.resize(5u64, 0u32)
+  var unsortedScratch = Buf<U32>()
+  unsortedScratch.resize(5u64, 0u32)
+  checkEq(
+    sortPrimIndices(
+      unsorted.sub(0u64, 5u64),
+      permutation.sub(0u64, 5u64),
+      unsortedScratch.sub(0u64, 5u64)
+    ),
+    1u32
+  )
+  checkEq(permutation[0u64], 2u32)
+  checkEq(permutation[1u64], 1u32)
+  checkEq(permutation[2u64], 3u32)
+  checkEq(permutation[3u64], 0u32)
+  checkEq(permutation[4u64], 4u32)
+}
+
+test "draw batching respects (order, kind_rank), texture splits, and single-instance layers" {
+  var items = Buf<BatchItemKey>()
+  // Quads (3)
+  items.push(BatchItemKey(0u32, 1u32, 0u32))
+  items.push(BatchItemKey(0u32, 1u32, 0u32))
+  items.push(BatchItemKey(0u32, 3u32, 0u32))
+  // MonoSprites (3)
+  items.push(BatchItemKey(0u32, 2u32, 10u32))
+  items.push(BatchItemKey(0u32, 2u32, 10u32))
+  items.push(BatchItemKey(0u32, 2u32, 20u32))
+  // Shadows (1)
+  items.push(BatchItemKey(0u32, 1u32, 0u32))
+  // Layers (2)
+  items.push(BatchItemKey(0u32, 4u32, 0u32))
+  items.push(BatchItemKey(0u32, 4u32, 0u32))
+
+  var counts = Buf<U32>()
+  counts.push(3u32) // Quad
+  counts.push(3u32) // MonoSprite
+  counts.push(1u32) // Shadow
+  counts.push(0u32) // Underline
+  counts.push(0u32) // PolySprite
+  counts.push(2u32) // Layer
+  counts.push(0u32) // Path
+
+  var outputBatches = Buf<DrawBatchFfi>()
+  outputBatches.resize(16u64, DrawBatchFfi(0u32, 0u32, 0u32, 0u32))
+  var outputPlans = Buf<LayerPlanFfi>()
+  outputPlans.resize(1u64, layerPlanEmpty())
+
+  val batchCount = buildDrawBatches(
+    1u32,
+    counts.sub(0u64, 7u64),
+    items.sub(0u64, items.len),
+    outputBatches.sub(0u64, 16u64),
+    outputPlans.sub(0u64, 1u64)
+  )
+  checkEq(batchCount, 7u32)
+  checkEq(outputBatches[0u64], DrawBatchFfi(PRIM_KIND_SHADOW, 0u32, 1u32, 0u32))
+  checkEq(outputBatches[1u64], DrawBatchFfi(PRIM_KIND_QUAD, 0u32, 2u32, 0u32))
+  checkEq(outputBatches[2u64], DrawBatchFfi(PRIM_KIND_MONO_SPRITE, 0u32, 2u32, 10u32))
+  checkEq(outputBatches[3u64], DrawBatchFfi(PRIM_KIND_MONO_SPRITE, 2u32, 1u32, 20u32))
+  checkEq(outputBatches[4u64], DrawBatchFfi(PRIM_KIND_QUAD, 2u32, 1u32, 0u32))
+  checkEq(outputBatches[5u64], DrawBatchFfi(PRIM_KIND_LAYER, 0u32, 1u32, 0u32))
+  checkEq(outputBatches[6u64], DrawBatchFfi(PRIM_KIND_LAYER, 1u32, 1u32, 0u32))
+  checkEq(outputPlans[0u64].batchStart, 0u32)
+  checkEq(outputPlans[0u64].batchCount, 7u32)
+}
+
+test "layer planning clips nested layers and flags backdrop blur" {
+  var clips = Buf<ClipBoundsFfi>()
+  clips.push(ClipBoundsFfi(0.0f32.toBits(), 0.0f32.toBits(), 64.0f32.toBits(), 64.0f32.toBits()))
+
+  var layers = Buf<LayerCompPlanInput>()
+  layers.push(
+    LayerCompPlanInput(
+      0u32,
+      1u32,
+      0u32,
+      LAYER_BACKDROP_FLAG,
+      8.0f32.toBits(),
+      8.0f32.toBits(),
+      20.0f32.toBits(),
+      20.0f32.toBits(),
+      8.0f32.toBits(),
+      8.0f32.toBits(),
+      20.0f32.toBits(),
+      20.0f32.toBits()
+    )
+  )
+  layers.push(
+    LayerCompPlanInput(
+      1u32,
+      2u32,
+      0u32,
+      0u32,
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      64.0f32.toBits(),
+      64.0f32.toBits(),
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      64.0f32.toBits(),
+      64.0f32.toBits()
+    )
+  )
+
+  var plans = Buf<LayerPlanFfi>()
+  plans.resize(8u64, layerPlanEmpty())
+  val layerCount = planLayerRects(
+    64u32,
+    64u32,
+    0u32,
+    clips.sub(0u64, 1u64),
+    layers.sub(0u64, 2u64),
+    plans.sub(0u64, 8u64)
+  )
+  checkEq(layerCount, 3u32)
+  checkEq(plans[0u64].hasBackdropBlur, 1u32)
+  checkEq(
+    PxRect(
+      plans[1u64].rectangleXBits.truncI32(),
+      plans[1u64].rectangleYBits.truncI32(),
+      plans[1u64].rectangleWidthBits.truncI32(),
+      plans[1u64].rectangleHeightBits.truncI32()
+    ),
+    PxRect(8i32, 8i32, 20i32, 20i32)
+  )
+  checkEq(
+    PxRect(
+      plans[2u64].rectangleXBits.truncI32(),
+      plans[2u64].rectangleYBits.truncI32(),
+      plans[2u64].rectangleWidthBits.truncI32(),
+      plans[2u64].rectangleHeightBits.truncI32()
+    ),
+    PxRect(8i32, 8i32, 20i32, 20i32)
+  )
+}
+
+test "path coverage shelf packing spills cleanly onto layer 1 and transforms vertices" {
+  var clips = Buf<ClipTransformFfi>()
+  clips.push(
+    ClipTransformFfi(
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      100.0f32.toBits(),
+      70.0f32.toBits(),
+      1.0f32.toBits(),
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      0u32
+    )
+  )
+  var plans = Buf<LayerPlanFfi>()
+  val surfaceFfi = pxRectToFfi(PxRect(0i32, 0i32, 100i32, 70i32))
+  plans.push(
+    LayerPlanFfi(
+      surfaceFfi.xBits,
+      surfaceFfi.yBits,
+      surfaceFfi.widthBits,
+      surfaceFfi.heightBits,
+      0u32,
+      0u32,
+      0u32,
+      0u32
+    )
+  )
+
+  var paths = Buf<PathPackInput>()
+  for (_ in 0u64 until 25u64) {
+    paths.push(
+      PathPackInput(
+        0u32,
+        0u32,
+        0u32,
+        6u32,
+        0u32,
+        4.0f32.toBits(),
+        5.0f32.toBits(),
+        40.0f32.toBits(),
+        60.0f32.toBits(),
+        0u32
+      )
+    )
+  }
+  var results = Buf<PathPackResult>()
+  results.resize(25u64, pathPackResultHidden())
+
+  val summary = packPathCoverage(
+    100u32,
+    70u32,
+    256u32,
+    6u32,
+    clips.sub(0u64, 1u64),
+    plans.sub(0u64, 1u64),
+    paths.sub(0u64, 25u64),
+    results.sub(0u64, 25u64)
+  )
+  checkEq(summary.textureWidth, 256u32)
+  checkEq(summary.textureLayers, 2u32)
+  checkEq(summary.drawCount, 25u32)
+  checkEq(summary.totalOutputVertices, 150u32)
+  checkEq(results[23u64].coverageLayer, 0u32)
+  checkEq(results[24u64].coverageLayer, 1u32)
+  checkEq(results[24u64].scissorXBits.truncI32(), 0i32)
+  checkEq(results[24u64].scissorYBits.truncI32(), 0i32)
+
+  var inputVertices = Buf<PathVertexInFfi>()
+  for (_ in 0u64 until 6u64) {
+    inputVertices.push(PathVertexInFfi(1.0f32.toBits(), 2.0f32.toBits(), 0u32, 0u32))
+  }
+  var outputVertices = Buf<PathVertexOutFfi>()
+  outputVertices.resize(150u64, PathVertexOutFfi(0u32, 0u32))
+  val written = transformPathVertices(
+    paths.sub(0u64, 25u64),
+    results.sub(0u64, 25u64),
+    clips.sub(0u64, 1u64),
+    inputVertices.sub(0u64, 6u64),
+    outputVertices.sub(0u64, 150u64)
+  )
+  checkEq(written, 150u32)
+  // First path: region=(4,5,40,60), place=(0,0,40,60), dx=-4, dy=-5 -> (4+1)+(-4)=1, (5+2)+(-5)=2
+  checkEq(F32.fromBits(outputVertices[0u64].xBits), 1.0f32)
+  checkEq(F32.fromBits(outputVertices[0u64].yBits), 2.0f32)
+}
+
+test "path coverage hides empty, truncated, or unplaceable paths and preserves even-odd flag" {
+  var clips = Buf<ClipTransformFfi>()
+  clips.push(
+    ClipTransformFfi(
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      64.0f32.toBits(),
+      64.0f32.toBits(),
+      1.0f32.toBits(),
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      0u32
+    )
+  )
+  var plans = Buf<LayerPlanFfi>()
+  val surfaceFfi = pxRectToFfi(PxRect(0i32, 0i32, 64i32, 64i32))
+  plans.push(
+    LayerPlanFfi(
+      surfaceFfi.xBits,
+      surfaceFfi.yBits,
+      surfaceFfi.widthBits,
+      surfaceFfi.heightBits,
+      0u32,
+      0u32,
+      0u32,
+      0u32
+    )
+  )
+
+  var paths = Buf<PathPackInput>()
+  // 0: too few vertices (< 3) -> hidden
+  paths.push(
+    PathPackInput(
+      0u32,
+      0u32,
+      0u32,
+      2u32,
+      0u32,
+      0.0f32.toBits(),
+      0.0f32.toBits(),
+      10.0f32.toBits(),
+      10.0f32.toBits(),
+      0u32
+    )
+  )
+  // 1: completely outside clip -> hidden
+  paths.push(
+    PathPackInput(
+      0u32,
+      0u32,
+      0u32,
+      6u32,
+      0u32,
+      200.0f32.toBits(),
+      200.0f32.toBits(),
+      10.0f32.toBits(),
+      10.0f32.toBits(),
+      0u32
+    )
+  )
+  // 2: valid even-odd path with 7 raw vertices -> rounded down to 6 vertices
+  paths.push(
+    PathPackInput(
+      0u32,
+      0u32,
+      0u32,
+      7u32,
+      PATH_FILL_RULE_EVEN_ODD,
+      2.0f32.toBits(),
+      3.0f32.toBits(),
+      16.0f32.toBits(),
+      12.0f32.toBits(),
+      0u32
+    )
+  )
+
+  var results = Buf<PathPackResult>()
+  results.resize(3u64, pathPackResultHidden())
+
+  val summary = packPathCoverage(
+    64u32,
+    64u32,
+    256u32,
+    10u32,
+    clips.sub(0u64, 1u64),
+    plans.sub(0u64, 1u64),
+    paths.sub(0u64, 3u64),
+    results.sub(0u64, 3u64)
+  )
+  checkEq(summary.drawCount, 1u32)
+  checkEq(summary.totalOutputVertices, 6u32)
+  checkEq(results[0u64].visible, 0u32)
+  checkEq(results[1u64].visible, 0u32)
+  checkEq(results[2u64].visible, 1u32)
+  checkEq(results[2u64].vertexCount, 6u32)
+  checkEq(results[2u64].evenOdd, 1u32)
+}

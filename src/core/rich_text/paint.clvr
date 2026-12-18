@@ -1,0 +1,533 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Painting a rich layout: selection, code pills, hyperlinks and hit-testing.
+
+@noabort
+private fun rtPieceVisualX(piece: &RichPlacedPiece, boxWidth: F32, isRtlLine: Bool): F32 =
+  if (isRtlLine) { f32Max(0.0f32, boxWidth - (piece.x + piece.width)) } else { piece.x }
+
+@noabort
+private fun rtRectUnion(first: Rect, second: Rect): Rect {
+  val minX = f32Min(first.x, second.x)
+  val minY = f32Min(first.y, second.y)
+  val maxX = f32Max(first.x + first.width, second.x + second.width)
+  val maxY = f32Max(first.y + first.height, second.y + second.height)
+  Rect(minX, minY, f32Max(0.0f32, maxX - minX), f32Max(0.0f32, maxY - minY))
+}
+
+internal data RtUniqueLink(
+  val spanIndex: U32,
+  val linkNodeId: U64,
+  val unionBounds: Rect,
+  val label: String,
+  val linkId: String,
+  val pieceCount: U32
+)
+
+internal data RtLinkPieceNode(
+  val nodeId: U64,
+  val spanIndex: U32,
+  val bounds: Rect,
+  val hovered: Bool,
+  val linkId: String
+)
+
+// Links met while painting, and what the pointer or keyboard did to them this frame.
+internal data RtLinkState(
+  val unique: Buf<RtUniqueLink>,
+  val pieces: Buf<RtLinkPieceNode>,
+  val hoveredSpanIndex: U32,
+  val hoveredId: String,
+  val clickedId: String
+)
+
+internal fun rtLinkStateNew(): RtLinkState =
+  RtLinkState(Buf<RtUniqueLink>(), Buf<RtLinkPieceNode>(), NODE_NONE, "", "")
+
+// Everything a paint pass needs besides the spans and their layout. `selectionLow .. selectionHigh`
+// is empty when nothing is selected.
+internal data RtPaintFrame(
+  val nodeId: U64,
+  val bounds: Rect,
+  val fontSize: F32,
+  val colors: RtThemeColors,
+  val selectionLow: U64,
+  val selectionHigh: U64,
+  val baseDirection: BidiDirection,
+  val fontScale: F32 = 1.0f32
+)
+
+// Pointer, activation-key and accessibility click state sampled before the first link is handled.
+private data RtLinkInput(
+  val pointerX: F32,
+  val pointerY: F32,
+  val pressed: Bool,
+  val keyActivate: Bool,
+  val a11yClickId: U64
+)
+
+private fun rtA11yClickTarget(ui: &Ui): U64 =
+  if (ui.input.hasA11yAction && ui.input.a11yAction == A11yAction.Click) {
+    ui.input.a11yTargetId
+  } else {
+    0u64
+  }
+
+private fun rtPieceSpan(spans: &Buf<RichTextSpan>, piece: &RichPlacedPiece): RichTextSpan =
+  if (piece.spanIndex.toU64() < spans.len) { spans[piece.spanIndex.toU64()].share() } else { richSpan("") }
+
+private fun rtPieceRect(bounds: Rect, piece: &RichPlacedPiece, isRtlLine: Bool): Rect =
+  Rect(
+    bounds.x + rtPieceVisualX(piece, bounds.width, isRtlLine),
+    bounds.y + piece.y,
+    piece.width,
+    piece.height
+  )
+
+private fun rtLinkNodeId(nodeId: U64, piece: &RichPlacedPiece, span: &RichTextSpan): U64 =
+  widgetIdMixTag(nodeId, "__link_${piece.spanIndex}_${span.linkId}")
+
+internal fun rtHitTestLayoutOffset(
+  layout: &RichTextLayout,
+  spans: &Buf<RichTextSpan>,
+  defaultFontSize: F32,
+  boxWidth: F32,
+  isRtlLine: Bool,
+  localX: F32,
+  localY: F32,
+  fontScale: F32 = 1.0f32
+): U64 {
+  if (layout.lines.len == 0u64) { return 0u64 }
+  var lineIndex = 0u64
+  if (localY < 0.0f32) {
+    lineIndex = 0u64
+  } else {
+    var found = false
+    for (i in 0u64 until layout.lines.len) {
+      val line = layout.lines[i]
+      if (localY >= line.y && localY < line.y + line.height) {
+        lineIndex = i
+        found = true
+        break
+      }
+      if (localY >= line.y + line.height) {
+        lineIndex = i
+      }
+    }
+    if (!found && lineIndex >= layout.lines.len) {
+      lineIndex = layout.lines.len -% 1u64
+    }
+  }
+  val line = layout.lines[lineIndex]
+  if (line.pieceCount == 0u32) { return 0u64 }
+  val first = line.firstPiece.toU64()
+  val endPiece = first +% line.pieceCount.toU64()
+  var bestOffset = layout.pieces[first].byteStart
+  var pieceIndex = first
+  while (pieceIndex < endPiece && pieceIndex < layout.pieces.len) decreases (endPiece -% pieceIndex) {
+    val piece = layout.pieces[pieceIndex].share()
+    val pieceVisualX = rtPieceVisualX(piece, boxWidth, isRtlLine)
+    if (!isRtlLine && localX <= pieceVisualX) {
+      return piece.byteStart
+    }
+    if (isRtlLine && localX >= pieceVisualX + piece.width) {
+      return piece.byteStart
+    }
+    if (localX >= pieceVisualX && localX < pieceVisualX + piece.width) {
+      if (piece.kind == RichTextSpanKind.InlineObject) {
+        return if (isRtlLine) {
+          if (localX > pieceVisualX + piece.width * 0.5f32) { piece.byteStart } else { piece.byteEnd }
+        } else {
+          if (localX < pieceVisualX + piece.width * 0.5f32) { piece.byteStart } else { piece.byteEnd }
+        }
+      }
+      val span =
+        if (piece.spanIndex.toU64() < spans.len) { spans[piece.spanIndex.toU64()].share() } else { richSpan("") }
+      val fontSize = rtSpanFontSize(span, defaultFontSize, fontScale)
+      val relativeX =
+        if (isRtlLine) {
+          val startPadding =
+            if (piece.hasLeftPadding) { f32Max(0.0f32, span.paddingX) } else { 0.0f32 }
+          f32Max(0.0f32, (pieceVisualX + piece.width - startPadding) - localX)
+        } else {
+          val leftPadding =
+            if (piece.hasLeftPadding) { f32Max(0.0f32, span.paddingX) } else { 0.0f32 }
+          f32Max(0.0f32, (localX - pieceVisualX) - leftPadding)
+        }
+      val pieceBytes = piece.text.utf8
+      val face = TextFace(span.bold, layout.boldAdvances.share(), layout.regularAdvances.share())
+      val column = textDocHitTestLineX(pieceBytes, 0u64, pieceBytes.len, relativeX, fontSize, face)
+      return piece.byteStart +% column
+    }
+    bestOffset = piece.byteEnd
+    pieceIndex = pieceIndex +% 1u64
+  }
+  bestOffset
+}
+
+// Add one wrapped piece to its link, registering focus once per link. Returns the piece's node id.
+private fun rtTrackLinkPiece(
+  ui: &mut Ui,
+  links: &mut RtLinkState,
+  linkNodeId: U64,
+  piece: &RichPlacedPiece,
+  span: &RichTextSpan,
+  pieceBounds: Rect
+): U64 {
+  for (i in 0u64 until links.unique.len) {
+    if (links.unique[i].spanIndex == piece.spanIndex) {
+      val existing = links.unique[i].share()
+      val pieceOffset = existing.pieceCount
+      links.unique[i] = existing.copy(
+        unionBounds = rtRectUnion(existing.unionBounds, pieceBounds),
+        pieceCount = pieceOffset +% 1u32
+      )
+      return widgetIdMixU64(linkNodeId, pieceOffset.toU64())
+    }
+  }
+  ui.registerFocusable(linkNodeId, false)
+  links.unique.push(
+    RtUniqueLink(
+      spanIndex = piece.spanIndex,
+      linkNodeId = linkNodeId,
+      unionBounds = pieceBounds,
+      label = span.text.share(),
+      linkId = span.linkId.share(),
+      pieceCount = 1u32
+    )
+  )
+  linkNodeId
+}
+
+// Hover, click and keyboard activation of one hyperlink piece
+private fun rtInteractLinkPiece(
+  ui: &mut Ui,
+  links: &mut RtLinkState,
+  nodeId: U64,
+  input: RtLinkInput,
+  piece: &RichPlacedPiece,
+  span: &RichTextSpan,
+  pieceBounds: Rect
+) {
+  val linkNodeId = rtLinkNodeId(nodeId, piece, span)
+  val pieceNodeId = rtTrackLinkPiece(ui, links, linkNodeId, piece, span, pieceBounds)
+  val isHovered = rectContains(pieceBounds, input.pointerX, input.pointerY)
+  val isFocused = ui.isFocused(linkNodeId)
+  if (isHovered) {
+    links = links.copy(hoveredSpanIndex = piece.spanIndex, hoveredId = span.linkId.share())
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Pointer))
+    if (input.pressed && links.clickedId.len == 0u64) {
+      links = links.copy(clickedId = span.linkId.share())
+      ui.setFocus(linkNodeId)
+      ui.markPointerConsumed()
+      ui.markChanged()
+    }
+  }
+  if (isFocused && input.keyActivate && links.clickedId.len == 0u64) {
+    links = links.copy(clickedId = span.linkId.share())
+    ui.markKeyConsumed()
+    ui.markChanged()
+  }
+  if (input.a11yClickId == linkNodeId && links.clickedId.len == 0u64) {
+    links = links.copy(clickedId = span.linkId.share())
+    ui.markChanged()
+  }
+  links.pieces.push(
+    RtLinkPieceNode(
+      nodeId = pieceNodeId,
+      spanIndex = piece.spanIndex,
+      bounds = pieceBounds,
+      hovered = isHovered,
+      linkId = span.linkId.share()
+    )
+  )
+}
+
+// Background pill for InlineCode or Text spans with explicit backgroundColor
+private fun rtPaintPill(
+  ui: &mut Ui,
+  frame: RtPaintFrame,
+  piece: &RichPlacedPiece,
+  span: &RichTextSpan,
+  pieceBounds: Rect
+) {
+  val pillBackground =
+    if (span.backgroundColor != 0u32) {
+      span.backgroundColor
+    } else if (piece.kind == RichTextSpanKind.InlineCode) {
+      frame.colors.codeBackground
+    } else {
+      0u32
+    }
+  if (pillBackground != 0u32 && piece.kind != RichTextSpanKind.InlineObject) {
+    val radius =
+      if (span.cornerRadius > 0.0f32) {
+        span.cornerRadius
+      } else if (piece.kind == RichTextSpanKind.InlineCode) {
+        4.0f32
+      } else {
+        0.0f32
+      }
+    val _ = ui.paintQuad(pieceBounds, pillBackground, 0u32, 0.0f32, radius)
+  }
+}
+
+private fun rtPaintSelection(
+  ui: &mut Ui,
+  frame: RtPaintFrame,
+  spans: &Buf<RichTextSpan>,
+  layout: &RichTextLayout
+) {
+  val bounds = frame.bounds
+  val selectionLow = frame.selectionLow
+  val selectionHigh = frame.selectionHigh
+  val isRtlLine = frame.baseDirection == BidiDirection.Rtl
+  for (i in 0u64 until layout.pieces.len) {
+    val piece = layout.pieces[i].share()
+    if (selectionHigh > piece.byteStart && selectionLow < piece.byteEnd) {
+      val low = if (selectionLow > piece.byteStart) { selectionLow } else { piece.byteStart }
+      val high = if (selectionHigh < piece.byteEnd) { selectionHigh } else { piece.byteEnd }
+      val pieceVisualX = rtPieceVisualX(piece, bounds.width, isRtlLine)
+      if (piece.kind == RichTextSpanKind.InlineObject) {
+        val objectBounds =
+          Rect(bounds.x + pieceVisualX, bounds.y + piece.y, piece.width, piece.height)
+        val _ = ui.paintQuad(objectBounds, frame.colors.selectionBackground, 0u32, 0.0f32, 2.0f32)
+      } else {
+        val span = rtPieceSpan(spans, piece)
+        val fontSize = rtSpanFontSize(span, frame.fontSize, frame.fontScale)
+        val pieceBytes = piece.text.utf8
+        val face = TextFace(span.bold, layout.boldAdvances.share(), layout.regularAdvances.share())
+        val widthLow =
+          textDocMeasureSliceWidth(pieceBytes, 0u64, low -% piece.byteStart, fontSize, face.share())
+        val widthHigh =
+          textDocMeasureSliceWidth(pieceBytes, 0u64, high -% piece.byteStart, fontSize, face)
+        val startX =
+          if (isRtlLine) {
+            val startPadding =
+              if (piece.hasLeftPadding) { f32Max(0.0f32, span.paddingX) } else { 0.0f32 }
+            (bounds.x + pieceVisualX + piece.width - startPadding) - widthHigh
+          } else {
+            val leftPadding =
+              if (piece.hasLeftPadding) { f32Max(0.0f32, span.paddingX) } else { 0.0f32 }
+            bounds.x + pieceVisualX + leftPadding + widthLow
+          }
+        val selectionWidth = f32Max(2.0f32, widthHigh - widthLow)
+        val _ = ui.paintQuad(
+          Rect(startX, bounds.y + piece.y, selectionWidth, piece.height),
+          frame.colors.selectionBackground,
+          0u32,
+          0.0f32,
+          2.0f32
+        )
+      }
+    }
+  }
+}
+
+private fun rtPaintInlineObject(
+  ui: &mut Ui,
+  frame: RtPaintFrame,
+  piece: &RichPlacedPiece,
+  span: &RichTextSpan,
+  pieceBounds: Rect
+) {
+  val fontSize = rtSpanFontSize(span, frame.fontSize, frame.fontScale)
+  val background =
+    if (span.objectBackground != 0u32) { span.objectBackground } else { frame.colors.objectBackground }
+  val border =
+    if (span.objectBorder != 0u32) { span.objectBorder } else { frame.colors.objectBorder }
+  val radius = f32Max(0.0f32, span.objectRadius)
+  val _ = ui.paintQuad(
+    pieceBounds,
+    background,
+    border,
+    if (border != 0u32) { 1.0f32 } else { 0.0f32 },
+    radius
+  )
+  if (span.text.len > 0u64) {
+    val labelColor = if (span.color != 0u32) { span.color } else { frame.colors.textPrimary }
+    val labelSize = f32Min(fontSize, f32Max(8.0f32, piece.height - 4.0f32))
+    val measured = uiMeasureTextAtSize(ui, span.text, labelSize, span.bold)
+    val labelX = pieceBounds.x + f32Max(0.0f32, (pieceBounds.width - measured.width) * 0.5f32)
+    val labelY = pieceBounds.y + f32Max(0.0f32, (pieceBounds.height - labelSize) * 0.5f32)
+    uiPaintTextAtSize(ui, labelX, labelY, span.text, labelSize, labelColor, span.bold)
+  }
+}
+
+private fun rtPaintTextPiece(
+  ui: &mut Ui,
+  frame: RtPaintFrame,
+  hoveredSpanIndex: U32,
+  piece: &RichPlacedPiece,
+  span: &RichTextSpan,
+  pieceBounds: Rect
+) {
+  val fontSize = rtSpanFontSize(span, frame.fontSize, frame.fontScale)
+  val isRtlLine = frame.baseDirection == BidiDirection.Rtl
+  val leftPadding = if (piece.hasLeftPadding) { f32Max(0.0f32, span.paddingX) } else { 0.0f32 }
+  val rightPadding = if (piece.hasRightPadding) { f32Max(0.0f32, span.paddingX) } else { 0.0f32 }
+  val textX = if (isRtlLine) { pieceBounds.x + rightPadding } else { pieceBounds.x + leftPadding }
+  val textWidth = f32Max(0.0f32, pieceBounds.width - leftPadding - rightPadding)
+
+  var foregroundColor = frame.colors.textPrimary
+  var drawUnderline = span.underline
+  if (piece.kind == RichTextSpanKind.InlineCode) {
+    foregroundColor = if (span.color != 0u32) { span.color } else { frame.colors.codeForeground }
+  } else if (piece.kind == RichTextSpanKind.Hyperlink) {
+    val isHovered = hoveredSpanIndex == piece.spanIndex
+    val linkNodeId = rtLinkNodeId(frame.nodeId, piece, span)
+    val isFocusVisible = ui.isFocusVisible(linkNodeId)
+    foregroundColor =
+      if (span.color != 0u32) {
+        span.color
+      } else if (isHovered) {
+        frame.colors.linkHover
+      } else {
+        frame.colors.linkDefault
+      }
+    // WinUI/Fuju Hyperlink: underlined by default, hidden on hover outside HighContrast
+    drawUnderline =
+      if (!span.underline) { false } else if (isHovered && !frame.colors.isHighContrast) { false } else { true }
+    if (isFocusVisible) {
+      ui.paintFocusRing(pieceBounds, 2.0f32, frame.colors.focusRing, 1.5f32)
+    }
+  } else if (span.color != 0u32) {
+    foregroundColor = span.color
+  }
+
+  if (piece.text.len > 0u64) {
+    rtPaintBidiText(
+      ui,
+      textX,
+      pieceBounds.y,
+      piece.text,
+      fontSize,
+      foregroundColor,
+      span.bold,
+      frame.baseDirection
+    )
+  }
+  if (drawUnderline && textWidth > 0.0f32) {
+    val underlineY = pieceBounds.y + fontSize + 1.0f32
+    ui.paintUnderline(Rect(textX, underlineY, textWidth, 1.0f32), foregroundColor, 1.0f32, 0u32)
+  }
+  if (span.strikethrough && textWidth > 0.0f32) {
+    val strikethroughY = pieceBounds.y + fontSize * 0.5f32
+    ui.paintUnderline(Rect(textX, strikethroughY, textWidth, 1.0f32), foregroundColor, 1.0f32, 0u32)
+  }
+}
+
+// Paint the layout back to front and handle its hyperlinks; `links` collects the link nodes for
+// `rtEmitLinkArenaAndA11yNodes`.
+internal fun rtPaintLayoutAndInteract(
+  ui: &mut Ui,
+  frame: RtPaintFrame,
+  spans: &Buf<RichTextSpan>,
+  layout: &RichTextLayout,
+  links: &mut RtLinkState
+): RichTextResult {
+  var objectRectangles = Buf<Rect>()
+  val bounds = frame.bounds
+  val isRtlLine = frame.baseDirection == BidiDirection.Rtl
+  val input = RtLinkInput(
+    pointerX = ui.st.pointerX,
+    pointerY = ui.st.pointerY,
+    pressed = ui.input.pointerDown && !ui.st.pointerConsumed &&
+      ui.input.pointerButton == PointerButton.Primary,
+    keyActivate = ui.activationKeyPressed(),
+    a11yClickId = rtA11yClickTarget(ui)
+  )
+
+  // Pass 1: hit-test hyperlinks (deduplicating focus registration & union A11y bounds per spanIndex)
+  // and paint inline code/background pills (under glyphs & selection)
+  for (i in 0u64 until layout.pieces.len) {
+    val piece = layout.pieces[i].share()
+    val span = rtPieceSpan(spans, piece)
+    val pieceBounds = rtPieceRect(bounds, piece, isRtlLine)
+    if (piece.kind == RichTextSpanKind.Hyperlink) {
+      rtInteractLinkPiece(ui, links, frame.nodeId, input, piece, span, pieceBounds)
+    }
+    rtPaintPill(ui, frame, piece, span, pieceBounds)
+  }
+
+  // Pass 2: selection highlight (over backgrounds, under glyphs/objects)
+  if (frame.selectionHigh > frame.selectionLow) { rtPaintSelection(ui, frame, spans, layout) }
+
+  // Pass 3: glyphs, decorations & inline objects
+  for (i in 0u64 until layout.pieces.len) {
+    val piece = layout.pieces[i].share()
+    val span = rtPieceSpan(spans, piece)
+    val pieceBounds = rtPieceRect(bounds, piece, isRtlLine)
+    if (piece.kind == RichTextSpanKind.InlineObject) {
+      rtPaintInlineObject(ui, frame, piece, span, pieceBounds)
+      objectRectangles.push(pieceBounds)
+    } else {
+      rtPaintTextPiece(ui, frame, links.hoveredSpanIndex, piece, span, pieceBounds)
+    }
+  }
+
+  RichTextResult(
+    clickedLinkId = links.clickedId.share(),
+    hoveredLinkId = links.hoveredId.share(),
+    bounds = bounds,
+    lineCount = layout.lines.len.truncU32(),
+    inlineObjectRectangles = objectRectangles
+  )
+}
+
+internal fun rtEmitLinkArenaAndA11yNodes(
+  ui: &mut Ui,
+  links: &RtLinkState
+) {
+  for (i in 0u64 until links.pieces.len) {
+    val pieceNode = links.pieces[i].share()
+    val isHovered = pieceNode.hovered || pieceNode.spanIndex == links.hoveredSpanIndex
+    val propertiesHash =
+      widgetIdMixTag(pieceNode.nodeId, pieceNode.linkId) ^ (if (isHovered) { 1u64 } else { 0u64 })
+    val _ = ui.pushArenaNode(
+      pieceNode.nodeId,
+      NodeKind.Button,
+      NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+      propertiesHash,
+      0u64,
+      pieceNode.bounds,
+      NODE_NONE
+    )
+  }
+  for (j in 0u64 until links.unique.len) {
+    val uniqueLink = links.unique[j].share()
+    ui.pushA11yNode(
+      uniqueLink.linkNodeId,
+      A11yRole.Link,
+      A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE,
+      uniqueLink.unionBounds,
+      uniqueLink.label.share(),
+      uniqueLink.linkId.share()
+    )
+  }
+}
+
+internal fun rtIsPointerOverLink(
+  bounds: Rect,
+  layout: &RichTextLayout,
+  isRtlLine: Bool,
+  pointerX: F32,
+  pointerY: F32
+): Bool {
+  for (i in 0u64 until layout.pieces.len) {
+    val piece = layout.pieces[i].share()
+    if (piece.kind == RichTextSpanKind.Hyperlink) {
+      val pieceVisualX = rtPieceVisualX(piece, bounds.width, isRtlLine)
+      val pieceBounds = Rect(bounds.x + pieceVisualX, bounds.y + piece.y, piece.width, piece.height)
+      if (rectContains(pieceBounds, pointerX, pointerY)) { return true }
+    }
+  }
+  false
+}

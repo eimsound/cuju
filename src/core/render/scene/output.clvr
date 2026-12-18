@@ -1,0 +1,123 @@
+package cuju
+
+import self.core.protocol.*
+
+// Final sort by layer and order, and serialization to the scene wire stream.
+
+/// Checks whether `primitives` is already ordered without taking a mutable borrow (avoids CoW copy).
+private fun <T> scenePrimsSorted(primitives: &Buf<T>, drawsBefore: (&T, &T) -> Bool): Bool {
+  for (i in 1u64 until primitives.len) {
+    if (drawsBefore(primitives[i], primitives[i - 1u64])) { return false }
+  }
+  true
+}
+
+/// Stable insertion sort: scenes arrive almost sorted, so this is close to linear.
+private fun <T> sceneSortPrims(primitives: &mut Buf<T>, drawsBefore: (&T, &T) -> Bool) {
+  for (i in 1u64 until primitives.len) {
+    val current = primitives[i]
+    var j = i
+    while (j > 0u64 && drawsBefore(current, primitives[j - 1u64])) decreases (j) {
+      primitives[j] = primitives[j - 1u64]
+      j = j - 1u64
+    }
+    if (j != i) { primitives[j] = current }
+  }
+}
+
+fun sceneSortByLayerAndOrder(scene: &mut GpuScene) {
+  if (
+    !scenePrimsSorted(scene.quads) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.quads) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+  if (
+    !scenePrimsSorted(scene.shadows) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.shadows) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+  if (
+    !scenePrimsSorted(scene.underlines) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.underlines) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+  if (
+    !scenePrimsSorted(scene.monoSprites) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.monoSprites) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+  if (
+    !scenePrimsSorted(scene.polySprites) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.polySprites) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+  if (
+    !scenePrimsSorted(scene.layers) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.layers) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+  if (
+    !scenePrimsSorted(scene.pathFills) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  ) {
+    sceneSortPrims(scene.pathFills) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  }
+}
+
+fun sceneSerialize(scene: &GpuScene, outputBytes: &mut Buf<U8>): SceneHeader = writeSceneStream(
+  outputBytes,
+  scene.clips,
+  scene.quads,
+  scene.shadows,
+  scene.underlines,
+  scene.monoSprites,
+  scene.polySprites,
+  scene.layers,
+  scene.pathFills,
+  scene.pathVertices,
+  scene.damageRects
+)
+
+fun sceneSerializeWithoutDamage(scene: &GpuScene, outputBytes: &mut Buf<U8>): SceneHeader {
+  val emptyDamage = Buf<DamageRectCmd>()
+  writeSceneStream(
+    outputBytes,
+    scene.clips,
+    scene.quads,
+    scene.shadows,
+    scene.underlines,
+    scene.monoSprites,
+    scene.polySprites,
+    scene.layers,
+    scene.pathFills,
+    scene.pathVertices,
+    emptyDamage
+  )
+}

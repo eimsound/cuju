@@ -1,0 +1,607 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.text.unicode.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Smoke tests for centralized `encodeUiRuntimeFull` / `decodeUiRuntimeFull`:
+// full retained state round-trip, Viewbox UiNode transform preservation,
+// corrupt/truncated input rejection, and `stepFast == stepNaive` parity across serialized steps.
+
+private data FullCodecViewboxProbe(val clicked: Bool = false, val lastDeltaMilliseconds: U64 = 0u64)
+
+private fun roundtripRuntimeFull(runtime: &UiRuntime): UiRuntime? {
+  var encoded = Bytes()
+  encodeUiRuntimeFull(encoded, runtime)
+  decodeUiRuntimeFull(encoded, 0u64)
+}
+
+private fun roundtripRuntimeFullWithPrefix(runtime: &UiRuntime): UiRuntime? {
+  var encoded = Bytes()
+  for (index in 0u64 until 13u64) {
+    writeU8(encoded, (0xa0u64 +% index).truncU8())
+  }
+  encodeUiRuntimeFull(encoded, runtime)
+  decodeUiRuntimeFull(encoded, 13u64)
+}
+
+private fun findSceneHeaderOffset(buffer: &Bytes): U64 {
+  if (buffer.len >= SCENE_HEADER_BYTES) {
+    val limit = buffer.len - SCENE_HEADER_BYTES + 1u64
+    for (offset in 0u64 until limit) {
+      if (
+        readU32Le(buffer, offset) == Some(CUJU_SCENE_MAGIC) &&
+          readU32Le(buffer, offset + 4u64) == Some(CUJU_SCENE_VERSION)
+      ) {
+        return offset
+      }
+    }
+  }
+  buffer.len
+}
+
+private fun buildFullCodecScene(
+  ui: &mut Ui,
+  probe: &mut FullCodecViewboxProbe,
+  dynamicVersion: U64
+) {
+  probe = probe.copy(lastDeltaMilliseconds = ui.st.deltaMilliseconds)
+  ui.column(Style(id = "rfc_root", pad = 10.0f32, gap = 12.0f32)) {
+    val counter = rememberI32("rfc_counter", 7i32)
+    saveI32("rfc_counter", counter)
+
+    // 2.0x Viewbox at (10, 10) size 200x100 with 50x50 child -> scale=2.0, offsetX=50, offsetY=0
+    // Visual button bounds in logical screen coords: [60..160, 10..110]
+    viewbox(
+      "rfc_viewbox",
+      200.0f32,
+      100.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      val buttonRectangle = allocRect(50.0f32, 50.0f32)
+      val buttonId = childId("rfc_vb_button")
+      val hovered =
+        isHovered(buttonId) || rectContains(buttonRectangle, this.st.pointerX, this.st.pointerY)
+      if (hovered && this.input.pointerUp && this.st.activeId == buttonId) {
+        probe = probe.copy(clicked = true)
+      }
+      val arenaIndex = pushArenaNode(
+        buttonId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+        buttonId,
+        0u64,
+        buttonRectangle,
+        NODE_NONE
+      )
+      registerFocusable(buttonId, false)
+      pushA11yNode(
+        buttonId,
+        A11yRole.Button,
+        A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE,
+        buttonRectangle,
+        "ScaledButton",
+        "ready"
+      )
+      val _ = paintQuad(buttonRectangle, 0x3366_ccffu32, 0x1122_33ffu32, 1.0f32, 4.0f32)
+      recordChildMeta(arenaIndex, primitiveSpanEmpty())
+    }
+
+    memo("rfc_static_memo", true, 4242u64) {
+      val slotValue = rememberI32("memo_slot", 99i32)
+      saveI32("memo_slot", slotValue)
+      val rectangle = allocRect(120.0f32, 24.0f32)
+      val _ = paintQuad(rectangle, 0x2288_44ffu32, 0u32, 0.0f32, 4.0f32)
+      paintText(rectangle.x + 4.0f32, rectangle.y + 4.0f32, "Static", 12.0f32, 0xffff_ffffu32)
+    }
+
+    memo("rfc_dynamic_memo", true, dynamicVersion) {
+      val rectangle = allocRect(100.0f32, 24.0f32)
+      val color = if (dynamicVersion > 1u64) { 0xcc44_22ffu32 } else { 0x4466_88ffu32 }
+      val _ = paintQuad(rectangle, color, 0u32, 0.0f32, 2.0f32)
+    }
+
+    uiSmokeLeaf(this, "rfc_leaf", 90.0f32, 20.0f32, 0x9966_33ffu32)
+  }
+}
+
+private fun verifyArenaNodesExact(first: &UiArena, second: &UiArena): Bool {
+  if (first.root != second.root || first.nodes.len != second.nodes.len) { return false }
+  for (index in 0u64 until first.nodes.len) {
+    val left = first.nodes[index]
+    val right = second.nodes[index]
+    if (
+      left.nodeId != right.nodeId || left.parent != right.parent ||
+        left.firstChild != right.firstChild || left.lastChild != right.lastChild ||
+        left.nextSibling != right.nextSibling || left.depth != right.depth ||
+        left.kind != right.kind || left.flags != right.flags ||
+        left.propsHash != right.propsHash || left.appearanceHash != right.appearanceHash ||
+        !rectBitsEq(left.boundsBits, right.boundsBits) ||
+        left.paintSpanIdx != right.paintSpanIdx ||
+        left.transformScaleBits != right.transformScaleBits ||
+        left.transformTranslateXBits != right.transformTranslateXBits ||
+        left.transformTranslateYBits != right.transformTranslateYBits
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+private fun verifyU64BuffersEqual(first: &Buf<U64>, second: &Buf<U64>): Bool {
+  if (first.len != second.len) { return false }
+  for (index in 0u64 until first.len) {
+    if (first[index] != second[index]) { return false }
+  }
+  true
+}
+
+private fun verifyFullRuntimeFieldsEqual(original: &UiRuntime, decoded: &UiRuntime): Bool {
+  if (
+    slotTableLen(original.slotTable) != slotTableLen(decoded.slotTable) ||
+      original.memoTable.entries.len != decoded.memoTable.entries.len ||
+      original.memoSnaps.len != decoded.memoSnaps.len ||
+      !verifyArenaNodesExact(original.prevArena, decoded.prevArena) ||
+      !scenesPrimitivesEq(original.prevScene, decoded.prevScene) ||
+      sceneClipShapeWords(original.prevScene) != sceneClipShapeWords(decoded.prevScene) ||
+      original.prevA11y.rootId != decoded.prevA11y.rootId ||
+      original.prevA11y.focusId != decoded.prevA11y.focusId ||
+      original.prevA11y.nodes.len != decoded.prevA11y.nodes.len ||
+      original.prevPaintSink.beginCount != decoded.prevPaintSink.beginCount ||
+      original.prevPaintSink.retainCount != decoded.prevPaintSink.retainCount ||
+      original.prevPaintSink.dropCount != decoded.prevPaintSink.dropCount ||
+      original.prevPaintSink.opCount != decoded.prevPaintSink.opCount ||
+      !verifyU64BuffersEqual(
+        original.prevPaintSink.prevLiveIds,
+        decoded.prevPaintSink.prevLiveIds
+      ) ||
+      !verifyU64BuffersEqual(
+        original.prevPaintSink.prevLiveParents,
+        decoded.prevPaintSink.prevLiveParents
+      ) ||
+      original.prevEnv.frameId != decoded.prevEnv.frameId ||
+      original.prevEnv.widthPx != decoded.prevEnv.widthPx ||
+      original.prevEnv.heightPx != decoded.prevEnv.heightPx ||
+      original.prevEnv.scaleBits != decoded.prevEnv.scaleBits ||
+      original.prevEnv.themeEpoch != decoded.prevEnv.themeEpoch ||
+      original.envEpoch != decoded.envEpoch ||
+      original.prevRenderMode != decoded.prevRenderMode ||
+      original.hoveredId != decoded.hoveredId ||
+      original.activeId != decoded.activeId ||
+      original.focusedId != decoded.focusedId ||
+      original.focusVisible != decoded.focusVisible ||
+      original.lastInputWasKeyboard != decoded.lastInputWasKeyboard ||
+      original.prevTimestampMs != decoded.prevTimestampMs ||
+      f32ToBits(original.pointerX) != f32ToBits(decoded.pointerX) ||
+      f32ToBits(original.pointerY) != f32ToBits(decoded.pointerY) ||
+      original.pointerButtons != decoded.pointerButtons ||
+      !verifyU64BuffersEqual(original.prevFocusOrder, decoded.prevFocusOrder) ||
+      original.themeMode != decoded.themeMode ||
+      original.themeEpoch != decoded.themeEpoch ||
+      original.accentRgba8 != decoded.accentRgba8 ||
+      original.reducedMotion != decoded.reducedMotion ||
+      original.localeVersion != decoded.localeVersion ||
+      original.prevLocaleVersion != decoded.prevLocaleVersion ||
+      original.isRtl != decoded.isRtl ||
+      original.prevRtl != decoded.prevRtl ||
+      original.prevImeActive != decoded.prevImeActive ||
+      original.openPopupId != decoded.openPopupId ||
+      original.windowFocused != decoded.windowFocused ||
+      original.nextFrameId != decoded.nextFrameId ||
+      original.widthPx != decoded.widthPx ||
+      original.heightPx != decoded.heightPx ||
+      original.scaleBits != decoded.scaleBits ||
+      original.userScaleBits != decoded.userScaleBits ||
+      original.prevUserScaleBits != decoded.prevUserScaleBits ||
+      original.scrollBarMode != decoded.scrollBarMode ||
+      original.prevScrollBarMode != decoded.prevScrollBarMode ||
+      original.fontScaleBits != decoded.fontScaleBits ||
+      original.fontEpoch != decoded.fontEpoch ||
+      original.prevFontEpoch != decoded.prevFontEpoch ||
+      original.fontConfigSynced != decoded.fontConfigSynced ||
+      original.systemAccentRgba8 != decoded.systemAccentRgba8 ||
+      original.systemReducedMotion != decoded.systemReducedMotion ||
+      original.settledFocusId != decoded.settledFocusId ||
+      original.settling != decoded.settling ||
+      !verifyU64BuffersEqual(original.heldClips, decoded.heldClips) ||
+      !verifyU64BuffersEqual(original.pointerPopups, decoded.pointerPopups) ||
+      original.prevTileCols != decoded.prevTileCols ||
+      original.prevTileRows != decoded.prevTileRows ||
+      !verifyU64BuffersEqual(original.prevTileHashes, decoded.prevTileHashes) ||
+      original.boldAdvances != decoded.boldAdvances ||
+      original.regularAdvances != decoded.regularAdvances ||
+      original.lastCursorShape != decoded.lastCursorShape
+  ) {
+    return false
+  }
+  for (index in 0u64 until original.prevA11y.nodes.len) {
+    if (!a11yNodeEq(original.prevA11y.nodes[index], decoded.prevA11y.nodes[index])) {
+      return false
+    }
+  }
+  for (index in 0u64 until original.memoSnaps.len) {
+    val left = original.memoSnaps[index].share()
+    val right = decoded.memoSnaps[index].share()
+    if (
+      left.nodeId != right.nodeId || left.propsHash != right.propsHash ||
+        left.envEpoch != right.envEpoch || left.slotDigest != right.slotDigest ||
+        left.inputMark != right.inputMark || left.focusId != right.focusId ||
+        !verifyU64BuffersEqual(left.focusIds, right.focusIds) ||
+        !verifyU64BuffersEqual(left.slotIds, right.slotIds)
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+// 1. Full round-trip with populated memoTable, memoSnaps, prevArena (with non-default transform bits),
+//    prevScene, prevPaintSink, prevA11y, prevTileHashes, image slots, and non-zero decode offset.
+private fun smokeFullCodecRoundtrip(): U32 {
+  var runtime = uiRuntimeNew(640u32, 480u32, 2.0f32, ThemeMode.Dark)
+  var probe = FullCodecViewboxProbe()
+  var firstInput = Bytes()
+  encodeInputEvent(firstInput, InputEvent.Tick(1000u64))
+  val firstFrameResult = uiSmokeFrame(runtime, firstInput) {
+    buildFullCodecScene(this, probe, 1u64)
+  }
+  if (!firstFrameResult.isBoundary) { return 400u32 }
+
+  // Verify the Viewbox created at least one arena node with non-default transform bits.
+  var foundTransformedNode = false
+  for (index in 0u64 until runtime.prevArena.nodes.len) {
+    val node = runtime.prevArena.nodes[index]
+    if (
+      (node.flags & NODE_FLAG_TRANSFORM) != 0u32 &&
+        node.transformScaleBits != f32ToBits(1.0f32)
+    ) {
+      foundTransformedNode = true
+      break
+    }
+  }
+  if (!foundTransformedNode) { return 401u32 }
+  if (
+    runtime.memoTable.entries.len == 0u64 || runtime.memoSnaps.len < 2u64 ||
+      runtime.prevA11y.nodes.len < 2u64 || runtime.prevTileCols <= 0i32 ||
+      runtime.prevTileRows <= 0i32 || runtime.prevTileHashes.len == 0u64 ||
+      runtime.prevTimestampMs != 1000u64
+  ) {
+    return 402u32
+  }
+
+  // Also populate image slot, paintSink live IDs, heldClips, pointerPopups, and cursor shape.
+  val imageSlotId = 0x7777_1234u64
+  var slots = runtime.slotTable.share()
+  slotTablePut(slots, imageSlotId, SlotKind.Image, runtime.nextFrameId, b"img_handle")
+
+  var paintSinkRuntime = uiRuntimeNew(320u32, 200u32, 1.0f32, ThemeMode.Light)
+  var paintSceneBytes = Bytes()
+  var paintOutputBytes = Bytes()
+  var paintPlatformBytes = Bytes()
+  var paintA11yBytes = Bytes()
+  val _ = uiStepFast(
+    paintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    paintSceneBytes,
+    paintOutputBytes,
+    paintPlatformBytes,
+    paintA11yBytes
+  ) {
+    column(Style(id = "ps_col", pad = 8.0f32)) {
+      memo("ps_box", true, 11u64) {
+        val rectangle = allocRect(80.0f32, 24.0f32)
+        val _ = paintQuad(rectangle, 0x1122_33ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+  }
+  if (paintSinkRuntime.prevPaintSink.prevLiveIds.len == 0u64) { return 403u32 }
+
+  var heldClips = Buf<U64>()
+  heldClips.push(0x1111u64)
+  var pointerPopups = Buf<U64>()
+  pointerPopups.push(0x2222u64)
+  var testBoldAdvances = Buf<U32>()
+  var testRegularAdvances = Buf<U32>()
+  for (i in 0u64 until BOLD_ADVANCE_COUNT) {
+    testBoldAdvances.push(610u32 +% (i % 7u64).truncU32())
+    testRegularAdvances.push(540u32 +% (i % 5u64).truncU32())
+  }
+  val populatedRuntime = runtime.copy(
+    slotTable = slots,
+    memoTable = runtime.memoTable.share(),
+    prevArena = runtime.prevArena.share(),
+    prevScene = runtime.prevScene.share(),
+    prevPaintSink = paintSinkRuntime.prevPaintSink.share(),
+    prevA11y = runtime.prevA11y.share(),
+    hoveredId = 0xaaaa_bbbbu64,
+    activeId = 0xcccc_ddddu64,
+    pointerX = 123.5f32,
+    pointerY = 64.25f32,
+    pointerButtons = 3u32,
+    systemAccentRgba8 = 0x4455_66ffu32,
+    systemReducedMotion = true,
+    settledFocusId = 0x9999u64,
+    settling = true,
+    heldClips = heldClips,
+    pointerPopups = pointerPopups,
+    boldAdvances = testBoldAdvances,
+    regularAdvances = testRegularAdvances,
+    lastCursorShape = CursorShape.Pointer
+  )
+
+  val decodedDirect = roundtripRuntimeFull(populatedRuntime) ?: return 404u32
+  if (!verifyFullRuntimeFieldsEqual(populatedRuntime, decodedDirect)) { return 405u32 }
+  if (slotTableGet(decodedDirect.slotTable, imageSlotId) == null) { return 406u32 }
+
+  // Verify non-zero offset decoding succeeds identically.
+  val decodedPrefixed = roundtripRuntimeFullWithPrefix(populatedRuntime) ?: return 407u32
+  if (!verifyFullRuntimeFieldsEqual(populatedRuntime, decodedPrefixed)) { return 408u32 }
+
+  // Verify hot-reload snapshot codec still drops image slots and remains backward-compatible.
+  var snapshotWire = Bytes()
+  encodeUiRuntime(snapshotWire, populatedRuntime)
+  val decodedSnapshot = decodeUiRuntime(snapshotWire, 0u64) ?: return 409u32
+  if (slotTableGet(decodedSnapshot.slotTable, imageSlotId) != null) { return 410u32 }
+
+  1u32
+}
+
+// 2. Truncated, bad-magic, bad-version, corrupt, and trailing-byte inputs must return null cleanly.
+private fun smokeFullCodecCorruptionRejection(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var probe = FullCodecViewboxProbe()
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    buildFullCodecScene(this, probe, 1u64)
+  }
+
+  var fullWire = Bytes()
+  encodeUiRuntimeFull(fullWire, runtime)
+  if (fullWire.len < 64u64) { return 420u32 }
+
+  // Empty buffer & out-of-bounds offset
+  if (decodeUiRuntimeFull(Bytes(), 0u64) != null) { return 421u32 }
+  if (decodeUiRuntimeFull(fullWire, fullWire.len + 1u64) != null) { return 422u32 }
+
+  // Snapshot bytes (UI_RUNTIME_MAGIC) must be rejected by full decoder
+  var snapshotWire = Bytes()
+  encodeUiRuntime(snapshotWire, runtime)
+  if (decodeUiRuntimeFull(snapshotWire, 0u64) != null) { return 423u32 }
+
+  // Bad magic
+  var badMagic = Bytes.withCapacity(fullWire.len)
+  writeU32Le(badMagic, 0xdead_beefu32)
+  badMagic.append(fullWire.sub(4u64, fullWire.len - 4u64))
+  if (decodeUiRuntimeFull(badMagic, 0u64) != null) { return 424u32 }
+
+  // Bad version
+  var badVersion = Bytes.withCapacity(fullWire.len)
+  badVersion.append(fullWire.sub(0u64, 4u64))
+  writeU32Le(badVersion, UI_RUNTIME_FULL_VERSION + 1u32)
+  badVersion.append(fullWire.sub(8u64, fullWire.len - 8u64))
+  if (decodeUiRuntimeFull(badVersion, 0u64) != null) { return 425u32 }
+
+  // Trailing garbage byte
+  var withTrailing = Bytes.withCapacity(fullWire.len + 1u64)
+  withTrailing.append(fullWire)
+  writeU8(withTrailing, 0x5au8)
+  if (decodeUiRuntimeFull(withTrailing, 0u64) != null) { return 426u32 }
+
+  // Truncated prefixes across header, middle, and tail
+  var truncationPoints = Buf<U64>()
+  truncationPoints.push(1u64)
+  truncationPoints.push(4u64)
+  truncationPoints.push(8u64)
+  truncationPoints.push(12u64)
+  truncationPoints.push(32u64)
+  truncationPoints.push(fullWire.len / 2u64)
+  truncationPoints.push(fullWire.len - 16u64)
+  truncationPoints.push(fullWire.len - 4u64)
+  truncationPoints.push(fullWire.len - 1u64)
+  for (index in 0u64 until truncationPoints.len) {
+    val cutLength = truncationPoints[index]
+    val truncated = fullWire.sub(0u64, cutLength).toBuf()
+    if (decodeUiRuntimeFull(truncated, 0u64) != null) { return 427u32 }
+  }
+
+  // Corrupted embedded GpuScene quadCount = 0xffff_ffff must fail bounds check without OOM
+  val sceneHeaderOffset = findSceneHeaderOffset(fullWire)
+  if (sceneHeaderOffset >= fullWire.len) { return 428u32 }
+  var badQuadCount = Bytes.withCapacity(fullWire.len)
+  badQuadCount.append(fullWire.sub(0u64, sceneHeaderOffset + 12u64))
+  writeU32Le(badQuadCount, 0xffff_ffffu32)
+  badQuadCount.append(
+    fullWire.sub(sceneHeaderOffset + 16u64, fullWire.len - (sceneHeaderOffset + 16u64))
+  )
+  if (decodeUiRuntimeFull(badQuadCount, 0u64) != null) { return 429u32 }
+
+  1u32
+}
+
+// 3. `stepFast == stepNaive` parity AND Viewbox hit-testing across serialized inter-frame steps.
+private fun smokeFullCodecSerializedStepParity(): U32 {
+  var fastRuntime = uiRuntimeNew(640u32, 480u32, 2.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(640u32, 480u32, 2.0f32, ThemeMode.Light)
+  var fastProbe = FullCodecViewboxProbe()
+  var naiveProbe = FullCodecViewboxProbe()
+
+  var fastSceneBytes = Bytes()
+  var fastPaintBytes = Bytes()
+  var fastPlatformBytes = Bytes()
+  var fastA11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformBytes = Bytes()
+  var naiveA11yBytes = Bytes()
+
+  // Frame 1: Initial mount at t = 1000ms
+  var firstTick = Bytes()
+  encodeInputEvent(firstTick, InputEvent.Tick(1000u64))
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      firstTick,
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformBytes,
+      fastA11yBytes
+    ) { buildFullCodecScene(this, fastProbe, 1u64) }
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      firstTick,
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformBytes,
+      naiveA11yBytes
+    ) { buildFullCodecScene(this, naiveProbe, 1u64) }
+  }
+  if (
+    !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 440u32
+  }
+
+  // Round-trip fastRuntime through the full inter-frame codec before Frame 2!
+  fastRuntime = roundtripRuntimeFull(fastRuntime) ?: return 441u32
+
+  // Frame 2: Idle tick at t = 1016ms -> memo hits, preserved prevTimestampMs (dt == 16ms),
+  // preserved tile hashes (no FRAME_FLAG_FULL_REDRAW), and exact stepFast == stepNaive parity.
+  var secondTick = Bytes()
+  encodeInputEvent(secondTick, InputEvent.Tick(1016u64))
+  val secondFastResult = uiStepFast(
+    fastRuntime,
+    secondTick,
+    RenderMode.GpuScene.discriminant,
+    fastSceneBytes,
+    fastPaintBytes,
+    fastPlatformBytes,
+    fastA11yBytes
+  ) { buildFullCodecScene(this, fastProbe, 1u64) }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      secondTick,
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformBytes,
+      naiveA11yBytes
+    ) { buildFullCodecScene(this, naiveProbe, 1u64) }
+  }
+  if (
+    secondFastResult.isBoundary || secondFastResult.memoHits < 2u32 ||
+      fastProbe.lastDeltaMilliseconds != 16u64 ||
+      naiveProbe.lastDeltaMilliseconds != 16u64 ||
+      (secondFastResult.header.flags & FRAME_FLAG_FULL_REDRAW) != 0u32 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 442u32
+  }
+
+  // Round-trip fastRuntime again before Frame 3!
+  fastRuntime = roundtripRuntimeFull(fastRuntime) ?: return 443u32
+
+  // Frame 3: PointerDown inside 2.0x Viewbox visual bounds [60..160, 10..110] at (150, 90)
+  // (outside unscaled [10..60, 10..60], so hit-test ONLY succeeds if UiNode transform bits survived!)
+  var pointerDownInput = Bytes()
+  encodeInputEvent(pointerDownInput, InputEvent.Tick(1032u64))
+  encodeInputEvent(
+    pointerDownInput,
+    InputEvent.PointerDown(150.0f32, 90.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      pointerDownInput,
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformBytes,
+      fastA11yBytes
+    ) { buildFullCodecScene(this, fastProbe, 2u64) }
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      pointerDownInput,
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformBytes,
+      naiveA11yBytes
+    ) { buildFullCodecScene(this, naiveProbe, 2u64) }
+  }
+  if (fastRuntime.activeId == 0u64 || fastRuntime.activeId != naiveRuntime.activeId) {
+    return 444u32
+  }
+
+  // Round-trip fastRuntime again before Frame 4!
+  fastRuntime = roundtripRuntimeFull(fastRuntime) ?: return 445u32
+
+  // Frame 4: PointerUp at (150, 90) completes the click inside the serialized Viewbox!
+  var pointerUpInput = Bytes()
+  encodeInputEvent(pointerUpInput, InputEvent.Tick(1048u64))
+  encodeInputEvent(
+    pointerUpInput,
+    InputEvent.PointerUp(150.0f32, 90.0f32, PointerButton.Primary, 0u32)
+  )
+  val fourthFastResult = uiStepFast(
+    fastRuntime,
+    pointerUpInput,
+    RenderMode.GpuScene.discriminant,
+    fastSceneBytes,
+    fastPaintBytes,
+    fastPlatformBytes,
+    fastA11yBytes
+  ) { buildFullCodecScene(this, fastProbe, 2u64) }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      pointerUpInput,
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformBytes,
+      naiveA11yBytes
+    ) { buildFullCodecScene(this, naiveProbe, 2u64) }
+  }
+  if (
+    !fastProbe.clicked || !naiveProbe.clicked || fourthFastResult.memoHits < 2u32 ||
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return 446u32
+  }
+
+  1u32
+}
+
+fun uiSmokeRuntimeFullCodec(): U32 {
+  val roundtripResult = smokeFullCodecRoundtrip()
+  if (roundtripResult != 1u32) { return roundtripResult }
+  val corruptionResult = smokeFullCodecCorruptionRejection()
+  if (corruptionResult != 1u32) { return corruptionResult }
+  smokeFullCodecSerializedStepParity()
+}
+
+test "ui runtime full codec roundtrip, viewbox transforms, corruption rejection, and fast/naive parity" {
+  checkEq(uiSmokeRuntimeFullCodec(), 1u32)
+}

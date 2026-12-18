@@ -1,0 +1,583 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// LazyList state: variable-height measurement cache, scroll anchoring, splicing and
+// scroll-to-index for 100,000+ items.
+
+const LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT: F32 = 40.0f32
+
+@derive(Eq, Show)
+enum ScrollAlignment: U8 {
+  Start = 0,
+  Center = 1,
+  End = 2,
+  Nearest = 3
+}
+
+/// Pure anchored LazyList delta adjustment when item `measuredIndex` changes height from `oldHeightPixels` to `newHeightPixels`.
+/// Only items strictly above `anchorIndex` shift the scrollbar's estimated `scrollY`; the anchor stays locked.
+@noabort
+fun lazyListAnchorScrollDelta(
+  measuredIndex: U32,
+  anchorIndex: U32,
+  oldHeightPixels: U32,
+  newHeightPixels: U32
+): I64 =
+  if (measuredIndex < anchorIndex) {
+    newHeightPixels.toI64() -% oldHeightPixels.toI64()
+  } else {
+    0i64
+  }
+
+/// Screen Y coordinate (two's-complement U64 offset) of the anchor item inside the viewport
+/// given accumulated height above the anchor (`aboveAnchorPixels`) and container scroll
+/// (`containerScrollPixels = aboveAnchorPixels +% anchorOffsetPixels`).
+@noabort
+fun lazyListAnchorScreenY(aboveAnchorPixels: U64, anchorOffsetPixels: U64): U64 {
+  val containerScrollPixels = aboveAnchorPixels +% anchorOffsetPixels
+  aboveAnchorPixels -% containerScrollPixels
+}
+
+/// Clamps a LazyList anchor index cleanly to `[0, itemCount - 1]` (or `0` when empty).
+@noabort
+fun lazyListClampAnchorIndex(anchorIndex: U32, itemCount: U32): U32 =
+  if (itemCount == 0u32) {
+    0u32
+  } else if (anchorIndex >= itemCount) {
+    itemCount -% 1u32
+  } else {
+    anchorIndex
+  }
+
+data LazyListStyle(
+  val gap: F32 = 0.0f32,
+  val containerBackground: U32 = 0u32,
+  val containerBorder: U32 = 0u32,
+  val containerBorderWidth: F32 = 0.0f32,
+  val containerRadius: F32 = 0.0f32,
+  val disabled: Bool = false,
+  val overscanPixels: F32 = 120.0f32,
+  val scrollbar: ScrollbarStyle? = null
+)
+
+@derive(Eq)
+data LazyHeightEntry(val index: U32, val heightBits: U32)
+
+data LazyListState(
+  val anchorIndex: U32,
+  val anchorOffset: F32,
+  val scrollY: F32,
+  val estimatedHeight: F32,
+  val gap: F32,
+  val measuredHeights: Buf<LazyHeightEntry>,
+  val measuredCount: U32,
+  val measuredSum: F32,
+  val pendingScrollTo: U32,
+  val pendingScrollAlignment: ScrollAlignment,
+  val lastItemCount: U32
+)
+
+fun lazyListStateNew(
+  estimatedHeight: F32 = 40.0f32,
+  gap: F32 = 0.0f32
+): LazyListState = LazyListState(
+  anchorIndex = 0u32,
+  anchorOffset = 0.0f32,
+  scrollY = 0.0f32,
+  estimatedHeight = gridViewSanitizeDim(estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT),
+  gap = gridViewSanitizeSpacing(gap),
+  measuredHeights = Buf<LazyHeightEntry>(),
+  measuredCount = 0u32,
+  measuredSum = 0.0f32,
+  pendingScrollTo = INDEX_NONE,
+  pendingScrollAlignment = ScrollAlignment.Start,
+  lastItemCount = 0u32
+)
+
+/// Binary search on sorted `measuredHeights`: returns lower-bound slot index in `[0, entries.len]`.
+private fun lazyHeightLowerBound(entries: &Buf<LazyHeightEntry>, target: U32): U64 {
+  var low = 0u64
+  var high = entries.len
+  while (low < high) decreases (high -% low) {
+    val middle = low +% ((high -% low) >> 1u64)
+    val entryOption = entries.get(middle)
+    if (entryOption == null) { break }
+    if (entryOption.index < target) {
+      low = middle +% 1u64
+    } else {
+      high = middle
+    }
+  }
+  low
+}
+
+private fun lazyHeightLookupBits(entries: &Buf<LazyHeightEntry>, index: U32): U32? {
+  val position = lazyHeightLowerBound(entries, index)
+  val entryOption = entries.get(position) ?: return null
+  if (entryOption.index == index) { Some(entryOption.heightBits) } else { null }
+}
+
+private fun lazyHeightUpsert(entries: &mut Buf<LazyHeightEntry>, index: U32, heightBits: U32) {
+  val position = lazyHeightLowerBound(entries, index)
+  val existing = entries.get(position)
+  if (existing != null && existing.index == index) {
+    if (position < entries.len) {
+      entries[position] = LazyHeightEntry(index, heightBits)
+    }
+    return
+  }
+  val oldLength = entries.len
+  var next = Buf<LazyHeightEntry>.withCapacity(oldLength +% 1u64)
+  for (i in 0u64 until position) {
+    val entry = entries.get(i)
+    if (entry != null) { next.push(entry) }
+  }
+  next.push(LazyHeightEntry(index, heightBits))
+  for (i in position until oldLength) {
+    val entry = entries.get(i)
+    if (entry != null) { next.push(entry) }
+  }
+  entries = next
+}
+
+/// Returns the cached measured height for `index`, or `estimatedHeight` if unmeasured.
+fun lazyListItemHeight(state: &LazyListState, index: U32): F32 {
+  val bitsOption = lazyHeightLookupBits(state.measuredHeights, index)
+  if (bitsOption != null) {
+    val height = bitsToF32(bitsOption)
+    if (f32IsFinite(height) && height > 0.0f32) { return height }
+  }
+  gridViewSanitizeDim(state.estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT)
+}
+
+/// O(1) estimated total content height across up to millions of items.
+fun lazyListTotalHeight(state: &LazyListState, itemCount: U32): F32 {
+  if (itemCount == 0u32) { return 0.0f32 }
+  val estimated = gridViewSanitizeDim(state.estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT)
+  val gap = gridViewSanitizeSpacing(state.gap)
+  val measuredCount = minU32(state.measuredCount, itemCount)
+  val unmeasured = itemCount -% measuredCount
+  val itemsHeight = state.measuredSum + unmeasured.toF32() * estimated
+  val gapsHeight = (itemCount -% 1u32).toF32() * gap
+  f32Max(0.0f32, itemsHeight + gapsHeight)
+}
+
+/// Records a measured height for `index`.
+/// Preserves the visible anchor `(anchorIndex, anchorOffset)` without jumping:
+/// if `index < anchorIndex`, only the estimated scrollbar `scrollY` adjusts by `newHeight - oldHeight`.
+fun lazyListRecordHeight(state: &mut LazyListState, index: U32, measuredHeight: F32): Bool {
+  if (!f32IsFinite(measuredHeight) || !(measuredHeight > 0.0f32)) { return false }
+  val newHeight = f32Max(1.0f32, measuredHeight)
+  val estimated = gridViewSanitizeDim(state.estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT)
+  var entries = state.measuredHeights.share()
+  val previousBitsOption = lazyHeightLookupBits(entries, index)
+  val hadPrevious = previousBitsOption != null
+  val oldHeight = if (previousBitsOption != null) {
+    val previous = bitsToF32(previousBitsOption)
+    if (f32IsFinite(previous) && previous > 0.0f32) { previous } else { estimated }
+  } else {
+    estimated
+  }
+  if (hadPrevious && (newHeight - oldHeight).abs() < 0.01f32) {
+    return false
+  }
+  lazyHeightUpsert(entries, index, f32ToBits(newHeight))
+  val nextCount = if (hadPrevious) { state.measuredCount } else { state.measuredCount +% 1u32 }
+  val nextSum =
+    if (hadPrevious) {
+      f32Max(0.0f32, state.measuredSum + (newHeight - oldHeight))
+    } else {
+      state.measuredSum + newHeight
+    }
+  val delta = newHeight - oldHeight
+  val nextScrollY = if (index < state.anchorIndex) {
+    f32Max(0.0f32, state.scrollY + delta)
+  } else {
+    state.scrollY
+  }
+  val nextAnchorOffset = if (index == state.anchorIndex) {
+    clampF32(state.anchorOffset, 0.0f32, newHeight + state.gap)
+  } else {
+    state.anchorOffset
+  }
+  state = state.copy(
+    anchorOffset = nextAnchorOffset,
+    scrollY = nextScrollY,
+    measuredHeights = entries,
+    measuredCount = nextCount,
+    measuredSum = nextSum
+  )
+  true
+}
+
+/// Requests scrolling so `index` becomes visible according to `alignment`.
+fun lazyListScrollToIndex(
+  state: &mut LazyListState,
+  index: U32,
+  alignmentOption: ScrollAlignment? = null
+) {
+  val alignment = alignmentOption ?: ScrollAlignment.Start
+  state = state.copy(
+    measuredHeights = state.measuredHeights.share(),
+    pendingScrollTo = index,
+    pendingScrollAlignment = alignment
+  )
+}
+
+/// Splices items at `atIndex` (removing `removedCount` and inserting `insertedCount`),
+/// shifting `anchorIndex` and cached measured heights above/after the splice so visible content stays put.
+fun lazyListSplice(
+  state: &mut LazyListState,
+  atIndex: U32,
+  removedCount: U32,
+  insertedCount: U32
+) {
+  val removalEnd = atIndex.toU64() +% removedCount.toU64()
+  val anchorU64 = state.anchorIndex.toU64()
+  var anchorRemoved = false
+  val nextAnchor = if (atIndex <= state.anchorIndex) {
+    if (anchorU64 >= removalEnd) {
+      val shiftedU64 = anchorU64 -% removedCount.toU64() +% insertedCount.toU64()
+      if (shiftedU64 > 0xffff_ffffu64) { 0xffff_ffffu32 } else { shiftedU64.truncU32() }
+    } else {
+      anchorRemoved = true
+      atIndex
+    }
+  } else {
+    state.anchorIndex
+  }
+  val nextAnchorOffset = if (anchorRemoved) { 0.0f32 } else { state.anchorOffset }
+  var newEntries = Buf<LazyHeightEntry>()
+  var newCount = 0u32
+  var newSum = 0.0f32
+  for (i in 0u64 until state.measuredHeights.len) {
+    val entryOption = state.measuredHeights.get(i)
+    if (entryOption != null) {
+      val entryIndex = entryOption.index
+      val heightBits = entryOption.heightBits
+      val indexU64 = entryIndex.toU64()
+      if (indexU64 < atIndex.toU64()) {
+        newEntries.push(LazyHeightEntry(entryIndex, heightBits))
+        newCount = newCount +% 1u32
+        newSum = newSum + bitsToF32(heightBits)
+      } else if (indexU64 >= removalEnd) {
+        val shiftedU64 = indexU64 -% removedCount.toU64() +% insertedCount.toU64()
+        if (shiftedU64 <= 0xffff_ffffu64) {
+          newEntries.push(LazyHeightEntry(shiftedU64.truncU32(), heightBits))
+          newCount = newCount +% 1u32
+          newSum = newSum + bitsToF32(heightBits)
+        }
+      }
+    }
+  }
+  val estimated = gridViewSanitizeDim(state.estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT)
+  val gap = gridViewSanitizeSpacing(state.gap)
+  val stride = estimated + gap
+  val nextScrollY = if (atIndex <= state.anchorIndex) {
+    val difference = insertedCount.toI64() -% removedCount.toI64()
+    f32Max(0.0f32, state.scrollY + difference.toF32() * stride)
+  } else {
+    state.scrollY
+  }
+  state = state.copy(
+    anchorIndex = nextAnchor,
+    anchorOffset = nextAnchorOffset,
+    scrollY = nextScrollY,
+    measuredHeights = newEntries,
+    measuredCount = newCount,
+    measuredSum = newSum
+  )
+}
+
+/// Estimates the scroll Y offset for `(anchorIndex, anchorOffset)` in O(1) for large indices.
+private fun lazyListEstimateScrollYForAnchor(
+  state: &LazyListState,
+  anchorIndex: U32,
+  anchorOffset: F32,
+  itemCount: U32,
+  viewportHeight: F32
+): F32 {
+  if (itemCount == 0u32) { return 0.0f32 }
+  val totalHeight = lazyListTotalHeight(state, itemCount)
+  val maxScroll = f32Max(0.0f32, totalHeight - viewportHeight)
+  val estimated = gridViewSanitizeDim(state.estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT)
+  val gap = gridViewSanitizeSpacing(state.gap)
+  // Exact sum when anchor is near the top; O(1) estimated stride for deep anchors
+  val rawY = if (anchorIndex <= 256u32) {
+    var accumulated = 0.0f32
+    for (i in 0u32 until anchorIndex) {
+      accumulated = accumulated + lazyListItemHeight(state, i) + gap
+    }
+    accumulated + anchorOffset
+  } else {
+    anchorIndex.toF32() * (estimated + gap) + anchorOffset
+  }
+  clampF32(rawY, 0.0f32, maxScroll)
+}
+
+/// Advances the anchored scroll position by `deltaY` (wheel or scrollbar drag).
+fun lazyListScrollBy(state: &mut LazyListState, deltaY: F32, itemCount: U32, viewportHeight: F32) {
+  if (itemCount == 0u32 || !f32IsFinite(deltaY) || deltaY.abs() < 0.0001f32) { return }
+  val totalHeight = lazyListTotalHeight(state, itemCount)
+  val maxScroll = f32Max(0.0f32, totalHeight - viewportHeight)
+  val gap = gridViewSanitizeSpacing(state.gap)
+  val estimated = gridViewSanitizeDim(state.estimatedHeight, LAZY_LIST_DEFAULT_ESTIMATED_HEIGHT)
+  val targetScroll = clampF32(state.scrollY + deltaY, 0.0f32, maxScroll)
+  val effectiveDelta = targetScroll - state.scrollY
+  if (effectiveDelta.abs() < 0.0001f32) { return }
+
+  var anchor = lazyListClampAnchorIndex(state.anchorIndex, itemCount)
+  var offset = state.anchorOffset
+
+  // Large jump (e.g. scrollbar thumb drag across 100k items): jump in O(1) via estimated stride
+  val jumpThreshold = f32Max(viewportHeight * 8.0f32, (estimated + gap) * 128.0f32)
+  if (effectiveDelta.abs() > jumpThreshold) {
+    val averageStride = f32Max(1.0f32, estimated + gap)
+    val rawIndex = f32Floor(targetScroll / averageStride)
+    val indexU32 = if (!(rawIndex >= 0.0f32)) {
+      0u32
+    } else if (rawIndex >= (itemCount -% 1u32).toF32()) {
+      itemCount -% 1u32
+    } else {
+      rawIndex.truncU32()
+    }
+    val remainder =
+      clampF32(
+        targetScroll - indexU32.toF32() * averageStride,
+        0.0f32,
+        lazyListItemHeight(state, indexU32)
+      )
+    state = state.copy(
+      anchorIndex = indexU32,
+      anchorOffset = remainder,
+      scrollY = targetScroll,
+      measuredHeights = state.measuredHeights.share()
+    )
+    return
+  }
+
+  // Incremental scroll: walk anchor forward or backward through exact item heights
+  offset = offset + effectiveDelta
+  var steps = 0u32
+  val maxSteps = 512u32
+  while (offset > 0.0f32 && anchor +% 1u32 < itemCount && steps < maxSteps) decreases (maxSteps -% steps) {
+    val stride = lazyListItemHeight(state, anchor) + gap
+    if (offset >= stride) {
+      offset = offset - stride
+      anchor = anchor +% 1u32
+      steps = steps +% 1u32
+    } else {
+      break
+    }
+  }
+  steps = 0u32
+  while (offset < 0.0f32 && anchor > 0u32 && steps < maxSteps) decreases (maxSteps -% steps) {
+    anchor = anchor -% 1u32
+    val stride = lazyListItemHeight(state, anchor) + gap
+    offset = offset + stride
+    steps = steps +% 1u32
+  }
+  if (anchor == 0u32 && offset < 0.0f32) {
+    offset = 0.0f32
+  }
+  val anchorHeight = lazyListItemHeight(state, anchor) + gap
+  offset = clampF32(offset, 0.0f32, anchorHeight)
+  val synchronizedScrollY = if (anchor == 0u32) {
+    clampF32(offset, 0.0f32, maxScroll)
+  } else {
+    targetScroll
+  }
+  state = state.copy(
+    anchorIndex = anchor,
+    anchorOffset = offset,
+    scrollY = synchronizedScrollY,
+    measuredHeights = state.measuredHeights.share()
+  )
+}
+
+/// Applies any pending `scrollToIndex` request onto `(anchorIndex, anchorOffset, scrollY)`.
+fun lazyListApplyPendingScrollTo(
+  state: &mut LazyListState,
+  itemCount: U32,
+  viewportHeight: F32
+): Bool {
+  if (state.pendingScrollTo == INDEX_NONE || itemCount == 0u32) {
+    if (state.pendingScrollTo != INDEX_NONE) {
+      state =
+        state.copy(measuredHeights = state.measuredHeights.share(), pendingScrollTo = INDEX_NONE)
+    }
+    return false
+  }
+  val target = lazyListClampAnchorIndex(state.pendingScrollTo, itemCount)
+  val alignment = state.pendingScrollAlignment
+  val gap = gridViewSanitizeSpacing(state.gap)
+  val targetHeight = lazyListItemHeight(state, target)
+
+  var nextAnchor = target
+  var nextOffset = 0.0f32
+
+  if (alignment == ScrollAlignment.Nearest) {
+    // Check if target is already visible from current anchor
+    val visibleWindow = lazyListComputeVisibleWindow(state, itemCount, viewportHeight, 0.0f32)
+    if (
+      target >= visibleWindow.firstVisible && target <= visibleWindow.lastVisible &&
+        visibleWindow.hasVisible
+    ) {
+      state =
+        state.copy(measuredHeights = state.measuredHeights.share(), pendingScrollTo = INDEX_NONE)
+      return false
+    }
+    if (target < state.anchorIndex) {
+      nextAnchor = target
+      nextOffset = 0.0f32
+    } else {
+      // Align target to End of viewport
+      var remaining = f32Max(0.0f32, viewportHeight - targetHeight)
+      nextAnchor = target
+      var backSteps = 0u32
+      while (remaining > 0.0f32 && nextAnchor > 0u32 && backSteps < 512u32) decreases (512u32 -% backSteps) {
+        val previousIndex = nextAnchor -% 1u32
+        val previousStride = lazyListItemHeight(state, previousIndex) + gap
+        if (previousStride <= remaining) {
+          remaining = remaining - previousStride
+          nextAnchor = previousIndex
+          backSteps = backSteps +% 1u32
+        } else {
+          nextAnchor = previousIndex
+          nextOffset = previousStride - remaining
+          remaining = 0.0f32
+          break
+        }
+      }
+    }
+  } else if (alignment == ScrollAlignment.End || alignment == ScrollAlignment.Center) {
+    val desiredAbove = if (alignment == ScrollAlignment.End) {
+      f32Max(0.0f32, viewportHeight - targetHeight)
+    } else {
+      f32Max(0.0f32, (viewportHeight - targetHeight) * 0.5f32)
+    }
+    var remaining = desiredAbove
+    nextAnchor = target
+    nextOffset = 0.0f32
+    var backSteps = 0u32
+    while (remaining > 0.0f32 && nextAnchor > 0u32 && backSteps < 512u32) decreases (512u32 -% backSteps) {
+      val previousIndex = nextAnchor -% 1u32
+      val previousStride = lazyListItemHeight(state, previousIndex) + gap
+      if (previousStride <= remaining) {
+        remaining = remaining - previousStride
+        nextAnchor = previousIndex
+        backSteps = backSteps +% 1u32
+      } else {
+        nextAnchor = previousIndex
+        nextOffset = previousStride - remaining
+        remaining = 0.0f32
+        break
+      }
+    }
+  } else {
+    // ScrollAlignment.Start
+    nextAnchor = target
+    nextOffset = 0.0f32
+  }
+
+  val nextScrollY =
+    lazyListEstimateScrollYForAnchor(state, nextAnchor, nextOffset, itemCount, viewportHeight)
+  state = state.copy(
+    anchorIndex = nextAnchor,
+    anchorOffset = nextOffset,
+    scrollY = nextScrollY,
+    measuredHeights = state.measuredHeights.share(),
+    pendingScrollTo = INDEX_NONE
+  )
+  true
+}
+
+private data LazyWindowInfo(
+  val startIndex: U32,
+  val endIndex: U32,
+  val firstVisible: U32,
+  val lastVisible: U32,
+  val hasVisible: Bool,
+  val aboveAnchorHeight: F32
+)
+
+internal fun lazyListComputeVisibleWindow(
+  state: &LazyListState,
+  itemCount: U32,
+  viewportHeight: F32,
+  overscanPixels: F32
+): LazyWindowInfo {
+  if (itemCount == 0u32) {
+    return LazyWindowInfo(0u32, 0u32, 0u32, 0u32, false, 0.0f32)
+  }
+  val gap = gridViewSanitizeSpacing(state.gap)
+  val overscan = gridViewSanitizeSpacing(overscanPixels)
+  val anchor = lazyListClampAnchorIndex(state.anchorIndex, itemCount)
+  val anchorOffset = f32Max(0.0f32, state.anchorOffset)
+
+  // Walk backward from anchor for overscan above viewport
+  var startIndex = anchor
+  var aboveHeight = 0.0f32
+  val needAbove = anchorOffset + overscan
+  var backSteps = 0u32
+  while (startIndex > 0u32 && aboveHeight < needAbove && backSteps < 256u32) decreases (256u32 -% backSteps) {
+    startIndex = startIndex -% 1u32
+    aboveHeight = aboveHeight + lazyListItemHeight(state, startIndex) + gap
+    backSteps = backSteps +% 1u32
+  }
+
+  // Walk forward from anchor to cover viewport + bottom overscan
+  var currentIndex = anchor
+  var covered = 0.0f32 - anchorOffset
+  var firstVisible = anchor
+  var lastVisible = anchor
+  var foundVisible = false
+  val needBelow = f32Max(1.0f32, viewportHeight) + overscan
+  var forwardSteps = 0u32
+  while (currentIndex < itemCount && covered < needBelow && forwardSteps < 512u32) decreases (512u32 -% forwardSteps) {
+    val itemHeight = lazyListItemHeight(state, currentIndex)
+    val itemTop = covered
+    val itemBottom = covered + itemHeight
+    if (itemBottom > 0.0f32 && itemTop < viewportHeight) {
+      if (!foundVisible) {
+        firstVisible = currentIndex
+        foundVisible = true
+      }
+      lastVisible = currentIndex
+    }
+    covered = covered + itemHeight + gap
+    currentIndex = currentIndex +% 1u32
+    forwardSteps = forwardSteps +% 1u32
+  }
+  val endIndex = if (currentIndex <= startIndex && itemCount > 0u32) {
+    minU32(startIndex +% 1u32, itemCount)
+  } else {
+    currentIndex
+  }
+  LazyWindowInfo(startIndex, endIndex, firstVisible, lastVisible, foundVisible, aboveHeight)
+}
+
+law lazyListAnchorScrollDelta_ignores_at_or_below(
+  measuredIndex: U32,
+  anchorIndex: U32,
+  oldHeight: U32,
+  newHeight: U32
+):
+  measuredIndex < anchorIndex ||
+  lazyListAnchorScrollDelta(measuredIndex, anchorIndex, oldHeight, newHeight) == 0i64
+  proof by simp
+
+law lazyListAnchorScreenY_invariant_under_above_resize(
+  abovePixels: U64,
+  deltaAbovePixels: U64,
+  anchorOffsetPixels: U64
+):
+  lazyListAnchorScreenY(abovePixels, anchorOffsetPixels) ==
+  lazyListAnchorScreenY(abovePixels +% deltaAbovePixels, anchorOffsetPixels)
+  proof by bv
+
+law lazyListClampAnchorIndex_in_bounds(anchor: U32, itemCount: U32):
+  itemCount == 0u32 || lazyListClampAnchorIndex(anchor, itemCount) < itemCount
+  proof by bv

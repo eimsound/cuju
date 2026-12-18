@@ -1,0 +1,208 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.text.unicode.*
+
+// Text measurement, truncation and painting through the backend-agnostic `TextRun` boundary.
+
+private fun textSizeOrDefault(scaledSize: F32): F32 =
+  if (f32IsFinite(scaledSize) && scaledSize > 0.0f32) { scaledSize } else { DEFAULT_FONT_SIZE }
+
+private fun advanceMilli(ui: &Ui, codepoint: U32, bold: Bool, monospace: Bool): U32 =
+  if (monospace) {
+    uiMonoCodepointAdvanceMilli(codepoint, ui.st.monospaceAdvances, bold)
+  } else if (bold) {
+    uiBoldCodepointAdvanceMilli(codepoint, ui.boldAdvances)
+  } else {
+    uiRegularCodepointAdvanceMilli(codepoint, ui.regularAdvances)
+  }
+
+private fun advancePx(ui: &Ui, codepoint: U32, size: F32, bold: Bool, monospace: Bool): F32 =
+  size * (advanceMilli(ui, codepoint, bold, monospace).toF32() * 0.001f32)
+
+internal fun uiMeasureTextAtSize(
+  ui: &Ui,
+  text: &String,
+  scaledSize: F32,
+  bold: Bool = false,
+  monospace: Bool = false
+): Size {
+  val size = textSizeOrDefault(scaledSize)
+  var totalThousandths = 0u64
+  for (codepoint in text.codepoints()) {
+    totalThousandths = totalThousandths +% advanceMilli(ui, codepoint, bold, monospace).toU64()
+  }
+  val totalWidth = size * (totalThousandths.toF32() * 0.001f32)
+  val lineHeight = size * 1.35f32
+  Size(totalWidth, lineHeight)
+}
+
+internal fun uiBuildTextRun(
+  ui: &Ui,
+  x: F32,
+  y: F32,
+  text: &String,
+  scaledSize: F32,
+  colorRgba8: U32,
+  bold: Bool = false,
+  monospace: Bool = false
+): TextRun {
+  val size = textSizeOrDefault(scaledSize)
+  var advances = Buf<F32>()
+  for (codepoint in text.codepoints()) {
+    advances.push(advancePx(ui, codepoint, size, bold, monospace))
+  }
+  TextRun(
+    x = x,
+    y = y,
+    text = text.share(),
+    fontSize = size,
+    colorRgba8 = colorRgba8,
+    bold = bold,
+    monospace = monospace,
+    advances = advances
+  )
+}
+
+internal fun uiPaintTextAtSize(
+  ui: &mut Ui,
+  x: F32,
+  y: F32,
+  text: &String,
+  scaledSize: F32,
+  colorRgba8: U32,
+  bold: Bool = false,
+  monospace: Bool = false
+) {
+  val run = uiBuildTextRun(ui, x, y, text, scaledSize, colorRgba8, bold, monospace)
+  var target = uiTakeTarget(ui)
+  targetDrawTextRun(target, run)
+  uiRestoreTarget(ui, target)
+}
+
+impl Ui {
+  fun measureText(
+    &this,
+    text: &String,
+    fontSize: F32,
+    monospace: Bool = false,
+    bold: Bool = false
+  ): Size = uiMeasureTextAtSize(this, text, scaledFontSize(fontSize), bold, monospace)
+
+  /// The face that `paintText` draws proportional text with, for `textDocWrapLine` and the like.
+  fun textFace(&this, bold: Bool = false): TextFace =
+    TextFace(bold, this.boldAdvances.share(), this.regularAdvances.share())
+
+  /// Width of the first `byteLimit` UTF-8 bytes of `bytes` in the current proportional face.
+  fun measureBytesPrefix(
+    &this,
+    bytes: &Bytes,
+    byteLimit: U64,
+    fontSize: F32,
+    bold: Bool = false
+  ): F32 = uiMeasureBytesPrefixWidth(bytes, byteLimit, scaledFontSize(fontSize), textFace(bold))
+
+  /// Advance of one code point, for hit-testing text that `paintText` drew with the same style.
+  fun measureCodepoint(
+    &this,
+    codepoint: U32,
+    fontSize: F32,
+    monospace: Bool = false,
+    bold: Bool = false
+  ): F32 = advancePx(this, codepoint, scaledFontSize(fontSize), bold, monospace)
+
+  fun paintText(
+    &mut this,
+    x: F32,
+    y: F32,
+    text: &String,
+    fontSize: F32,
+    colorRgba8: U32,
+    bold: Bool = false,
+    monospace: Bool = false
+  ) {
+    uiPaintTextAtSize(this, x, y, text, scaledFontSize(fontSize), colorRgba8, bold, monospace)
+  }
+
+  fun truncateText(
+    &this,
+    text: &String,
+    fontSize: F32,
+    maxWidth: F32,
+    monospace: Bool = false,
+    bold: Bool = false
+  ): String {
+    if (!(maxWidth > 0.0f32)) { return "" }
+    val size = scaledFontSize(fontSize)
+    if (measureText(text, fontSize, monospace, bold).width <= maxWidth) { return text.share() }
+    val ellipsisThousandths = advanceMilli(this, 46u32, bold, monospace).toU64() *% 3u64
+    if (size * (ellipsisThousandths.toF32() * 0.001f32) > maxWidth) { return "" }
+    val bytes = text.utf8
+    var position = 0u64
+    var accumulatedThousandths = 0u64
+    var bestEnd = 0u64
+    while (position < bytes.len) decreases (bytes.len - position) {
+      val decoded = unicodeDecodeUtf8At(bytes, position)
+      val nextPosition = if (decoded.nextPosition > position && decoded.nextPosition <= bytes.len) {
+        decoded.nextPosition
+      } else {
+        position +% 1u64
+      }
+      val nextThousandths =
+        accumulatedThousandths +% advanceMilli(this, decoded.codepoint, bold, monospace).toU64()
+      val candidateWidth = size * ((nextThousandths +% ellipsisThousandths).toF32() * 0.001f32)
+      if (candidateWidth <= maxWidth) {
+        accumulatedThousandths = nextThousandths
+        bestEnd = nextPosition
+        position = nextPosition
+      } else {
+        break
+      }
+    }
+    bestEnd = graphemeFloorBoundary(bytes, 0u64, bestEnd)
+    var output = Bytes.withCapacity(bestEnd +% 3u64)
+    if (bestEnd > 0u64) {
+      output.append(sliceBytes(bytes, ByteSpan(0u64, bestEnd)))
+    }
+    output.append(b"...")
+    String.fromUtf8(output) ?: "..."
+  }
+
+  /// Pushes a clip rect onto the active paint target for subsequent text/caret painting.
+  /// Pair with `popTextClip(opened)` using the returned flag.
+  fun pushTextClip(&mut this, bounds: Rect): Bool {
+    var target = uiTakeTarget(this)
+    val opened = targetPushTextClip(target, bounds)
+    uiRestoreTarget(this, target)
+    opened
+  }
+
+  /// Pops a clip rect previously opened by `pushTextClip`.
+  fun popTextClip(&mut this, opened: Bool) {
+    var target = uiTakeTarget(this)
+    targetPopTextClip(target, opened)
+    uiRestoreTarget(this, target)
+  }
+
+  fun paintTextClipped(
+    &mut this,
+    x: F32,
+    y: F32,
+    maxWidth: F32,
+    maxHeight: F32,
+    text: &String,
+    fontSize: F32,
+    colorRgba: U32,
+    bold: Bool = false,
+    monospace: Bool = false
+  ) {
+    if (!(maxWidth > 0.0f32) || !(maxHeight > 0.0f32)) { return }
+    val truncated = truncateText(text, fontSize, maxWidth, monospace, bold)
+    if (truncated.len == 0u64) { return }
+    val opened = pushTextClip(Rect(x, y, maxWidth, maxHeight))
+    paintText(x, y, truncated, fontSize, colorRgba, bold, monospace)
+    popTextClip(opened)
+  }
+}

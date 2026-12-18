@@ -1,0 +1,137 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.ui.*
+import self.core.ui.scrollbar.*
+
+// TextArea styling, result record and resolved theme colours.
+
+const TEXT_AREA_WRAP_FULL_THRESHOLD: U64 = 512u64
+
+/// Fluent-compatible styling options for `Ui.textArea` / `Ui.textAreaDoc`.
+/// Color fields left at `0u32` resolve automatically from the active `ThemeMode` and accent color.
+data TextAreaStyle(
+  val fontSize: F32 = 14.0f32,
+  val lineHeight: F32 = 20.0f32,
+  val paddingX: F32 = 10.0f32,
+  val paddingY: F32 = 8.0f32,
+  val background: U32 = 0u32,
+  val backgroundHover: U32 = 0u32,
+  val backgroundFocused: U32 = 0u32,
+  val backgroundDisabled: U32 = 0u32,
+  val border: U32 = 0u32,
+  val borderFocused: U32 = 0u32,
+  val borderWidth: F32 = 1.0f32,
+  val radius: F32 = 4.0f32,
+  val textColor: U32 = 0u32,
+  val placeholderColor: U32 = 0u32,
+  val disabledTextColor: U32 = 0u32,
+  val selectionBackground: U32 = 0u32,
+  val caretColor: U32 = 0u32,
+  val focusRingColor: U32 = 0u32,
+  val scrollbar: ScrollbarStyle? = null
+)
+
+data TextAreaResult(
+  val changed: Bool,
+  val focused: Bool,
+  val cursor: U64,
+  val anchor: U64,
+  val scrollX: F32,
+  val scrollY: F32,
+  val visibleFirstLine: U64,
+  val visibleLastLine: U64,
+  val lineCount: U64
+)
+
+internal data TaThemeColors(
+  val background: U32,
+  val backgroundHover: U32,
+  val backgroundFocused: U32,
+  val backgroundDisabled: U32,
+  val border: U32,
+  val borderFocused: U32,
+  val textColor: U32,
+  val placeholderColor: U32,
+  val disabledTextColor: U32,
+  val selectionBackground: U32,
+  val caretColor: U32,
+  val focusRingColor: U32
+)
+
+internal fun taResolveThemeColors(ui: &Ui, style: &TextAreaStyle): TaThemeColors {
+  val mode = ui.st.themeMode
+  val rawAccent = ui.st.accentRgba8
+  val accent = when (mode) {
+    ThemeMode.HighContrast -> 0x8ee3_f0ffu32
+    ThemeMode.Dark -> if (rgbaA(rawAccent) != 0u8) { rawAccent } else { 0x4cc2_ffffu32 }
+    ThemeMode.Light -> if (rgbaA(rawAccent) != 0u8) { rawAccent } else { 0x0067_c0ffu32 }
+  }
+  val defaultBackground = when (mode) {
+    ThemeMode.HighContrast -> 0x2020_20ffu32
+    ThemeMode.Dark -> 0xffff_ff0fu32
+    ThemeMode.Light -> 0xffff_ffb3u32
+  }
+  val defaultBackgroundHover = when (mode) {
+    ThemeMode.HighContrast -> 0x263b_50ffu32
+    ThemeMode.Dark -> 0xffff_ff15u32
+    ThemeMode.Light -> 0xf9f9_f980u32
+  }
+  val defaultBackgroundFocused = when (mode) {
+    ThemeMode.HighContrast -> 0x2020_20ffu32
+    ThemeMode.Dark -> 0x1e1e_1effu32
+    ThemeMode.Light -> 0xffff_ffffu32
+  }
+  val defaultBackgroundDisabled = when (mode) {
+    ThemeMode.HighContrast -> 0x2020_20ffu32
+    ThemeMode.Dark -> 0xffff_ff0bu32
+    ThemeMode.Light -> 0xf9f9_f94du32
+  }
+  val defaultBorder = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xffff_ff8bu32
+    ThemeMode.Light -> 0x0000_0072u32
+  }
+  val defaultText = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xffff_ffffu32
+    ThemeMode.Light -> 0x0000_00e4u32
+  }
+  val defaultPlaceholder = when (mode) {
+    ThemeMode.HighContrast -> 0x75e9_fcffu32
+    ThemeMode.Dark -> 0xffff_ff87u32
+    ThemeMode.Light -> 0x0000_0072u32
+  }
+  val defaultDisabled = when (mode) {
+    ThemeMode.HighContrast -> 0xa6a6_a6ffu32
+    ThemeMode.Dark -> 0xffff_ff5du32
+    ThemeMode.Light -> 0x0000_005cu32
+  }
+  val defaultSelectionBackground = rgbaWithAlpha(accent, 0x55u8)
+  val defaultFocusRing = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xffff_ffffu32
+    ThemeMode.Light -> 0x0000_00e4u32
+  }
+  TaThemeColors(
+    background = if (style.background != 0u32) { style.background } else { defaultBackground },
+    backgroundHover =
+      if (style.backgroundHover != 0u32) { style.backgroundHover } else { defaultBackgroundHover },
+    backgroundFocused =
+      if (style.backgroundFocused != 0u32) { style.backgroundFocused } else { defaultBackgroundFocused },
+    backgroundDisabled =
+      if (style.backgroundDisabled != 0u32) { style.backgroundDisabled } else { defaultBackgroundDisabled },
+    border = if (style.border != 0u32) { style.border } else { defaultBorder },
+    borderFocused = if (style.borderFocused != 0u32) { style.borderFocused } else { accent },
+    textColor = if (style.textColor != 0u32) { style.textColor } else { defaultText },
+    placeholderColor =
+      if (style.placeholderColor != 0u32) { style.placeholderColor } else { defaultPlaceholder },
+    disabledTextColor =
+      if (style.disabledTextColor != 0u32) { style.disabledTextColor } else { defaultDisabled },
+    selectionBackground =
+      if (style.selectionBackground != 0u32) { style.selectionBackground } else { defaultSelectionBackground },
+    caretColor = if (style.caretColor != 0u32) { style.caretColor } else { defaultText },
+    focusRingColor =
+      if (style.focusRingColor != 0u32) { style.focusRingColor } else { defaultFocusRing }
+  )
+}

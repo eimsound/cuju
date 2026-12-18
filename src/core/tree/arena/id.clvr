@@ -1,0 +1,86 @@
+package cuju
+
+import self.core.foundation.*
+public import self.core.foundation.{
+  FNV1A_OFFSET_64,
+  FNV1A_PRIME_64,
+  FOLDHASH_MIX_64,
+  FOLDHASH_MUL_64,
+  NODE_NONE,
+  foldHash64,
+  widgetIdMixIndex,
+  widgetIdMixKey,
+  widgetIdMixU64
+}
+
+// Widget identity: byte/string hashing and the id stack.
+
+data IdStack(val stack: Buf<U64>)
+
+fun widgetIdMixBytes(parentId: U64, tag: &Bytes): U64 {
+  var hash = (parentId ^ 0x5441_475f_4d49_5833u64) *% FNV1A_PRIME_64
+  for (i in 0u64 until tag.len) {
+    hash = (hash ^ tag[i].toU64()) *% FNV1A_PRIME_64
+  }
+  foldHash64(hash ^ tag.len)
+}
+
+fun widgetIdMixTag(parentId: U64, tag: &String): U64 {
+  val utf8 = tag.utf8
+  widgetIdMixBytes(parentId, utf8)
+}
+
+// The default is `FNV1A_OFFSET_64` written out: Clever 0.2.1 cannot resolve a constant in a default argument when
+// the function is reached from another entry file. `arenaSmoke` checks that the two agree.
+fun idStackNew(rootSeed: U64 = 0xcbf2_9ce4_8422_2325u64): IdStack {
+  var stack = Buf<U64>()
+  stack.push(rootSeed)
+  IdStack(stack)
+}
+
+fun idStackDepth(idStack: &IdStack): U64 = idStack.stack.len
+
+fun idStackCurrent(idStack: &IdStack): U64 =
+  if (idStack.stack.len == 0u64) {
+    FNV1A_OFFSET_64
+  } else {
+    idStack.stack[idStack.stack.len - 1u64]
+  }
+
+fun idStackPushRaw(idStack: &mut IdStack, nextId: U64): U64 {
+  idStack.stack.push(nextId)
+  nextId
+}
+
+fun idStackPushTag(idStack: &mut IdStack, tag: &String): U64 =
+  idStackPushRaw(idStack, widgetIdMixTag(idStackCurrent(idStack), tag))
+
+fun idStackPushKey(idStack: &mut IdStack, itemKey: U64): U64 =
+  idStackPushRaw(idStack, widgetIdMixKey(idStackCurrent(idStack), itemKey))
+
+fun idStackPushIndex(idStack: &mut IdStack, index: U32): U64 =
+  idStackPushRaw(idStack, widgetIdMixIndex(idStackCurrent(idStack), index))
+
+fun idStackPop(idStack: &mut IdStack): Bool {
+  if (idStack.stack.len <= 1u64) { return false }
+  val newLength = idStack.stack.len - 1u64
+  idStack.stack.truncate(newLength)
+  true
+}
+
+law idStack_push_pop_balanced(seed: U64, nextId: U64):
+  {
+    var idStack = idStackNew(seed)
+    val _ = idStackPushRaw(idStack, nextId)
+    val popped = idStackPop(idStack)
+    popped && idStackDepth(idStack) == 1u64 && idStackCurrent(idStack) == seed
+  }
+  proof by simp
+
+law idStack_pop_root_no_underflow(seed: U64):
+  {
+    var idStack = idStackNew(seed)
+    val popped = idStackPop(idStack)
+    !popped && idStackDepth(idStack) == 1u64 && idStackCurrent(idStack) == seed
+  }
+  proof by simp

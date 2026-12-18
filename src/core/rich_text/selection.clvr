@@ -1,0 +1,471 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+
+// Selection model shared by the paragraphs of a SelectionArea.
+
+@derive(Eq, Show)
+data SelectionPos(val participantIndex: U32, val offset: U64)
+
+data SelectionParticipantRecord(
+  val id: String,
+  val text: String,
+  val copyText: String,
+  val bounds: Rect,
+  val fontSize: F32,
+  val lineHeight: F32,
+  val maxWidth: F32,
+  val excluded: Bool,
+  val atomic: Bool = false,
+  val isRtl: Bool = false,
+  val face: TextFace? = null
+)
+
+data SelectionAreaState(
+  val hasSelection: Bool,
+  val anchorParticipant: U32,
+  val anchorOffset: U64,
+  val focusParticipant: U32,
+  val focusOffset: U64,
+  val dragging: Bool,
+  val dragGranularity: DragGranularity,
+  val dragAnchorParticipant: U32,
+  val dragAnchorLow: U64,
+  val dragAnchorHigh: U64,
+  val focused: Bool,
+  val excludeDepth: U32,
+  val lastCopied: String,
+  val participants: Buf<SelectionParticipantRecord>,
+  val previousParticipants: Buf<SelectionParticipantRecord>,
+  val areaNodeId: U64 = 0u64
+)
+
+fun selectionAreaStateNew(): SelectionAreaState = SelectionAreaState(
+  hasSelection = false,
+  anchorParticipant = 0u32,
+  anchorOffset = 0u64,
+  focusParticipant = 0u32,
+  focusOffset = 0u64,
+  dragging = false,
+  dragGranularity = DragGranularity.Char,
+  dragAnchorParticipant = 0u32,
+  dragAnchorLow = 0u64,
+  dragAnchorHigh = 0u64,
+  focused = false,
+  excludeDepth = 0u32,
+  lastCopied = "",
+  participants = Buf<SelectionParticipantRecord>(),
+  previousParticipants = Buf<SelectionParticipantRecord>(),
+  areaNodeId = 0u64
+)
+
+@noabort
+fun selectionPosCompare(
+  firstParticipant: U32,
+  firstOffset: U64,
+  secondParticipant: U32,
+  secondOffset: U64
+): I32 =
+  if (firstParticipant < secondParticipant) {
+    -1i32
+  } else if (firstParticipant > secondParticipant) {
+    1i32
+  } else if (firstOffset < secondOffset) {
+    -1i32
+  } else if (firstOffset > secondOffset) {
+    1i32
+  } else {
+    0i32
+  }
+
+@noabort
+fun selectionAreaHasSelection(state: &SelectionAreaState): Bool =
+  state.hasSelection &&
+  (state.anchorParticipant != state.focusParticipant || state.anchorOffset != state.focusOffset)
+
+fun selectionAreaClear(state: &mut SelectionAreaState) {
+  state = state.copy(
+    hasSelection = false,
+    anchorParticipant = 0u32,
+    anchorOffset = 0u64,
+    focusParticipant = 0u32,
+    focusOffset = 0u64,
+    dragging = false
+  )
+}
+
+private fun selActiveList(state: &SelectionAreaState): Buf<SelectionParticipantRecord> =
+  if (state.participants.len > 0u64) { state.participants.share() } else { state.previousParticipants.share() }
+
+fun selectionAreaSelectAll(state: &mut SelectionAreaState) {
+  val list = selActiveList(state)
+  var foundFirst = false
+  var firstIndex = 0u32
+  var lastIndex = 0u32
+  var lastLength = 0u64
+  for (i in 0u64 until list.len) {
+    val participant = list[i].share()
+    if (!participant.excluded) {
+      if (!foundFirst) {
+        firstIndex = i.truncU32()
+        foundFirst = true
+      }
+      lastIndex = i.truncU32()
+      lastLength = participant.text.utf8.len
+    }
+  }
+  if (!foundFirst) {
+    selectionAreaClear(state)
+    return
+  }
+  state = state.copy(
+    hasSelection = true,
+    anchorParticipant = firstIndex,
+    anchorOffset = 0u64,
+    focusParticipant = lastIndex,
+    focusOffset = lastLength
+  )
+}
+
+// Where the participant a selection end lies in is now; null when it was not built this frame.
+private fun selFollowPart(
+  now: &Buf<SelectionParticipantRecord>,
+  before: &Buf<SelectionParticipantRecord>,
+  participant: U32
+): U32? {
+  if (participant.toU64() >= before.len) { return null }
+  val id = before[participant.toU64()].id.share()
+  if (participant.toU64() < now.len && now[participant.toU64()].id == id) { return Some(participant) }
+  for (i in 0u64 until now.len) {
+    if (now[i].id == id) { return Some(i.truncU32()) }
+  }
+  null
+}
+
+// Keeps the selection on the same participants when a list built other ones than last frame;
+// drops it when one of its ends is no longer built. Returns whether it changed.
+internal fun selFollowParticipants(
+  state: &mut SelectionAreaState,
+  before: &Buf<SelectionParticipantRecord>
+): Bool {
+  if (!state.hasSelection || before.len == 0u64) { return false }
+  val anchor = selFollowPart(state.participants, before, state.anchorParticipant)
+  val focus = selFollowPart(state.participants, before, state.focusParticipant)
+  if (anchor == null || focus == null) {
+    selectionAreaClear(state)
+    return true
+  }
+  if (anchor == state.anchorParticipant && focus == state.focusParticipant) { return false }
+  val dragAnchor = selFollowPart(state.participants, before, state.dragAnchorParticipant) ?: anchor
+  state = state.copy(
+    anchorParticipant = anchor,
+    focusParticipant = focus,
+    dragAnchorParticipant = dragAnchor
+  )
+  true
+}
+
+fun selectionAreaSelectedText(state: &SelectionAreaState): String {
+  if (!selectionAreaHasSelection(state)) { return "" }
+  val list = selActiveList(state)
+  if (list.len == 0u64) { return "" }
+  val comparison = selectionPosCompare(
+    state.anchorParticipant,
+    state.anchorOffset,
+    state.focusParticipant,
+    state.focusOffset
+  )
+  val startParticipant =
+    if (comparison <= 0i32) { state.anchorParticipant } else { state.focusParticipant }
+  val startOffset = if (comparison <= 0i32) { state.anchorOffset } else { state.focusOffset }
+  val endParticipant =
+    if (comparison <= 0i32) { state.focusParticipant } else { state.anchorParticipant }
+  val endOffset = if (comparison <= 0i32) { state.focusOffset } else { state.anchorOffset }
+
+  var output = Bytes()
+  var wroteAny = false
+  var index = startParticipant.toU64()
+  val endIndex = endParticipant.toU64()
+  while (index <= endIndex && index < list.len) decreases ((endIndex -% index) +% 1u64) {
+    val participant = list[index].share()
+    if (!participant.excluded) {
+      val participantBytes = participant.text.utf8
+      val low = if (index == startParticipant.toU64()) { utf8ClampBoundary(
+        participantBytes,
+        startOffset
+      ) } else { 0u64 }
+      val high = if (index == endIndex) { utf8ClampBoundary(
+        participantBytes,
+        endOffset
+      ) } else { participantBytes.len }
+      if (participant.atomic) {
+        val spanned = (index > startParticipant.toU64() && index < endIndex) || high > low
+        if (spanned) {
+          val payload =
+            if (participant.copyText.len > 0u64) { participant.copyText.utf8 } else { participantBytes }
+          if (payload.len > 0u64) {
+            if (wroteAny) {
+              output.push(10u8)
+            }
+            output.append(payload)
+            wroteAny = true
+          }
+        }
+      } else if (high > low || (participant.copyText.len > 0u64 && low == 0u64 && high == participantBytes.len)) {
+        if (wroteAny) {
+          output.push(10u8)
+        }
+        if (low == 0u64 && high == participantBytes.len && participant.copyText.len > 0u64) {
+          output.append(participant.copyText.utf8)
+        } else if (high > low) {
+          output.append(sliceBytes(participantBytes, ByteSpan(low, high -% low)))
+        }
+        wroteAny = true
+      }
+    }
+    index = index +% 1u64
+  }
+  String.fromUtf8(output) ?: ""
+}
+
+internal fun selWrapParagraphLines(
+  bytes: &Bytes,
+  maxWidth: F32,
+  fontSize: F32,
+  face: TextFace? = null
+): Buf<ByteSpan> {
+  var rows = Buf<ByteSpan>()
+  var lineStart = 0u64
+  var i = 0u64
+  while (i <= bytes.len) decreases ((bytes.len -% i) +% 1u64) {
+    val atEnd = i == bytes.len
+    val isNewline = !atEnd && bytes[i] == 10u8
+    if (atEnd || isNewline) {
+      val paragraphLength = i -% lineStart
+      if (paragraphLength == 0u64) {
+        rows.push(ByteSpan(lineStart, 0u64))
+      } else {
+        val slice = sliceBytes(bytes, ByteSpan(lineStart, paragraphLength))
+        val wrapped = textDocWrapLine(slice, maxWidth, fontSize, face.share())
+        for (rowIndex in 0u64 until wrapped.len) {
+          val rowSpan = wrapped[rowIndex]
+          rows.push(ByteSpan(lineStart +% rowSpan.offset, rowSpan.length))
+        }
+      }
+      lineStart = i +% 1u64
+    }
+    i = i +% 1u64
+  }
+  if (rows.len == 0u64) {
+    rows.push(ByteSpan(0u64, 0u64))
+  }
+  rows
+}
+
+internal fun selWidestRow(
+  bytes: &Bytes,
+  rows: &Buf<ByteSpan>,
+  fontSize: F32,
+  face: TextFace? = null
+): F32 {
+  var maxWidth = 0.0f32
+  for (rowIndex in 0u64 until rows.len) {
+    val span = rows[rowIndex]
+    val rowWidth =
+      textDocMeasureSliceWidth(
+        bytes,
+        span.offset,
+        span.offset +% span.length,
+        fontSize,
+        face.share()
+      )
+    if (rowWidth > maxWidth) { maxWidth = rowWidth }
+  }
+  maxWidth
+}
+
+internal fun selHitTestParticipantOffset(
+  participant: &SelectionParticipantRecord,
+  pointerX: F32,
+  pointerY: F32
+): U64 {
+  val participantBytes = participant.text.utf8
+  if (participantBytes.len == 0u64) { return 0u64 }
+  if (pointerY < participant.bounds.y) { return 0u64 }
+  if (pointerY >= participant.bounds.y + participant.bounds.height) { return participantBytes.len }
+  if (participant.atomic) {
+    val middleX = participant.bounds.x + participant.bounds.width * 0.5f32
+    return if (participant.isRtl) {
+      if (pointerX > middleX) { 0u64 } else { participantBytes.len }
+    } else {
+      if (pointerX < middleX) { 0u64 } else { participantBytes.len }
+    }
+  }
+  val rows = selWrapParagraphLines(
+    participantBytes,
+    participant.maxWidth,
+    participant.fontSize,
+    participant.face.share()
+  )
+  if (rows.len == 0u64) { return 0u64 }
+  val relativeY = f32Max(0.0f32, pointerY - participant.bounds.y)
+  val lineHeight =
+    if (participant.lineHeight > 1.0f32) { participant.lineHeight } else { participant.fontSize * 1.4f32 }
+  val rawRow = f32Floor(relativeY / lineHeight).truncU64()
+  val rowIndex = if (rawRow < rows.len) { rawRow } else { rows.len -% 1u64 }
+  val span = rows[rowIndex]
+  val relativeX =
+    if (participant.isRtl) {
+      (participant.bounds.x + participant.bounds.width) - pointerX
+    } else {
+      pointerX - participant.bounds.x
+    }
+  textDocHitTestLineX(
+    participantBytes,
+    span.offset,
+    span.offset +% span.length,
+    relativeX,
+    participant.fontSize,
+    participant.face.share()
+  )
+}
+
+internal fun selResolvePointerInList(
+  list: &Buf<SelectionParticipantRecord>,
+  pointerX: F32,
+  pointerY: F32,
+  requireHit: Bool
+): SelectionPos? {
+  var bestIndex = NODE_NONE
+  var bestDistanceY = 1_000_000_000.0f32
+  for (i in 0u64 until list.len) {
+    val participant = list[i].share()
+    if (!participant.excluded) {
+      if (rectContains(participant.bounds, pointerX, pointerY)) {
+        val offset = selHitTestParticipantOffset(participant, pointerX, pointerY)
+        return SelectionPos(i.truncU32(), offset)
+      }
+      if (!requireHit) {
+        val centerY = participant.bounds.y + participant.bounds.height * 0.5f32
+        val distanceY = if (pointerY >= centerY) { pointerY - centerY } else { centerY - pointerY }
+        if (distanceY < bestDistanceY) {
+          bestDistanceY = distanceY
+          bestIndex = i.truncU32()
+        }
+      }
+    }
+  }
+  if (bestIndex == NODE_NONE || bestIndex.toU64() >= list.len) { return null }
+  val participant = list[bestIndex.toU64()].share()
+  val offset = selHitTestParticipantOffset(participant, pointerX, pointerY)
+  SelectionPos(bestIndex, offset)
+}
+
+internal fun selParticipantRange(
+  state: &SelectionAreaState,
+  participantIndex: U32,
+  textLength: U64
+): ByteSpan {
+  if (!selectionAreaHasSelection(state)) { return ByteSpan(0u64, 0u64) }
+  val comparison = selectionPosCompare(
+    state.anchorParticipant,
+    state.anchorOffset,
+    state.focusParticipant,
+    state.focusOffset
+  )
+  val startParticipant =
+    if (comparison <= 0i32) { state.anchorParticipant } else { state.focusParticipant }
+  val startOffset = if (comparison <= 0i32) { state.anchorOffset } else { state.focusOffset }
+  val endParticipant =
+    if (comparison <= 0i32) { state.focusParticipant } else { state.anchorParticipant }
+  val endOffset = if (comparison <= 0i32) { state.focusOffset } else { state.anchorOffset }
+  if (participantIndex < startParticipant || participantIndex > endParticipant) {
+    return ByteSpan(0u64, 0u64)
+  }
+  val low =
+    if (participantIndex == startParticipant) {
+      if (startOffset <= textLength) { startOffset } else { textLength }
+    } else {
+      0u64
+    }
+  val high =
+    if (participantIndex == endParticipant) {
+      if (endOffset <= textLength) { endOffset } else { textLength }
+    } else {
+      textLength
+    }
+  if (high <= low) { ByteSpan(0u64, 0u64) } else { ByteSpan(low, high -% low) }
+}
+
+internal fun selNextNonExcludedPart(list: &Buf<SelectionParticipantRecord>, fromIndex: U32): U32? {
+  var i = fromIndex.toU64() +% 1u64
+  while (i < list.len) decreases (list.len -% i) {
+    if (!list[i].excluded) { return i.truncU32() }
+    i = i +% 1u64
+  }
+  null
+}
+
+internal fun selPrevNonExcludedPart(list: &Buf<SelectionParticipantRecord>, fromIndex: U32): U32? {
+  if (fromIndex == 0u32) { return null }
+  var i = fromIndex.toU64() -% 1u64
+  while (true) decreases (i) {
+    if (i < list.len && !list[i].excluded) { return i.truncU32() }
+    if (i == 0u64) { break }
+    i = i -% 1u64
+  }
+  null
+}
+
+// Click count to granularity; atomic participants have no words, so a double click takes them whole.
+internal fun selClickGranularity(clicks: U32, atomic: Bool): DragGranularity =
+  if (clicks >= 3u32 || (clicks == 2u32 && atomic)) {
+    DragGranularity.Line
+  } else if (clicks == 2u32) {
+    DragGranularity.Word
+  } else {
+    DragGranularity.Char
+  }
+
+// Range around `offset` that a click of this granularity selects (empty for a single click).
+internal fun selClickRange(bytes: &Bytes, offset: U64, granularity: DragGranularity): ByteSpan =
+  when (granularity) {
+    DragGranularity.Line -> ByteSpan(0u64, bytes.len)
+    DragGranularity.Word -> textDocWordRangeAt(bytes, offset)
+    DragGranularity.Char -> ByteSpan(offset, 0u64)
+  }
+
+// Start a new selection covering `range` of one participant; drags extend from that range.
+internal fun selBeginSelection(
+  state: &mut SelectionAreaState,
+  participant: U32,
+  range: ByteSpan,
+  granularity: DragGranularity,
+  dragging: Bool,
+  focused: Bool
+) {
+  val end = range.offset +% range.length
+  state = state.copy(
+    hasSelection = true,
+    anchorParticipant = participant,
+    anchorOffset = range.offset,
+    focusParticipant = participant,
+    focusOffset = end,
+    dragging = dragging,
+    dragGranularity = granularity,
+    dragAnchorParticipant = participant,
+    dragAnchorLow = range.offset,
+    dragAnchorHigh = end,
+    focused = focused
+  )
+}
+
+internal fun selAddParticipant(state: &mut SelectionAreaState, record: SelectionParticipantRecord) {
+  var participants = state.participants.share()
+  participants.push(record)
+  state = state.copy(participants = participants)
+}

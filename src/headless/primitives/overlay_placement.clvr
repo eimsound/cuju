@@ -1,0 +1,155 @@
+package cuju
+
+import self.core.*
+
+// Overlay placement: anchor-relative rectangles flipped and clamped into the viewport.
+
+@derive(Eq, Show)
+enum OverlaySide: U32 {
+  Bottom = 0,
+  Top = 1,
+  Left = 2,
+  Right = 3
+}
+
+@derive(Eq)
+data OverlayRectResult(
+  val x: I32,
+  val y: I32,
+  val width: I32,
+  val height: I32,
+  val resolvedSide: OverlaySide
+)
+
+@noabort
+private fun clampI64ToI32(value: I64, low: I64, high: I64): I32 {
+  val clamped = if (high <= low) {
+    low
+  } else if (value < low) {
+    low
+  } else if (value > high) {
+    high
+  } else {
+    value
+  }
+  if (clamped < -2147483648i64) {
+    -2147483648i32
+  } else if (clamped > 2147483647i64) {
+    2147483647i32
+  } else {
+    clamped.truncI32()
+  }
+}
+
+@noabort
+fun computeOverlayRect(
+  anchorX: I32,
+  anchorY: I32,
+  anchorWidth: I32,
+  anchorHeight: I32,
+  overlayWidth: I32,
+  overlayHeight: I32,
+  viewportWidth: I32,
+  viewportHeight: I32,
+  preferredSide: OverlaySide
+): OverlayRectResult {
+  val viewportWidthI64 = if (viewportWidth < 0i32) { 0i64 } else { viewportWidth.toI64() }
+  val viewportHeightI64 = if (viewportHeight < 0i32) { 0i64 } else { viewportHeight.toI64() }
+  val overlayWidthI64 = if (overlayWidth < 0i32) { 0i64 } else { overlayWidth.toI64() }
+  val overlayHeightI64 = if (overlayHeight < 0i32) { 0i64 } else { overlayHeight.toI64() }
+  val anchorXI64 = anchorX.toI64()
+  val anchorYI64 = anchorY.toI64()
+  val anchorWidthI64 = if (anchorWidth < 0i32) { 0i64 } else { anchorWidth.toI64() }
+  val anchorHeightI64 = if (anchorHeight < 0i32) { 0i64 } else { anchorHeight.toI64() }
+
+  var side = preferredSide
+  var rawX = anchorXI64
+  var rawY = anchorYI64
+
+  when (preferredSide) {
+    OverlaySide.Bottom -> {
+      val belowY = anchorYI64 +% anchorHeightI64
+      val aboveY = anchorYI64 -% overlayHeightI64
+      if (belowY +% overlayHeightI64 > viewportHeightI64 && aboveY >= 0i64) {
+        side = OverlaySide.Top
+        rawY = aboveY
+      } else {
+        rawY = belowY
+      }
+    }
+    OverlaySide.Top -> {
+      val aboveY = anchorYI64 -% overlayHeightI64
+      val belowY = anchorYI64 +% anchorHeightI64
+      if (aboveY < 0i64 && belowY +% overlayHeightI64 <= viewportHeightI64) {
+        side = OverlaySide.Bottom
+        rawY = belowY
+      } else {
+        rawY = aboveY
+      }
+    }
+    OverlaySide.Left -> {
+      val leftX = anchorXI64 -% overlayWidthI64
+      val rightX = anchorXI64 +% anchorWidthI64
+      if (leftX < 0i64 && rightX +% overlayWidthI64 <= viewportWidthI64) {
+        side = OverlaySide.Right
+        rawX = rightX
+      } else {
+        rawX = leftX
+      }
+    }
+    OverlaySide.Right -> {
+      val rightX = anchorXI64 +% anchorWidthI64
+      val leftX = anchorXI64 -% overlayWidthI64
+      if (rightX +% overlayWidthI64 > viewportWidthI64 && leftX >= 0i64) {
+        side = OverlaySide.Left
+        rawX = leftX
+      } else {
+        rawX = rightX
+      }
+    }
+  }
+
+  val maxX =
+    if (viewportWidthI64 >= overlayWidthI64) { viewportWidthI64 -% overlayWidthI64 } else { 0i64 }
+  val maxY =
+    if (viewportHeightI64 >= overlayHeightI64) { viewportHeightI64 -% overlayHeightI64 } else { 0i64 }
+  val finalX = clampI64ToI32(rawX, 0i64, maxX)
+  val finalY = clampI64ToI32(rawY, 0i64, maxY)
+  OverlayRectResult(finalX, finalY, overlayWidthI64.truncI32(), overlayHeightI64.truncI32(), side)
+}
+
+law computeOverlayRect_fits_viewport(
+  anchorX: I32,
+  anchorY: I32,
+  anchorWidth: I32,
+  anchorHeight: I32,
+  overlayWidth: I32,
+  overlayHeight: I32,
+  viewportWidth: I32,
+  viewportHeight: I32,
+  side: OverlaySide
+):
+  {
+    val result = computeOverlayRect(
+      anchorX,
+      anchorY,
+      anchorWidth,
+      anchorHeight,
+      overlayWidth,
+      overlayHeight,
+      viewportWidth,
+      viewportHeight,
+      side
+    )
+    viewportWidth < 0i32 || viewportHeight < 0i32 || overlayWidth < 0i32 || overlayHeight < 0i32 ||
+      overlayWidth > viewportWidth || overlayHeight > viewportHeight ||
+      (
+        result.x >= 0i32 && result.y >= 0i32 &&
+          result.x.toI64() +% result.width.toI64() <= viewportWidth.toI64() &&
+          result.y.toI64() +% result.height.toI64() <= viewportHeight.toI64()
+      )
+  }
+  proof by
+    cases side
+    simp
+    bv

@@ -1,0 +1,27 @@
+[package]
+name = "cuju-testing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Not the workspace's "MIT": its Clever software renderer (`clever/src/software_renderer/`)
+# contains translations of functions of the Fuju-derived `shaders/wgsl/cuju.wgsl` and ports of
+# Fuju's CPU rasterizer, blur and path-packing code (Apache-2.0). Cuju's own code in this crate
+# stays MIT; see THIRD-PARTY-NOTICES.md, sections 1.1 and 1.5.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+
+[features]
+default = []
+static-app = ["cuju-abi/static-app"]
+
+[dependencies]
+cuju-platform.workspace = true
+cuju-abi.workspace = true
+png.workspace = true
+
+[build-dependencies]
+cuju-clever-build.workspace = true
+
+[dev-dependencies]
+cuju-testing = { path = ".", features = ["static-app"] }
+cuju-vulkan.workspace = true

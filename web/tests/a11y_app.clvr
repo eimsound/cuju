@@ -1,0 +1,154 @@
+package a11y_app
+
+import cuju.*
+import cuju.basic.*
+
+// App of the `a11y` suite in `e2e_chromium.py`: a bar that paints its own buttons, painted
+// controls, native text fields, siblings that trade places, and a button that stops painting itself.
+
+data AppModel(
+  val depth: U32,
+  val clicks: U32,
+  val level: F32,
+  val swapped: Bool,
+  val rtl: Bool,
+  val flat: Bool
+)
+
+fun appInit(): AppModel =
+  AppModel(depth = 2u32, clicks = 0u32, level = 30.0f32, swapped = false, rtl = false, flat = false)
+
+private fun writeFlag(out: &mut Buf<U8>, flag: Bool) {
+  writeU8(out, if (flag) { 1u8 } else { 0u8 })
+}
+
+fun appEncodeState(m: &AppModel, out: &mut Buf<U8>) {
+  out.clear()
+  writeU32Le(out, m.depth)
+  writeU32Le(out, m.clicks)
+  writeU32Le(out, f32ToBits(m.level))
+  writeFlag(out, m.swapped)
+  writeFlag(out, m.rtl)
+  writeFlag(out, m.flat)
+}
+
+fun appDecodeState(bytes: &Slice<U8>): AppModel? {
+  if (bytes.len != 15u64) { return null }
+  Some(
+    AppModel(
+      depth = bytes.loadLe32(0u64),
+      clicks = bytes.loadLe32(4u64),
+      level = bitsToF32(bytes.loadLe32(8u64)),
+      swapped = bytes[12u64] != 0u8,
+      rtl = bytes[13u64] != 0u8,
+      flat = bytes[14u64] != 0u8
+    )
+  )
+}
+
+impl Ui {
+  fun paintFace(&mut this, rect: Rect, label: String, disabled: Bool) {
+    val _q = paintQuad(rect, 0xddddddffu32, 0u32, 0.0f32, 4.0f32)
+    val ink = if (disabled) { 0x999999ffu32 } else { 0x111111ffu32 }
+    paintText(rect.x + 10.0f32, rect.y + 9.0f32, label, 14.0f32, ink, false)
+  }
+
+  // Draws into the container's paint node: only its accessibility node exists on its own.
+  fun bareButton(&mut this, label: String, disabled: Bool): Bool {
+    val rect = allocRect(90.0f32, 32.0f32)
+    val clk = headlessClickable(label.share(), rect, disabled, A11yRole.Button, label.share())
+    paintFace(rect, label, disabled)
+    clk.clicked
+  }
+
+  // A `bareButton` while `flat`, else with a paint node. The accessibility node is the same.
+  fun morphButton(&mut this, flat: Bool): Bool {
+    val rect = allocRect(90.0f32, 32.0f32)
+    val clk = headlessClickable("morph", rect, false, A11yRole.Button, "Morph")
+    val opened = !flat && beginPaintNode(clk.nodeId, rect, b"morph")
+    paintFace(rect, "Morph", false)
+    if (opened) { endPaintNode() }
+    clk.clicked
+  }
+
+  // Drawn like the closed combo box of a design system: a button with a value.
+  fun closedPicker(&mut this) {
+    val rect = allocRect(90.0f32, 32.0f32)
+    val nodeId = childId("fruit")
+    pushA11yNode(nodeId, A11yRole.Button, A11Y_FLAG_DISABLED, rect, "Fruit", "Apple")
+    paintFace(rect, "Apple", true)
+  }
+
+  // Controls that answer to clicks in their own way. Returns how many clicks they got.
+  fun otherControls(&mut this): U32 {
+    var clicks = 0u32
+    val _i = menuItem("item", "Item") { clicks = clicks +% 1u32 }
+    val rect = allocRect(90.0f32, 32.0f32)
+    val repeat = headlessRepeatButton("repeat", rect, 16u32, a11yLabel = "Repeat")
+    paintFace(rect, "Repeat", false)
+    var spans = Buf<RichTextSpan>()
+    spans.push(richSpan("Read "))
+    spans.push(richHyperlinkSpan("the docs", "docs"))
+    val text = richText("text", spans)
+    if (text.clickedLinkId.len > 0u64) { clicks = clicks +% 1u32 }
+    clicks +% repeat.ticks
+  }
+
+  fun appView(&mut this, m: &mut AppModel) {
+    var next = m.share()
+    column(Style(id = "root", pad = 16.0f32, gap = 12.0f32, width = availableWidth())) {
+      label("state", "clicks ${m.clicks} depth ${m.depth} level ${m.level.truncI32()}")
+      row(Style(id = "bar", gap = 8.0f32)) {
+        label("bar.title", "Bar title")
+        if (bareButton("Back", m.depth == 0u32)) { next = next.copy(depth = m.depth -% 1u32) }
+        val _q = textField("search", placeholder = "Search", width = 120.0f32)
+        if (bareButton("Forward", false)) { next = next.copy(clicks = m.clicks +% 1u32) }
+      }
+      row(Style(id = "actions", gap = 8.0f32)) {
+        val _add = button("add", "Add") { next = next.copy(clicks = m.clicks +% 1u32) }
+        val _rtl = button("rtl", "Flip") { next = next.copy(rtl = !m.rtl) }
+        val _off = button("off", "Off", enabled = false) {
+          next = next.copy(clicks = m.clicks +% 100u32)
+        }
+      }
+      row(Style(id = "pair", gap = 8.0f32)) {
+        val order = if (m.swapped) { b"BA" } else { b"AB" }
+        for (c in order) {
+          val name = if (c == 65u8) { "Swap A" } else { "Swap B" }
+          box(name.share(), Style(pad = 4.0f32)) {
+            val _sw = button(name.share(), name) { next = next.copy(swapped = !m.swapped) }
+          }
+        }
+      }
+      val lv = slider("level", m.level)
+      if (lv != m.level) { next = next.copy(level = lv) }
+      withDirection(m.rtl) {
+        val _n = textField("name", placeholder = "Your name")
+        val _s = textField("secret", placeholder = "Password", password = true)
+        val _r = textField("fixed", initialText = "Fixed", readOnly = true)
+        val _d = textField("closed", initialText = "Closed", enabled = false)
+      }
+      val others = otherControls()
+      if (others > 0u32) { next = next.copy(clicks = m.clicks +% others) }
+      row(Style(id = "morphs", gap = 8.0f32)) {
+        if (morphButton(m.flat)) { next = next.copy(clicks = m.clicks +% 1u32) }
+        val _fl = button("flat", "Flat") { next = next.copy(flat = !m.flat) }
+        closedPicker()
+      }
+    }
+    m = next
+  }
+}
+
+fun main(io: Io, host: &mut CujuHost): U8 {
+  val (_, _, _, _, _, _, _, _) = io
+  val cfg = cujuAppConfig(title = "a11y_app", appId = "org.cuju.a11y_app")
+  cujuHostRun(
+    host,
+    cfg,
+    appInit(),
+    onRestore = { raw -> appDecodeState(raw) },
+    onSave = { m, out -> appEncodeState(m, out) },
+    view = { m -> appView(m) }
+  )
+}

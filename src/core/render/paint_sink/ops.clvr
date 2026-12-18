@@ -1,0 +1,264 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Draw, clip, layer, transform and resource operations of the PaintSink.
+
+fun psFillQuad(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  bounds: Rect,
+  background: ColorF32,
+  borderColor: ColorF32,
+  borderWidths: Edges,
+  radii: CornerRadii
+) {
+  encodePaintOp(output, PaintOp.FillQuad(bounds, background, borderColor, borderWidths, radii))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psDrawShadow(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  bounds: Rect,
+  radii: CornerRadii,
+  offsetX: F32,
+  offsetY: F32,
+  sigma: F32,
+  spread: F32,
+  color: ColorF32,
+  inset: U32
+) {
+  encodePaintOp(
+    output,
+    PaintOp.DrawShadow(bounds, radii, offsetX, offsetY, sigma, spread, color, inset)
+  )
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psDrawUnderline(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  bounds: Rect,
+  color: ColorF32,
+  thickness: F32,
+  wavy: U32
+) {
+  encodePaintOp(output, PaintOp.DrawUnderline(bounds, color, thickness, wavy))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psPushClip(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  bounds: Rect,
+  radii: CornerRadii
+): Bool {
+  if (paintSink.clipDepth >= SCOPE_DEPTH_MAX) { return false }
+  encodePaintOp(output, PaintOp.PushClip(bounds, radii))
+  var stack = paintSink.scopeStack.share()
+  stack.push(PaintScopeKind.Clip)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    clipDepth = paintSink.clipDepth + 1u32,
+    opCount = paintSink.opCount +% 1u32
+  )
+  true
+}
+
+fun psPopClip(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
+  if (paintSink.scopeStack.len == 0u64 || paintSink.clipDepth == 0u32) { return false }
+  val topIndex = paintSink.scopeStack.len - 1u64
+  if (paintSink.scopeStack[topIndex] != PaintScopeKind.Clip) { return false }
+  encodePaintOp(output, PaintOp.PopClip)
+  var stack = paintSink.scopeStack.share()
+  stack.truncate(topIndex)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    clipDepth = paintSink.clipDepth - 1u32,
+    opCount = paintSink.opCount +% 1u32
+  )
+  true
+}
+
+fun psPushLayer(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  opacity: F32,
+  bounds: Rect,
+  radii: CornerRadii,
+  blurSigma: F32
+): Bool {
+  if (paintSink.layerDepth >= SCOPE_DEPTH_MAX) { return false }
+  encodePaintOp(output, PaintOp.PushLayer(opacity, bounds, radii, blurSigma))
+  var stack = paintSink.scopeStack.share()
+  stack.push(PaintScopeKind.Layer)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    layerDepth = paintSink.layerDepth + 1u32,
+    opCount = paintSink.opCount +% 1u32
+  )
+  true
+}
+
+fun psPopLayer(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
+  if (paintSink.scopeStack.len == 0u64 || paintSink.layerDepth == 0u32) { return false }
+  val topIndex = paintSink.scopeStack.len - 1u64
+  if (paintSink.scopeStack[topIndex] != PaintScopeKind.Layer) { return false }
+  encodePaintOp(output, PaintOp.PopLayer)
+  var stack = paintSink.scopeStack.share()
+  stack.truncate(topIndex)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    layerDepth = paintSink.layerDepth - 1u32,
+    opCount = paintSink.opCount +% 1u32
+  )
+  true
+}
+
+fun psPushTransform(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  scale: F32,
+  translateX: F32,
+  translateY: F32,
+  pivotX: F32,
+  pivotY: F32
+): Bool {
+  if (paintSink.transformDepth >= SCOPE_DEPTH_MAX) { return false }
+  encodePaintOp(output, PaintOp.PushTransform(scale, translateX, translateY, pivotX, pivotY))
+  var stack = paintSink.scopeStack.share()
+  stack.push(PaintScopeKind.Transform)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    transformDepth = paintSink.transformDepth + 1u32,
+    opCount = paintSink.opCount +% 1u32
+  )
+  true
+}
+
+fun psPopTransform(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
+  if (paintSink.scopeStack.len == 0u64 || paintSink.transformDepth == 0u32) { return false }
+  val topIndex = paintSink.scopeStack.len - 1u64
+  if (paintSink.scopeStack[topIndex] != PaintScopeKind.Transform) { return false }
+  encodePaintOp(output, PaintOp.PopTransform)
+  var stack = paintSink.scopeStack.share()
+  stack.truncate(topIndex)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    transformDepth = paintSink.transformDepth - 1u32,
+    opCount = paintSink.opCount +% 1u32
+  )
+  true
+}
+
+fun psDrawGlyphSpan(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  x: F32,
+  y: F32,
+  fontId: U32,
+  size: F32,
+  colorRgba8: U32,
+  spanFlags: U32,
+  utf8: &Bytes,
+  advances: &Buf<F32>
+) {
+  encodePaintOp(
+    output,
+    PaintOp.DrawGlyphSpan(
+      x,
+      y,
+      fontId,
+      size,
+      colorRgba8,
+      spanFlags,
+      psCopyBytes(utf8),
+      psCopyF32Buf(advances)
+    )
+  )
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psDefinePath(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  pathId: U32,
+  fillRule: U32,
+  viewbox: Rect,
+  svg: &Bytes
+) {
+  encodePaintOp(output, PaintOp.DefinePath(pathId, fillRule, viewbox, psCopyBytes(svg)))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psDrawPath(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  pathId: U32,
+  bounds: Rect,
+  isStroke: U32,
+  strokeWidth: F32,
+  colorRgba8: U32
+) {
+  encodePaintOp(output, PaintOp.DrawPath(pathId, bounds, isStroke, strokeWidth, colorRgba8))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psDrawImage(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  bitmapId: U32,
+  source: Rect,
+  destination: Rect,
+  radii: CornerRadii,
+  tintRgba8: U32,
+  nearest: U32
+) {
+  encodePaintOp(output, PaintOp.DrawImage(bitmapId, source, destination, radii, tintRgba8, nearest))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psReleaseBitmap(paintSink: &mut PaintSink, output: &mut Buf<U8>, bitmapId: U32) {
+  encodePaintOp(output, PaintOp.ReleaseBitmap(bitmapId))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psPlaceTextField(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  fieldId: U64,
+  bounds: Rect,
+  fieldFlags: U32,
+  selectionStart: U32,
+  selectionEnd: U32,
+  fontSize: F32,
+  textColorRgba8: U32,
+  text: &Bytes
+) {
+  encodePaintOp(
+    output,
+    PaintOp.PlaceTextField(
+      fieldId,
+      bounds,
+      fieldFlags,
+      selectionStart,
+      selectionEnd,
+      fontSize,
+      textColorRgba8,
+      psCopyBytes(text)
+    )
+  )
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun paintOpRetainedId(operation: &PaintOp): U64 = when (operation) {
+  is PaintOp.RetainNode -> operation.nodeId
+  else -> 0u64
+}
+
+fun paintOpDroppedId(operation: &PaintOp): U64 = when (operation) {
+  is PaintOp.DropNode -> operation.nodeId
+  else -> 0u64
+}

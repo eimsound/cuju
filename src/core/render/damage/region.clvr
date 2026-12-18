@@ -1,0 +1,320 @@
+package cuju
+
+import std.*
+import self.core.foundation.*
+
+// Damage constants, tile indexing, rect inflation and merging into few disjoint rects.
+
+const DAMAGE_TILE_SIZE: I32 = 64i32
+
+const DAMAGE_HISTORY_FRAMES: U32 = 8u32
+
+const DAMAGE_MAX_RECTS: U32 = 16u32
+
+@derive(Eq, Show)
+enum DamageKind: U8 {
+  None = 0,
+  Partial = 1,
+  Full = 2
+}
+
+const DAMAGE_HASH_SEED: U64 = 0xcbf29ce484222325u64
+
+@noabort
+fun damageRectInflate(rectangle: IntRect, paddingPixels: I32): IntRect =
+  if (intRectIsEmpty(rectangle)) {
+    IntRect(0i32, 0i32, 0i32, 0i32)
+  } else {
+    val padding = if (paddingPixels > 0i32) { paddingPixels.toI64() } else { 0i64 }
+    val left = rectangle.x.toI64()
+    val top = rectangle.y.toI64()
+    val right = left +% rectangle.width.toI64()
+    val bottom = top +% rectangle.height.toI64()
+    val lowLimit = -2147483648i64
+    val highLimit = 2147483647i64
+    val halfLow = -1073741824i64
+    val halfHigh = 1073741823i64
+    val rawLeft = left -% padding
+    val rawTop = top -% padding
+    val rawRight = right +% padding
+    val rawBottom = bottom +% padding
+    val clampedLeft = if (rawLeft < lowLimit) { lowLimit } else { rawLeft }
+    val clampedTop = if (rawTop < lowLimit) { lowLimit } else { rawTop }
+    val clampedRight = if (rawRight > highLimit) { highLimit } else { rawRight }
+    val clampedBottom = if (rawBottom > highLimit) { highLimit } else { rawBottom }
+    val rawWidth = clampedRight -% clampedLeft
+    val rawHeight = clampedBottom -% clampedTop
+    val finalX = if (rawWidth > highLimit) {
+      if (clampedRight > halfHigh) { halfLow } else { clampedRight -% highLimit }
+    } else {
+      clampedLeft
+    }
+    val finalY = if (rawHeight > highLimit) {
+      if (clampedBottom > halfHigh) { halfLow } else { clampedBottom -% highLimit }
+    } else {
+      clampedTop
+    }
+    val finalWidth =
+      if (rawWidth > highLimit) { highLimit } else if (rawWidth < 0i64) { 0i64 } else { rawWidth }
+    val finalHeight = if (rawHeight > highLimit) {
+      highLimit
+    } else if (rawHeight < 0i64) {
+      0i64
+    } else {
+      rawHeight
+    }
+    IntRect(finalX.truncI32(), finalY.truncI32(), finalWidth.truncI32(), finalHeight.truncI32())
+  }
+
+fun damageBlurPadPx(sigma: F32): I32 {
+  if (!f32IsFinite(sigma) || sigma <= 0.0f32) { return 0i32 }
+  val raw = (sigma * 3.0f32).ceil()
+  val clamped = clampF32(raw, 0.0f32, 4096.0f32)
+  clamped.truncI32()
+}
+
+@noabort
+fun damageRectInflateClipped(
+  rectangle: IntRect,
+  paddingPixels: I32,
+  viewportWidth: I32,
+  viewportHeight: I32
+): IntRect =
+  if (intRectIsEmpty(rectangle) || viewportWidth <= 0i32 || viewportHeight <= 0i32) {
+    IntRect(0i32, 0i32, 0i32, 0i32)
+  } else {
+    val padding = if (paddingPixels > 0i32) { paddingPixels.toI64() } else { 0i64 }
+    val left = rectangle.x.toI64()
+    val top = rectangle.y.toI64()
+    val right = left +% rectangle.width.toI64()
+    val bottom = top +% rectangle.height.toI64()
+    val inflatedLeft = left -% padding
+    val inflatedTop = top -% padding
+    val inflatedRight = right +% padding
+    val inflatedBottom = bottom +% padding
+    val viewportWidthI64 = viewportWidth.toI64()
+    val viewportHeightI64 = viewportHeight.toI64()
+    val clippedLeft = if (inflatedLeft > 0i64) { inflatedLeft } else { 0i64 }
+    val clippedTop = if (inflatedTop > 0i64) { inflatedTop } else { 0i64 }
+    val clippedRight = if (inflatedRight < viewportWidthI64) {
+      inflatedRight
+    } else {
+      viewportWidthI64
+    }
+    val clippedBottom = if (inflatedBottom < viewportHeightI64) {
+      inflatedBottom
+    } else {
+      viewportHeightI64
+    }
+    if (clippedRight <= clippedLeft || clippedBottom <= clippedTop) {
+      IntRect(0i32, 0i32, 0i32, 0i32)
+    } else {
+      IntRect(
+        clippedLeft.truncI32(),
+        clippedTop.truncI32(),
+        (clippedRight -% clippedLeft).truncI32(),
+        (clippedBottom -% clippedTop).truncI32()
+      )
+    }
+  }
+
+@noabort
+fun damageTileCount(sizePixels: I32): I32 =
+  if (sizePixels <= 0i32) { 0i32 } else { ((sizePixels -% 1i32) >> 6u32) +% 1i32 }
+
+@noabort
+fun damageTileIndex(pixel: I32, tileCount: I32): I32 =
+  if (tileCount <= 0i32 || pixel <= 0i32) {
+    0i32
+  } else {
+    val index = pixel >> 6u32
+    if (index >= tileCount) { tileCount -% 1i32 } else { index }
+  }
+
+@noabort
+fun damageBufferAgeValid(bufferAge: U32, frameSequence: U64): Bool =
+  bufferAge >= 1u32 && bufferAge <= DAMAGE_HISTORY_FRAMES && frameSequence >= bufferAge.toU64()
+
+@noabort
+fun damageMixHash(hash: U64, value: U64): U64 {
+  val mixed = (hash ^ value) *% 0x9e37_79b9_7f4a_7c15u64
+  val avalanche = (mixed ^ (mixed >> 32u64)) *% 0xbf58_476d_1ce4_e5b9u64
+  avalanche ^ (avalanche >> 31u64)
+}
+
+@noabort
+private fun intRectShouldCoalesce(first: IntRect, second: IntRect): Bool {
+  if (!intRectDisjoint(first, second)) { return true }
+  if (intRectIsEmpty(first) || intRectIsEmpty(second)) { return false }
+  val firstLeft = first.x.toI64()
+  val firstTop = first.y.toI64()
+  val firstRight = firstLeft +% first.width.toI64()
+  val firstBottom = firstTop +% first.height.toI64()
+  val secondLeft = second.x.toI64()
+  val secondTop = second.y.toI64()
+  val secondRight = secondLeft +% second.width.toI64()
+  val secondBottom = secondTop +% second.height.toI64()
+  val horizontalTouch =
+    firstTop == secondTop && firstBottom == secondBottom &&
+    (firstRight == secondLeft || secondRight == firstLeft)
+  val verticalTouch =
+    firstLeft == secondLeft && firstRight == secondRight &&
+    (firstBottom == secondTop || secondBottom == firstTop)
+  horizontalTouch || verticalTouch
+}
+
+private fun damageAbsorbRect(output: &mut Buf<IntRect>, incoming: IntRect) {
+  if (intRectIsEmpty(incoming)) { return }
+  var current = incoming
+  var pass = 0u64
+  val maxPasses = output.len +% 1u64
+  while (pass < maxPasses) decreases (maxPasses - pass) {
+    var grew = false
+    var kept = Buf<IntRect>()
+    for (i in 0u64 until output.len) {
+      val rectangle = output[i]
+      if (intRectShouldCoalesce(current, rectangle)) {
+        if (!intRectContains(current, rectangle)) {
+          current = intRectUnion(current, rectangle)
+          grew = true
+        }
+      } else {
+        kept.push(rectangle)
+      }
+    }
+    output = kept
+    if (!grew) { break }
+    pass = pass +% 1u64
+  }
+  output.push(current)
+}
+
+// Merges `rectangles` into at most `limit` pairwise-disjoint rects clipped to `[0..viewportWidth, 0..viewportHeight]`.
+// Passing `maxRectangles == 0u32` defaults to `DAMAGE_MAX_RECTS` (16u32).
+fun damageMergeRects(
+  rectangles: &Buf<IntRect>,
+  maxRectangles: U32,
+  viewportWidth: I32,
+  viewportHeight: I32
+): Buf<IntRect> {
+  var output = Buf<IntRect>()
+  if (viewportWidth <= 0i32 || viewportHeight <= 0i32) { return output }
+  val limit = if (maxRectangles == 0u32) { DAMAGE_MAX_RECTS } else { maxRectangles }
+
+  for (i in 0u64 until rectangles.len) {
+    val clipped = intRectClip(rectangles[i], viewportWidth, viewportHeight)
+    if (!intRectIsEmpty(clipped)) {
+      damageAbsorbRect(output, clipped)
+    }
+  }
+
+  // Greedily merge minimum-area-waste pair while count > limit, preserving pairwise disjointness
+  val limitU64 = limit.toU64()
+  while (output.len > limitU64) decreases (output.len) {
+    val count = output.len
+    var bestFirst = 0u64
+    var bestSecond = 1u64
+    var bestWaste = 0x7fff_ffff_ffff_ffffi64
+    for (i in 0u64 until count) {
+      val firstRectangle = output[i]
+      val firstArea = intRectAreaI64(firstRectangle)
+      for (j in (i +% 1u64) until count) {
+        val secondRectangle = output[j]
+        val combined = intRectUnion(firstRectangle, secondRectangle)
+        val waste = intRectAreaI64(combined) -% firstArea -% intRectAreaI64(secondRectangle)
+        if (waste < bestWaste) {
+          bestWaste = waste
+          bestFirst = i
+          bestSecond = j
+        }
+      }
+    }
+    val merged =
+      intRectClip(
+        intRectUnion(output[bestFirst], output[bestSecond]),
+        viewportWidth,
+        viewportHeight
+      )
+    var nextOutput = Buf<IntRect>()
+    for (k in 0u64 until count) {
+      if (k != bestFirst && k != bestSecond) {
+        nextOutput.push(output[k])
+      }
+    }
+    output = nextOutput
+    damageAbsorbRect(output, merged)
+  }
+
+  output
+}
+
+law damageRectInflate_contains_original(
+  x: I32,
+  y: I32,
+  width: I32,
+  height: I32,
+  paddingPixels: I32
+):
+  !(
+    x >= -500_000_000i32 && y >= -500_000_000i32 &&
+      x <= 500_000_000i32 && y <= 500_000_000i32 &&
+      width > 0i32 && height > 0i32 && width <= 500_000_000i32 && height <= 500_000_000i32 &&
+      paddingPixels >= 0i32 && paddingPixels <= 100_000_000i32
+  ) ||
+  intRectContains(
+    damageRectInflate(IntRect(x, y, width, height), paddingPixels),
+    IntRect(x, y, width, height)
+  )
+  proof by simp
+
+law damageRectInflateClipped_within_and_covers(
+  x: I32,
+  y: I32,
+  width: I32,
+  height: I32,
+  paddingPixels: I32,
+  viewportWidth: I32,
+  viewportHeight: I32
+):
+  viewportWidth <= 0i32 || viewportHeight <= 0i32 ||
+  (
+    (
+      intRectIsEmpty(
+        damageRectInflateClipped(
+          IntRect(x, y, width, height),
+          paddingPixels,
+          viewportWidth,
+          viewportHeight
+        )
+      ) ||
+        intRectContains(
+          IntRect(0i32, 0i32, viewportWidth, viewportHeight),
+          damageRectInflateClipped(
+            IntRect(x, y, width, height),
+            paddingPixels,
+            viewportWidth,
+            viewportHeight
+          )
+        )
+    ) &&
+      intRectContains(
+        damageRectInflateClipped(
+          IntRect(x, y, width, height),
+          paddingPixels,
+          viewportWidth,
+          viewportHeight
+        ),
+        intRectClip(IntRect(x, y, width, height), viewportWidth, viewportHeight)
+      )
+  )
+  proof by simp
+
+law damageTileIndex_bounds(pixel: I32, tileCount: I32):
+  tileCount <= 0i32 ||
+  (damageTileIndex(pixel, tileCount) >= 0i32 && damageTileIndex(pixel, tileCount) < tileCount)
+  proof by simp
+
+law damageBufferAgeValid_bounds(age: U32, frameSequence: U64):
+  !damageBufferAgeValid(age, frameSequence) ||
+  (age >= 1u32 && age <= DAMAGE_HISTORY_FRAMES && frameSequence >= age.toU64())
+  proof by bv

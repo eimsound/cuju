@@ -1,0 +1,501 @@
+package cuju.testing.clever
+
+// Deterministic human-readable text tree dump and RFC 8259 JSON snapshot serialization
+// for `UiInspector`.
+
+@noabort
+private fun inWriteIndent(output: &mut Buf<U8>, depth: U64) {
+  for (_index in 0u64 until depth) {
+    output.push(0x20u8)
+    output.push(0x20u8)
+  }
+}
+
+@noabort
+private fun inExportError(message: &String): Bytes {
+  var output = Bytes()
+  output.push(1u8)
+  var messageBytes = Bytes()
+  inPushAscii(messageBytes, message)
+  inPushLpBytes(output, messageBytes)
+  output
+}
+
+/// Returns `true` if the full subtree was written without hitting `budget`, `false` on truncation.
+@noabort
+private fun inWriteNodeTextTree(
+  output: &mut Buf<U8>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  stringPool: &Bytes,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  preEscapedDebug: Bool,
+  budget: U64
+): Bool {
+  var stackId = Buf<U64>()
+  var stackDepth = Buf<U64>()
+  var stackExit = Bytes()
+  var active = Set<U64>()
+
+  stackId.push(rootId)
+  stackDepth.push(1u64)
+  stackExit.push(0u8)
+
+  for (_step in 0u64 until budget) {
+    val maybeId = stackId.pop()
+    val maybeDepth = stackDepth.pop()
+    val maybeExit = stackExit.pop()
+    if (maybeId == null || maybeDepth == null || maybeExit == null) { break }
+    val nodeId = maybeId
+    val depth = maybeDepth
+    val isExit = maybeExit
+    if (isExit != 0u8) {
+      active.remove(nodeId)
+    } else if (!active.contains(nodeId)) {
+      val maybeSlot = nodeIndex.get(nodeId)
+      if (maybeSlot != null) {
+        val node = inNodeAt(nodes, maybeSlot)
+        active.add(nodeId)
+
+        inWriteIndent(output, depth)
+        if (node.status == IN_STATUS_RETAINED) {
+          inPushAscii(output, "[RETAINED] #")
+        } else {
+          inPushAscii(output, "[REBUILT] #")
+        }
+        inPushU64Dec(output, node.nodeId)
+        inPushAscii(output, " testId=\"")
+        if (node.testIdLength == 0u32) {
+          output.push(0x2Du8) // '-'
+        } else {
+          inPushPoolSpan(output, stringPool, node.testIdOffset, node.testIdLength)
+        }
+        inPushAscii(output, "\" bounds=(")
+        inPushF32Fixed(output, F32.fromBits(node.boundsXBits), 1u32)
+        output.push(0x2Cu8)
+        inPushF32Fixed(output, F32.fromBits(node.boundsYBits), 1u32)
+        output.push(0x2Cu8)
+        inPushF32Fixed(output, F32.fromBits(node.boundsWidthBits), 1u32)
+        output.push(0x78u8)
+        inPushF32Fixed(output, F32.fromBits(node.boundsHeightBits), 1u32)
+        inPushAscii(output, ") role=")
+        if (node.hasRole) {
+          inPushAscii(output, inA11yRoleName(node.role))
+        } else {
+          inPushAscii(output, "None")
+        }
+        inPushAscii(output, " prims=")
+        inPushU64Dec(output, inNodeTotalPrims(node))
+        if (node.labelLength > 0u32) {
+          inPushAscii(output, " label=")
+          if (preEscapedDebug) {
+            inPushPoolSpan(output, stringPool, node.labelOffset, node.labelLength)
+          } else {
+            inPushRustDebugStr(output, stringPool, node.labelOffset, node.labelLength)
+          }
+        }
+        if (node.valueLength > 0u32) {
+          inPushAscii(output, " value=")
+          if (preEscapedDebug) {
+            inPushPoolSpan(output, stringPool, node.valueOffset, node.valueLength)
+          } else {
+            inPushRustDebugStr(output, stringPool, node.valueOffset, node.valueLength)
+          }
+        }
+        if (node.focused) {
+          inPushAscii(output, " [FOCUSED]")
+        }
+        output.push(0x0Au8)
+
+        stackId.push(nodeId)
+        stackDepth.push(depth)
+        stackExit.push(1u8)
+
+        val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+        var childIndex = children.len
+        for (_childStep in 0u64 until children.len) {
+          if (childIndex == 0u64) { break }
+          childIndex = childIndex -% 1u64
+          stackId.push(inU64At(children, childIndex))
+          stackDepth.push(depth +% 1u64)
+          stackExit.push(0u8)
+        }
+      }
+    }
+  }
+  stackId.len == 0u64
+}
+
+@noabort
+fun formatTreeTextImpl(stateWire: &Slice<U8>, preEscapedDebug: U32): Bytes {
+  var rootChildren = Buf<U64>()
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<InNode>()
+  var a11yIndex = Map<U64, U64>()
+  var a11yEntries = Buf<InA11yEntry>()
+  var heatEntries = Buf<InHeatEntry>()
+  var stringPool = Bytes()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+  var spanOffsets = Buf<U32>()
+  var spanLengths = Buf<U32>()
+  var spanNextLinks = Buf<U32>()
+
+  val (stateOk, header) = inDecodeState(
+    stateWire,
+    rootChildren,
+    nodeIndex,
+    nodes,
+    a11yIndex,
+    a11yEntries,
+    heatEntries,
+    stringPool,
+    u64Values,
+    u64NextLinks,
+    spanOffsets,
+    spanLengths,
+    spanNextLinks
+  )
+  if (!stateOk) {
+    return inExportError("malformed inspector state wire")
+  }
+  val stepBounds = inComputeExpansionSteps(
+    nodeIndex,
+    nodes,
+    u64Values,
+    u64NextLinks,
+    IN_MAX_TRAVERSAL_STEPS
+  )
+
+  var output = Bytes()
+  output.push(0u8) // status = OK
+  val metrics = header.metrics
+  inPushAscii(output, "Frame #")
+  inPushU64Dec(output, metrics.frameId)
+  inPushAscii(output, " (")
+  inPushU64Dec(output, metrics.viewportWidth.toU64())
+  output.push(0x78u8)
+  inPushU64Dec(output, metrics.viewportHeight.toU64())
+  inPushAscii(output, ") time=")
+  inPushF32Fixed(output, F32.fromBits(metrics.frameTimeMillisecondsBits), 2u32)
+  inPushAscii(output, "ms nodes=")
+  inPushU64Dec(output, metrics.totalNodes)
+  inPushAscii(output, " (retained=")
+  inPushU64Dec(output, metrics.retainedNodes)
+  inPushAscii(output, ", rebuilt=")
+  inPushU64Dec(output, metrics.rebuiltNodes)
+  inPushAscii(output, ", dropped=")
+  inPushU64Dec(output, metrics.droppedNodes)
+  inPushAscii(output, ", retain=")
+  inPushF32Fixed(output, F32.fromBits(metrics.retainRatioBits) * 100.0f32, 1u32)
+  inPushAscii(output, "%) damage=")
+  inPushU64Dec(output, metrics.damageRectangleCount)
+  inPushAscii(output, " (")
+  inPushF32Fixed(output, F32.fromBits(metrics.damageAreaRatioBits) * 100.0f32, 1u32)
+  inPushAscii(output, "%, full=")
+  if (metrics.isFullDamage) {
+    inPushAscii(output, "true")
+  } else {
+    inPushAscii(output, "false")
+  }
+  inPushAscii(output, ")\n")
+
+  val preEscaped = preEscapedDebug != 0u32
+  for (i in 0u64 until rootChildren.len) {
+    val rootId = inU64At(rootChildren, i)
+    val maybeSlot = nodeIndex.get(rootId)
+    val exactSteps = if (maybeSlot != null) { inU64At(stepBounds, maybeSlot) } else { 1u64 }
+    val budget = inSatAddCap(exactSteps, 1u64, IN_MAX_TRAVERSAL_STEPS)
+    val completed = inWriteNodeTextTree(
+      output,
+      nodeIndex,
+      nodes,
+      stringPool,
+      u64Values,
+      u64NextLinks,
+      rootId,
+      preEscaped,
+      budget
+    )
+    if (!completed) {
+      return inExportError("UiInspector::format_tree_text exceeded traversal step limit")
+    }
+  }
+  output
+}
+
+/// Returns `true` if the full subtree was written without hitting `budget`, `false` on truncation.
+@noabort
+private fun inWriteNodeJsonTree(
+  output: &mut Buf<U8>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  stringPool: &Bytes,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  rootId: U64,
+  budget: U64
+): Bool {
+  // Explicit stack frames:
+  // kind 0 = emit node object (with comma flag)
+  // kind 1 = close node object `]}` and pop active
+  var stackId = Buf<U64>()
+  var stackKind = Bytes()
+  var stackComma = Bytes()
+  var active = Set<U64>()
+
+  stackId.push(rootId)
+  stackKind.push(0u8)
+  stackComma.push(0u8)
+
+  for (_step in 0u64 until budget) {
+    val maybeId = stackId.pop()
+    val maybeKind = stackKind.pop()
+    val maybeComma = stackComma.pop()
+    if (maybeId == null || maybeKind == null || maybeComma == null) { break }
+    val nodeId = maybeId
+    val kind = maybeKind
+    val needComma = maybeComma
+
+    if (kind != 0u8) {
+      inPushAscii(output, "]}")
+      active.remove(nodeId)
+    } else {
+      if (needComma != 0u8) {
+        output.push(0x2Cu8) // ','
+      }
+      val maybeSlot = nodeIndex.get(nodeId)
+      if (maybeSlot == null || active.contains(nodeId)) {
+        inPushAscii(output, "null")
+      } else {
+        val node = inNodeAt(nodes, maybeSlot)
+        active.add(nodeId)
+
+        inPushAscii(output, "{\"node_id\":")
+        inPushU64Dec(output, node.nodeId)
+        if (node.status == IN_STATUS_RETAINED) {
+          inPushAscii(output, ",\"status\":\"RETAINED\",\"test_id\":")
+        } else {
+          inPushAscii(output, ",\"status\":\"REBUILT\",\"test_id\":")
+        }
+        inPushJsonEscaped(output, stringPool, node.testIdOffset, node.testIdLength)
+        inPushAscii(output, ",\"bounds\":[")
+        inPushJsonF32(output, F32.fromBits(node.boundsXBits))
+        output.push(0x2Cu8)
+        inPushJsonF32(output, F32.fromBits(node.boundsYBits))
+        output.push(0x2Cu8)
+        inPushJsonF32(output, F32.fromBits(node.boundsWidthBits))
+        output.push(0x2Cu8)
+        inPushJsonF32(output, F32.fromBits(node.boundsHeightBits))
+        inPushAscii(output, "],\"clip_bounds\":")
+        if (node.hasClip) {
+          output.push(0x5Bu8) // '['
+          inPushJsonF32(output, F32.fromBits(node.clipXBits))
+          output.push(0x2Cu8)
+          inPushJsonF32(output, F32.fromBits(node.clipYBits))
+          output.push(0x2Cu8)
+          inPushJsonF32(output, F32.fromBits(node.clipWidthBits))
+          output.push(0x2Cu8)
+          inPushJsonF32(output, F32.fromBits(node.clipHeightBits))
+          output.push(0x5Du8) // ']'
+        } else {
+          inPushAscii(output, "null")
+        }
+        inPushAscii(output, ",\"transform_depth\":")
+        inPushU64Dec(output, node.transformDepth)
+        inPushAscii(output, ",\"layer_depth\":")
+        inPushU64Dec(output, node.layerDepth)
+        inPushAscii(output, ",\"rebuild_count\":")
+        inPushU64Dec(output, node.rebuildCount)
+        inPushAscii(output, ",\"retain_count\":")
+        inPushU64Dec(output, node.retainCount)
+        inPushAscii(output, ",\"role\":")
+        if (node.hasRole) {
+          inPushU64Dec(output, node.role.toU64())
+        } else {
+          inPushAscii(output, "null")
+        }
+        inPushAscii(output, ",\"role_name\":")
+        if (node.hasRole) {
+          inPushJsonStr(output, inA11yRoleName(node.role))
+        } else {
+          inPushAscii(output, "null")
+        }
+        inPushAscii(output, ",\"label\":")
+        inPushJsonEscaped(output, stringPool, node.labelOffset, node.labelLength)
+        inPushAscii(output, ",\"value\":")
+        inPushJsonEscaped(output, stringPool, node.valueOffset, node.valueLength)
+        inPushAscii(output, ",\"focused\":")
+        if (node.focused) {
+          inPushAscii(output, "true")
+        } else {
+          inPushAscii(output, "false")
+        }
+        inPushAscii(output, ",\"primitives\":{\"quads\":")
+        inPushU64Dec(output, node.quads)
+        inPushAscii(output, ",\"shadows\":")
+        inPushU64Dec(output, node.shadows)
+        inPushAscii(output, ",\"underlines\":")
+        inPushU64Dec(output, node.underlines)
+        inPushAscii(output, ",\"text_runs\":")
+        inPushU64Dec(output, node.textRuns)
+        inPushAscii(output, ",\"paths\":")
+        inPushU64Dec(output, node.paths)
+        inPushAscii(output, ",\"images\":")
+        inPushU64Dec(output, node.images)
+        inPushAscii(output, ",\"native_text_fields\":")
+        inPushU64Dec(output, node.nativeTextFields)
+        inPushAscii(output, ",\"total\":")
+        inPushU64Dec(output, inNodeTotalPrims(node))
+        inPushAscii(output, "},\"children\":[")
+
+        // Push closing marker first, then children in reverse order
+        stackId.push(nodeId)
+        stackKind.push(1u8)
+        stackComma.push(0u8)
+
+        val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+        var childIndex = children.len
+        for (_childStep in 0u64 until children.len) {
+          if (childIndex == 0u64) { break }
+          childIndex = childIndex -% 1u64
+          stackId.push(inU64At(children, childIndex))
+          stackKind.push(0u8)
+          stackComma.push(if (childIndex > 0u64) { 1u8 } else { 0u8 })
+        }
+      }
+    }
+  }
+  stackId.len == 0u64
+}
+
+@noabort
+fun toJsonSummaryImpl(stateWire: &Slice<U8>): Bytes {
+  var rootChildren = Buf<U64>()
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<InNode>()
+  var a11yIndex = Map<U64, U64>()
+  var a11yEntries = Buf<InA11yEntry>()
+  var heatEntries = Buf<InHeatEntry>()
+  var stringPool = Bytes()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+  var spanOffsets = Buf<U32>()
+  var spanLengths = Buf<U32>()
+  var spanNextLinks = Buf<U32>()
+
+  val (stateOk, header) = inDecodeState(
+    stateWire,
+    rootChildren,
+    nodeIndex,
+    nodes,
+    a11yIndex,
+    a11yEntries,
+    heatEntries,
+    stringPool,
+    u64Values,
+    u64NextLinks,
+    spanOffsets,
+    spanLengths,
+    spanNextLinks
+  )
+  if (!stateOk) {
+    return inExportError("malformed inspector state wire")
+  }
+  val stepBounds = inComputeExpansionSteps(
+    nodeIndex,
+    nodes,
+    u64Values,
+    u64NextLinks,
+    IN_MAX_TRAVERSAL_STEPS
+  )
+
+  var output = Bytes()
+  output.push(0u8) // status = OK
+  val metrics = header.metrics
+  inPushAscii(output, "{\"metrics\":{\"frame_id\":")
+  inPushU64Dec(output, metrics.frameId)
+  inPushAscii(output, ",\"frame_time_ms\":")
+  inPushJsonF32(output, F32.fromBits(metrics.frameTimeMillisecondsBits))
+  inPushAscii(output, ",\"viewport_width\":")
+  inPushU64Dec(output, metrics.viewportWidth.toU64())
+  inPushAscii(output, ",\"viewport_height\":")
+  inPushU64Dec(output, metrics.viewportHeight.toU64())
+  inPushAscii(output, ",\"total_nodes\":")
+  inPushU64Dec(output, metrics.totalNodes)
+  inPushAscii(output, ",\"retained_nodes\":")
+  inPushU64Dec(output, metrics.retainedNodes)
+  inPushAscii(output, ",\"rebuilt_nodes\":")
+  inPushU64Dec(output, metrics.rebuiltNodes)
+  inPushAscii(output, ",\"dropped_nodes\":")
+  inPushU64Dec(output, metrics.droppedNodes)
+  inPushAscii(output, ",\"retain_ratio\":")
+  inPushJsonF32(output, F32.fromBits(metrics.retainRatioBits))
+  inPushAscii(output, ",\"damage_rect_count\":")
+  inPushU64Dec(output, metrics.damageRectangleCount)
+  inPushAscii(output, ",\"damage_area_ratio\":")
+  inPushJsonF32(output, F32.fromBits(metrics.damageAreaRatioBits))
+  inPushAscii(output, ",\"is_full_damage\":")
+  if (metrics.isFullDamage) {
+    inPushAscii(output, "true")
+  } else {
+    inPushAscii(output, "false")
+  }
+  inPushAscii(output, "},\"focused_node_id\":")
+  if (header.hasA11yFocus) {
+    inPushU64Dec(output, header.a11yFocusId)
+  } else {
+    inPushAscii(output, "null")
+  }
+
+  inPushAscii(output, ",\"heatmap\":[")
+  for (i in 0u64 until heatEntries.len) {
+    if (i > 0u64) {
+      output.push(0x2Cu8)
+    }
+    val entry = inHeatAt(heatEntries, i)
+    inPushAscii(output, "{\"x\":")
+    inPushI32Dec(output, entry.x)
+    inPushAscii(output, ",\"y\":")
+    inPushI32Dec(output, entry.y)
+    inPushAscii(output, ",\"width\":")
+    inPushU64Dec(output, entry.width.toU64())
+    inPushAscii(output, ",\"height\":")
+    inPushU64Dec(output, entry.height.toU64())
+    inPushAscii(output, ",\"heat\":")
+    inPushJsonF32(output, F32.fromBits(entry.heatBits))
+    inPushAscii(output, ",\"hits\":")
+    inPushU64Dec(output, entry.hits.toU64())
+    inPushAscii(output, ",\"last_frame_id\":")
+    inPushU64Dec(output, entry.lastFrameId)
+    output.push(0x7Du8) // '}'
+  }
+
+  inPushAscii(output, "],\"tree\":[")
+  for (i in 0u64 until rootChildren.len) {
+    if (i > 0u64) {
+      output.push(0x2Cu8)
+    }
+    val rootId = inU64At(rootChildren, i)
+    val maybeSlot = nodeIndex.get(rootId)
+    val exactSteps = if (maybeSlot != null) { inU64At(stepBounds, maybeSlot) } else { 1u64 }
+    val budget = inSatAddCap(exactSteps, 1u64, IN_MAX_TRAVERSAL_STEPS)
+    val completed = inWriteNodeJsonTree(
+      output,
+      nodeIndex,
+      nodes,
+      stringPool,
+      u64Values,
+      u64NextLinks,
+      rootId,
+      budget
+    )
+    if (!completed) {
+      return inExportError("UiInspector::to_json_summary exceeded traversal step limit")
+    }
+  }
+  inPushAscii(output, "]}")
+  output
+}

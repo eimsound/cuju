@@ -1,0 +1,316 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.render.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+
+// Closing a container: measure it, run the second layout pass and seal what it recorded.
+
+// Outer size of a closed container, plus what its own layout already resolved for the second pass:
+// child rects (Absolute, RelativePanel) or the content transform (Viewbox).
+private data ContainerMeasure(
+  val width: F32,
+  val height: F32,
+  val childRectangles: Buf<Rect>,
+  val viewbox: ViewboxTransform
+)
+
+private fun viewboxIdentity(): ViewboxTransform =
+  ViewboxTransform(1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+// Extent left for children inside an explicit size; 0 when the container sizes to its content.
+internal fun innerExplicitExtent(explicit: F32, padding: F32): F32 =
+  if (explicit > 0.0f32) { f32Max(0.0f32, explicit - padding) } else { 0.0f32 }
+
+private fun outerExtent(explicit: F32, content: F32, padding: F32): F32 =
+  if (explicit > 0.0f32) { explicit } else { content + padding }
+
+private fun measureFlow(frame: &ContainerFrame): ContainerMeasure {
+  val naturalWidth = frame.contentWidth + edgesHorizontal(frame.padding)
+  val width = if (frame.explicitWidth > 0.0f32) {
+    frame.explicitWidth
+  } else {
+    naturalWidth
+  }
+  val height = outerExtent(frame.explicitHeight, frame.contentHeight, edgesVertical(frame.padding))
+  val limits = frame.limits ?: SizeLimits()
+  ContainerMeasure(
+    limitWidth(limits, width),
+    limitHeight(limits, height),
+    Buf<Rect>(),
+    viewboxIdentity()
+  )
+}
+
+private fun measureAbsolute(frame: &ContainerFrame): ContainerMeasure {
+  val placed = uiAbsoluteData(frame)
+  var childRectangles = Buf<Rect>()
+  val content = absoluteLayout(
+    frame.originX + frame.padding.left,
+    frame.originY + frame.padding.top,
+    innerExplicitExtent(frame.explicitWidth, edgesHorizontal(frame.padding)),
+    innerExplicitExtent(frame.explicitHeight, edgesVertical(frame.padding)),
+    frame.childSizes,
+    placed.placements,
+    frame.rtl,
+    childRectangles
+  )
+  ContainerMeasure(
+    outerExtent(frame.explicitWidth, content.width, edgesHorizontal(frame.padding)),
+    outerExtent(frame.explicitHeight, content.height, edgesVertical(frame.padding)),
+    childRectangles,
+    viewboxIdentity()
+  )
+}
+
+private fun measureRelativePanel(frame: &ContainerFrame): ContainerMeasure {
+  var placed = RelativeContainerData(Buf<String>(), Buf<RelativePlacement>())
+  val recorded = frame.relativeData.share()
+  if (recorded != null) {
+    placed = recorded.share()
+  }
+  var childRectangles = Buf<Rect>()
+  val content = relativePanelLayout(
+    frame.originX + frame.padding.left,
+    frame.originY + frame.padding.top,
+    innerExplicitExtent(frame.explicitWidth, edgesHorizontal(frame.padding)),
+    innerExplicitExtent(frame.explicitHeight, edgesVertical(frame.padding)),
+    placed.keys,
+    placed.placements,
+    frame.childSizes,
+    frame.gap,
+    frame.lineGap,
+    frame.rtl,
+    childRectangles
+  )
+  ContainerMeasure(
+    outerExtent(frame.explicitWidth, content.width, edgesHorizontal(frame.padding)),
+    outerExtent(frame.explicitHeight, content.height, edgesVertical(frame.padding)),
+    childRectangles,
+    viewboxIdentity()
+  )
+}
+
+private fun measureViewbox(frame: &ContainerFrame): ContainerMeasure {
+  val viewbox = frame.viewboxData
+  if (viewbox == null) { return measureFlow(frame) }
+  val alignX =
+    if (f32IsFinite(viewbox.alignX)) { clampF32(viewbox.alignX, 0.0f32, 1.0f32) } else { 0.5f32 }
+  val transform = computeViewboxTransform(
+    viewbox.availableWidth,
+    viewbox.availableHeight,
+    frame.contentWidth,
+    frame.contentHeight,
+    viewbox.stretch,
+    viewbox.direction,
+    if (frame.rtl) { 1.0f32 - alignX } else { alignX },
+    viewbox.alignY
+  )
+  ContainerMeasure(transform.boxWidth, transform.boxHeight, Buf<Rect>(), transform)
+}
+
+private fun measureContainer(frame: &ContainerFrame): ContainerMeasure =
+  when (frame.kind) {
+    ContainerKind.Absolute -> measureAbsolute(frame)
+    ContainerKind.RelativePanel -> measureRelativePanel(frame)
+    ContainerKind.Viewbox -> measureViewbox(frame)
+    else -> measureFlow(frame)
+  }
+
+// The clip of a content-sized container was pushed with a provisional rect; fit it to the final one.
+private fun refitContentSizedClip(ui: &mut Ui, frame: &ContainerFrame, bounds: Rect) {
+  val contentSized = frame.explicitWidth == 0.0f32 || frame.explicitHeight == 0.0f32
+  if (frame.kind == ContainerKind.Viewbox || !frame.clip || !contentSized) {
+    return
+  }
+  val clipHandle = uiContainerClipHandle(frame)
+  var target = uiTakeTarget(ui)
+  targetRefitContainerClip(target, clipHandle, bounds)
+  uiRestoreTarget(ui, target)
+}
+
+// Writes the final bounds into the arena node, provisional shadow/background quad, and accessibility node.
+private fun commitContainerBounds(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  bounds: Rect,
+  shadowIndex: U32,
+  shadowOffsetY: F32,
+  a11yLabel: &String
+) {
+  val _ = arenaSetBounds(ui.arena, frame.arenaIndex, bounds)
+
+  if (shadowIndex != NODE_NONE || frame.backgroundQuadIndex != NODE_NONE) {
+    var target = uiTakeTarget(ui)
+    if (shadowIndex != NODE_NONE) {
+      targetResizeBackdropShadow(target, shadowIndex, bounds, shadowOffsetY)
+    }
+    if (frame.backgroundQuadIndex != NODE_NONE) {
+      targetResizeBackdropQuad(target, frame.backgroundQuadIndex, bounds)
+    }
+    uiRestoreTarget(ui, target)
+  }
+
+  uiSetA11yBoundsAndLabel(ui, frame.nodeId, bounds, a11yLabel)
+}
+
+private fun containerKindHash(kind: ContainerKind): U64 =
+  when (kind) {
+    ContainerKind.Column -> 0u64
+    ContainerKind.Row -> 1u64
+    ContainerKind.Stack -> 2u64
+    ContainerKind.Box -> 3u64
+    ContainerKind.Scroll -> 4u64
+    ContainerKind.Popup -> 5u64
+    ContainerKind.Wrap -> 6u64
+    ContainerKind.Grid -> 7u64
+    ContainerKind.Absolute -> 8u64
+    ContainerKind.RelativePanel -> 9u64
+    ContainerKind.Viewbox -> 10u64
+  }
+
+// Pops the clip, records the memo entry of a self-painted container and ends its paint node.
+private fun closeContainerPaint(ui: &mut Ui, frame: &ContainerFrame, bounds: Rect) {
+  val clipHandle = uiContainerClipHandle(frame)
+  var target = uiTakeTarget(ui)
+  targetCloseContainerClip(target, clipHandle)
+  uiRestoreTarget(ui, target)
+  if (frame.selfPainted) {
+    val selfSpan = ui.endSpan(frame.spanStart)
+    val kindHash = containerKindHash(frame.kind)
+    val previousOption = memoTableGet(ui.previousMemoTable, frame.nodeId)
+    val unchanged =
+      if (previousOption != null) {
+        val previous = previousOption
+        previous.envEpoch == ui.st.environmentEpoch &&
+          previous.propsHash == uiClippedHash(ui, kindHash) &&
+          previous.appearanceHash == frame.appearanceHash &&
+          rectBitsEq(previous.boundsBits, rectToBits(bounds))
+      } else {
+        false
+      }
+    if (!unchanged) {
+      ui.markFullRebuild()
+    }
+    ui.recordMemoEntry(
+      frame.nodeId,
+      kindHash,
+      frame.appearanceHash,
+      bounds,
+      selfSpan
+    )
+  }
+  if (frame.paintSinkOpened) {
+    ui.endPaintNode()
+  }
+}
+
+// Unwinds a stranded child container frame cleanly in LIFO order so clips, transforms, paint nodes,
+// settle scopes, input clips, and wheel layers are never left open on early/unbalanced surface end.
+private fun unwindStrandedContainerFrame(ui: &mut Ui, child: &ContainerFrame) {
+  if (child.clip && child.kind != ContainerKind.Viewbox) { endClippedInput(ui) }
+  val clipHandle = uiContainerClipHandle(child)
+  var target = uiTakeTarget(ui)
+  targetUnwindContainerClip(target, clipHandle)
+  uiRestoreTarget(ui, target)
+  if (child.paintSinkOpened) {
+    ui.endPaintNode()
+  }
+  val hasSettle = child.settleOffset != null ||
+    (
+      child.arenaIndex.toU64() < ui.arena.nodes.len &&
+        (ui.arena.nodes[child.arenaIndex.toU64()].flags & NODE_FLAG_SETTLES) != 0u32
+    )
+  if (hasSettle) {
+    var settleTarget = uiTakeTarget(ui)
+    targetCloseSettle(settleTarget, child.settleOffset, child.spanStart, 0.0f32, 0.0f32)
+    uiRestoreTarget(ui, settleTarget)
+  }
+  if (ui.st.wheelLayer != 0u64 && child.nodeId == ui.st.wheelLayer) { closeWheelLayer(ui) }
+}
+
+internal fun uiEndContainerWithSurface(
+  ui: &mut Ui,
+  advanceParent: Bool,
+  surface: SurfaceFrame?,
+  a11yLabel: String = ""
+): Rect {
+  if (ui.containerStack.len <= 1u64) { return rectZero() }
+  val topIndex = if (surface != null && surface.savedContainerDepth < ui.containerStack.len) {
+    surface.savedContainerDepth
+  } else {
+    ui.containerStack.len - 1u64
+  }
+  while (ui.containerStack.len > topIndex +% 1u64) decreases (ui.containerStack.len) {
+    val childIndex = ui.containerStack.len - 1u64
+    val childFrame = ui.containerStack[childIndex].share()
+    ui.containerStack.truncate(childIndex)
+    unwindStrandedContainerFrame(ui, childFrame)
+  }
+  val frame = ui.containerStack[topIndex].share()
+  ui.containerStack.truncate(topIndex)
+  if (frame.clip && frame.kind != ContainerKind.Viewbox) { endClippedInput(ui) }
+
+  val measure = measureContainer(frame)
+  val finalRectangle = uiStartAligned(frame, Size(measure.width, measure.height))
+  val bounds = uiSnapRect(ui, finalRectangle)
+
+  refitContentSizedClip(ui, frame, bounds)
+  val contentX = if (frame.rtl) { bounds.x + bounds.width - measure.width } else { bounds.x }
+  uiArrangeChildren(ui, frame, bounds, contentX, measure.childRectangles, measure.viewbox)
+
+  val shadowIndex = if (surface != null) { surface.shadowIndex } else { NODE_NONE }
+  val shadowOffsetY = if (surface != null) { surface.shadowOffsetY } else { 0.0f32 }
+  commitContainerBounds(ui, frame, bounds, shadowIndex, shadowOffsetY, a11yLabel)
+
+  if (surface != null && (surface.explicitWidth == 0.0f32 || surface.explicitHeight == 0.0f32)) {
+    var target = uiTakeTarget(ui)
+    targetRewriteSurfacePaintPrefix(
+      target,
+      surface.paintPrefixStart,
+      surface.paintBodyStart,
+      surface.nodeId,
+      bounds,
+      surface.testId.utf8,
+      frame.paintSinkOpened,
+      surface.hasShadow,
+      surface.shadowSigma,
+      surface.shadowOffsetY,
+      surface.shadowColor,
+      surface.hasBackground,
+      surface.background,
+      surface.borderColor,
+      surface.borderWidth,
+      surface.cornerRadius,
+      frame.paintClipOpened
+    )
+    uiRestoreTarget(ui, target)
+  }
+
+  closeContainerPaint(ui, frame, bounds)
+
+  if (surface != null && surface.savedA11yDepth <= ui.a11yParentStack.len) {
+    ui.a11yParentStack.truncate(surface.savedA11yDepth)
+  } else if (ui.a11yParentStack.len > 1u64) {
+    ui.a11yParentStack.truncate(ui.a11yParentStack.len - 1u64)
+  }
+  if (surface == null || surface.pushId) {
+    uiPopId(ui)
+  }
+  if (ui.st.wheelLayer != 0u64 && frame.nodeId == ui.st.wheelLayer) { closeWheelLayer(ui) }
+
+  if (advanceParent) {
+    val settles = uiSettlesAtClose(ui, frame.explicitWidth, frame.rtl)
+    val placed = ui.allocRect(bounds.width, bounds.height)
+    if (settles) { uiSettleContainer(ui, frame, bounds, placed) }
+  }
+  bounds
+}
+
+internal fun uiEndContainer(ui: &mut Ui, advanceParent: Bool): Size {
+  val bounds = uiEndContainerWithSurface(ui, advanceParent, null)
+  Size(bounds.width, bounds.height)
+}

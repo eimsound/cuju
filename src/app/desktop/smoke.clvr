@@ -1,0 +1,152 @@
+package cuju
+
+import self.app.effect.*
+import self.app.platform.*
+import self.core.*
+
+// Codec and state smoke for the desktop services.
+
+private fun desktopSmokeTraceOf(event: &EffectEvent): String {
+  val notification =
+    systemNotificationEvent(event) ?: return "${event.taskId}:${event.kind.discriminant}"
+  "${notification.notificationId}:${notification.kind.discriminant}:${notification.actionId}:${notification.interactive}"
+}
+
+private data DesktopSmokeTrace(val text: String)
+
+/// What one host frame delivers of `events`, as "id:kind:action:interactive " each.
+private fun desktopSmokeDeliver(session: &mut EffectSession, events: &Buf<EffectEvent>): String {
+  var wire = Bytes()
+  encodeEffectEventBatch(wire, events)
+  var trace = DesktopSmokeTrace("")
+  val delivered = effectSessionDeliver(session, wire, trace) { traceState, event, effectQueue ->
+      traceState = DesktopSmokeTrace("${traceState.text}${desktopSmokeTraceOf(event)} ")
+  }
+  if (delivered) { trace.text.share() } else { "malformed" }
+}
+
+private fun desktopSmokeNotifications(): I32 {
+  var actions = Buf<SystemNotificationAction>()
+  actions.push(SystemNotificationAction("open", "Open"))
+  val specification = SystemNotificationSpec(
+    title = "Build Ready",
+    body = "Finished in 1.2s",
+    subtitle = "CI",
+    tag = "build",
+    urgency = Some(NotificationUrgency.Critical),
+    actions = Some(actions)
+  )
+  // The bytes that the native host's decoder is tested with.
+  var wireActions = Buf<SystemNotificationAction>()
+  wireActions.push(SystemNotificationAction("a", "A"))
+  val wireSpecification = SystemNotificationSpec(
+    title = "T",
+    tag = "t",
+    urgency = Some(NotificationUrgency.Critical),
+    actions = Some(wireActions)
+  )
+  var fixed = Bytes()
+  encodeSystemNotificationCmd(
+    fixed,
+    SystemNotificationCmd(SystemNotificationCmdKind.Post, 7u64, wireSpecification)
+  )
+  val expected =
+    x"544e4a4301000000010700000000000000020100000054000000000000000001000000740100000001000000610100000041"
+  if (fixed != expected) {
+    return 34i32
+  }
+
+  var queue = effectQueueNew()
+  val _ = queueDelay(queue, 10u64)
+  val notificationId = queueNotification(queue, specification.share())
+  val withdrawId = queueWithdrawNotification(queue, notificationId)
+  if (notificationId != 2u64 || withdrawId != 3u64) { return 20i32 }
+
+  var session = EffectSession(queue, Buf<EffectCmd>(), Buf<EffectEvent>())
+  var wire = Bytes()
+  effectSessionFlush(session, wire)
+  val sent = decodeEffectBatch(wire, 0u64) ?: return 21i32
+  val postEffect = sent.get(1u64) ?: return 22i32
+  val post = decodeSystemNotificationCmd(postEffect.payload, 0u64) ?: return 23i32
+  if (
+    !systemNotificationCmdEq(
+      post,
+      SystemNotificationCmd(SystemNotificationCmdKind.Post, notificationId, specification)
+    )
+  ) {
+    return 24i32
+  }
+  val withdrawEffect = sent.get(2u64) ?: return 25i32
+  val withdraw = decodeSystemNotificationCmd(withdrawEffect.payload, 0u64) ?: return 26i32
+  if (
+    withdraw.kind != SystemNotificationCmdKind.Withdraw ||
+      withdraw.notificationId != notificationId
+  ) {
+    return 27i32
+  }
+
+  var first = Buf<EffectEvent>()
+  first.push(
+    effectEventNotification(
+      SystemNotificationEvent(NotificationEventKind.Shown, notificationId, interactive = true)
+    )
+  )
+  first.push(effectEventTaskOk(withdrawId))
+  first.push(effectEventTaskOk(withdrawId))
+  if (desktopSmokeDeliver(session, first) != "2:0::true 3:5 ") { return 28i32 }
+
+  // The task is over, but the notification still has news.
+  var later = Buf<EffectEvent>()
+  later.push(
+    effectEventNotification(
+      SystemNotificationEvent(NotificationEventKind.ActionClicked, notificationId, "open")
+    )
+  )
+  later.push(
+    effectEventNotification(SystemNotificationEvent(NotificationEventKind.Lost, notificationId))
+  )
+  if (desktopSmokeDeliver(session, later) != "2:2:open:false 2:6::false ") { return 29i32 }
+
+  if (systemNotificationEvent(effectEventTaskOk(notificationId)) != null) { return 32i32 }
+  val unknown =
+    effEventEmpty(EffectEventKind.Notification, notificationId).copy(statusCode = 256u32)
+  if (systemNotificationEvent(unknown) != null) { return 33i32 }
+  0i32
+}
+
+export fun desktopSmoke(): I32 {
+  // 1. DragDrop payload codec roundtrip
+  var files = Buf<String>()
+  files.push("/tmp/a.txt")
+  files.push("/tmp/b.png")
+  val filesPayload = DragDropPayload.Files(files)
+  var wire = Bytes()
+  encodeDragDropPayload(wire, filesPayload)
+  val decodedFiles = decodeDragDropPayload(wire, 0u64) ?: return 10i32
+  if (!dragPayloadEq(filesPayload, decodedFiles)) { return 11i32 }
+
+  // 2. Notifications
+  val notificationsStatus = desktopSmokeNotifications()
+  if (notificationsStatus != 0i32) { return notificationsStatus }
+
+  // 3. SystemMenu + TrayIcon quick roundtrip
+  var items = Buf<SystemMenuItem>()
+  items.push(systemMenuToggle(10u32, "Ruler", false, Some(KeyChord(82u32, SHORTCUT_PRIMARY))))
+  var menus = Buf<SystemMenuTop>()
+  menus.push(SystemMenuTop(1u32, "View", items))
+  val barSpecification = SystemMenuBarSpec(menus)
+  var menuWire = Bytes()
+  encodeSystemMenuBarSpec(menuWire, barSpecification)
+  val decodedMenu = decodeSystemMenuBarSpec(menuWire, 0u64) ?: return 30i32
+  if (!systemMenuBarSpecEq(barSpecification, decodedMenu)) { return 31i32 }
+
+  var tray = trayIconStateNew(true)
+  trayIconShow(tray, "bell", "Cuju Tray", true, null, true)
+  if (!trayIconIsShown(tray) || !trayIconKeepsAppRunning(tray)) { return 40i32 }
+  var trayWire = Bytes()
+  encodeTrayIconSpec(trayWire, tray.specification)
+  val decodedTray = decodeTrayIconSpec(trayWire, 0u64) ?: return 41i32
+  if (!trayIconSpecEq(tray.specification, decodedTray)) { return 42i32 }
+
+  1i32
+}

@@ -1,0 +1,62 @@
+package cuju
+
+// Proportional advances of symbols, emoji, and zero-width marks, in 1/1000 em, as fonts and
+// their fallbacks draw them.
+
+// A bit for each of U+2600 .. U+27BF, set where the emoji font draws it.
+const EMOJI_SYMBOLS: Array<U32, 14> = [
+  0x2132401fu32,
+  0x0700c44du32,
+  0x800fff05u32,
+  0xc8000169u32,
+  0x1afc0000u32,
+  0x60030c83u32,
+  0x801ac130u32,
+  0x27bf0600u32,
+  0x2054bf24u32,
+  0x00180102u32,
+  0x00b85090u32,
+  0x00000018u32,
+  0x00e00000u32,
+  0x80010002u32
+]
+
+@noabort
+private fun isEmojiCodepoint(codepoint: U32): Bool {
+  if (codepoint < 0x2300u32) { return false }
+  if (codepoint >= 0x2600u32 && codepoint <= 0x27bfu32) {
+    val bitOffset = codepoint - 0x2600u32
+    val word = EMOJI_SYMBOLS[(bitOffset >> 5u32).toU64()]
+    return ((word >> (bitOffset & 31u32)) & 1u32) != 0u32
+  }
+  if (codepoint < 0x2c00u32) {
+    unicodeIsExtendedPictographic(codepoint)
+  } else {
+    uiIsEmojiWideCodepoint(codepoint)
+  }
+}
+
+@noabort
+internal fun isZeroAdvanceCodepoint(codepoint: U32): Bool =
+// Skin tones take their place in the emoji before them.
+  uiIsZeroWidthCodepoint(codepoint) || unicodeIsCombiningMark(codepoint) ||
+  (codepoint >= 0x1f3fbu32 && codepoint <= 0x1f3ffu32)
+
+/// Advance of a code point that is not a letter; `null` for any other one.
+@noabort
+internal fun symbolAdvanceMilli(codepoint: U32): U32? {
+  if (codepoint == 0xa0u32) { return Some(224u32) }
+  if (codepoint == 0xadu32) { return Some(0u32) }
+  if (codepoint < 0x300u32) { return null }
+  if (isZeroAdvanceCodepoint(codepoint)) { return Some(0u32) }
+  // Flags are pairs of these.
+  if (codepoint >= 0x1f1e6u32 && codepoint <= 0x1f1ffu32) { return Some(622u32) }
+  if (isEmojiCodepoint(codepoint)) { return Some(1245u32) }
+  if (codepoint == 0x2212u32) { return Some(555u32) }
+  if (codepoint >= 0x2190u32 && codepoint <= 0x22ffu32) { return Some(1000u32) }
+  if (codepoint >= 0x2460u32 && codepoint <= 0x25ffu32) { return Some(1000u32) }
+  if (codepoint >= 0x2600u32 && codepoint <= 0x2bffu32) { return Some(900u32) }
+  if (codepoint >= 0xff61u32 && codepoint <= 0xffdcu32) { return Some(500u32) }
+  if (codepoint >= 0x1f000u32 && codepoint <= 0x1f2ffu32) { return Some(1000u32) }
+  null
+}

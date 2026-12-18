@@ -1,0 +1,422 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// HierarchyList: virtualized tree rows with expand / collapse chevrons and keyboard navigation.
+
+const HIERARCHY_DEFAULT_ROW_HEIGHT: F32 = 32.0f32
+const HIERARCHY_DEFAULT_CHEVRON_SIZE: F32 = 12.0f32
+
+/// Bounded depth indentation in pixels for `HierarchyList` (never overflows).
+@noabort
+fun hierarchyIndentPx(depth: U32, basePaddingPixels: U32, indentPerDepthPixels: U32): U32 =
+  if (depth >= TREE_MAX_DEPTH) {
+    val raw = basePaddingPixels.toU64() +% TREE_MAX_DEPTH.toU64() *% indentPerDepthPixels.toU64()
+    if (raw > 0xffff_ffffu64) { 0xffff_ffffu32 } else { raw.truncU32() }
+  } else {
+    val raw = basePaddingPixels.toU64() +% depth.toU64() *% indentPerDepthPixels.toU64()
+    if (raw > 0xffff_ffffu64) { 0xffff_ffffu32 } else { raw.truncU32() }
+  }
+
+@derive(Eq)
+data HierarchyRowEntry(
+  val visibleRowIndex: U32,
+  val nodeIndex: U32,
+  val nodeId: U64,
+  val depth: U32,
+  val hasChildren: Bool,
+  val expanded: Bool,
+  val selected: Bool,
+  val active: Bool
+)
+
+data HierarchyListStyle(
+  val rowHeight: F32 = 32.0f32,
+  val indentPerDepth: F32 = 20.0f32,
+  val basePaddingStart: F32 = 12.0f32,
+  val chevronSize: F32 = 12.0f32,
+  val rowGap: F32 = 0.0f32,
+  val rowRadius: F32 = 4.0f32,
+  val rowHoverBackground: U32 = 0u32,
+  val rowSelectedBackground: U32 = 0u32,
+  val accentIndicatorColor: U32 = 0u32,
+  val chevronColor: U32 = 0u32,
+  val focusRingColor: U32 = 0u32,
+  val containerBackground: U32 = 0u32,
+  val containerBorder: U32 = 0u32,
+  val containerBorderWidth: F32 = 0.0f32,
+  val containerRadius: F32 = 0.0f32,
+  val disabled: Bool = false,
+  val overscanRows: U32 = 2u32,
+  val scrollbar: ScrollbarStyle? = null
+)
+
+data HierarchyListState(
+  val activeRow: U32,
+  val selectedNodeIndex: U32,
+  val scrollY: F32
+)
+
+data HierarchyListResult(
+  val visibleRowCount: U32,
+  val visibleRange: VisibleRange,
+  val activeRow: U32,
+  val selectedNodeIndex: U32,
+  val toggledNodeIndex: U32,
+  val activatedNodeIndex: U32,
+  val scrollY: F32,
+  val contentHeight: F32
+)
+
+fun hierarchyListStateNew(): HierarchyListState =
+  HierarchyListState(activeRow = 0u32, selectedNodeIndex = INDEX_NONE, scrollY = 0.0f32)
+
+private fun hierarchyMetrics(style: &HierarchyListStyle): HierarchyMetrics {
+  val rowHeight = gridViewSanitizeDim(style.rowHeight, HIERARCHY_DEFAULT_ROW_HEIGHT)
+  val rowGap = gridViewSanitizeSpacing(style.rowGap)
+  HierarchyMetrics(
+    rowHeight = rowHeight,
+    rowGap = rowGap,
+    strideY = rowHeight + rowGap,
+    chevronSize = gridViewSanitizeDim(style.chevronSize, HIERARCHY_DEFAULT_CHEVRON_SIZE),
+    basePadding = gridViewSanitizeSpacing(style.basePaddingStart),
+    indentStep = gridViewSanitizeSpacing(style.indentPerDepth)
+  )
+}
+
+// A non-zero style color wins over the theme default.
+private fun hierarchyColors(
+  style: &HierarchyListStyle,
+  mode: ThemeMode,
+  runtimeAccent: U32
+): HierarchyColors {
+  val hoverBackground =
+    if (style.rowHoverBackground != 0u32) {
+      style.rowHoverBackground
+    } else {
+      colHoverFillDefault(mode)
+    }
+  HierarchyColors(
+    hoverBackground = hoverBackground,
+    selectedBackground =
+      if (style.rowSelectedBackground != 0u32) {
+    style.rowSelectedBackground
+  } else {
+    hoverBackground
+  },
+    accent = if (style.accentIndicatorColor != 0u32) {
+    style.accentIndicatorColor
+  } else {
+    colAccentDefault(mode, runtimeAccent)
+  },
+    chevron =
+      if (style.chevronColor != 0u32) { style.chevronColor } else { colChevronDefault(mode) },
+    focusRing =
+      if (style.focusRingColor != 0u32) { style.focusRingColor } else { colFocusRingDefault(mode) }
+  )
+}
+
+private fun hierarchyContentHeight(metrics: &HierarchyMetrics, visibleCount: U32): F32 =
+  if (visibleCount == 0u32) {
+    0.0f32
+  } else {
+    visibleCount.toF32() * metrics.rowHeight + (visibleCount -% 1u32).toF32() * metrics.rowGap
+  }
+
+private fun hierarchyCursor(state: &HierarchyListState, visibleCount: U32): HierarchyCursor {
+  val activeRow = if (visibleCount == 0u32) {
+    INDEX_NONE
+  } else if (state.activeRow < visibleCount) {
+    state.activeRow
+  } else {
+    0u32
+  }
+  HierarchyCursor(activeRow, state.selectedNodeIndex, INDEX_NONE, INDEX_NONE, false)
+}
+
+private fun hierarchyNodeExpanded(nodes: &Buf<TreeNodeSpec>, nodeIndex: U32): Bool {
+  if (nodeIndex == INDEX_NONE) { return false }
+  val node = nodes.get(nodeIndex.toU64()) ?: return false
+  node.expanded
+}
+
+// Arrow / Home / End: Right expands or descends, Left collapses or ascends (mirrored under RTL).
+// Returns the scroll offset that keeps the active row in view.
+private fun hierarchyMoveActive(
+  ui: &mut Ui,
+  nodes: &mut Buf<TreeNodeSpec>,
+  visibleRows: &mut Buf<U32>,
+  metrics: &HierarchyMetrics,
+  viewportHeight: F32,
+  scrollY: F32,
+  cursor: &mut HierarchyCursor
+): F32 {
+  val previousNodeIndex = visibleRows.get(cursor.activeRow.toU64()) ?: INDEX_NONE
+  val wasExpanded = hierarchyNodeExpanded(nodes, previousNodeIndex)
+  val nextRow =
+    treeHandleKey(nodes, visibleRows, cursor.activeRow, ui.input.keyDownCode, ui.st.isRtl)
+  if (hierarchyNodeExpanded(nodes, previousNodeIndex) != wasExpanded) {
+    cursor = cursor.copy(toggledNodeIndex = previousNodeIndex)
+    visibleRows = treeProjectVisible(nodes)
+  }
+  ui.markKeyConsumed()
+
+  val visibleCount = visibleRows.len.truncU32()
+  val activeRow = if (visibleCount == 0u32) {
+    INDEX_NONE
+  } else if (nextRow < visibleCount) {
+    nextRow
+  } else {
+    visibleCount -% 1u32
+  }
+  hierarchySelectRow(visibleRows, activeRow, metrics, viewportHeight, scrollY, cursor)
+}
+
+// Makes a row active and selects it. Returns the scroll offset that keeps it in view.
+private fun hierarchySelectRow(
+  visibleRows: &Buf<U32>,
+  activeRow: U32,
+  metrics: &HierarchyMetrics,
+  viewportHeight: F32,
+  scrollY: F32,
+  cursor: &mut HierarchyCursor
+): F32 {
+  cursor = cursor.copy(activeRow = activeRow)
+  val selected = visibleRows.get(activeRow.toU64()) ?: return scrollY
+  cursor = cursor.copy(selectedNodeIndex = selected)
+  val rowTop = activeRow.toF32() * metrics.strideY
+  val maxScroll =
+    f32Max(0.0f32, hierarchyContentHeight(metrics, visibleRows.len.truncU32()) - viewportHeight)
+  collectionScrollIntoView(rowTop, rowTop + metrics.rowHeight, scrollY, viewportHeight, maxScroll)
+}
+
+// Typing moves to the next visible row whose label starts with the typed text, as an arrow key would.
+// Returns the scroll offset that keeps the active row in view.
+private fun hierarchyHandleTyping(
+  ui: &mut Ui,
+  nodeId: U64,
+  labels: &Buf<String>,
+  visibleRows: &Buf<U32>,
+  metrics: &HierarchyMetrics,
+  viewportHeight: F32,
+  scrollY: F32,
+  cursor: &mut HierarchyCursor
+): F32 {
+  if (!ui.input.hasTextInput) { return scrollY }
+  var rowLabels = Buf<String>()
+  for (nodeIndex in visibleRows) {
+    rowLabels.push(collectionItemLabel(labels, nodeIndex, ""))
+  }
+  val hit = ui.headlessTypeAheadFind(nodeId, rowLabels, cursor.activeRow)
+  if (hit == INDEX_NONE) { return scrollY }
+  hierarchySelectRow(visibleRows, hit, metrics, viewportHeight, scrollY, cursor)
+}
+
+// Space / Enter: toggles a branch or activates a leaf.
+private fun hierarchyActivateRow(
+  ui: &mut Ui,
+  nodes: &mut Buf<TreeNodeSpec>,
+  visibleRows: &mut Buf<U32>,
+  cursor: &mut HierarchyCursor
+) {
+  val nodeIndex = visibleRows.get(cursor.activeRow.toU64()) ?: return
+  cursor = cursor.copy(selectedNodeIndex = nodeIndex)
+  if (treeToggleExpanded(nodes, nodeIndex)) {
+    cursor = cursor.copy(toggledNodeIndex = nodeIndex)
+    visibleRows = treeProjectVisible(nodes)
+  } else {
+    cursor = cursor.copy(activatedNodeIndex = nodeIndex)
+  }
+  ui.markKeyConsumed()
+}
+
+private fun hierarchyHandleKey(
+  ui: &mut Ui,
+  nodes: &mut Buf<TreeNodeSpec>,
+  visibleRows: &mut Buf<U32>,
+  metrics: &HierarchyMetrics,
+  viewportHeight: F32,
+  scrollY: F32,
+  cursor: &mut HierarchyCursor
+): F32 {
+  val keyCode = ui.input.keyDownCode
+  if (
+    keyCode == KEY_ARROW_UP || keyCode == KEY_ARROW_DOWN || keyCode == KEY_ARROW_LEFT ||
+      keyCode == KEY_ARROW_RIGHT || keyCode == KEY_HOME || keyCode == KEY_END
+  ) {
+    return hierarchyMoveActive(ui, nodes, visibleRows, metrics, viewportHeight, scrollY, cursor)
+  }
+  if (ui.activationKeyPressed()) {
+    hierarchyActivateRow(ui, nodes, visibleRows, cursor)
+  }
+  scrollY
+}
+
+private fun hierarchyVisibleRange(
+  metrics: &HierarchyMetrics,
+  visibleCount: U32,
+  scrollY: F32,
+  viewportHeight: F32,
+  overscanRows: U32
+): VisibleRange {
+  val stridePixels = f32Max(1.0f32, f32Round(metrics.strideY)).truncU32()
+  val scrollYPixels = f32Max(0.0f32, f32Floor(scrollY)).truncU32()
+  val viewportHeightPixels = f32Max(1.0f32, f32Ceil(viewportHeight)).truncU32()
+  virtualListVisibleRange(
+    visibleCount,
+    stridePixels,
+    scrollYPixels,
+    viewportHeightPixels,
+    overscanRows
+  )
+}
+
+impl Ui {
+  /// Virtualized `HierarchyList`:
+  /// - Flattens visible expanded tree nodes (`TreeNodeSpec`) with depth indentation
+  /// - Expand/collapse chevron toggles (mouse + keyboard)
+  /// - Keyboard navigation (Right expands/descends, Left collapses/ascends, Up/Down/Home/End, RTL-aware)
+  /// - `nodeLabels`, one per node, name the rows for assistive technology and let typing find them
+  /// - Virtualized scrolling over large hierarchies with two-phase interactive Fluent scrollbar
+  fun hierarchyList(
+    &mut this,
+    id: String,
+    nodes: &mut Buf<TreeNodeSpec>,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    state: &mut HierarchyListState,
+    style: HierarchyListStyle? = null,
+    nodeLabels: Buf<String>? = null,
+    rowBuilder: (&mut Ui).(HierarchyRowEntry, Rect) -> Unit
+  ): HierarchyListResult {
+    val resolvedStyle = style ?: HierarchyListStyle()
+    val labels = nodeLabels ?: Buf<String>()
+    val disabled = resolvedStyle.disabled
+    val viewport = collectionViewport(this, id, viewportWidth, viewportHeight)
+    val metrics = hierarchyMetrics(resolvedStyle)
+    var visibleRows = treeProjectVisible(nodes)
+    var cursor = hierarchyCursor(state, visibleRows.len.truncU32())
+    var scrollY =
+      if (f32IsFinite(state.scrollY) && state.scrollY > 0.0f32) { state.scrollY } else { 0.0f32 }
+
+    registerFocusable(viewport.nodeId, disabled)
+    val listFocused = isFocused(viewport.nodeId) && !disabled
+    if (listFocused && !this.st.keyConsumed) {
+      scrollY = hierarchyHandleTyping(
+        this,
+        viewport.nodeId,
+        labels,
+        visibleRows,
+        metrics,
+        viewport.height,
+        scrollY,
+        cursor
+      )
+    } else {
+      headlessTypeAheadReset(viewport.nodeId)
+    }
+    if (listFocused && this.input.keyDown && !this.st.keyConsumed && visibleRows.len > 0u64) {
+      scrollY =
+        hierarchyHandleKey(this, nodes, visibleRows, metrics, viewport.height, scrollY, cursor)
+      if (this.st.keyConsumed) { headlessTypeAheadReset(viewport.nodeId) }
+    }
+
+    val visibleCount = visibleRows.len.truncU32()
+    var contentHeight = hierarchyContentHeight(metrics, visibleCount)
+    val maxScroll = f32Max(0.0f32, contentHeight - viewport.height)
+    scrollY = collectionWheelOffset(this, viewport, scrollY, maxScroll, disabled)
+    val scrollbarStyle = resolvedStyle.scrollbar ?: ScrollbarStyle()
+    var scrollbar =
+      collectionScrollbarStep(this, id, viewport, scrollY, contentHeight, scrollbarStyle, disabled)
+    scrollY = clampF32(scrollbar.nextOffset, 0.0f32, maxScroll)
+
+    val visibleRange =
+      hierarchyVisibleRange(
+        metrics,
+        visibleCount,
+        scrollY,
+        viewport.height,
+        resolvedStyle.overscanRows
+      )
+    val rows = HierarchyRows(
+      nodeId = viewport.nodeId,
+      viewportWidth = viewport.width,
+      radius = resolvedStyle.rowRadius,
+      metrics = metrics,
+      colors = hierarchyColors(resolvedStyle, this.st.themeMode, this.st.accentRgba8),
+      pointer = collectionPointer(this, viewport, scrollbar, disabled),
+      showFocus = isFocusVisible(viewport.nodeId),
+      isRtl = this.st.isRtl,
+      disabled = disabled
+    )
+    scrollContainer(
+      id.share(),
+      viewport.width,
+      viewport.height,
+      metrics.rowGap,
+      0.0f32,
+      scrollY - visibleRange.startIndex.toF32() * metrics.strideY,
+      A11yRole.List,
+      "",
+      Style(
+        bg = resolvedStyle.containerBackground,
+        border = resolvedStyle.containerBorder,
+        borderWidth = resolvedStyle.containerBorderWidth,
+        radius = resolvedStyle.containerRadius
+      )
+    ) {
+      for (visibleRow in visibleRange.startIndex until visibleRange.endIndex) {
+        val nodeIndex = visibleRows.get(visibleRow.toU64())
+        if (nodeIndex != null) {
+          hierarchyRow(this, rows, nodes, labels, visibleRow, nodeIndex, cursor, rowBuilder)
+        }
+      }
+
+      // Toggling a row changed which rows exist, so the scroll extent has to follow
+      if (cursor.rowsToggled) { visibleRows = treeProjectVisible(nodes) }
+      contentHeight = hierarchyContentHeight(metrics, visibleRows.len.truncU32())
+      val lastScroll = f32Max(0.0f32, contentHeight - viewport.height)
+      scrollY = clampF32(scrollY, 0.0f32, lastScroll)
+      if (!scrollbar.active && contentHeight > viewport.height) {
+        scrollbar =
+          collectionLateScrollbarStep(
+            this,
+            viewport,
+            scrollY,
+            contentHeight,
+            scrollbarStyle,
+            disabled
+          )
+        scrollY = clampF32(scrollbar.nextOffset, 0.0f32, lastScroll)
+      }
+      // Phase 2: paint the scrollbar on top of the rows, right before the container closes
+      interactiveScrollBarPaint(scrollbar, viewport.bounds, scrollY, contentHeight)
+    }
+
+    state = HierarchyListState(
+      activeRow = cursor.activeRow,
+      selectedNodeIndex = cursor.selectedNodeIndex,
+      scrollY = scrollY
+    )
+    HierarchyListResult(
+      visibleRowCount = visibleRows.len.truncU32(),
+      visibleRange = visibleRange,
+      activeRow = cursor.activeRow,
+      selectedNodeIndex = cursor.selectedNodeIndex,
+      toggledNodeIndex = cursor.toggledNodeIndex,
+      activatedNodeIndex = cursor.activatedNodeIndex,
+      scrollY = scrollY,
+      contentHeight = contentHeight
+    )
+  }
+}
+
+law hierarchyIndentPx_depth_clamped(depth: U32, basePadding: U32, indentStep: U32):
+  if (depth >= TREE_MAX_DEPTH) {
+    hierarchyIndentPx(depth, basePadding, indentStep) ==
+      hierarchyIndentPx(TREE_MAX_DEPTH, basePadding, indentStep)
+  } else {
+    true
+  }
+  proof by bv

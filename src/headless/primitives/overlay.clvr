@@ -1,0 +1,475 @@
+package cuju
+
+import self.core.*
+
+// Overlay lifecycle: open / settle / light-dismiss phases with focus restore, shared by flyouts
+// and menus, plus menu-bar switching between sibling menus.
+
+enum OverlayPhase: U8 {
+  Closed = 0,
+  Opening = 1,
+  Open = 2
+}
+
+data OverlayState(
+  val phase: OverlayPhase,
+  val previousFocusId: U64,
+  val lightDismiss: Bool
+)
+
+data OverlayStepResult(
+  val next: OverlayState,
+  val dismissed: Bool,
+  val restoreFocusId: U64
+)
+
+@noabort
+fun overlayStateClosed(): OverlayState = OverlayState(OverlayPhase.Closed, 0u64, true)
+
+@noabort
+fun overlayOpen(
+  state: OverlayState,
+  currentFocusId: U64,
+  lightDismiss: Bool
+): OverlayState =
+  if (state.phase == OverlayPhase.Closed) {
+    OverlayState(OverlayPhase.Opening, currentFocusId, lightDismiss)
+  } else {
+    OverlayState(state.phase, state.previousFocusId, lightDismiss)
+  }
+
+@noabort
+fun overlaySettleOpen(state: OverlayState): OverlayState =
+  if (state.phase == OverlayPhase.Opening) {
+    OverlayState(OverlayPhase.Open, state.previousFocusId, state.lightDismiss)
+  } else {
+    state
+  }
+
+@noabort
+fun overlayClose(state: OverlayState): OverlayStepResult =
+  if (state.phase == OverlayPhase.Closed) {
+    OverlayStepResult(state, false, 0u64)
+  } else {
+    OverlayStepResult(
+      OverlayState(OverlayPhase.Closed, 0u64, state.lightDismiss),
+      true,
+      state.previousFocusId
+    )
+  }
+
+@noabort
+fun overlayStep(
+  state: OverlayState,
+  escapePressed: Bool,
+  outsidePointerDown: Bool
+): OverlayStepResult {
+  if (state.phase == OverlayPhase.Closed) {
+    return OverlayStepResult(state, false, 0u64)
+  }
+  if (state.phase == OverlayPhase.Opening) {
+    return OverlayStepResult(
+      OverlayState(OverlayPhase.Open, state.previousFocusId, state.lightDismiss),
+      false,
+      0u64
+    )
+  }
+  val shouldDismiss = escapePressed || (state.lightDismiss && outsidePointerDown)
+  if (shouldDismiss) {
+    OverlayStepResult(
+      OverlayState(OverlayPhase.Closed, 0u64, state.lightDismiss),
+      true,
+      state.previousFocusId
+    )
+  } else {
+    OverlayStepResult(state, false, 0u64)
+  }
+}
+
+@noabort
+fun menuBarStep(
+  activeMenu: U32,
+  menuCount: U32,
+  keyCode: U32,
+  isRtl: Bool = false
+): U32 {
+  if (menuCount == 0u32) { return INDEX_NONE }
+  if (keyCode == KEY_ESCAPE) {
+    INDEX_NONE
+  } else if (keyCode == KEY_HOME) {
+    0u32
+  } else if (keyCode == KEY_END) {
+    menuCount -% 1u32
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    rovingTabIndexStep(activeMenu, menuCount, if (isRtl) { -1i32 } else { 1i32 }, true)
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    rovingTabIndexStep(activeMenu, menuCount, if (isRtl) { 1i32 } else { -1i32 }, true)
+  } else if (activeMenu < menuCount) {
+    activeMenu
+  } else {
+    INDEX_NONE
+  }
+}
+
+law overlayStep_escape_dismisses_and_restores(
+  previousFocus: U64,
+  lightDismiss: Bool,
+  outside: Bool
+):
+  {
+    val state = OverlayState(OverlayPhase.Open, previousFocus, lightDismiss)
+    val result = overlayStep(state, true, outside)
+    result.dismissed && result.next.phase == OverlayPhase.Closed &&
+      result.restoreFocusId == previousFocus
+  }
+  proof by simp
+
+law overlayStep_opening_settles_without_dismiss(
+  previousFocus: U64,
+  lightDismiss: Bool,
+  escapePressed: Bool,
+  outside: Bool
+):
+  {
+    val state = OverlayState(OverlayPhase.Opening, previousFocus, lightDismiss)
+    val result = overlayStep(state, escapePressed, outside)
+    !result.dismissed && result.next.phase == OverlayPhase.Open
+  }
+  proof by simp
+
+law menuBarStep_bounds(active: U32, count: U32, keyCode: U32, isRtl: Bool):
+  {
+    val result = menuBarStep(active, count, keyCode, isRtl)
+    count == 0u32 || result == INDEX_NONE || result < count
+  }
+  proof by simp
+
+private fun hlEncodeOverlay(state: &OverlayState): Bytes {
+  var buffer = Bytes()
+  val phaseByte: U8 = when (state.phase) {
+    OverlayPhase.Closed -> 0u8
+    OverlayPhase.Opening -> 1u8
+    OverlayPhase.Open -> 2u8
+  }
+  writeU8(buffer, phaseByte)
+  writeU8(buffer, if (state.lightDismiss) { 1u8 } else { 0u8 })
+  writeU64Le(buffer, state.previousFocusId)
+  buffer
+}
+
+private fun hlDecodeOverlay(bytes: &Bytes): OverlayState {
+  if (bytes.len < 10u64) { return overlayStateClosed() }
+  val phaseByte = readU8(bytes, 0u64) ?: 0u8
+  val lightDismissByte = readU8(bytes, 1u64) ?: 1u8
+  val focus = readU64Le(bytes, 2u64) ?: 0u64
+  val phase = if (phaseByte == 1u8) {
+    OverlayPhase.Opening
+  } else if (phaseByte == 2u8) {
+    OverlayPhase.Open
+  } else {
+    OverlayPhase.Closed
+  }
+  OverlayState(phase, focus, lightDismissByte != 0u8)
+}
+
+data HeadlessOverlayOut(
+  val nodeId: U64,
+  val isOpen: Bool,
+  val dismissed: Bool,
+  val bounds: Rect,
+  val resolvedSide: OverlaySide
+)
+
+/// An overlay between `headlessBeginOverlay` and `headlessEndOverlay`.
+data HeadlessOverlayLayer(
+  val nodeId: U64,
+  val bounds: Rect,
+  val side: OverlaySide,
+  /// Open, and its content is to be built.
+  val isBuilding: Bool,
+  // The rest is for `headlessEndOverlay`.
+  private val isDismissed: Bool,
+  // Something inside was open in the last frame and goes first.
+  private val isHeld: Bool,
+  // Another popup takes the place of this one.
+  private val isReplaced: Bool,
+  private val pointerInside: Bool,
+  private val anchor: Rect,
+  private val state: OverlayState,
+  // What was there before: the popup around it, and the lengths of the container stack and the arena.
+  private val enteredPopup: Bool,
+  private val outerPopup: U64,
+  private val outerContainers: U64,
+  private val firstNode: U64
+)
+
+private const HL_OVERLAY_SLOT: U64 = 0x1004u64
+
+// Places the overlay on whole pixels inside the viewport.
+private fun hlPlaceOverlay(
+  ui: &Ui,
+  anchor: Rect,
+  overlayWidth: F32,
+  overlayHeight: F32,
+  preferredSide: OverlaySide
+): OverlayRectResult =
+  computeOverlayRect(
+    f32Round(anchor.x).truncI32(),
+    f32Round(anchor.y).truncI32(),
+    f32Max(0.0f32, f32Round(anchor.width)).truncI32(),
+    f32Max(0.0f32, f32Round(anchor.height)).truncI32(),
+    f32Max(0.0f32, f32Round(overlayWidth)).truncI32(),
+    f32Max(0.0f32, f32Round(overlayHeight)).truncI32(),
+    f32Max(0.0f32, f32Round(ui.viewportWidth())).truncI32(),
+    f32Max(0.0f32, f32Round(ui.viewportHeight())).truncI32(),
+    preferredSide
+  )
+
+// Whether another overlay that has the focus, or opened this frame and takes it, is open instead.
+private fun hlOpenedInstead(ui: &Ui, nodeId: U64): Bool {
+  val open = ui.openPopupId()
+  if (open == 0u64 || ui.isPopupWithin(nodeId, open)) { return false }
+  open != ui.prevOpenPopupId() || ui.isFocusInPopup(open)
+}
+
+// Whether the open popup takes the place of this one, rather than being inside it or around it.
+private fun hlIsReplaced(ui: &Ui, nodeId: U64): Bool {
+  val open = ui.openPopupId()
+  open != 0u64 && !ui.isPopupWithin(open, nodeId) && !ui.isPopupWithin(nodeId, open)
+}
+
+// Gives the focus back to what had it, unless a dialog is in front of that by now.
+private fun hlRestoreFocus(ui: &mut Ui, focusId: U64) {
+  if (focusId != 0u64 && !ui.isBehindModal(focusId)) { ui.requestFocus(focusId) }
+}
+
+// The caller stopped asking for the overlay: close the popup and hand focus back if it was open. Controls
+// that this frame already painted show the change in the next one.
+private fun hlCloseOverlay(ui: &mut Ui, nodeId: U64, slotId: U64, previous: OverlayState) {
+  val closed = overlayClose(previous)
+  ui.saveBytesById(slotId, hlEncodeOverlay(closed.next))
+  if (closed.dismissed) {
+    ui.emitPlatformCmd(PlatformCmd.ClosePopup(nodeId))
+    ui.requestAnimationFrame()
+  }
+  if (ui.isPopupWithin(ui.openPopupId(), nodeId)) {
+    ui.clearOpenPopup()
+    ui.markChanged()
+  }
+  if (closed.dismissed && !hlOpenedInstead(ui, nodeId)) {
+    hlRestoreFocus(ui, closed.restoreFocusId)
+  }
+}
+
+// Opens the platform popup on the first frame and follows later changes of `lightDismiss`.
+private fun hlEnsureOverlayOpen(
+  ui: &mut Ui,
+  nodeId: U64,
+  previous: OverlayState,
+  anchor: Rect,
+  overlayBounds: Rect,
+  side: OverlaySide,
+  lightDismiss: Bool
+): OverlayState {
+  if (previous.phase == OverlayPhase.Closed) {
+    val opened = overlayOpen(previous, ui.focusedId(), lightDismiss)
+    val flags =
+      side.discriminant | (if (lightDismiss) { POPUP_FLAG_LIGHT_DISMISS } else { 0u32 })
+    ui.emitPlatformCmd(
+      PlatformCmd.OpenPopup(nodeId, anchor, overlayBounds.width, overlayBounds.height, flags)
+    )
+    opened
+  } else if (previous.lightDismiss != lightDismiss) {
+    previous.copy(lightDismiss = lightDismiss)
+  } else {
+    previous
+  }
+}
+
+// Applies Escape, outside presses and replacement by another popup. Returns true when the overlay was
+// dismissed this frame.
+private fun hlDismissOverlay(
+  ui: &mut Ui,
+  layer: &HeadlessOverlayLayer
+): Bool {
+  val nodeId = layer.nodeId
+  val current = layer.state
+  val replacedByOther = layer.isReplaced
+  val escapePressed =
+    !replacedByOther && ui.input.keyDown && !ui.keyConsumed() &&
+    ui.input.keyDownCode == KEY_ESCAPE
+  val outside =
+    replacedByOther ||
+    (!layer.pointerInside && ui.isPressedOutside(nodeId, layer.bounds, layer.anchor))
+  val step = overlayStep(current, escapePressed, outside)
+  ui.saveBytesById(hlSlotKey(nodeId, HL_OVERLAY_SLOT), hlEncodeOverlay(step.next))
+  if (!step.dismissed) { return false }
+
+  val pressedAway = outside && current.lightDismiss && !replacedByOther
+  if (escapePressed) { ui.markKeyConsumed() }
+  // A press the previous frame did not know would dismiss this overlay (e.g. `lightDismiss`
+  // enabled dynamically on this frame). Secondary presses still pass through to context menus.
+  if (ui.input.pointerDown && pressedAway && ui.input.pointerButton != PointerButton.Secondary) {
+    ui.markPointerConsumed()
+  }
+  ui.dismissPopupState(nodeId, pressedAway)
+  ui.emitPlatformCmd(PlatformCmd.ClosePopup(nodeId))
+  ui.requestAnimationFrame()
+  if (!replacedByOther) { hlRestoreFocus(ui, step.restoreFocusId) }
+  true
+}
+
+// Starts the layer of the overlay: what is built next is in its node.
+private fun hlBeginLayer(
+  ui: &mut Ui,
+  id: &String,
+  nodeId: U64,
+  bounds: Rect,
+  side: OverlaySide,
+  lightDismiss: Bool,
+  isNew: Bool
+): U64 {
+  if (lightDismiss) {
+    ui.noteOpenPopup(nodeId, isNew)
+  } else if (ui.openPopupId() == nodeId) {
+    ui.clearOpenPopup()
+  }
+  ui.beginOverlay()
+  val arenaIndex = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Popup,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE |
+      (if (lightDismiss) { NODE_FLAG_LIGHT_DISMISS } else { 0u32 }),
+    nodeId,
+    side.discriminant.toU64(),
+    bounds,
+    NODE_NONE
+  )
+  val savedContainers = ui.beginOverlayContainer(arenaIndex, nodeId, bounds)
+  val _ = ui.pushIdTag(id)
+  savedContainers
+}
+
+private fun hlEndLayer(ui: &mut Ui, layer: HeadlessOverlayLayer) {
+  ui.popId()
+  ui.endOverlayContainer(layer.outerContainers)
+  if (layer.state.lightDismiss) { ui.noteOpenPopup(layer.nodeId, false) }
+}
+
+impl Ui {
+  /// Runs `body` in an overlay at `anchor` while `open`. Escape and, with `lightDismiss`, a press outside or
+  /// another overlay close it; `dismissed` tells so, and the caller then stops asking for it. Overlays that
+  /// `body` opens go first: Escape closes the innermost one, and only a press outside all of them closes all.
+  ///
+  /// `pointerInside` tells that the pointer is over a part of the overlay outside its rectangle, such as a
+  /// submenu, so a press there does not dismiss it.
+  fun headlessOverlayScope(
+    &mut this,
+    id: String,
+    open: Bool,
+    anchor: Rect,
+    overlayWidth: F32,
+    overlayHeight: F32,
+    preferredSide: OverlaySide? = null,
+    lightDismiss: Bool = true,
+    pointerInside: Bool = false,
+    body: once(&mut Ui).() -> Unit
+  ): HeadlessOverlayOut {
+    val layer = headlessBeginOverlay(
+      id,
+      open,
+      anchor,
+      overlayWidth,
+      overlayHeight,
+      preferredSide,
+      lightDismiss,
+      pointerInside
+    )
+    if (layer.isBuilding) { body(this) }
+    headlessEndOverlay(layer)
+  }
+
+  /// The first half of `headlessOverlayScope`, for a caller that cannot put the content in a function. Build
+  /// it if `isBuilding`; in any case call `headlessEndOverlay`.
+  fun headlessBeginOverlay(
+    &mut this,
+    id: String,
+    open: Bool,
+    anchor: Rect,
+    overlayWidth: F32,
+    overlayHeight: F32,
+    preferredSide: OverlaySide? = null,
+    lightDismiss: Bool = true,
+    pointerInside: Bool = false
+  ): HeadlessOverlayLayer {
+    beginPopupInput()
+    val nodeId = childId(id)
+    val slotId = hlSlotKey(nodeId, HL_OVERLAY_SLOT)
+    val previous = hlDecodeOverlay(rememberBytesById(slotId, Bytes()))
+    val placed =
+      hlPlaceOverlay(this, anchor, overlayWidth, overlayHeight, preferredSide ?: OverlaySide.Bottom)
+    val side = placed.resolvedSide
+    val bounds = Rect(
+      placed.x.toF32(),
+      placed.y.toF32(),
+      placed.width.toF32(),
+      placed.height.toF32()
+    )
+    var layer = HeadlessOverlayLayer(
+      nodeId,
+      bounds,
+      side,
+      false,
+      false,
+      false,
+      false,
+      pointerInside,
+      anchor,
+      overlayStateClosed(),
+      false,
+      0u64,
+      0u64,
+      arenaNodeCount()
+    )
+    if (!open) {
+      hlCloseOverlay(this, nodeId, slotId, previous)
+      return layer
+    }
+    val state = hlEnsureOverlayOpen(this, nodeId, previous, anchor, bounds, side, lightDismiss)
+    val outerPopup = enterPopupScope(nodeId, Some(anchor))
+    val held = takePopupHold(nodeId)
+    val replaced =
+      state.lightDismiss && previous.phase == OverlayPhase.Open && hlIsReplaced(this, nodeId)
+    layer = layer.copy(
+      state = state,
+      isHeld = held,
+      isReplaced = replaced,
+      enteredPopup = true,
+      outerPopup = outerPopup
+    )
+    if (!held && hlDismissOverlay(this, layer)) { return layer.copy(isDismissed = true) }
+    val isNew = previous.phase == OverlayPhase.Closed
+    val savedContainers = hlBeginLayer(this, id, nodeId, bounds, side, lightDismiss, isNew)
+    layer.copy(isBuilding = true, outerContainers = savedContainers)
+  }
+
+  /// The second half: closes the overlay if it is to be.
+  fun headlessEndOverlay(&mut this, layer: HeadlessOverlayLayer): HeadlessOverlayOut {
+    var dismissed = layer.isDismissed
+    if (layer.isBuilding) {
+      hlEndLayer(this, layer)
+      endOverlay()
+      if (layer.isHeld) { dismissed = hlDismissOverlay(this, layer) }
+      if (dismissed) { hideDismissedPopup(layer.firstNode) }
+    }
+    if (layer.enteredPopup) { leavePopupScope(layer.outerPopup) }
+    endPopupInput()
+    HeadlessOverlayOut(
+      layer.nodeId,
+      layer.isBuilding && !dismissed,
+      dismissed,
+      layer.bounds,
+      layer.side
+    )
+  }
+}

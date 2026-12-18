@@ -1,0 +1,540 @@
+package cuju
+
+import self.core.protocol.*
+
+// Retained PaintSink: live-node bookkeeping, begin/end/retain/drop and frame lifecycle.
+
+data PaintSink(
+  val scopeStack: Buf<PaintScopeKind>,
+  val activeNodeIds: Buf<U64>,
+  val nodeDepth: U32,
+  val clipDepth: U32,
+  val layerDepth: U32,
+  val transformDepth: U32,
+  val beginCount: U32,
+  val retainCount: U32,
+  val dropCount: U32,
+  val opCount: U32,
+  val prevLiveIds: Buf<U64>,
+  val prevLiveParents: Buf<U64>,
+  val currLiveIds: Buf<U64>,
+  val currLiveParents: Buf<U64>,
+  val pendingDropIds: Buf<U64>
+)
+
+internal fun psCopyBytes(source: &Bytes): Bytes {
+  var destination = Bytes.withCapacity(source.len)
+  destination.append(source)
+  destination
+}
+
+internal fun psCopyF32Buf(source: &Buf<F32>): Buf<F32> {
+  var destination = Buf<F32>.withCapacity(source.len)
+  for (i in 0u64 until source.len) {
+    destination.push(source[i])
+  }
+  destination
+}
+
+private fun psContainsU64(buffer: &Buf<U64>, target: U64): Bool {
+  for (i in 0u64 until buffer.len) {
+    if (buffer[i] == target) { return true }
+  }
+  false
+}
+
+private fun psPushUniqueU64(buffer: &mut Buf<U64>, id: U64) {
+  if (id != 0u64 && !psContainsU64(buffer, id)) {
+    buffer.push(id)
+  }
+}
+
+private fun psRemoveU64(buffer: &mut Buf<U64>, target: U64) {
+  var kept = Buf<U64>.withCapacity(buffer.len)
+  for (i in 0u64 until buffer.len) {
+    if (buffer[i] != target) {
+      kept.push(buffer[i])
+    }
+  }
+  buffer = kept
+}
+
+private fun psSubtreeContainsAny(
+  ids: &Buf<U64>,
+  parents: &Buf<U64>,
+  rootId: U64,
+  targets: &Buf<U64>
+): Bool {
+  if (rootId == 0u64 || targets.len == 0u64) { return false }
+  if (psContainsU64(targets, rootId)) { return true }
+  val count = if (ids.len < parents.len) { ids.len } else { parents.len }
+  if (count == 0u64) { return false }
+  var marked = Buf<Bool>.withCapacity(count)
+  for (i in 0u64 until count) {
+    marked.push(ids[i] == rootId)
+  }
+  for (pass in 0u64 until count) {
+    var changed = false
+    for (i in 0u64 until count) {
+      if (!marked[i]) {
+        val parentId = parents[i]
+        if (parentId != 0u64) {
+          for (j in 0u64 until count) {
+            if (marked[j] && ids[j] == parentId) {
+              marked[i] = true
+              if (psContainsU64(targets, ids[i])) { return true }
+              changed = true
+              break
+            }
+          }
+        }
+      }
+    }
+    if (!changed) { break }
+  }
+  false
+}
+
+private fun psUpsertLive(ids: &mut Buf<U64>, parents: &mut Buf<U64>, nodeId: U64, parentId: U64) {
+  val count = if (ids.len < parents.len) { ids.len } else { parents.len }
+  for (i in 0u64 until count) {
+    if (ids[i] == nodeId) {
+      parents[i] = parentId
+      return
+    }
+  }
+  ids.push(nodeId)
+  parents.push(parentId)
+}
+
+private fun psRemoveLiveSubtree(
+  ids: &mut Buf<U64>,
+  parents: &mut Buf<U64>,
+  pendingDrops: &mut Buf<U64>,
+  rootId: U64
+) {
+  psRemoveU64(pendingDrops, rootId)
+  val count = if (ids.len < parents.len) { ids.len } else { parents.len }
+  if (count == 0u64) { return }
+  var dead = Buf<Bool>.withCapacity(count)
+  for (i in 0u64 until count) {
+    dead.push(ids[i] == rootId)
+  }
+  for (pass in 0u64 until count) {
+    var changed = false
+    for (i in 0u64 until count) {
+      if (!dead[i]) {
+        val parentId = parents[i]
+        if (parentId != 0u64) {
+          for (j in 0u64 until count) {
+            if (dead[j] && ids[j] == parentId) {
+              dead[i] = true
+              changed = true
+              break
+            }
+          }
+        }
+      }
+    }
+    if (!changed) { break }
+  }
+  var keptIds = Buf<U64>()
+  var keptParents = Buf<U64>()
+  for (i in 0u64 until count) {
+    if (dead[i]) {
+      psRemoveU64(pendingDrops, ids[i])
+    } else {
+      keptIds.push(ids[i])
+      keptParents.push(parents[i])
+    }
+  }
+  ids = keptIds
+  parents = keptParents
+}
+
+private fun psPruneUnvisitedChildren(
+  previousIds: &mut Buf<U64>,
+  previousParents: &mut Buf<U64>,
+  currentIds: &Buf<U64>,
+  pendingDrops: &mut Buf<U64>,
+  closingId: U64
+) {
+  val count =
+    if (previousIds.len < previousParents.len) { previousIds.len } else { previousParents.len }
+  if (count == 0u64 || closingId == 0u64) { return }
+  var dead = Buf<Bool>.withCapacity(count)
+  var anyDead = false
+  for (i in 0u64 until count) {
+    val isStaleChild =
+      previousParents[i] == closingId && !psContainsU64(currentIds, previousIds[i])
+    dead.push(isStaleChild)
+    if (isStaleChild) {
+      anyDead = true
+    }
+  }
+  if (!anyDead) { return }
+  for (pass in 0u64 until count) {
+    var changed = false
+    for (i in 0u64 until count) {
+      if (!dead[i]) {
+        val parentId = previousParents[i]
+        if (parentId != 0u64) {
+          for (j in 0u64 until count) {
+            if (dead[j] && previousIds[j] == parentId) {
+              dead[i] = true
+              changed = true
+              break
+            }
+          }
+        }
+      }
+    }
+    if (!changed) { break }
+  }
+  var keptIds = Buf<U64>()
+  var keptParents = Buf<U64>()
+  for (i in 0u64 until count) {
+    if (dead[i]) {
+      if (!psContainsU64(currentIds, previousIds[i])) {
+        psPushUniqueU64(pendingDrops, previousIds[i])
+      }
+    } else {
+      keptIds.push(previousIds[i])
+      keptParents.push(previousParents[i])
+    }
+  }
+  previousIds = keptIds
+  previousParents = keptParents
+}
+
+private fun psMarkRetainedSubtree(
+  previousIds: &Buf<U64>,
+  previousParents: &Buf<U64>,
+  currentIds: &mut Buf<U64>,
+  currentParents: &mut Buf<U64>,
+  rootId: U64,
+  newParentId: U64
+) {
+  psUpsertLive(currentIds, currentParents, rootId, newParentId)
+  val count =
+    if (previousIds.len < previousParents.len) { previousIds.len } else { previousParents.len }
+  if (count == 0u64) { return }
+  var marked = Buf<Bool>.withCapacity(count)
+  for (i in 0u64 until count) {
+    marked.push(previousIds[i] == rootId)
+  }
+  for (pass in 0u64 until count) {
+    var changed = false
+    for (i in 0u64 until count) {
+      if (!marked[i]) {
+        val parentId = previousParents[i]
+        for (j in 0u64 until count) {
+          if (marked[j] && previousIds[j] == parentId) {
+            marked[i] = true
+            psUpsertLive(currentIds, currentParents, previousIds[i], parentId)
+            changed = true
+            break
+          }
+        }
+      }
+    }
+    if (!changed) { break }
+  }
+}
+
+fun paintSinkNew(): PaintSink = PaintSink(
+  scopeStack = Buf<PaintScopeKind>(),
+  activeNodeIds = Buf<U64>(),
+  nodeDepth = 0u32,
+  clipDepth = 0u32,
+  layerDepth = 0u32,
+  transformDepth = 0u32,
+  beginCount = 0u32,
+  retainCount = 0u32,
+  dropCount = 0u32,
+  opCount = 0u32,
+  prevLiveIds = Buf<U64>(),
+  prevLiveParents = Buf<U64>(),
+  currLiveIds = Buf<U64>(),
+  currLiveParents = Buf<U64>(),
+  pendingDropIds = Buf<U64>()
+)
+
+fun psBalance(paintSink: &PaintSink): ScopeBalance =
+  ScopeBalance(
+    paintSink.nodeDepth,
+    paintSink.clipDepth,
+    paintSink.layerDepth,
+    paintSink.transformDepth
+  )
+
+fun psIsBalanced(paintSink: &PaintSink): Bool =
+  paintSink.scopeStack.len == 0u64 && paintSink.activeNodeIds.len == 0u64 &&
+  paintSink.nodeDepth == 0u32 && paintSink.clipDepth == 0u32 && paintSink.layerDepth == 0u32 &&
+  paintSink.transformDepth == 0u32
+
+fun psIsNodeLive(paintSink: &PaintSink, nodeId: U64): Bool =
+  nodeId != 0u64 &&
+  (psContainsU64(paintSink.prevLiveIds, nodeId) ||
+      psContainsU64(paintSink.currLiveIds, nodeId))
+
+fun psCanRetain(paintSink: &PaintSink, nodeId: U64): Bool =
+  nodeId != 0u64 && psContainsU64(paintSink.prevLiveIds, nodeId) &&
+  !psContainsU64(paintSink.activeNodeIds, nodeId) &&
+  !psSubtreeContainsAny(
+    paintSink.prevLiveIds,
+    paintSink.prevLiveParents,
+    nodeId,
+    paintSink.activeNodeIds
+  ) &&
+  !psSubtreeContainsAny(
+    paintSink.currLiveIds,
+    paintSink.currLiveParents,
+    nodeId,
+    paintSink.activeNodeIds
+  )
+
+fun psBeginFrame(paintSink: &mut PaintSink) {
+  paintSink = paintSink.copy(
+    scopeStack = Buf<PaintScopeKind>(),
+    activeNodeIds = Buf<U64>(),
+    nodeDepth = 0u32,
+    clipDepth = 0u32,
+    layerDepth = 0u32,
+    transformDepth = 0u32,
+    beginCount = 0u32,
+    retainCount = 0u32,
+    dropCount = 0u32,
+    opCount = 0u32,
+    prevLiveIds = paintSink.prevLiveIds.share(),
+    prevLiveParents = paintSink.prevLiveParents.share(),
+    currLiveIds = Buf<U64>(),
+    currLiveParents = Buf<U64>(),
+    pendingDropIds = Buf<U64>()
+  )
+}
+
+fun psReset(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
+  if (!psIsBalanced(paintSink)) { return false }
+  encodePaintOp(output, PaintOp.Reset)
+  paintSink = PaintSink(
+    scopeStack = Buf<PaintScopeKind>(),
+    activeNodeIds = Buf<U64>(),
+    nodeDepth = 0u32,
+    clipDepth = 0u32,
+    layerDepth = 0u32,
+    transformDepth = 0u32,
+    beginCount = 0u32,
+    retainCount = 0u32,
+    dropCount = 0u32,
+    opCount = 1u32,
+    prevLiveIds = Buf<U64>(),
+    prevLiveParents = Buf<U64>(),
+    currLiveIds = Buf<U64>(),
+    currLiveParents = Buf<U64>(),
+    pendingDropIds = Buf<U64>()
+  )
+  true
+}
+
+fun psFrameClear(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  rgba8: U32,
+  scaleBits: U32,
+  widthPixels: U32,
+  heightPixels: U32
+) {
+  encodePaintOp(output, PaintOp.FrameClear(rgba8, scaleBits, widthPixels, heightPixels))
+  paintSink = paintSink.copy(opCount = paintSink.opCount +% 1u32)
+}
+
+fun psBeginNode(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  nodeId: U64,
+  x: F32,
+  y: F32,
+  width: F32,
+  height: F32,
+  testId: &Bytes
+): Bool {
+  if (
+    nodeId == 0u64 || paintSink.nodeDepth >= SCOPE_DEPTH_MAX ||
+      psContainsU64(paintSink.activeNodeIds, nodeId)
+  ) {
+    return false
+  }
+  val parentId = if (paintSink.activeNodeIds.len == 0u64) {
+    0u64
+  } else {
+    paintSink.activeNodeIds[paintSink.activeNodeIds.len - 1u64]
+  }
+  encodePaintOp(output, PaintOp.BeginNode(nodeId, x, y, width, height, psCopyBytes(testId)))
+  var stack = paintSink.scopeStack.share()
+  stack.push(PaintScopeKind.Node)
+  var active = paintSink.activeNodeIds.share()
+  active.push(nodeId)
+  var currentIds = paintSink.currLiveIds.share()
+  var currentParents = paintSink.currLiveParents.share()
+  psUpsertLive(currentIds, currentParents, nodeId, parentId)
+  var pendingDrops = paintSink.pendingDropIds.share()
+  psRemoveU64(pendingDrops, nodeId)
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    activeNodeIds = active,
+    nodeDepth = paintSink.nodeDepth + 1u32,
+    beginCount = paintSink.beginCount +% 1u32,
+    opCount = paintSink.opCount +% 1u32,
+    currLiveIds = currentIds,
+    currLiveParents = currentParents,
+    pendingDropIds = pendingDrops
+  )
+  true
+}
+
+fun psEndNode(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
+  if (
+    paintSink.scopeStack.len == 0u64 || paintSink.activeNodeIds.len == 0u64 ||
+      paintSink.nodeDepth == 0u32
+  ) {
+    return false
+  }
+  val topIndex = paintSink.scopeStack.len - 1u64
+  if (paintSink.scopeStack[topIndex] != PaintScopeKind.Node) { return false }
+  val closingId = paintSink.activeNodeIds[paintSink.activeNodeIds.len - 1u64]
+  encodePaintOp(output, PaintOp.EndNode)
+  var stack = paintSink.scopeStack.share()
+  stack.truncate(topIndex)
+  var active = paintSink.activeNodeIds.share()
+  active.truncate(active.len - 1u64)
+  var previousIds = paintSink.prevLiveIds.share()
+  var previousParents = paintSink.prevLiveParents.share()
+  var pendingDrops = paintSink.pendingDropIds.share()
+  psPruneUnvisitedChildren(
+    previousIds,
+    previousParents,
+    paintSink.currLiveIds,
+    pendingDrops,
+    closingId
+  )
+  paintSink = paintSink.copy(
+    scopeStack = stack,
+    activeNodeIds = active,
+    nodeDepth = paintSink.nodeDepth - 1u32,
+    opCount = paintSink.opCount +% 1u32,
+    prevLiveIds = previousIds,
+    prevLiveParents = previousParents,
+    pendingDropIds = pendingDrops
+  )
+  true
+}
+
+fun psRetainNode(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  nodeId: U64,
+  x: F32,
+  y: F32
+): Bool {
+  if (!psCanRetain(paintSink, nodeId)) { return false }
+  val parentId = if (paintSink.activeNodeIds.len == 0u64) {
+    0u64
+  } else {
+    paintSink.activeNodeIds[paintSink.activeNodeIds.len - 1u64]
+  }
+  encodePaintOp(output, PaintOp.RetainNode(nodeId, x, y))
+  var currentIds = paintSink.currLiveIds.share()
+  var currentParents = paintSink.currLiveParents.share()
+  psMarkRetainedSubtree(
+    paintSink.prevLiveIds,
+    paintSink.prevLiveParents,
+    currentIds,
+    currentParents,
+    nodeId,
+    parentId
+  )
+  paintSink = paintSink.copy(
+    retainCount = paintSink.retainCount +% 1u32,
+    opCount = paintSink.opCount +% 1u32,
+    currLiveIds = currentIds,
+    currLiveParents = currentParents
+  )
+  true
+}
+
+fun psDropNode(paintSink: &mut PaintSink, output: &mut Buf<U8>, nodeId: U64): Bool {
+  if (
+    nodeId == 0u64 || psContainsU64(paintSink.activeNodeIds, nodeId) ||
+      psSubtreeContainsAny(
+        paintSink.prevLiveIds,
+        paintSink.prevLiveParents,
+        nodeId,
+        paintSink.activeNodeIds
+      ) ||
+      psSubtreeContainsAny(
+        paintSink.currLiveIds,
+        paintSink.currLiveParents,
+        nodeId,
+        paintSink.activeNodeIds
+      )
+  ) {
+    return false
+  }
+  encodePaintOp(output, PaintOp.DropNode(nodeId))
+  var previousIds = paintSink.prevLiveIds.share()
+  var previousParents = paintSink.prevLiveParents.share()
+  var currentIds = paintSink.currLiveIds.share()
+  var currentParents = paintSink.currLiveParents.share()
+  var pendingDrops = paintSink.pendingDropIds.share()
+  psRemoveLiveSubtree(previousIds, previousParents, pendingDrops, nodeId)
+  psRemoveLiveSubtree(currentIds, currentParents, pendingDrops, nodeId)
+  paintSink = paintSink.copy(
+    dropCount = paintSink.dropCount +% 1u32,
+    opCount = paintSink.opCount +% 1u32,
+    prevLiveIds = previousIds,
+    prevLiveParents = previousParents,
+    currLiveIds = currentIds,
+    currLiveParents = currentParents,
+    pendingDropIds = pendingDrops
+  )
+  true
+}
+
+fun psFlushDrops(paintSink: &mut PaintSink, output: &mut Buf<U8>): U32 {
+  if (!psIsBalanced(paintSink)) { return 0u32 }
+  var dropped = 0u32
+  var totalDrops = paintSink.dropCount
+  var totalOperations = paintSink.opCount
+  var emitted = Buf<U64>()
+  for (i in 0u64 until paintSink.pendingDropIds.len) {
+    val id = paintSink.pendingDropIds[i]
+    if (!psContainsU64(paintSink.currLiveIds, id) && !psContainsU64(emitted, id)) {
+      emitted.push(id)
+      encodePaintOp(output, PaintOp.DropNode(id))
+      dropped = dropped +% 1u32
+      totalDrops = totalDrops +% 1u32
+      totalOperations = totalOperations +% 1u32
+    }
+  }
+  for (i in 0u64 until paintSink.prevLiveIds.len) {
+    val id = paintSink.prevLiveIds[i]
+    if (!psContainsU64(paintSink.currLiveIds, id) && !psContainsU64(emitted, id)) {
+      emitted.push(id)
+      encodePaintOp(output, PaintOp.DropNode(id))
+      dropped = dropped +% 1u32
+      totalDrops = totalDrops +% 1u32
+      totalOperations = totalOperations +% 1u32
+    }
+  }
+  paintSink = paintSink.copy(
+    dropCount = totalDrops,
+    opCount = totalOperations,
+    prevLiveIds = paintSink.currLiveIds.share(),
+    prevLiveParents = paintSink.currLiveParents.share(),
+    currLiveIds = Buf<U64>(),
+    currLiveParents = Buf<U64>(),
+    pendingDropIds = Buf<U64>()
+  )
+  dropped
+}

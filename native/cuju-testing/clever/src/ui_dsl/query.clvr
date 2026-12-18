@@ -1,0 +1,1086 @@
+package cuju.testing.clever
+
+// Pure selector matching, node filtering, priority ordering, and NodeHandle resolution
+// for `UiTestHarness` (`ui_dsl/query.rs`). All functions are `@noabort` with 0 trap sites.
+
+const UI_Q_FIND_TEST_ID_EXACT: U32 = 0u32
+const UI_Q_FIND_ALL_TEST_ID_EXACT: U32 = 1u32
+const UI_Q_FIND_ALL_TEST_ID_PREFIX: U32 = 2u32
+const UI_Q_FIND_TEXT: U32 = 3u32
+const UI_Q_FIND_ALL_TEXT: U32 = 4u32
+const UI_Q_FIND_TEXT_CONTAINS: U32 = 5u32
+const UI_Q_FIND_ALL_TEXT_CONTAINS: U32 = 6u32
+const UI_Q_FIND_ROLE: U32 = 7u32
+const UI_Q_FOCUSED: U32 = 8u32
+
+const UI_STATUS_OK: U8 = 0u8
+const UI_STATUS_BAD_WIRE: U8 = 1u8
+
+const UI_INTERACTIVE_FLAGS_MASK: U32 = 0x3u32
+
+// ---- Bounds-safe wire & buffer helpers -----------------------------------------------------
+
+@noabort
+private fun uiSliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+private fun uiBytesU8(bytes: &Bytes, index: U64): U8 =
+  if (index < bytes.len) { bytes[index] } else { 0u8 }
+
+@noabort
+private fun uiBufU32(buffer: &Buf<U32>, index: U64): U32 =
+  if (index < buffer.len) { buffer[index] } else { 0u32 }
+
+@noabort
+private fun uiBufU64(buffer: &Buf<U64>, index: U64): U64 =
+  if (index < buffer.len) { buffer[index] } else { 0u64 }
+
+@noabort
+private fun uiReadU8(slice: &Slice<U8>, position: &mut U64): (Bool, U8) {
+  if (position >= slice.len) { return (false, 0u8) }
+  val value = uiSliceU8(slice, position)
+  position = position +% 1u64
+  (true, value)
+}
+
+@noabort
+private fun uiReadU32(slice: &Slice<U8>, position: &mut U64): (Bool, U32) {
+  if (position > slice.len || (slice.len -% position) < 4u64) { return (false, 0u32) }
+  val byte0 = uiSliceU8(slice, position).toU32()
+  val byte1 = uiSliceU8(slice, position +% 1u64).toU32()
+  val byte2 = uiSliceU8(slice, position +% 2u64).toU32()
+  val byte3 = uiSliceU8(slice, position +% 3u64).toU32()
+  position = position +% 4u64
+  (true, byte0 | (byte1 << 8u32) | (byte2 << 16u32) | (byte3 << 24u32))
+}
+
+@noabort
+private fun uiReadU64(slice: &Slice<U8>, position: &mut U64): (Bool, U64) {
+  val (lowOk, lowWord) = uiReadU32(slice, position)
+  if (!lowOk) { return (false, 0u64) }
+  val (highOk, highWord) = uiReadU32(slice, position)
+  if (!highOk) { return (false, 0u64) }
+  (true, lowWord.toU64() | (highWord.toU64() << 32u64))
+}
+
+@noabort
+private fun uiReadStrSpan(slice: &Slice<U8>, position: &mut U64): (Bool, U64, U64) {
+  val (lengthOk, rawLength) = uiReadU32(slice, position)
+  if (!lengthOk) { return (false, 0u64, 0u64) }
+  val length = rawLength.toU64()
+  if (position > slice.len || (slice.len -% position) < length) { return (false, 0u64, 0u64) }
+  val offset = position
+  position = position +% length
+  (true, offset, length)
+}
+
+@noabort
+private fun uiPushLe32(output: &mut Buf<U8>, value: U32) {
+  output.push((value & 0xFFu32).truncU8())
+  output.push(((value >> 8u32) & 0xFFu32).truncU8())
+  output.push(((value >> 16u32) & 0xFFu32).truncU8())
+  output.push(((value >> 24u32) & 0xFFu32).truncU8())
+}
+
+@noabort
+private fun uiPushLe64(output: &mut Buf<U8>, value: U64) {
+  uiPushLe32(output, (value & 0xFFFF_FFFFu64).truncU32())
+  uiPushLe32(output, (value >> 32u64).truncU32())
+}
+
+@noabort
+private fun uiPushLpSliceSpan(output: &mut Buf<U8>, slice: &Slice<U8>, offset: U64, length: U64) {
+  uiPushLe32(output, length.truncU32())
+  for (i in 0u64 until length) {
+    output.push(uiSliceU8(slice, offset +% i))
+  }
+}
+
+@noabort
+private fun uiPushLpBytes(output: &mut Buf<U8>, bytes: &Bytes) {
+  uiPushLe32(output, bytes.len.truncU32())
+  for (i in 0u64 until bytes.len) {
+    output.push(uiBytesU8(bytes, i))
+  }
+}
+
+@noabort
+private fun uiF32IsFiniteBits(bits: U32): Bool = (bits & 0x7F80_0000u32) != 0x7F80_0000u32
+
+// ---- Zero-copy UTF-8 byte matching (exact, prefix, substring) ------------------------------
+
+@noabort
+private fun uiSpanEqNeedle(slice: &Slice<U8>, offset: U64, length: U64, needle: &Slice<U8>): Bool {
+  if (length != needle.len) { return false }
+  for (i in 0u64 until length) {
+    if (uiSliceU8(slice, offset +% i) != uiSliceU8(needle, i)) { return false }
+  }
+  true
+}
+
+@noabort
+private fun uiSpanStartsWithNeedle(
+  slice: &Slice<U8>,
+  offset: U64,
+  length: U64,
+  needle: &Slice<U8>
+): Bool {
+  if (length < needle.len) { return false }
+  for (i in 0u64 until needle.len) {
+    if (uiSliceU8(slice, offset +% i) != uiSliceU8(needle, i)) { return false }
+  }
+  true
+}
+
+@noabort
+private fun uiSpanContainsNeedle(
+  slice: &Slice<U8>,
+  offset: U64,
+  length: U64,
+  needle: &Slice<U8>
+): Bool {
+  val needleLength = needle.len
+  if (needleLength == 0u64) { return true }
+  if (length < needleLength) { return false }
+  val limit = length -% needleLength +% 1u64
+  for (start in 0u64 until limit) {
+    var matched = true
+    for (j in 0u64 until needleLength) {
+      if (uiSliceU8(slice, offset +% start +% j) != uiSliceU8(needle, j)) {
+        matched = false
+        break
+      }
+    }
+    if (matched) { return true }
+  }
+  false
+}
+
+@noabort
+private fun uiBytesEqNeedle(bytes: &Bytes, needle: &Slice<U8>): Bool {
+  if (bytes.len != needle.len) { return false }
+  for (i in 0u64 until bytes.len) {
+    if (uiBytesU8(bytes, i) != uiSliceU8(needle, i)) { return false }
+  }
+  true
+}
+
+@noabort
+private fun uiBytesContainsNeedle(bytes: &Bytes, needle: &Slice<U8>): Bool {
+  val needleLength = needle.len
+  if (needleLength == 0u64) { return true }
+  if (bytes.len < needleLength) { return false }
+  val limit = bytes.len -% needleLength +% 1u64
+  for (start in 0u64 until limit) {
+    var matched = true
+    for (j in 0u64 until needleLength) {
+      if (uiBytesU8(bytes, start +% j) != uiSliceU8(needle, j)) {
+        matched = false
+        break
+      }
+    }
+    if (matched) { return true }
+  }
+  false
+}
+
+@noabort
+private fun uiSpanMatches(
+  slice: &Slice<U8>,
+  offset: U64,
+  length: U64,
+  needle: &Slice<U8>,
+  exact: Bool
+): Bool =
+  if (exact) {
+    uiSpanEqNeedle(slice, offset, length, needle)
+  } else {
+    uiSpanContainsNeedle(slice, offset, length, needle)
+  }
+
+@noabort
+private fun uiContainsU64(list: &Buf<U64>, target: U64): Bool {
+  for (i in 0u64 until list.len) {
+    if (uiBufU64(list, i) == target) { return true }
+  }
+  false
+}
+
+@noabort
+private fun uiFindIndexU64(list: &Buf<U64>, target: U64): (Bool, U64) {
+  for (i in 0u64 until list.len) {
+    if (uiBufU64(list, i) == target) { return (true, i) }
+  }
+  (false, 0u64)
+}
+
+/// Checks whether paint node `paintIndex` matches `needle` across individual `DrawGlyphSpan`s,
+/// `PlaceTextField` values, or concatenated `DrawGlyphSpan` text (`exact` vs substring).
+@noabort
+private fun uiPaintNodeMatchesText(
+  wire: &Slice<U8>,
+  paintGlyphStart: &Buf<U32>,
+  paintGlyphCount: &Buf<U32>,
+  glyphOffsets: &Buf<U64>,
+  glyphLengths: &Buf<U64>,
+  paintFieldStart: &Buf<U32>,
+  paintFieldCount: &Buf<U32>,
+  fieldOffsets: &Buf<U64>,
+  fieldLengths: &Buf<U64>,
+  paintIndex: U64,
+  needle: &Slice<U8>,
+  exact: Bool
+): Bool {
+  val glyphStart = uiBufU32(paintGlyphStart, paintIndex).toU64()
+  val glyphCount = uiBufU32(paintGlyphCount, paintIndex).toU64()
+  var totalGlyphBytes = 0u64
+  for (k in 0u64 until glyphCount) {
+    val spanIndex = glyphStart +% k
+    val offset = uiBufU64(glyphOffsets, spanIndex)
+    val length = uiBufU64(glyphLengths, spanIndex)
+    if (uiSpanMatches(wire, offset, length, needle, exact)) { return true }
+    totalGlyphBytes = totalGlyphBytes +% length
+  }
+
+  val fieldStart = uiBufU32(paintFieldStart, paintIndex).toU64()
+  val fieldCount = uiBufU32(paintFieldCount, paintIndex).toU64()
+  for (k in 0u64 until fieldCount) {
+    val spanIndex = fieldStart +% k
+    val offset = uiBufU64(fieldOffsets, spanIndex)
+    val length = uiBufU64(fieldLengths, spanIndex)
+    if (uiSpanMatches(wire, offset, length, needle, exact)) { return true }
+  }
+
+  // Only need joined glyph span check when 2+ spans contributed non-empty text.
+  if (glyphCount < 2u64 || totalGlyphBytes == 0u64) {
+    return false
+  }
+  var joined = Bytes()
+  for (k in 0u64 until glyphCount) {
+    val spanIndex = glyphStart +% k
+    val offset = uiBufU64(glyphOffsets, spanIndex)
+    val length = uiBufU64(glyphLengths, spanIndex)
+    for (j in 0u64 until length) {
+      joined.push(uiSliceU8(wire, offset +% j))
+    }
+  }
+  if (joined.len == 0u64) {
+    false
+  } else if (exact) {
+    uiBytesEqNeedle(joined, needle)
+  } else {
+    uiBytesContainsNeedle(joined, needle)
+  }
+}
+
+/// Evaluates `queryKind` against the encoded live Paint + A11y snapshot wire and encodes
+/// all matching resolved `NodeHandle` records into the response wire buffer.
+@noabort
+internal fun uiQueryImpl(
+  wire: &Slice<U8>,
+  queryKind: U32,
+  roleParameter: U32,
+  needle: &Slice<U8>
+): Bytes {
+  var position = 0u64
+  val (hasFocusOk, hasFocus) = uiReadU8(wire, position)
+  val (focusIdOk, focusId) = uiReadU64(wire, position)
+  val (paintCountOk, paintCountU32) = uiReadU32(wire, position)
+  if (!hasFocusOk || !focusIdOk || !paintCountOk) {
+    var error = Bytes()
+    error.push(UI_STATUS_BAD_WIRE)
+    return error
+  }
+
+  val paintCount = paintCountU32.toU64()
+  var paintIds = Buf<U64>()
+  var paintTestIdOffsets = Buf<U64>()
+  var paintTestIdLengths = Buf<U64>()
+  var paintBounds = Buf<U32>()
+  var paintGlyphStart = Buf<U32>()
+  var paintGlyphCount = Buf<U32>()
+  var glyphOffsets = Buf<U64>()
+  var glyphLengths = Buf<U64>()
+  var paintFieldStart = Buf<U32>()
+  var paintFieldCount = Buf<U32>()
+  var fieldOffsets = Buf<U64>()
+  var fieldLengths = Buf<U64>()
+
+  for (_index in 0u64 until paintCount) {
+    val (idOk, nodeId) = uiReadU64(wire, position)
+    val (testIdOk, testIdOffset, testIdLength) = uiReadStrSpan(wire, position)
+    val (xOk, boundsX) = uiReadU32(wire, position)
+    val (yOk, boundsY) = uiReadU32(wire, position)
+    val (widthOk, boundsWidth) = uiReadU32(wire, position)
+    val (heightOk, boundsHeight) = uiReadU32(wire, position)
+    val (glyphCountOk, glyphCount) = uiReadU32(wire, position)
+    if (!idOk || !testIdOk || !xOk || !yOk || !widthOk || !heightOk || !glyphCountOk) {
+      var error = Bytes()
+      error.push(UI_STATUS_BAD_WIRE)
+      return error
+    }
+    val glyphStart = glyphOffsets.len.truncU32()
+    for (_glyphIndex in 0u64 until glyphCount.toU64()) {
+      val (glyphOk, glyphOffset, glyphLength) = uiReadStrSpan(wire, position)
+      if (!glyphOk) {
+        var error = Bytes()
+        error.push(UI_STATUS_BAD_WIRE)
+        return error
+      }
+      glyphOffsets.push(glyphOffset)
+      glyphLengths.push(glyphLength)
+    }
+    val (fieldCountOk, fieldCount) = uiReadU32(wire, position)
+    if (!fieldCountOk) {
+      var error = Bytes()
+      error.push(UI_STATUS_BAD_WIRE)
+      return error
+    }
+    val fieldStart = fieldOffsets.len.truncU32()
+    for (_fieldIndex in 0u64 until fieldCount.toU64()) {
+      val (fieldOk, fieldOffset, fieldLength) = uiReadStrSpan(wire, position)
+      if (!fieldOk) {
+        var error = Bytes()
+        error.push(UI_STATUS_BAD_WIRE)
+        return error
+      }
+      fieldOffsets.push(fieldOffset)
+      fieldLengths.push(fieldLength)
+    }
+    paintIds.push(nodeId)
+    paintTestIdOffsets.push(testIdOffset)
+    paintTestIdLengths.push(testIdLength)
+    paintBounds.push(boundsX)
+    paintBounds.push(boundsY)
+    paintBounds.push(boundsWidth)
+    paintBounds.push(boundsHeight)
+    paintGlyphStart.push(glyphStart)
+    paintGlyphCount.push(glyphCount)
+    paintFieldStart.push(fieldStart)
+    paintFieldCount.push(fieldCount)
+  }
+
+  val (a11yCountOk, a11yCountU32) = uiReadU32(wire, position)
+  if (!a11yCountOk) {
+    var error = Bytes()
+    error.push(UI_STATUS_BAD_WIRE)
+    return error
+  }
+  val a11yCount = a11yCountU32.toU64()
+  var a11yIds = Buf<U64>()
+  var a11yRoles = Buf<U32>()
+  var a11yFlags = Buf<U32>()
+  var a11yBounds = Buf<U32>()
+  var a11yLabelOffsets = Buf<U64>()
+  var a11yLabelLengths = Buf<U64>()
+  var a11yValueOffsets = Buf<U64>()
+  var a11yValueLengths = Buf<U64>()
+
+  for (_index in 0u64 until a11yCount) {
+    val (idOk, nodeId) = uiReadU64(wire, position)
+    val (roleOk, role) = uiReadU32(wire, position)
+    val (flagsOk, flags) = uiReadU32(wire, position)
+    val (boundsXOk, boundsX) = uiReadU32(wire, position)
+    val (boundsYOk, boundsY) = uiReadU32(wire, position)
+    val (boundsWidthOk, boundsWidth) = uiReadU32(wire, position)
+    val (boundsHeightOk, boundsHeight) = uiReadU32(wire, position)
+    val (labelOk, labelOffset, labelLength) = uiReadStrSpan(wire, position)
+    val (valueOk, valueOffset, valueLength) = uiReadStrSpan(wire, position)
+    if (
+      !idOk ||
+        !roleOk ||
+        !flagsOk ||
+        !boundsXOk ||
+        !boundsYOk ||
+        !boundsWidthOk ||
+        !boundsHeightOk ||
+        !labelOk ||
+        !valueOk
+    ) {
+      var error = Bytes()
+      error.push(UI_STATUS_BAD_WIRE)
+      return error
+    }
+    a11yIds.push(nodeId)
+    a11yRoles.push(role)
+    a11yFlags.push(flags)
+    a11yBounds.push(boundsX)
+    a11yBounds.push(boundsY)
+    a11yBounds.push(boundsWidth)
+    a11yBounds.push(boundsHeight)
+    a11yLabelOffsets.push(labelOffset)
+    a11yLabelLengths.push(labelLength)
+    a11yValueOffsets.push(valueOffset)
+    a11yValueLengths.push(valueLength)
+  }
+
+  // ---- Execute selector query -> matched node IDs in exact priority order ----------------
+  var matched = Buf<U64>()
+
+  if (queryKind == UI_Q_FIND_TEST_ID_EXACT) {
+    for (i in 0u64 until paintCount) {
+      if (
+        uiSpanEqNeedle(
+          wire,
+          uiBufU64(paintTestIdOffsets, i),
+          uiBufU64(paintTestIdLengths, i),
+          needle
+        )
+      ) {
+        matched.push(uiBufU64(paintIds, i))
+        break
+      }
+    }
+  } else if (queryKind == UI_Q_FIND_ALL_TEST_ID_EXACT) {
+    for (i in 0u64 until paintCount) {
+      if (
+        uiSpanEqNeedle(
+          wire,
+          uiBufU64(paintTestIdOffsets, i),
+          uiBufU64(paintTestIdLengths, i),
+          needle
+        )
+      ) {
+        matched.push(uiBufU64(paintIds, i))
+      }
+    }
+  } else if (queryKind == UI_Q_FIND_ALL_TEST_ID_PREFIX) {
+    var prefixed = Buf<U64>()
+    for (i in 0u64 until paintCount) {
+      val offset = uiBufU64(paintTestIdOffsets, i)
+      val length = uiBufU64(paintTestIdLengths, i)
+      if (length != 0u64 || needle.len == 0u64) {
+        if (uiSpanEqNeedle(wire, offset, length, needle)) {
+          matched.push(uiBufU64(paintIds, i))
+        } else if (needle.len != 0u64 && uiSpanStartsWithNeedle(wire, offset, length, needle)) {
+          prefixed.push(uiBufU64(paintIds, i))
+        }
+      }
+    }
+    for (i in 0u64 until prefixed.len) {
+      matched.push(uiBufU64(prefixed, i))
+    }
+  } else if (queryKind == UI_Q_FIND_TEXT) {
+    if (needle.len != 0u64) {
+      // Pass 1: exact A11y (prefer interactive)
+      var found = false
+      var fallbackId = 0u64
+      var hasFallback = false
+      for (i in 0u64 until a11yCount) {
+        val isMatch =
+          uiSpanEqNeedle(
+            wire,
+            uiBufU64(a11yLabelOffsets, i),
+            uiBufU64(a11yLabelLengths, i),
+            needle
+          ) ||
+          uiSpanEqNeedle(wire, uiBufU64(a11yValueOffsets, i), uiBufU64(a11yValueLengths, i), needle)
+        if (isMatch) {
+          val nodeId = uiBufU64(a11yIds, i)
+          if ((uiBufU32(a11yFlags, i) & UI_INTERACTIVE_FLAGS_MASK) != 0u32) {
+            matched.push(nodeId)
+            found = true
+            break
+          }
+          if (!hasFallback) {
+            hasFallback = true
+            fallbackId = nodeId
+          }
+        }
+      }
+      if (!found && hasFallback) {
+        matched.push(fallbackId)
+        found = true
+      }
+      // Pass 2: exact PaintSink
+      if (!found) {
+        for (i in 0u64 until paintCount) {
+          if (
+            uiPaintNodeMatchesText(
+              wire,
+              paintGlyphStart,
+              paintGlyphCount,
+              glyphOffsets,
+              glyphLengths,
+              paintFieldStart,
+              paintFieldCount,
+              fieldOffsets,
+              fieldLengths,
+              i,
+              needle,
+              true
+            )
+          ) {
+            matched.push(uiBufU64(paintIds, i))
+            found = true
+            break
+          }
+        }
+      }
+      // Pass 3: substring A11y (prefer interactive), then substring PaintSink
+      if (!found) {
+        var substringFallbackId = 0u64
+        var hasSubstringFallback = false
+        for (i in 0u64 until a11yCount) {
+          val isMatch =
+            uiSpanContainsNeedle(
+              wire,
+              uiBufU64(a11yLabelOffsets, i),
+              uiBufU64(a11yLabelLengths, i),
+              needle
+            ) ||
+            uiSpanContainsNeedle(
+              wire,
+              uiBufU64(a11yValueOffsets, i),
+              uiBufU64(a11yValueLengths, i),
+              needle
+            )
+          if (isMatch) {
+            val nodeId = uiBufU64(a11yIds, i)
+            if ((uiBufU32(a11yFlags, i) & UI_INTERACTIVE_FLAGS_MASK) != 0u32) {
+              matched.push(nodeId)
+              found = true
+              break
+            }
+            if (!hasSubstringFallback) {
+              hasSubstringFallback = true
+              substringFallbackId = nodeId
+            }
+          }
+        }
+        if (!found && hasSubstringFallback) {
+          matched.push(substringFallbackId)
+          found = true
+        }
+      }
+      if (!found) {
+        for (i in 0u64 until paintCount) {
+          if (
+            uiPaintNodeMatchesText(
+              wire,
+              paintGlyphStart,
+              paintGlyphCount,
+              glyphOffsets,
+              glyphLengths,
+              paintFieldStart,
+              paintFieldCount,
+              fieldOffsets,
+              fieldLengths,
+              i,
+              needle,
+              false
+            )
+          ) {
+            matched.push(uiBufU64(paintIds, i))
+            break
+          }
+        }
+      }
+    }
+  } else if (queryKind == UI_Q_FIND_ALL_TEXT) {
+    if (needle.len != 0u64) {
+      // Interactive exact A11y matches first
+      for (i in 0u64 until a11yCount) {
+        val isMatch =
+          uiSpanEqNeedle(
+            wire,
+            uiBufU64(a11yLabelOffsets, i),
+            uiBufU64(a11yLabelLengths, i),
+            needle
+          ) ||
+          uiSpanEqNeedle(wire, uiBufU64(a11yValueOffsets, i), uiBufU64(a11yValueLengths, i), needle)
+        if (isMatch && (uiBufU32(a11yFlags, i) & UI_INTERACTIVE_FLAGS_MASK) != 0u32) {
+          val nodeId = uiBufU64(a11yIds, i)
+          if (!uiContainsU64(matched, nodeId)) {
+            matched.push(nodeId)
+          }
+        }
+      }
+      // Remaining exact A11y matches
+      for (i in 0u64 until a11yCount) {
+        val isMatch =
+          uiSpanEqNeedle(
+            wire,
+            uiBufU64(a11yLabelOffsets, i),
+            uiBufU64(a11yLabelLengths, i),
+            needle
+          ) ||
+          uiSpanEqNeedle(wire, uiBufU64(a11yValueOffsets, i), uiBufU64(a11yValueLengths, i), needle)
+        if (isMatch) {
+          val nodeId = uiBufU64(a11yIds, i)
+          if (!uiContainsU64(matched, nodeId)) {
+            matched.push(nodeId)
+          }
+        }
+      }
+      // Exact PaintSink matches
+      for (i in 0u64 until paintCount) {
+        val nodeId = uiBufU64(paintIds, i)
+        if (
+          !uiContainsU64(matched, nodeId) &&
+            uiPaintNodeMatchesText(
+              wire,
+              paintGlyphStart,
+              paintGlyphCount,
+              glyphOffsets,
+              glyphLengths,
+              paintFieldStart,
+              paintFieldCount,
+              fieldOffsets,
+              fieldLengths,
+              i,
+              needle,
+              true
+            )
+        ) {
+          matched.push(nodeId)
+        }
+      }
+      // Fallback to substring matches if no exact matches exist
+      if (matched.len == 0u64) {
+        for (i in 0u64 until a11yCount) {
+          val isMatch =
+            uiSpanContainsNeedle(
+              wire,
+              uiBufU64(a11yLabelOffsets, i),
+              uiBufU64(a11yLabelLengths, i),
+              needle
+            ) ||
+            uiSpanContainsNeedle(
+              wire,
+              uiBufU64(a11yValueOffsets, i),
+              uiBufU64(a11yValueLengths, i),
+              needle
+            )
+          if (isMatch) {
+            val nodeId = uiBufU64(a11yIds, i)
+            if (!uiContainsU64(matched, nodeId)) {
+              matched.push(nodeId)
+            }
+          }
+        }
+        for (i in 0u64 until paintCount) {
+          val nodeId = uiBufU64(paintIds, i)
+          if (
+            !uiContainsU64(matched, nodeId) &&
+              uiPaintNodeMatchesText(
+                wire,
+                paintGlyphStart,
+                paintGlyphCount,
+                glyphOffsets,
+                glyphLengths,
+                paintFieldStart,
+                paintFieldCount,
+                fieldOffsets,
+                fieldLengths,
+                i,
+                needle,
+                false
+              )
+          ) {
+            matched.push(nodeId)
+          }
+        }
+      }
+    }
+  } else if (queryKind == UI_Q_FIND_TEXT_CONTAINS) {
+    if (needle.len != 0u64) {
+      var found = false
+      var fallbackId = 0u64
+      var hasFallback = false
+      for (i in 0u64 until a11yCount) {
+        val isMatch =
+          uiSpanContainsNeedle(
+            wire,
+            uiBufU64(a11yLabelOffsets, i),
+            uiBufU64(a11yLabelLengths, i),
+            needle
+          ) ||
+          uiSpanContainsNeedle(
+            wire,
+            uiBufU64(a11yValueOffsets, i),
+            uiBufU64(a11yValueLengths, i),
+            needle
+          )
+        if (isMatch) {
+          val nodeId = uiBufU64(a11yIds, i)
+          if ((uiBufU32(a11yFlags, i) & UI_INTERACTIVE_FLAGS_MASK) != 0u32) {
+            matched.push(nodeId)
+            found = true
+            break
+          }
+          if (!hasFallback) {
+            hasFallback = true
+            fallbackId = nodeId
+          }
+        }
+      }
+      if (!found && hasFallback) {
+        matched.push(fallbackId)
+        found = true
+      }
+      if (!found) {
+        for (i in 0u64 until paintCount) {
+          if (
+            uiPaintNodeMatchesText(
+              wire,
+              paintGlyphStart,
+              paintGlyphCount,
+              glyphOffsets,
+              glyphLengths,
+              paintFieldStart,
+              paintFieldCount,
+              fieldOffsets,
+              fieldLengths,
+              i,
+              needle,
+              false
+            )
+          ) {
+            matched.push(uiBufU64(paintIds, i))
+            break
+          }
+        }
+      }
+    }
+  } else if (queryKind == UI_Q_FIND_ALL_TEXT_CONTAINS) {
+    if (needle.len != 0u64) {
+      for (i in 0u64 until a11yCount) {
+        val isMatch =
+          uiSpanContainsNeedle(
+            wire,
+            uiBufU64(a11yLabelOffsets, i),
+            uiBufU64(a11yLabelLengths, i),
+            needle
+          ) ||
+          uiSpanContainsNeedle(
+            wire,
+            uiBufU64(a11yValueOffsets, i),
+            uiBufU64(a11yValueLengths, i),
+            needle
+          )
+        if (isMatch) {
+          val nodeId = uiBufU64(a11yIds, i)
+          if (!uiContainsU64(matched, nodeId)) {
+            matched.push(nodeId)
+          }
+        }
+      }
+      for (i in 0u64 until paintCount) {
+        val nodeId = uiBufU64(paintIds, i)
+        if (
+          !uiContainsU64(matched, nodeId) &&
+            uiPaintNodeMatchesText(
+              wire,
+              paintGlyphStart,
+              paintGlyphCount,
+              glyphOffsets,
+              glyphLengths,
+              paintFieldStart,
+              paintFieldCount,
+              fieldOffsets,
+              fieldLengths,
+              i,
+              needle,
+              false
+            )
+        ) {
+          matched.push(nodeId)
+        }
+      }
+    }
+  } else if (queryKind == UI_Q_FIND_ROLE) {
+    for (i in 0u64 until a11yCount) {
+      if (uiBufU32(a11yRoles, i) == roleParameter) {
+        matched.push(uiBufU64(a11yIds, i))
+      }
+    }
+  } else if (queryKind == UI_Q_FOCUSED) {
+    if (hasFocus != 0u8) {
+      val (foundFocus, _) = uiFindIndexU64(a11yIds, focusId)
+      if (foundFocus) {
+        matched.push(focusId)
+      }
+    }
+  }
+
+  // ---- Encode resolved NodeHandle records ------------------------------------------------
+  var output = Bytes()
+  output.push(UI_STATUS_OK)
+  uiPushLe32(output, matched.len.truncU32())
+
+  for (matchIndex in 0u64 until matched.len) {
+    val nodeId = uiBufU64(matched, matchIndex)
+    val (hasPaint, paintIndex) = uiFindIndexU64(paintIds, nodeId)
+    val (hasA11y, a11yIndex) = uiFindIndexU64(a11yIds, nodeId)
+
+    uiPushLe64(output, nodeId)
+
+    // test_id: Some if paint node exists and test_id is non-empty
+    if (hasPaint) {
+      val testIdOffset = uiBufU64(paintTestIdOffsets, paintIndex)
+      val testIdLength = uiBufU64(paintTestIdLengths, paintIndex)
+      if (testIdLength != 0u64) {
+        output.push(1u8)
+        uiPushLpSliceSpan(output, wire, testIdOffset, testIdLength)
+      } else {
+        output.push(0u8)
+        uiPushLe32(output, 0u32)
+      }
+    } else {
+      output.push(0u8)
+      uiPushLe32(output, 0u32)
+    }
+
+    // label: prefer non-empty A11y label, else concatenated paint DrawGlyphSpan text
+    val a11yLabelLength = if (hasA11y) { uiBufU64(a11yLabelLengths, a11yIndex) } else { 0u64 }
+    if (hasA11y && a11yLabelLength != 0u64) {
+      uiPushLpSliceSpan(output, wire, uiBufU64(a11yLabelOffsets, a11yIndex), a11yLabelLength)
+    } else if (hasPaint) {
+      val glyphStart = uiBufU32(paintGlyphStart, paintIndex).toU64()
+      val glyphCount = uiBufU32(paintGlyphCount, paintIndex).toU64()
+      var joined = Bytes()
+      for (k in 0u64 until glyphCount) {
+        val spanIndex = glyphStart +% k
+        val glyphOffset = uiBufU64(glyphOffsets, spanIndex)
+        val glyphLength = uiBufU64(glyphLengths, spanIndex)
+        for (j in 0u64 until glyphLength) {
+          joined.push(uiSliceU8(wire, glyphOffset +% j))
+        }
+      }
+      uiPushLpBytes(output, joined)
+    } else {
+      uiPushLe32(output, 0u32)
+    }
+
+    // value: prefer non-empty A11y value, else first PlaceTextField text
+    val a11yValueLength = if (hasA11y) { uiBufU64(a11yValueLengths, a11yIndex) } else { 0u64 }
+    if (hasA11y && a11yValueLength != 0u64) {
+      uiPushLpSliceSpan(output, wire, uiBufU64(a11yValueOffsets, a11yIndex), a11yValueLength)
+    } else if (hasPaint && uiBufU32(paintFieldCount, paintIndex) != 0u32) {
+      val fieldStart = uiBufU32(paintFieldStart, paintIndex).toU64()
+      uiPushLpSliceSpan(
+        output,
+        wire,
+        uiBufU64(fieldOffsets, fieldStart),
+        uiBufU64(fieldLengths, fieldStart)
+      )
+    } else {
+      uiPushLe32(output, 0u32)
+    }
+
+    // role
+    val role = if (hasA11y) { uiBufU32(a11yRoles, a11yIndex) } else { 0u32 }
+    uiPushLe32(output, role)
+
+    // bounds: prefer post-layout A11y bounds when all finite and width > 0 && height > 0
+    var boundsX = 0u32
+    var boundsY = 0u32
+    var boundsWidth = 0u32
+    var boundsHeight = 0u32
+    var usedA11yBounds = false
+    if (hasA11y) {
+      val a11yBoundsBase = a11yIndex *% 4u64
+      val a11yBoundsX = uiBufU32(a11yBounds, a11yBoundsBase)
+      val a11yBoundsY = uiBufU32(a11yBounds, a11yBoundsBase +% 1u64)
+      val a11yBoundsWidth = uiBufU32(a11yBounds, a11yBoundsBase +% 2u64)
+      val a11yBoundsHeight = uiBufU32(a11yBounds, a11yBoundsBase +% 3u64)
+      val allFinite =
+        uiF32IsFiniteBits(a11yBoundsX) &&
+        uiF32IsFiniteBits(a11yBoundsY) &&
+        uiF32IsFiniteBits(a11yBoundsWidth) &&
+        uiF32IsFiniteBits(a11yBoundsHeight)
+      if (allFinite && F32.fromBits(a11yBoundsWidth) > 0.0f32 && F32.fromBits(a11yBoundsHeight) > 0.0f32) {
+        boundsX = a11yBoundsX
+        boundsY = a11yBoundsY
+        boundsWidth = a11yBoundsWidth
+        boundsHeight = a11yBoundsHeight
+        usedA11yBounds = true
+      } else if (!hasPaint) {
+        boundsX = a11yBoundsX
+        boundsY = a11yBoundsY
+        boundsWidth = a11yBoundsWidth
+        boundsHeight = a11yBoundsHeight
+        usedA11yBounds = true
+      }
+    }
+    if (!usedA11yBounds && hasPaint) {
+      val paintBoundsBase = paintIndex *% 4u64
+      boundsX = uiBufU32(paintBounds, paintBoundsBase)
+      boundsY = uiBufU32(paintBounds, paintBoundsBase +% 1u64)
+      boundsWidth = uiBufU32(paintBounds, paintBoundsBase +% 2u64)
+      boundsHeight = uiBufU32(paintBounds, paintBoundsBase +% 3u64)
+    }
+    uiPushLe32(output, boundsX)
+    uiPushLe32(output, boundsY)
+    uiPushLe32(output, boundsWidth)
+    uiPushLe32(output, boundsHeight)
+  }
+
+  output
+}
+
+@noabort
+private fun uiTestPushStr(output: &mut Buf<U8>, text: &String) {
+  val bytes = text.utf8
+  uiPushLe32(output, bytes.len.truncU32())
+  for (i in 0u64 until bytes.len) {
+    output.push(uiBytesU8(bytes, i))
+  }
+}
+
+test "ui_dsl query test_id, prefix, interactive text priority, joined spans, role, focus, bounds" {
+  // Build a snapshot with:
+  // - focus_id = Some(20)
+  // - Paint nodes:
+  //   10: test_id="nav.home", bounds=(0,0,100,40), glyph_spans=["Ho","me"], fields=[]
+  //   20: test_id="nav.settings", bounds=(100,0,100,40), glyph_spans=[], fields=["val20"]
+  //   30: test_id="nav", bounds=(0,40,80,30), glyph_spans=["Save"], fields=[]
+  // - A11y nodes:
+  //   10: role=3(Label), flags=0 (non-interactive), bounds=(0,0,0,0), label="Save", value=""
+  //   20: role=4(Button), flags=1 (interactive), bounds=(105,5,90,32), label="Save", value=""
+  var snapshot = Bytes()
+  snapshot.push(1u8) // hasFocus
+  uiPushLe64(snapshot, 20u64)
+  uiPushLe32(snapshot, 3u32) // 3 paint nodes
+
+  // Paint node 10
+  uiPushLe64(snapshot, 10u64)
+  uiTestPushStr(snapshot, "nav.home")
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (100.0f32).toBits())
+  uiPushLe32(snapshot, (40.0f32).toBits())
+  uiPushLe32(snapshot, 2u32)
+  uiTestPushStr(snapshot, "Ho")
+  uiTestPushStr(snapshot, "me")
+  uiPushLe32(snapshot, 0u32)
+
+  // Paint node 20
+  uiPushLe64(snapshot, 20u64)
+  uiTestPushStr(snapshot, "nav.settings")
+  uiPushLe32(snapshot, (100.0f32).toBits())
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (100.0f32).toBits())
+  uiPushLe32(snapshot, (40.0f32).toBits())
+  uiPushLe32(snapshot, 0u32)
+  uiPushLe32(snapshot, 1u32)
+  uiTestPushStr(snapshot, "val20")
+
+  // Paint node 30
+  uiPushLe64(snapshot, 30u64)
+  uiTestPushStr(snapshot, "nav")
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (40.0f32).toBits())
+  uiPushLe32(snapshot, (80.0f32).toBits())
+  uiPushLe32(snapshot, (30.0f32).toBits())
+  uiPushLe32(snapshot, 1u32)
+  uiTestPushStr(snapshot, "Save")
+  uiPushLe32(snapshot, 0u32)
+
+  // 2 A11y nodes
+  uiPushLe32(snapshot, 2u32)
+  // A11y node 10 (degenerate bounds -> falls back to paint bounds)
+  uiPushLe64(snapshot, 10u64)
+  uiPushLe32(snapshot, 3u32)
+  uiPushLe32(snapshot, 0u32)
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiPushLe32(snapshot, (0.0f32).toBits())
+  uiTestPushStr(snapshot, "Save")
+  uiTestPushStr(snapshot, "")
+
+  // A11y node 20 (interactive Button with positive post-layout bounds)
+  uiPushLe64(snapshot, 20u64)
+  uiPushLe32(snapshot, 4u32)
+  uiPushLe32(snapshot, 1u32)
+  uiPushLe32(snapshot, (105.0f32).toBits())
+  uiPushLe32(snapshot, (5.0f32).toBits())
+  uiPushLe32(snapshot, (90.0f32).toBits())
+  uiPushLe32(snapshot, (32.0f32).toBits())
+  uiTestPushStr(snapshot, "Save")
+  uiTestPushStr(snapshot, "")
+
+  // 1. Prefix query "nav" puts exact match (30) BEFORE prefix matches (10, 20)
+  val navigationQuery = b"nav"
+  val prefixResult = uiQueryImpl(
+    snapshot.sub(0u64, snapshot.len),
+    UI_Q_FIND_ALL_TEST_ID_PREFIX,
+    0u32,
+    navigationQuery.sub(0u64, navigationQuery.len)
+  )
+  check(prefixResult[0u64] == UI_STATUS_OK)
+  var prefixPosition = 1u64
+  val (_, prefixCount) = uiReadU32(prefixResult.sub(0u64, prefixResult.len), prefixPosition)
+  check(prefixCount == 3u32)
+  val (_, firstMatchId) = uiReadU64(prefixResult.sub(0u64, prefixResult.len), prefixPosition)
+  check(firstMatchId == 30u64)
+
+  // 2. Text query "Save" prefers interactive A11y node 20 over non-interactive node 10
+  val saveQuery = b"Save"
+  val saveResult = uiQueryImpl(
+    snapshot.sub(0u64, snapshot.len),
+    UI_Q_FIND_TEXT,
+    0u32,
+    saveQuery.sub(0u64, saveQuery.len)
+  )
+  var savePosition = 1u64
+  val (_, saveCount) = uiReadU32(saveResult.sub(0u64, saveResult.len), savePosition)
+  check(saveCount == 1u32)
+  val (_, saveId) = uiReadU64(saveResult.sub(0u64, saveResult.len), savePosition)
+  check(saveId == 20u64)
+
+  // 3. Joined glyph spans ("Ho" + "me" = "Home") matches paint node 10
+  val homeQuery = b"Home"
+  val homeResult = uiQueryImpl(
+    snapshot.sub(0u64, snapshot.len),
+    UI_Q_FIND_TEXT,
+    0u32,
+    homeQuery.sub(0u64, homeQuery.len)
+  )
+  var homePosition = 1u64
+  val (_, homeCount) = uiReadU32(homeResult.sub(0u64, homeResult.len), homePosition)
+  check(homeCount == 1u32)
+  val (_, homeId) = uiReadU64(homeResult.sub(0u64, homeResult.len), homePosition)
+  check(homeId == 10u64)
+
+  // 4. Role query for Button (4) returns node 20
+  val empty = b""
+  val roleResult = uiQueryImpl(
+    snapshot.sub(0u64, snapshot.len),
+    UI_Q_FIND_ROLE,
+    4u32,
+    empty.sub(0u64, empty.len)
+  )
+  var rolePosition = 1u64
+  val (_, roleCount) = uiReadU32(roleResult.sub(0u64, roleResult.len), rolePosition)
+  check(roleCount == 1u32)
+  val (_, roleId) = uiReadU64(roleResult.sub(0u64, roleResult.len), rolePosition)
+  check(roleId == 20u64)
+
+  // 5. Focused query returns node 20
+  val focusedResult = uiQueryImpl(
+    snapshot.sub(0u64, snapshot.len),
+    UI_Q_FOCUSED,
+    0u32,
+    empty.sub(0u64, empty.len)
+  )
+  var focusedPosition = 1u64
+  val (_, focusedCount) = uiReadU32(focusedResult.sub(0u64, focusedResult.len), focusedPosition)
+  check(focusedCount == 1u32)
+  val (_, focusedId) = uiReadU64(focusedResult.sub(0u64, focusedResult.len), focusedPosition)
+  check(focusedId == 20u64)
+
+  // 6. Empty needle for text queries returns 0 results
+  val emptyTextResult = uiQueryImpl(
+    snapshot.sub(0u64, snapshot.len),
+    UI_Q_FIND_TEXT,
+    0u32,
+    empty.sub(0u64, empty.len)
+  )
+  var emptyPosition = 1u64
+  val (_, emptyCount) = uiReadU32(emptyTextResult.sub(0u64, emptyTextResult.len), emptyPosition)
+  check(emptyCount == 0u32)
+}

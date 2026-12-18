@@ -1,0 +1,20 @@
+[package]
+name = "cuju-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Not the workspace's "MIT": `src/clipboard.rs` contains offer-tracking code ported from Fuju's
+# `src/Fuju.Linux/Wayland/WaylandClipboard.cs` (Apache-2.0). Cuju's own code in this crate stays
+# MIT; see THIRD-PARTY-NOTICES.md, sections 1.2 and 1.5.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+
+[dependencies]
+cuju-platform.workspace = true
+libc.workspace = true
+xkbcommon.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+cuju-clever-build.workspace = true
+pkg-config.workspace = true

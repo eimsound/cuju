@@ -1,0 +1,325 @@
+package cuju.i18n
+
+import i18n.*
+
+// Sections of `formatterSmoke` (formatter.clvr).
+
+private fun <F: L10nFormatter> dispatchFormatNumber(
+  formatter: &F,
+  locale: &String,
+  value: &DecimalValue,
+  options: &NumberFormatOptions,
+): String = formatter.formatNumber(locale, value, options)
+
+private fun <F: L10nFormatter> dispatchFormatDateTime(
+  formatter: &F,
+  locale: &String,
+  value: &DateTimeValue,
+  options: &DateTimeFormatOptions,
+): String = formatter.formatDateTime(locale, value, options)
+
+private fun smokePrice(): DecimalValue = decimalValue(false, 1234u64, 5u64, 1u8)
+
+private fun smokeRatio(): DecimalValue = decimalValue(false, 0u64, 1256u64, 4u8)
+
+private fun smokeNegative(): DecimalValue = decimalValue(true, 42u64, 5u64, 1u8)
+
+private fun smokeTwoDecimals(): NumberFormatOptions = defaultNumberFormatOptions().copy(
+  minimumFractionDigits = 2u8,
+  maximumFractionDigits = 2u8,
+  hasMaximumFractionDigits = true,
+)
+
+private fun smokeDateTime(): DateTimeValue =
+  DateTimeValue(2026i32, 12u8, 7u8, 15u8, 4u8, 9u8, 480i16)
+
+private fun smokeDateTimeOptions(): DateTimeFormatOptions = defaultDateTimeFormatOptions().copy(
+  dateStyle = DateTimeStyle.Short,
+  timeStyle = DateTimeStyle.Medium,
+)
+
+// Locale-aware separator switching across L10nFormatter trait dispatch.
+internal fun formatterSmokeSeparators(): I32 {
+  val formatter = cujuL10nFormatter()
+  val amount = decimalValue(false, 1234567u64, 89u64, 2u8)
+  val decimalOptions = smokeTwoDecimals()
+
+  if (dispatchFormatNumber(formatter, "en-US", amount, decimalOptions) != "1,234,567.89") {
+    return 10i32
+  }
+  if (dispatchFormatNumber(formatter, "zh-Hans-CN", amount, decimalOptions) != "1,234,567.89") {
+    return 11i32
+  }
+  if (dispatchFormatNumber(formatter, "ja-JP", amount, decimalOptions) != "1,234,567.89") {
+    return 12i32
+  }
+  if (dispatchFormatNumber(formatter, "ko-KR", amount, decimalOptions) != "1,234,567.89") {
+    return 13i32
+  }
+
+  if (dispatchFormatNumber(formatter, "de-DE", amount, decimalOptions) != "1.234.567,89") {
+    return 14i32
+  }
+  if (dispatchFormatNumber(formatter, "es-ES", amount, decimalOptions) != "1.234.567,89") {
+    return 15i32
+  }
+  if (dispatchFormatNumber(formatter, "it-IT", amount, decimalOptions) != "1.234.567,89") {
+    return 16i32
+  }
+  if (dispatchFormatNumber(formatter, "pt-BR", amount, decimalOptions) != "1.234.567,89") {
+    return 17i32
+  }
+  if (dispatchFormatNumber(formatter, "nl-NL", amount, decimalOptions) != "1.234.567,89") {
+    return 18i32
+  }
+  if (dispatchFormatNumber(formatter, "tr-TR", amount, decimalOptions) != "1.234.567,89") {
+    return 19i32
+  }
+
+  if (dispatchFormatNumber(formatter, "fr-FR", amount, decimalOptions) != "1 234 567,89") {
+    return 20i32
+  }
+  if (dispatchFormatNumber(formatter, "ru-RU", amount, decimalOptions) != "1 234 567,89") {
+    return 21i32
+  }
+  if (dispatchFormatNumber(formatter, "pl-PL", amount, decimalOptions) != "1 234 567,89") {
+    return 22i32
+  }
+  if (dispatchFormatNumber(formatter, "sv-SE", amount, decimalOptions) != "1 234 567,89") {
+    return 23i32
+  }
+  if (dispatchFormatNumber(formatter, "fi-FI", amount, decimalOptions) != "1 234 567,89") {
+    return 24i32
+  }
+
+  // Region-aware overrides & mixed-case BCP-47 normalization
+  if (dispatchFormatNumber(formatter, "de-CH", amount, decimalOptions) != "1'234'567.89") {
+    return 25i32
+  }
+  if (dispatchFormatNumber(formatter, "fr-CH", amount, decimalOptions) != "1'234'567.89") {
+    return 26i32
+  }
+  if (dispatchFormatNumber(formatter, "it-CH", amount, decimalOptions) != "1'234'567.89") {
+    return 27i32
+  }
+  if (dispatchFormatNumber(formatter, "es-MX", amount, decimalOptions) != "1,234,567.89") {
+    return 28i32
+  }
+  if (dispatchFormatNumber(formatter, "es-US", amount, decimalOptions) != "1,234,567.89") {
+    return 29i32
+  }
+  if (dispatchFormatNumber(formatter, "dE_dE", amount, decimalOptions) != "1.234.567,89") {
+    return 30i32
+  }
+  if (dispatchFormatNumber(formatter, "eS_mX", amount, decimalOptions) != "1,234,567.89") {
+    return 31i32
+  }
+
+  // Invalid locale tag falls back safely to CommaDot
+  if (dispatchFormatNumber(formatter, "invalid--tag", amount, decimalOptions) != "1,234,567.89") {
+    return 32i32
+  }
+  1i32
+}
+
+// Currencies (default 2-decimal + 0-decimal override) and percents.
+internal fun formatterSmokeCurrencyAndPercent(): I32 {
+  val formatter = cujuL10nFormatter()
+  val price = smokePrice()
+  val ratio = smokeRatio()
+
+  if (
+    formatCurrencyForUi(formatter, "en-US", price, "USD", CurrencyDisplay.Symbol, false) !=
+      "\$1,234.50"
+  ) {
+    return 33i32
+  }
+  if (
+    formatCurrencyForUi(formatter, "de-DE", price, "EUR", CurrencyDisplay.Symbol, false) !=
+      "€1.234,50"
+  ) {
+    return 34i32
+  }
+  if (
+    formatCurrencyForUi(formatter, "fr-FR", price, "EUR", CurrencyDisplay.Code, false) !=
+      "EUR 1 234,50"
+  ) {
+    return 35i32
+  }
+  val yen = decimalValue(false, 1200u64, 0u64, 0u8)
+  if (
+    formatCurrencyForUi(formatter, "ja-JP", yen, "JPY", CurrencyDisplay.Symbol, false, 0u8) !=
+      "¥1,200"
+  ) {
+    return 36i32
+  }
+
+  if (formatPercentForUi(formatter, "en-US", ratio, 1u8, false) != "12.6%") { return 37i32 }
+  if (formatPercentForUi(formatter, "de-DE", ratio, 1u8, false) != "12,6%") { return 38i32 }
+  1i32
+}
+
+// Negative zero (direct and post-rounding) must never emit "-".
+internal fun formatterSmokeNegatives(): I32 {
+  val formatter = cujuL10nFormatter()
+  val negativeValue = smokeNegative()
+  val decimalOptions = smokeTwoDecimals()
+
+  val directNegativeZero = decimalValue(true, 0u64, 0u64, 2u8)
+  if (dispatchFormatNumber(formatter, "en-US", directNegativeZero, decimalOptions) != "0.00") {
+    return 39i32
+  }
+  val tinyNegative = decimalValue(true, 0u64, 1u64, 3u8)
+  if (dispatchFormatNumber(formatter, "en-US", tinyNegative, decimalOptions) != "0.00") {
+    return 40i32
+  }
+  if (dispatchFormatNumber(formatter, "fr-FR", negativeValue, decimalOptions) != "-42,50") {
+    return 41i32
+  }
+  1i32
+}
+
+// DateTime formatting across trait dispatch, and custom separator override.
+internal fun formatterSmokeDateTimeAndCustomSeparators(): I32 {
+  val formatter = cujuL10nFormatter()
+  val amount = decimalValue(false, 1234567u64, 89u64, 2u8)
+  val decimalOptions = smokeTwoDecimals()
+  val dateTime = smokeDateTime()
+  val dateTimeOptions = smokeDateTimeOptions()
+
+  if (
+    dispatchFormatDateTime(formatter, "en-US", dateTime, dateTimeOptions) != "2026-12-07 15:04:09"
+  ) {
+    return 42i32
+  }
+
+  val customFormatter = cujuL10nFormatterWithSep("_", ".")
+  if (
+    dispatchFormatNumber(customFormatter, "de-DE", amount, decimalOptions) != "1_234_567.89"
+  ) {
+    return 43i32
+  }
+  1i32
+}
+
+// RTL Bidi isolation for UI display helpers (LRI ... PDI).
+internal fun formatterSmokeRtlIsolation(): I32 {
+  val formatter = cujuL10nFormatter()
+  val price = smokePrice()
+  val ratio = smokeRatio()
+  val negativeValue = smokeNegative()
+  val decimalOptions = smokeTwoDecimals()
+  val dateTime = smokeDateTime()
+  val dateTimeOptions = smokeDateTimeOptions()
+
+  val rtlNumber = formatNumberForUi(formatter, "ar-EG", negativeValue, decimalOptions, true)
+  if (rtlNumber != isolateDir("-42.50", TextDirection.Ltr)) { return 44i32 }
+  val rtlCurrency =
+    formatCurrencyForUi(formatter, "ar-EG", price, "USD", CurrencyDisplay.Symbol, true)
+  if (rtlCurrency != isolateDir("\$1,234.50", TextDirection.Ltr)) { return 45i32 }
+  val rtlPercent = formatPercentForUi(formatter, "ar-EG", ratio, 1u8, true)
+  if (rtlPercent != isolateDir("12.6%", TextDirection.Ltr)) { return 46i32 }
+  val rtlDateTime = formatDateTimeForUi(formatter, "ar-EG", dateTime, dateTimeOptions, true)
+  if (rtlDateTime != isolateDir("2026-12-07 15:04:09", TextDirection.Ltr)) { return 47i32 }
+  1i32
+}
+
+// HostFormatCache native Intl.*/OS formatter seam (hit + overwrite + canonical + miss + injectivity)
+internal fun formatterSmokeHostCache(): I32 {
+  val price = smokePrice()
+  val decimalOptions = smokeTwoDecimals()
+  val dateTime = smokeDateTime()
+  val dateTimeOptions = smokeDateTimeOptions()
+
+  var cache = hostFormatCacheEmpty()
+  cache.putNumber("de-DE", price, decimalOptions, "1.234,50 (Intl)")
+  cache.putDateTime("ja-JP", dateTime, dateTimeOptions, "2026年12月7日 15:04:09")
+  if (cache.len() != 2u64) { return 48i32 }
+
+  // Canonicalized BCP-47 tags share the same cache entry ("de-DE" == "de_de")
+  if (
+    hostNumberCacheKey("de-DE", price, decimalOptions) !=
+      hostNumberCacheKey("de_de", price, decimalOptions)
+  ) {
+    return 49i32
+  }
+  if (
+    hostDateTimeCacheKey("ja-JP", dateTime, dateTimeOptions) !=
+      hostDateTimeCacheKey("JA_jp", dateTime, dateTimeOptions)
+  ) {
+    return 50i32
+  }
+
+  // Overwrite existing key in-place via non-canonical spelling
+  cache.putNumber("de_de", price, decimalOptions, "1.234,50 €")
+  if (cache.len() != 2u64) { return 51i32 }
+
+  // Regression: length-prefixed cache keys prevent delimiter-injection collisions
+  val collisionValueFirst = decimalValue(false, 100u64, 0u64, 0u8)
+  val collisionOptionsFirst =
+    defaultNumberFormatOptions().copy(currency = "USD|0|999|0|0|0|1|1|0|3|0|EUR")
+  val collisionValueSecond = decimalValue(false, 999u64, 0u64, 0u8)
+  val collisionOptionsSecond = defaultNumberFormatOptions().copy(currency = "EUR")
+  val collisionKeyFirst = hostNumberCacheKey("en", collisionValueFirst, collisionOptionsFirst)
+  val collisionKeySecond = hostNumberCacheKey(
+    "en|0|100|0|0|0|1|1|0|3|0|USD",
+    collisionValueSecond,
+    collisionOptionsSecond,
+  )
+  if (collisionKeyFirst == collisionKeySecond) { return 52i32 }
+  cache.putNumber("en", collisionValueFirst, collisionOptionsFirst, "ENTRY_A")
+  cache.putNumber(
+    "en|0|100|0|0|0|1|1|0|3|0|USD",
+    collisionValueSecond,
+    collisionOptionsSecond,
+    "ENTRY_B",
+  )
+  if (cache.len() != 4u64) { return 53i32 }
+
+  val hostFormatter = cujuL10nFormatterWithCache(cache)
+  if (dispatchFormatNumber(hostFormatter, "de-DE", price, decimalOptions) != "1.234,50 €") {
+    return 54i32
+  }
+  if (dispatchFormatNumber(hostFormatter, "dE_dE", price, decimalOptions) != "1.234,50 €") {
+    return 55i32
+  }
+  if (
+    dispatchFormatDateTime(hostFormatter, "ja-JP", dateTime, dateTimeOptions) !=
+      "2026年12月7日 15:04:09"
+  ) {
+    return 56i32
+  }
+  if (
+    dispatchFormatDateTime(hostFormatter, "ja_jp", dateTime, dateTimeOptions) !=
+      "2026年12月7日 15:04:09"
+  ) {
+    return 57i32
+  }
+  if (
+    dispatchFormatNumber(hostFormatter, "en", collisionValueFirst, collisionOptionsFirst) !=
+      "ENTRY_A"
+  ) {
+    return 58i32
+  }
+  if (
+    dispatchFormatNumber(
+      hostFormatter,
+      "en|0|100|0|0|0|1|1|0|3|0|USD",
+      collisionValueSecond,
+      collisionOptionsSecond,
+    ) != "ENTRY_B"
+  ) {
+    return 59i32
+  }
+  // Cache miss falls back cleanly to locale-aware BasicFormatter
+  if (dispatchFormatNumber(hostFormatter, "fr-FR", price, decimalOptions) != "1 234,50") {
+    return 60i32
+  }
+  if (
+    dispatchFormatDateTime(hostFormatter, "en-US", dateTime, dateTimeOptions) !=
+      "2026-12-07 15:04:09"
+  ) {
+    return 61i32
+  }
+  1i32
+}

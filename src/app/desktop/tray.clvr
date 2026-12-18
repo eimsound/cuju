@@ -1,0 +1,315 @@
+package cuju
+
+import self.core.*
+
+// Tray icon: visibility, live updates, click and menu dispatch, and codec.
+// Matches Fuju `TrayIcon.cs` / StatusNotifierItem / NSStatusItem / Shell_NotifyIcon.
+
+@noabort
+fun trayIconEffectiveShown(supported: Bool, visible: Bool, hasIcon: Bool): Bool =
+  supported && visible && hasIcon
+
+@noabort
+fun trayIconEffectiveKeepsRunning(
+  supported: Bool,
+  visible: Bool,
+  hasIcon: Bool,
+  keepsRunning: Bool
+): Bool = trayIconEffectiveShown(supported, visible, hasIcon) && keepsRunning
+
+@derive(Eq, Show)
+enum TrayIconClickKind: U8 {
+  None = 0,
+  Click = 1,
+  DoubleClick = 2,
+  SecondaryClick = 3
+}
+
+@derive(Eq, Show)
+enum TrayIconEventKind: U8 {
+  None = 0,
+  Activated = 1,
+  DoubleClicked = 2,
+  MenuItemChosen = 3
+}
+
+data TrayIconSpec(
+  val visible: Bool,
+  val iconId: String,
+  val isTemplate: Bool,
+  val tooltip: String,
+  val keepsAppRunning: Bool,
+  val hasActivationHandler: Bool,
+  val menu: Buf<SystemMenuItem>
+)
+
+@derive(Eq)
+data TrayIconMenuAction(
+  val eventKind: TrayIconEventKind,
+  val clickKind: TrayIconClickKind,
+  val menuItemId: U32,
+  val checkedAfter: Bool
+)
+
+data TrayIconState(
+  val supported: Bool,
+  val specification: TrayIconSpec,
+  val revision: U32,
+  val activationCount: U32,
+  val doubleClickCount: U32,
+  val lastAction: TrayIconMenuAction?
+)
+
+fun trayIconSpecEmpty(): TrayIconSpec = TrayIconSpec(
+  visible = false,
+  iconId = "",
+  isTemplate = false,
+  tooltip = "",
+  keepsAppRunning = false,
+  hasActivationHandler = true,
+  menu = Buf<SystemMenuItem>()
+)
+
+fun trayIconSpecEq(left: &TrayIconSpec, right: &TrayIconSpec): Bool =
+  left.visible == right.visible &&
+  left.iconId == right.iconId &&
+  left.isTemplate == right.isTemplate &&
+  left.tooltip == right.tooltip &&
+  left.keepsAppRunning == right.keepsAppRunning &&
+  left.hasActivationHandler == right.hasActivationHandler &&
+  menuItemListEq(left.menu, right.menu, DESKTOP_MAX_MENU_DEPTH)
+
+fun trayIconStateNew(supported: Bool = true): TrayIconState = TrayIconState(
+  supported = supported,
+  specification = trayIconSpecEmpty(),
+  revision = 0u32,
+  activationCount = 0u32,
+  doubleClickCount = 0u32,
+  lastAction = null
+)
+
+fun trayIconIsShown(state: &TrayIconState): Bool =
+  trayIconEffectiveShown(
+    state.supported,
+    state.specification.visible,
+    state.specification.iconId.len > 0u64
+  )
+
+fun trayIconKeepsAppRunning(state: &TrayIconState): Bool =
+  trayIconEffectiveKeepsRunning(
+    state.supported,
+    state.specification.visible,
+    state.specification.iconId.len > 0u64,
+    state.specification.keepsAppRunning
+  )
+
+fun trayIconShow(
+  state: &mut TrayIconState,
+  iconId: String,
+  tooltip: String,
+  isTemplate: Bool = false,
+  menu: Buf<SystemMenuItem>? = null,
+  keepsAppRunning: Bool = false
+) {
+  val menuCopy = if (menu != null) {
+    menuCopyItemList(menu, DESKTOP_MAX_MENU_DEPTH)
+  } else {
+    menuCopyItemList(state.specification.menu, DESKTOP_MAX_MENU_DEPTH)
+  }
+  val nextSpecification = TrayIconSpec(
+    visible = true,
+    iconId = iconId,
+    isTemplate = isTemplate,
+    tooltip = tooltip,
+    keepsAppRunning = keepsAppRunning,
+    hasActivationHandler = state.specification.hasActivationHandler,
+    menu = menuCopy
+  )
+  state = TrayIconState(
+    supported = state.supported,
+    specification = nextSpecification,
+    revision = state.revision +% 1u32,
+    activationCount = state.activationCount,
+    doubleClickCount = state.doubleClickCount,
+    lastAction = state.lastAction
+  )
+}
+
+fun trayIconHide(state: &mut TrayIconState) {
+  val nextSpecification = TrayIconSpec(
+    visible = false,
+    iconId = state.specification.iconId.share(),
+    isTemplate = state.specification.isTemplate,
+    tooltip = state.specification.tooltip.share(),
+    keepsAppRunning = state.specification.keepsAppRunning,
+    hasActivationHandler = state.specification.hasActivationHandler,
+    menu = menuCopyItemList(state.specification.menu, DESKTOP_MAX_MENU_DEPTH)
+  )
+  state = TrayIconState(
+    supported = state.supported,
+    specification = nextSpecification,
+    revision = state.revision +% 1u32,
+    activationCount = state.activationCount,
+    doubleClickCount = state.doubleClickCount,
+    lastAction = state.lastAction
+  )
+}
+
+fun trayIconSetTooltip(state: &mut TrayIconState, tooltip: String) {
+  val nextSpecification = TrayIconSpec(
+    visible = state.specification.visible,
+    iconId = state.specification.iconId.share(),
+    isTemplate = state.specification.isTemplate,
+    tooltip = tooltip,
+    keepsAppRunning = state.specification.keepsAppRunning,
+    hasActivationHandler = state.specification.hasActivationHandler,
+    menu = menuCopyItemList(state.specification.menu, DESKTOP_MAX_MENU_DEPTH)
+  )
+  state = TrayIconState(
+    supported = state.supported,
+    specification = nextSpecification,
+    revision = state.revision +% 1u32,
+    activationCount = state.activationCount,
+    doubleClickCount = state.doubleClickCount,
+    lastAction = state.lastAction
+  )
+}
+
+fun trayIconSetIcon(state: &mut TrayIconState, iconId: String, isTemplate: Bool) {
+  val nextSpecification = TrayIconSpec(
+    visible = state.specification.visible,
+    iconId = iconId,
+    isTemplate = isTemplate,
+    tooltip = state.specification.tooltip.share(),
+    keepsAppRunning = state.specification.keepsAppRunning,
+    hasActivationHandler = state.specification.hasActivationHandler,
+    menu = menuCopyItemList(state.specification.menu, DESKTOP_MAX_MENU_DEPTH)
+  )
+  state = TrayIconState(
+    supported = state.supported,
+    specification = nextSpecification,
+    revision = state.revision +% 1u32,
+    activationCount = state.activationCount,
+    doubleClickCount = state.doubleClickCount,
+    lastAction = state.lastAction
+  )
+}
+
+fun trayIconSetMenu(state: &mut TrayIconState, menu: Buf<SystemMenuItem>) {
+  val nextSpecification = TrayIconSpec(
+    visible = state.specification.visible,
+    iconId = state.specification.iconId.share(),
+    isTemplate = state.specification.isTemplate,
+    tooltip = state.specification.tooltip.share(),
+    keepsAppRunning = state.specification.keepsAppRunning,
+    hasActivationHandler = state.specification.hasActivationHandler,
+    menu = menuCopyItemList(menu, DESKTOP_MAX_MENU_DEPTH)
+  )
+  state = TrayIconState(
+    supported = state.supported,
+    specification = nextSpecification,
+    revision = state.revision +% 1u32,
+    activationCount = state.activationCount,
+    doubleClickCount = state.doubleClickCount,
+    lastAction = state.lastAction
+  )
+}
+
+fun trayIconDispatchClick(
+  state: &mut TrayIconState,
+  clickKind: TrayIconClickKind
+): TrayIconMenuAction? {
+  if (!trayIconIsShown(state) || clickKind == TrayIconClickKind.None) { return null }
+  val isDouble = clickKind == TrayIconClickKind.DoubleClick
+  val eventKind =
+    if (isDouble) { TrayIconEventKind.DoubleClicked } else { TrayIconEventKind.Activated }
+  val action = TrayIconMenuAction(eventKind, clickKind, 0u32, false)
+  state = TrayIconState(
+    supported = state.supported,
+    specification = state.specification.share(),
+    revision = state.revision,
+    activationCount = state.activationCount +% 1u32,
+    doubleClickCount =
+      if (isDouble) { state.doubleClickCount +% 1u32 } else { state.doubleClickCount },
+    lastAction = Some(action)
+  )
+  Some(action)
+}
+
+fun trayIconDispatchMenuItem(state: &mut TrayIconState, itemId: U32): TrayIconMenuAction? {
+  if (!trayIconIsShown(state)) { return null }
+  var items = state.specification.menu.share()
+  val result = menuActivateInList(items, itemId, DESKTOP_MAX_MENU_DEPTH)
+  if (!result.matched) { return null }
+  val action = TrayIconMenuAction(
+    TrayIconEventKind.MenuItemChosen,
+    TrayIconClickKind.None,
+    itemId,
+    result.checkedAfter
+  )
+  val nextSpecification = TrayIconSpec(
+    visible = state.specification.visible,
+    iconId = state.specification.iconId.share(),
+    isTemplate = state.specification.isTemplate,
+    tooltip = state.specification.tooltip.share(),
+    keepsAppRunning = state.specification.keepsAppRunning,
+    hasActivationHandler = state.specification.hasActivationHandler,
+    menu = items
+  )
+  state = TrayIconState(
+    supported = state.supported,
+    specification = nextSpecification,
+    revision = state.revision +% 1u32,
+    activationCount = state.activationCount,
+    doubleClickCount = state.doubleClickCount,
+    lastAction = Some(action)
+  )
+  Some(action)
+}
+
+fun encodeTrayIconSpec(output: &mut Buf<U8>, specification: &TrayIconSpec) {
+  writeU32Le(output, DESKTOP_TRAY_MAGIC)
+  writeU32Le(output, DESKTOP_WIRE_VERSION)
+  val flags = (if (specification.visible) { 1u8 } else { 0u8 }) |
+    (if (specification.isTemplate) { 2u8 } else { 0u8 }) |
+    (if (specification.keepsAppRunning) { 4u8 } else { 0u8 }) |
+    (if (specification.hasActivationHandler) { 8u8 } else { 0u8 })
+  writeU8(output, flags)
+  dskWriteString(output, specification.iconId)
+  dskWriteString(output, specification.tooltip)
+  encodeMenuItemList(output, specification.menu, DESKTOP_MAX_MENU_DEPTH)
+}
+
+fun decodeTrayIconSpec(bytes: &Bytes, offset: U64 = 0u64): TrayIconSpec? {
+  var cursor = offset
+  val limit = bytes.len
+  val magic = dskReadU32(bytes, cursor, limit) ?: return null
+  val version = dskReadU32(bytes, cursor, limit) ?: return null
+  if (!desktopWireHeaderValid(magic, DESKTOP_TRAY_MAGIC, version)) { return null }
+  val flags = dskReadU8(bytes, cursor, limit) ?: return null
+  val iconId = dskReadString(bytes, cursor, limit) ?: return null
+  val tooltip = dskReadString(bytes, cursor, limit) ?: return null
+  val menu = decodeMenuItemList(bytes, cursor, limit, DESKTOP_MAX_MENU_DEPTH) ?: return null
+  if (cursor != limit) { return null }
+  Some(
+    TrayIconSpec(
+      visible = (flags & 1u8) != 0u8,
+      iconId = iconId,
+      isTemplate = (flags & 2u8) != 0u8,
+      tooltip = tooltip,
+      keepsAppRunning = (flags & 4u8) != 0u8,
+      hasActivationHandler = (flags & 8u8) != 0u8,
+      menu = menu
+    )
+  )
+}
+
+law trayIconEffectiveKeepsRunning_implies_shown(
+  supported: Bool,
+  visible: Bool,
+  hasIcon: Bool,
+  keepsRunning: Bool
+):
+  !trayIconEffectiveKeepsRunning(supported, visible, hasIcon, keepsRunning) ||
+  trayIconEffectiveShown(supported, visible, hasIcon)
+  proof by simp

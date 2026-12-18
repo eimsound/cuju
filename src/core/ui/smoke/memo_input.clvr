@@ -1,0 +1,103 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+
+// Memo smoke: a memo shows the focus and reacts to a press as code that always runs does.
+
+@derive(Eq)
+private enum MiMove {
+  // The focus goes from the field in the memo to the one after it, by code after the memo.
+  After,
+  // It goes to the field in the memo just before that.
+  Through,
+  // The memo's own code moves it.
+  Inside,
+  // Nothing moves it; the mouse presses a place in the memo.
+  Press
+}
+
+private const MI_INSIDE: U64 = 91u64
+private const MI_AFTER: U64 = 92u64
+
+// Red when it has the focus, green while it is pressed.
+private fun miField(ui: &mut Ui, nodeId: U64, rectangle: Rect) {
+  ui.registerFocusable(nodeId, false)
+  {
+    val _ = ui.pushArenaNode(
+      nodeId,
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE | NODE_FLAG_FOCUSABLE,
+      nodeId,
+      0u64,
+      rectangle,
+      NODE_NONE
+    )
+  }
+  val pressed =
+    ui.input.pointerDown && rectContains(rectangle, ui.st.pointerX, ui.st.pointerY)
+  val color = if (pressed) {
+    0x00ff00ffu32
+  } else if (ui.st.focusedId == nodeId) {
+    0xff0000ffu32
+  } else {
+    0x0000ffffu32
+  }
+  val _ = ui.paintQuad(rectangle, color, 0u32, 0.0f32, 0.0f32)
+}
+
+private fun miBuild(ui: &mut Ui, move: MiMove, frame: U32) {
+  val moves = frame == 4u32
+  val inside = if (move == MiMove.Through) { moves } else { frame == 1u32 }
+  if (inside) { ui.requestFocus(MI_INSIDE) }
+  ui.memo("memo", true, 1u64) {
+    miField(this, MI_INSIDE, Rect(0.0f32, 0.0f32, 100.0f32, 30.0f32))
+    if (moves && move == MiMove.Inside) { requestFocus(MI_AFTER) }
+  }
+  miField(ui, MI_AFTER, Rect(0.0f32, 40.0f32, 100.0f32, 30.0f32))
+  if (moves && (move == MiMove.After || move == MiMove.Through)) { ui.requestFocus(MI_AFTER) }
+}
+
+private fun miCheck(move: MiMove): U32 {
+  var fast = uiRuntimeNew(200u32, 100u32, 1.0f32, ThemeMode.Light)
+  var naive = uiRuntimeNew(200u32, 100u32, 1.0f32, ThemeMode.Light)
+  for (frame in 0u32 until 9u32) {
+    var input = Bytes()
+    if (move == MiMove.Press && frame == 4u32) {
+      encodeInputEvent(
+        input,
+        InputEvent.PointerDown(50.0f32, 10.0f32, PointerButton.Primary, 1u32, 0u32)
+      )
+    }
+    { val _ = uiSmokeFrame(fast, input) { miBuild(this, move, frame) } }
+    var sceneBytes = Bytes()
+    var paintSinkBytes = Bytes()
+    var platformCommands = Bytes()
+    var a11yBytes = Bytes()
+    val _ = uiStepNaive(
+      naive,
+      input,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintSinkBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      miBuild(this, move, frame)
+    }
+    if (!scenesPrimitivesEq(fast.prevScene, naive.prevScene)) { return 1u32 + frame }
+  }
+  0u32
+}
+
+internal fun uiSmokeMemoInput(): U32 {
+  val moves = [MiMove.After, MiMove.Through, MiMove.Inside, MiMove.Press]
+  for (i in 0u32 until 4u32) {
+    val failed = miCheck(moves[i.toU64()])
+    if (failed != 0u32) { return 2860u32 + i * 10u32 + failed }
+  }
+  1u32
+}

@@ -1,0 +1,413 @@
+package cuju.cli.clever
+
+// Web entry detection (`is_direct_abi_source`) and generated C Wasm directive scanner
+// (`scan_wasm_c_directives`). Exact parity with `web_build/entry_detect.rs` and `compile.rs`.
+
+const ABI_LEX_CODE: U8 = 0u8
+const ABI_LEX_LINE_COMMENT: U8 = 1u8
+const ABI_LEX_BLOCK_COMMENT: U8 = 2u8
+const ABI_LEX_TRIPLE_STRING: U8 = 3u8
+const ABI_LEX_QUOTED: U8 = 4u8
+
+const DEFAULT_WASM_STACK_SIZE_U64: U64 = 262_144u64
+const MAX_WASM_STACK_SIZE_U64: U64 = 67_108_864u64
+
+private fun isAbiIdentChar(byte: U8): Bool =
+  isAsciiAlnum(byte) || byte == 0x5Fu8
+
+private fun flushAbiIdent(
+  source: &Slice<U8>,
+  start: U64,
+  end: U64,
+  matchState: &mut U8
+) {
+  if (sliceEqBytes(source, start, end, b"export")) {
+    matchState = 1u8
+  } else if (matchState == 1u8 && sliceEqBytes(source, start, end, b"fun")) {
+    matchState = 2u8
+  } else if (matchState == 2u8 && sliceEqBytes(source, start, end, b"cuju_init")) {
+    matchState = 3u8
+  } else if (matchState == 2u8 && sliceEqBytes(source, start, end, b"cuju_step")) {
+    matchState = 4u8
+  } else {
+    matchState = 0u8
+  }
+}
+
+// Single-pass O(1)-memory detector matching `web_build/entry_detect.rs::is_direct_abi_source`.
+internal fun isDirectAbiSourceBool(source: &Slice<U8>): Bool {
+  var state = ABI_LEX_CODE
+  var blockDepth = 0u64
+  var quoteByte = 0u8
+
+  var matchState = 0u8
+  var hasInit = false
+  var hasStep = false
+
+  var inIdentifier = false
+  var identifierStart = 0u64
+
+  var i = 0u64
+  val sourceLength = source.len
+  for (_ in 0u64 until sourceLength) {
+    if (i >= sourceLength) {
+      break
+    }
+    val currentByte = sliceByteAt(source, i)
+    if (state == ABI_LEX_CODE) {
+      val remaining = sourceLength -% i
+      val isLineComment =
+        remaining >= 2u64 && currentByte == 0x2Fu8 && sliceByteAt(source, i +% 1u64) == 0x2Fu8
+      val isBlockComment =
+        remaining >= 2u64 && currentByte == 0x2Fu8 && sliceByteAt(source, i +% 1u64) == 0x2Au8
+      val isTripleString =
+        remaining >= 3u64 &&
+        currentByte == 0x22u8 &&
+        sliceByteAt(source, i +% 1u64) == 0x22u8 &&
+        sliceByteAt(source, i +% 2u64) == 0x22u8
+      val isQuoted = currentByte == 0x22u8 || currentByte == 0x27u8
+
+      if (isLineComment || isBlockComment || isTripleString || isQuoted) {
+        if (inIdentifier) {
+          flushAbiIdent(source, identifierStart, i, matchState)
+          inIdentifier = false
+        }
+        if (isLineComment) {
+          state = ABI_LEX_LINE_COMMENT
+          i = i +% 2u64
+        } else if (isBlockComment) {
+          state = ABI_LEX_BLOCK_COMMENT
+          blockDepth = 1u64
+          i = i +% 2u64
+        } else if (isTripleString) {
+          state = ABI_LEX_TRIPLE_STRING
+          i = i +% 3u64
+        } else {
+          state = ABI_LEX_QUOTED
+          quoteByte = currentByte
+          i = i +% 1u64
+        }
+      } else if (isAbiIdentChar(currentByte)) {
+        if (!inIdentifier) {
+          inIdentifier = true
+          identifierStart = i
+        }
+        i = i +% 1u64
+      } else {
+        if (inIdentifier) {
+          flushAbiIdent(source, identifierStart, i, matchState)
+          inIdentifier = false
+        }
+        val whitespaceLength = sliceWsLenAt(source, i, sourceLength)
+        if (whitespaceLength > 0u64) {
+          i = i +% whitespaceLength
+        } else if (currentByte == 0x28u8 || currentByte == 0x3Cu8) {
+          // '(' or '<'
+          if (matchState == 3u8) {
+            hasInit = true
+          } else if (matchState == 4u8) {
+            hasStep = true
+          }
+          matchState = 0u8
+          if (hasInit && hasStep) {
+            return true
+          }
+          i = i +% 1u64
+        } else {
+          matchState = 0u8
+          i = i +% utf8LeadLen(currentByte)
+        }
+      }
+    } else if (state == ABI_LEX_LINE_COMMENT) {
+      if (currentByte == 0x0Au8) {
+        state = ABI_LEX_CODE
+      }
+      i = i +% 1u64
+    } else if (state == ABI_LEX_BLOCK_COMMENT) {
+      val remaining = sourceLength -% i
+      if (
+        remaining >= 2u64 && currentByte == 0x2Fu8 && sliceByteAt(source, i +% 1u64) == 0x2Au8
+      ) {
+        if (blockDepth < 0xFFFF_FFFF_FFFF_FFFFu64) {
+          blockDepth = blockDepth +% 1u64
+        }
+        i = i +% 2u64
+      } else if (
+        remaining >= 2u64 && currentByte == 0x2Au8 && sliceByteAt(source, i +% 1u64) == 0x2Fu8
+      ) {
+        if (blockDepth <= 1u64) {
+          blockDepth = 0u64
+          state = ABI_LEX_CODE
+        } else {
+          blockDepth = blockDepth -% 1u64
+        }
+        i = i +% 2u64
+      } else {
+        i = i +% 1u64
+      }
+    } else if (state == ABI_LEX_TRIPLE_STRING) {
+      val remaining = sourceLength -% i
+      if (
+        remaining >= 3u64 &&
+          currentByte == 0x22u8 &&
+          sliceByteAt(source, i +% 1u64) == 0x22u8 &&
+          sliceByteAt(source, i +% 2u64) == 0x22u8
+      ) {
+        state = ABI_LEX_CODE
+        i = i +% 3u64
+      } else {
+        i = i +% 1u64
+      }
+    } else {
+      // ABI_LEX_QUOTED: only char literal (`'`) terminates on newline (matching entry_detect.rs).
+      val remaining = sourceLength -% i
+      if (currentByte == 0x5Cu8 && remaining > 1u64) {
+        i = i +% 2u64
+      } else if (currentByte == quoteByte || (quoteByte == 0x27u8 && currentByte == 0x0Au8)) {
+        state = ABI_LEX_CODE
+        i = i +% 1u64
+      } else {
+        i = i +% 1u64
+      }
+    }
+  }
+  hasInit && hasStep
+}
+
+internal fun isDirectAbiSourceU8(source: &Slice<U8>): U8 =
+  if (isDirectAbiSourceBool(source)) {
+    1u8
+  } else {
+    0u8
+  }
+
+// Parses decimal digits saturating to U64::MAX on overflow (matching `digits.parse::<u64>().unwrap_or(u64::MAX)`).
+private fun parseSaturatingDecimalU64(slice: &Slice<U8>, start: U64, end: U64): U64 {
+  var accumulator = 0u64
+  var overflowed = false
+  for (i in start until end) {
+    val digit = (sliceByteAt(slice, i) -% 0x30u8).toU64()
+    if (!overflowed) {
+      if (accumulator > (0xFFFF_FFFF_FFFF_FFFFu64 -% digit) / 10u64) {
+        overflowed = true
+        accumulator = 0xFFFF_FFFF_FFFF_FFFFu64
+      } else {
+        accumulator = (accumulator *% 10u64) +% digit
+      }
+    }
+  }
+  accumulator
+}
+
+private fun applyWasmDirectiveLine(
+  slice: &Slice<U8>,
+  start: U64,
+  end: U64,
+  useSimd128: &mut Bool,
+  stackSize: &mut U64
+) {
+  val span = trimSliceRange(slice, start, end)
+  val trimmedStart = span.start
+  val trimmedEnd = span.end
+  if (sliceEqBytes(
+    slice,
+    trimmedStart,
+    trimmedEnd,
+    b"/* clever: this module uses Vec; compile with -msimd128 */"
+  )) {
+    useSimd128 = true
+    return
+  }
+  val prefix = b"/* clever:wasm-stack-size="
+  val suffix = b"*/"
+  if (
+    trimmedEnd >= trimmedStart &&
+      trimmedEnd -% trimmedStart >= prefix.len +% suffix.len &&
+      sliceStartsWithBytes(slice, trimmedStart, trimmedEnd, prefix) &&
+      sliceEndsWithBytes(slice, trimmedStart, trimmedEnd, suffix)
+  ) {
+    val innerStart = trimmedStart +% prefix.len
+    val innerEnd = trimmedEnd -% suffix.len
+    if (!sliceContainsPair(slice, innerStart, innerEnd, 0x2Au8, 0x2Fu8)) {
+      val digitsSpan = trimSliceRange(slice, innerStart, innerEnd)
+      if (digitsSpan.start < digitsSpan.end) {
+        var allDigits = true
+        for (k in digitsSpan.start until digitsSpan.end) {
+          if (!isAsciiDigit(sliceByteAt(slice, k))) {
+            allDigits = false
+            break
+          }
+        }
+        if (allDigits) {
+          val parsed = parseSaturatingDecimalU64(slice, digitsSpan.start, digitsSpan.end)
+          val clampedLow = if (parsed < DEFAULT_WASM_STACK_SIZE_U64) {
+            DEFAULT_WASM_STACK_SIZE_U64
+          } else {
+            parsed
+          }
+          val clamped = if (clampedLow > MAX_WASM_STACK_SIZE_U64) {
+            MAX_WASM_STACK_SIZE_U64
+          } else {
+            clampedLow
+          }
+          val aligned = (clamped +% 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+          if (aligned > stackSize) {
+            stackSize = aligned
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun advanceCLexLine(
+  slice: &Slice<U8>,
+  lineStart: U64,
+  lineEnd: U64,
+  inBlockComment: &mut Bool,
+  inString: &mut Bool,
+  inCharacter: &mut Bool,
+  braceDepth: &mut U64
+) {
+  var i = lineStart
+  var continuedString = false
+  val maxSteps = lineEnd -% lineStart
+  for (_ in 0u64 until maxSteps) {
+    if (i >= lineEnd) {
+      break
+    }
+    val byte = sliceByteAt(slice, i)
+    if (inBlockComment) {
+      if (i +% 1u64 < lineEnd && byte == 0x2Au8 && sliceByteAt(slice, i +% 1u64) == 0x2Fu8) {
+        inBlockComment = false
+        i = i +% 2u64
+      } else {
+        i = i +% 1u64
+      }
+    } else if (inString) {
+      if (byte == 0x5Cu8) {
+        if (i +% 1u64 < lineEnd) {
+          i = i +% 2u64
+        } else {
+          continuedString = true
+          i = i +% 1u64
+        }
+      } else {
+        if (byte == 0x22u8) {
+          inString = false
+        }
+        i = i +% 1u64
+      }
+    } else if (inCharacter) {
+      if (byte == 0x5Cu8 && i +% 1u64 < lineEnd) {
+        i = i +% 2u64
+      } else {
+        if (byte == 0x27u8) {
+          inCharacter = false
+        }
+        i = i +% 1u64
+      }
+    } else if (i +% 1u64 < lineEnd && byte == 0x2Fu8 && sliceByteAt(slice, i +% 1u64) == 0x2Fu8) {
+      break
+    } else if (i +% 1u64 < lineEnd && byte == 0x2Fu8 && sliceByteAt(slice, i +% 1u64) == 0x2Au8) {
+      inBlockComment = true
+      i = i +% 2u64
+    } else {
+      if (byte == 0x22u8) {
+        inString = true
+      } else if (byte == 0x27u8) {
+        inCharacter = true
+      } else if (byte == 0x7Bu8) {
+        if (braceDepth < 0xFFFF_FFFF_FFFF_FFFFu64) {
+          braceDepth = braceDepth +% 1u64
+        }
+      } else if (byte == 0x7Du8) {
+        if (braceDepth > 0u64) {
+          braceDepth = braceDepth -% 1u64
+        }
+      }
+      i = i +% 1u64
+    }
+  }
+  if (inString && !continuedString) {
+    inString = false
+  }
+  inCharacter = false
+}
+
+// Wire output: u8(use_simd128) + u64_le(stack_size)
+internal fun scanWasmCDirectivesBytes(source: &Slice<U8>): Bytes {
+  var useSimd128 = false
+  var stackSize = DEFAULT_WASM_STACK_SIZE_U64
+
+  var inBlockComment = false
+  var inString = false
+  var inCharacter = false
+  var braceDepth = 0u64
+
+  var lineStart = 0u64
+  val sourceLength = source.len
+  for (i in 0u64 until sourceLength +% 1u64) {
+    val atEnd = i == sourceLength
+    val isNewline = !atEnd && sliceByteAt(source, i) == 0x0Au8
+    if (isNewline || (atEnd && lineStart < sourceLength)) {
+      var lineEnd = i
+      if (lineEnd > lineStart && sliceByteAt(source, lineEnd -% 1u64) == 0x0Du8) {
+        lineEnd = lineEnd -% 1u64
+      }
+      if (!inBlockComment && !inString && !inCharacter && braceDepth == 0u64) {
+        applyWasmDirectiveLine(source, lineStart, lineEnd, useSimd128, stackSize)
+      }
+      advanceCLexLine(
+        source,
+        lineStart,
+        lineEnd,
+        inBlockComment,
+        inString,
+        inCharacter,
+        braceDepth
+      )
+      lineStart = i +% 1u64
+    }
+  }
+
+  var output = Bytes()
+  output.push(if (useSimd128) { 1u8 } else { 0u8 })
+  pushLe64(output, stackSize)
+  output
+}
+
+test "isDirectAbiSourceBool and scanWasmCDirectivesBytes parity" {
+  val direct =
+    b"export fun cuju_init(w: U32): U32 = 0u32\nexport fun cuju_step<T>(a: T): U32 = 0u32\n"
+  checkEq(isDirectAbiSourceBool(direct.sub(0u64, direct.len)), true)
+
+  val commented = b"// export fun cuju_init()\n/* export fun cuju_step() */\n"
+  checkEq(isDirectAbiSourceBool(commented.sub(0u64, commented.len)), false)
+
+  val characterLiterals =
+    b"const Q = '\"'\nconst A = '\\''\nexport fun cuju_init (w: U32)\nexport fun cuju_step<T>(a: T)\n"
+  checkEq(isDirectAbiSourceBool(characterLiterals.sub(0u64, characterLiterals.len)), true)
+
+  val sourceCode =
+    b"/* clever: this module uses Vec; compile with -msimd128 */\n/* clever:wasm-stack-size=300001 */\n"
+  val directives = scanWasmCDirectivesBytes(sourceCode.sub(0u64, sourceCode.len))
+  checkEq(bytesByteAt(directives, 0u64), 1u8)
+  checkEq(readLe64(directives.sub(0u64, directives.len), 1u64), 300_016u64)
+
+  val huge = b"/* clever:wasm-stack-size=99999999999999999999999999999 */\n"
+  val hugeDirectives = scanWasmCDirectivesBytes(huge.sub(0u64, huge.len))
+  checkEq(
+    readLe64(hugeDirectives.sub(0u64, hugeDirectives.len), 1u64),
+    MAX_WASM_STACK_SIZE_U64
+  )
+
+  val inBody =
+    b"int main(void) {\n/* clever:wasm-stack-size=8388608 */\n/* clever: this module uses Vec; compile with -msimd128 */\nreturn 0;\n}\n"
+  val bodyDirectives = scanWasmCDirectivesBytes(inBody.sub(0u64, inBody.len))
+  checkEq(bytesByteAt(bodyDirectives, 0u64), 0u8)
+  checkEq(
+    readLe64(bodyDirectives.sub(0u64, bodyDirectives.len), 1u64),
+    DEFAULT_WASM_STACK_SIZE_U64
+  )
+}

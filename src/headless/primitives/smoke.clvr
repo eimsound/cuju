@@ -1,0 +1,1254 @@
+package cuju
+
+import self.core.*
+
+// End-to-end smoke for the headless state machines and their Ui hooks.
+
+// 1. InteractionState, Clickable & RepeatButton
+private fun hlSmokeInteraction(): U32 {
+  if (resolveInteractionState(true, true, true, true) != InteractionState.Disabled) { return 10u32 }
+  if (resolveInteractionState(
+    true,
+    true,
+    false,
+    false
+  ) != InteractionState.Pressed) { return 11u32 }
+  if (resolveInteractionState(
+    true,
+    false,
+    false,
+    false
+  ) != InteractionState.Hovered) { return 12u32 }
+  if (resolveInteractionState(
+    false,
+    false,
+    true,
+    false
+  ) != InteractionState.Focused) { return 13u32 }
+  if (resolveInteractionState(false, false, false, false) != InteractionState.Idle) { return 14u32 }
+  if (interactionStateMask(true, true, true, true) != INTERACTION_DISABLED) { return 15u32 }
+  val disabledResult = clickableStep(true, true, true, true, true, true)
+  if (
+    disabledResult.clicked || disabledResult.pressed ||
+      disabledResult.visualState != INTERACTION_DISABLED
+  ) {
+    return 98u32
+  }
+  val releasedResult = clickableStep(true, true, false, true, false, false)
+  if (
+    !releasedResult.clicked || releasedResult.pressed ||
+      releasedResult.visualState != INTERACTION_HOVER
+  ) {
+    return 99u32
+  }
+
+  var repeatState = repeatButtonStateIdle()
+  val firstStep = repeatButtonStep(repeatState, true, 0u32, 400u32, 100u32, false)
+  if (firstStep.ticksThisStep != 1u32 || firstStep.next.totalTicks != 1u32) { return 16u32 }
+  repeatState = firstStep.next
+  val secondStep = repeatButtonStep(repeatState, true, 250u32, 400u32, 100u32, false)
+  if (secondStep.ticksThisStep != 0u32 || secondStep.next.accumulatedMilliseconds != 250u32) {
+    return 17u32
+  }
+  repeatState = secondStep.next
+  val thirdStep = repeatButtonStep(repeatState, true, 260u32, 400u32, 100u32, false)
+  if (
+    thirdStep.ticksThisStep != 2u32 || thirdStep.next.totalTicks != 3u32 ||
+      thirdStep.next.accumulatedMilliseconds != 10u32
+  ) {
+    return 18u32
+  }
+  val fourthStep = repeatButtonStep(thirdStep.next, false, 100u32, 400u32, 100u32, false)
+  if (fourthStep.ticksThisStep != 0u32 || fourthStep.next.isDown || fourthStep.next.totalTicks != 3u32) {
+    return 19u32
+  }
+  1u32
+}
+
+// 2. CheckState (2-state & 3-state)
+private fun hlSmokeCheckState(): U32 {
+  if (checkStateNext(CheckState.Unchecked, false) != CheckState.Checked) { return 20u32 }
+  if (checkStateNext(CheckState.Checked, false) != CheckState.Unchecked) { return 21u32 }
+  if (checkStateNext(
+    CheckState.Unchecked,
+    false,
+    true,
+    true
+  ) != CheckState.Unchecked) { return 100u32 }
+  if (checkStateNext(
+    CheckState.Unchecked,
+    false,
+    false,
+    false
+  ) != CheckState.Unchecked) { return 101u32 }
+  val firstState = checkStateNext(CheckState.Unchecked, true)
+  val secondState = checkStateNext(firstState, true)
+  val thirdState = checkStateNext(secondState, true)
+  if (
+    firstState != CheckState.Checked || secondState != CheckState.Indeterminate ||
+      thirdState != CheckState.Unchecked
+  ) {
+    return 22u32
+  }
+  if (!checkStateIsChecked(checkStateFromBool(true)) || checkStateIsChecked(checkStateFromBool(false))) {
+    return 23u32
+  }
+  1u32
+}
+
+// 3. Adjustable
+private fun hlSmokeAdjustable(): U32 {
+  if (adjustableStep(50i32, 0i32, 100i32, 5i32, 3i32) != 65i32) { return 30u32 }
+  if (adjustableStep(95i32, 0i32, 100i32, 5i32, 5i32) != 100i32) { return 31u32 }
+  if (adjustableSnapStep(37i32, 0i32, 100i32, 5i32) != 35i32) { return 102u32 }
+  if (adjustableSnapStep(38i32, 0i32, 100i32, 5i32) != 40i32) { return 103u32 }
+  if (adjustableHandleKey(
+    50i32,
+    0i32,
+    100i32,
+    5i32,
+    20i32,
+    KEY_HOME,
+    false
+  ) != 0i32) { return 32u32 }
+  if (adjustableHandleKey(
+    50i32,
+    0i32,
+    100i32,
+    5i32,
+    20i32,
+    KEY_END,
+    false
+  ) != 100i32) { return 33u32 }
+  if (adjustableHandleKey(
+    50i32,
+    0i32,
+    100i32,
+    5i32,
+    20i32,
+    KEY_PAGE_UP,
+    false
+  ) != 70i32) { return 34u32 }
+  if (adjustableHandleKey(
+    50i32,
+    0i32,
+    100i32,
+    5i32,
+    20i32,
+    KEY_PAGE_DOWN,
+    false
+  ) != 30i32) { return 35u32 }
+  if (adjustableToNormPermille(50i32, 0i32, 100i32) != 5_000u32) { return 36u32 }
+  if (adjustableFromNormPermille(5_000u32, 0i32, 100i32) != 50i32) { return 37u32 }
+  // NIT-3: adjustableHandleKeyF32 falls back to 10% when pageStep <= 0 && step <= 0, and is NaN-safe
+  val pageF32 =
+    adjustableHandleKeyF32(50.0f32, 0.0f32, 100.0f32, 0.0f32, 0.0f32, KEY_PAGE_UP, false)
+  if (pageF32 < 59.5f32 || pageF32 > 60.5f32) { return 38u32 }
+  val quietNaN = bitsToF32(0x7fc0_0000u32)
+  if (adjustableStepF32(50.0f32, 0.0f32, quietNaN, 1.0f32, 1i32) != 0.0f32) { return 39u32 }
+  if (adjustableHandleKeyF32(
+    quietNaN,
+    10.0f32,
+    20.0f32,
+    1.0f32,
+    5.0f32,
+    KEY_ARROW_RIGHT,
+    false
+  ) != 11.0f32) {
+    return 104u32
+  }
+  1u32
+}
+
+private fun hlSmokeRadioTarget(
+  enabled: &Buf<Bool>,
+  from: U32,
+  keyCode: U32,
+  isRtl: Bool,
+  expected: U32
+): Bool = radioGroupKeyTarget(enabled, from, keyCode, isRtl) == Some(expected)
+
+// Options 0 and 3 are disabled: arrows wrap past them, Home and End land inside them.
+private fun hlSmokeRadioKeys(): U32 {
+  var enabled = Buf<Bool>()
+  enabled.push(false)
+  enabled.push(true)
+  enabled.push(true)
+  enabled.push(false)
+  if (!hlSmokeRadioTarget(enabled, 2u32, KEY_ARROW_DOWN, false, 1u32)) { return 110u32 }
+  if (!hlSmokeRadioTarget(enabled, 1u32, KEY_ARROW_UP, false, 2u32)) { return 111u32 }
+  if (!hlSmokeRadioTarget(enabled, 2u32, KEY_HOME, false, 1u32)) { return 112u32 }
+  if (!hlSmokeRadioTarget(enabled, 1u32, KEY_END, false, 2u32)) { return 113u32 }
+  if (!hlSmokeRadioTarget(enabled, 1u32, KEY_ARROW_RIGHT, false, 2u32)) { return 114u32 }
+  enabled.push(true)
+  if (!hlSmokeRadioTarget(enabled, 1u32, KEY_ARROW_RIGHT, true, 4u32)) { return 115u32 }
+  if (radioGroupKeyTarget(enabled, 1u32, KEY_SPACE) != null) { return 116u32 }
+  var none = Buf<Bool>()
+  none.push(false)
+  if (radioGroupKeyTarget(none, 0u32, KEY_ARROW_DOWN) != null) { return 117u32 }
+  1u32
+}
+
+// 4. ItemSelection & RadioGroup
+private fun hlSmokeSelection(): U32 {
+  if (rovingTabIndexStep(3u32, 4u32, 1i32, true) != 0u32) { return 40u32 }
+  if (rovingTabIndexStep(0u32, 4u32, -1i32, true) != 3u32) { return 41u32 }
+  val range = selectionRangeBounds(5u32, 2u32, 10u32)
+  if (!range.valid || range.low != 2u32 || range.high != 5u32) { return 42u32 }
+  if (radioGroupSelect(1u32, 2u32, 4u32, false) != 2u32) { return 43u32 }
+  if (radioGroupSelect(1u32, 2u32, 4u32, true) != 1u32) { return 44u32 }
+  val radio = hlSmokeRadioKeys()
+  if (radio != 1u32) { return radio }
+
+  var selection = selectionModelNew(SelectionMode.Extended, 8u32)
+  selectionModelSelectIndex(selection, 2u32, false, false)
+  selectionModelSelectIndex(selection, 5u32, false, true)
+  if (selectionModelCount(selection) != 4u32 || !selectionModelIsSelected(
+    selection,
+    3u32
+  ) || selectionModelIsSelected(selection, 1u32)) {
+    return 45u32
+  }
+  selectionModelSelectIndex(selection, 3u32, true, false)
+  if (selectionModelCount(selection) != 3u32 || selectionModelIsSelected(selection, 3u32)) {
+    return 46u32
+  }
+  // NIT-4: selectionModelResize grows/shrinks bitset and clamps active/anchor cleanly
+  selectionModelResize(selection, 70u32)
+  selectionModelSelectIndex(selection, 66u32, true, false)
+  if (selection.itemCount != 70u32 || !selectionModelIsSelected(
+    selection,
+    66u32
+  ) || selectionModelCount(selection) != 4u32) {
+    return 47u32
+  }
+  selectionModelResize(selection, 4u32)
+  if (
+    selection.itemCount != 4u32 || selection.activeIndex != 3u32 || selection.anchorIndex != 3u32 ||
+      selectionModelCount(selection) != 1u32 || !selectionModelIsSelected(selection, 2u32)
+  ) {
+    return 48u32
+  }
+  selectionModelResize(selection, 0u32)
+  if (
+    selection.itemCount != 0u32 || selection.activeIndex != INDEX_NONE ||
+      selection.anchorIndex != INDEX_NONE
+  ) {
+    return 49u32
+  }
+  1u32
+}
+
+private fun hlSmokePureOverlaySplit(): U32 {
+  // 5. OverlayPlacement, OverlayState, ToolTip, MenuBar
+  val flipped = computeOverlayRect(
+    10i32,
+    550i32,
+    80i32,
+    30i32,
+    120i32,
+    100i32,
+    800i32,
+    600i32,
+    OverlaySide.Bottom
+  )
+  if (flipped.resolvedSide != OverlaySide.Top || flipped.y != 450i32) { return 50u32 }
+  val clampedOverlay = computeOverlayRect(
+    750i32,
+    10i32,
+    40i32,
+    20i32,
+    120i32,
+    80i32,
+    800i32,
+    600i32,
+    OverlaySide.Bottom
+  )
+  if (clampedOverlay.x != 680i32 || clampedOverlay.x +% clampedOverlay.width > 800i32) {
+    return 51u32
+  }
+
+  val openedOverlay = overlayOpen(overlayStateClosed(), 42u64, true)
+  val firstFrame = overlayStep(openedOverlay, true, true)
+  if (firstFrame.dismissed || firstFrame.next.phase != OverlayPhase.Open) { return 52u32 }
+  val secondFrame = overlayStep(firstFrame.next, true, false)
+  if (!secondFrame.dismissed || secondFrame.restoreFocusId != 42u64) { return 53u32 }
+
+  var tooltipState = toolTipStateEmpty()
+  tooltipState = toolTipStep(tooltipState, true, 300u32, 500u32, 100u32, false)
+  if (tooltipState.visible) { return 54u32 }
+  tooltipState = toolTipStep(tooltipState, true, 250u32, 500u32, 100u32, false)
+  if (!tooltipState.visible) { return 55u32 }
+  tooltipState = toolTipStep(tooltipState, false, 100u32, 500u32, 100u32, false)
+  if (tooltipState.visible) { return 56u32 }
+
+  if (menuBarStep(2u32, 3u32, KEY_ARROW_RIGHT, false) != 0u32) { return 57u32 }
+  if (menuBarStep(0u32, 3u32, KEY_ARROW_LEFT, false) != 2u32) { return 58u32 }
+  if (menuBarStep(1u32, 3u32, KEY_ESCAPE, false) != INDEX_NONE) { return 59u32 }
+
+  // 6. SplitPanel
+  val splitSizes = splitPanelComputeSizes(500u32, 500u32, 100u32, 100u32, 10u32)
+  if (splitSizes.firstPixels != 245u32 || splitSizes.secondPixels != 245u32) { return 60u32 }
+  val splitRatio = splitPanelDragRatio(500u32, 500u32, -200i32, 100u32, 100u32, 10u32)
+  val draggedSizes = splitPanelComputeSizes(500u32, splitRatio, 100u32, 100u32, 10u32)
+  if (draggedSizes.firstPixels != 100u32 || draggedSizes.secondPixels != 390u32) { return 61u32 }
+  1u32
+}
+
+private fun hlSmokePureTreeTable(): U32 {
+  // 7. TreeView & TableView
+  var tree = Buf<TreeNodeSpec>()
+  tree.push(TreeNodeSpec(1u64, INDEX_NONE, 0u32, true, false))
+  tree.push(TreeNodeSpec(2u64, 0u32, 1u32, false, false))
+  tree.push(TreeNodeSpec(3u64, INDEX_NONE, 0u32, false, false))
+  val visibleCollapsed = treeProjectVisible(tree)
+  if (visibleCollapsed.len != 2u64) { return 70u32 }
+  val nextRowZero = treeHandleKey(tree, visibleCollapsed, 0u32, KEY_ARROW_RIGHT)
+  if (nextRowZero != 0u32 || !tree[0u64].expanded) { return 71u32 }
+  val visibleExpanded = treeProjectVisible(tree)
+  if (visibleExpanded.len != 3u64) { return 72u32 }
+  val childRow = treeHandleKey(tree, visibleExpanded, 0u32, KEY_ARROW_RIGHT)
+  if (childRow != 1u32) { return 73u32 }
+  val backParent = treeHandleKey(tree, visibleExpanded, childRow, KEY_ARROW_LEFT)
+  if (backParent != 0u32) { return 74u32 }
+  // NIT-4: RTL treeHandleKey mirrors Right (collapse/parent) and Left (expand/child)
+  val rtlCollapsed = treeHandleKey(tree, visibleExpanded, 0u32, KEY_ARROW_RIGHT, true)
+  if (rtlCollapsed != 0u32 || tree[0u64].expanded) { return 105u32 }
+  val visibleRtlCollapsed = treeProjectVisible(tree)
+  val rtlExpanded = treeHandleKey(tree, visibleRtlCollapsed, 0u32, KEY_ARROW_LEFT, true)
+  if (rtlExpanded != 0u32 || !tree[0u64].expanded) { return 106u32 }
+  val visibleRtlExpanded = treeProjectVisible(tree)
+  val rtlChild = treeHandleKey(tree, visibleRtlExpanded, 0u32, KEY_ARROW_LEFT, true)
+  if (rtlChild != 1u32) { return 107u32 }
+  val rtlBack = treeHandleKey(tree, visibleRtlExpanded, rtlChild, KEY_ARROW_RIGHT, true)
+  if (rtlBack != 0u32) { return 108u32 }
+
+  var tableSort = tableSortNone()
+  tableSort = tableSortToggleColumn(tableSort, 1u32, true)
+  if (tableSort.sortColumnIndex != 1u32 || tableSort.sortDirection != TableSortDir.Asc) {
+    return 75u32
+  }
+  tableSort = tableSortToggleColumn(tableSort, 1u32, true)
+  if (tableSort.sortDirection != TableSortDir.Desc) { return 76u32 }
+  tableSort = tableSortToggleColumn(tableSort, 1u32, true)
+  if (tableSort.sortDirection != TableSortDir.None || tableSort.sortColumnIndex != INDEX_NONE) {
+    return 77u32
+  }
+  val column = TableColumnSpec(1u64, 120u32, 60u32, 240u32, true)
+  if (tableResizeColumn(column, 200i32).widthPixels != 240u32) { return 78u32 }
+  val tableVisible = tableVisibleRows(100u32, 24u32, 240u32, 120u32, 1u32)
+  if (
+    tableVisible.startIndex != 9u32 || tableVisible.endIndex <= 14u32 ||
+      tableVisible.endIndex > 100u32
+  ) {
+    return 79u32
+  }
+  1u32
+}
+
+private fun hlSmokePureUndoValidation(): U32 {
+  // 8. UndoHistory & TextValidation
+  var history = undoHistoryNew(3u32)
+  undoHistoryPush(history, TextEditSnapshot(b"a", 1u64, 1u64))
+  undoHistoryPush(history, TextEditSnapshot(b"ab", 2u64, 2u64))
+  undoHistoryPush(history, TextEditSnapshot(b"abc", 3u64, 3u64))
+  if (!undoHistoryCanUndo(history) || undoHistoryCanRedo(history)) { return 80u32 }
+  val undone = undoHistoryUndo(history)
+  if (undone == null || undone.text != b"ab" || !undoHistoryCanRedo(history)) { return 81u32 }
+  val redone = undoHistoryRedo(history)
+  if (redone == null || redone.text != b"abc") { return 82u32 }
+
+  if (validateRequired("   ").severity != ValidationSeverity.Error) { return 83u32 }
+  if (validateRequired("ok").severity != ValidationSeverity.Valid) { return 84u32 }
+  if (validateLengthRange("hi", 3u32, 5u32).severity != ValidationSeverity.Error) { return 85u32 }
+  if (validateAsciiDigits("12345").severity != ValidationSeverity.Valid) { return 86u32 }
+  if (validateAsciiDigits("12a").severity != ValidationSeverity.Error) { return 87u32 }
+  if (validateEmailBasic("user@example.com").severity != ValidationSeverity.Valid) { return 88u32 }
+  if (validateEmailBasic("bad@localhost").severity != ValidationSeverity.Error) { return 89u32 }
+  if (validateEmailBasic("a@b..c").severity != ValidationSeverity.Error) { return 109u32 }
+
+  // MUST_FIX-5: hlEncodeTextHistory preserves newest tail window when entries.len > 256
+  var largeHistory = undoHistoryNew(300u32)
+  for (i in 0u32 until 270u32) {
+    var entryBuffer = Bytes()
+    appendI32(entryBuffer, i.truncI32())
+    val length = entryBuffer.len
+    undoHistoryPush(largeHistory, TextEditSnapshot(entryBuffer, length, length))
+  }
+  val largeEdit = TextEditState(b"269", 3u64, 3u64)
+  val encodedLarge = hlEncodeTextHistory(largeEdit, largeHistory)
+  val decodedLargeOption = hlDecodeTextHistory(encodedLarge, 300u32)
+  if (decodedLargeOption == null) { return 110u32 }
+  var decodedLargeHistory = decodedLargeOption.history.share()
+  if (
+    decodedLargeHistory.entries.len != 256u64 || decodedLargeHistory.maxEntries != 256u32 ||
+      decodedLargeHistory.cursorIndex != 256u32
+  ) {
+    return 111u32
+  }
+  val currentLarge = undoHistoryCurrent(decodedLargeHistory)
+  val undoLarge = undoHistoryUndo(decodedLargeHistory)
+  val redoLarge = undoHistoryRedo(decodedLargeHistory)
+  if (
+    currentLarge == null || currentLarge.text != b"269" ||
+      undoLarge == null || undoLarge.text != b"268" ||
+      redoLarge == null || redoLarge.text != b"269"
+  ) {
+    return 112u32
+  }
+  1u32
+}
+
+// One GPU frame whose output bytes the caller does not inspect.
+private fun hlSmokeFrame(runtime: &mut UiRuntime, input: &Bytes, build: once(&mut Ui).() -> Unit) {
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    outputScene,
+    outputPaint,
+    outputCommands,
+    outputA11y,
+    build
+  )
+}
+
+private fun hlSmokePress(x: F32, y: F32): Bytes {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.PointerMove(x, y, 0u32))
+  encodeInputEvent(events, InputEvent.PointerDown(x, y, PointerButton.Primary, 1u32, 0u32))
+  events
+}
+
+private fun hlSmokeMainButton(ui: &mut Ui): HeadlessClickableOut =
+  ui.headlessClickable("btn", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32))
+
+private fun hlSmokeRepeatButton(ui: &mut Ui): HeadlessRepeatOut =
+  ui.headlessRepeatButton("rep", Rect(80.0f32, 10.0f32, 60.0f32, 30.0f32), 0u32)
+
+private fun hlSmokeEditor(ui: &mut Ui): HeadlessTextEditorOut =
+  ui.headlessTextEditorWithUndo(
+    "ed",
+    Rect(10.0f32, 200.0f32, 150.0f32, 28.0f32),
+    "hi",
+    512u32
+  )
+
+// What the hooks reported across the first frames.
+private data HlSmokeHooks(val overlayOpen: Bool, val clicks: U32, val repeatTicks: U32)
+
+private fun hlSmokeCountClick(ui: &mut Ui, hooks: &mut HlSmokeHooks) {
+  if (hlSmokeMainButton(ui).clicked) { hooks = hooks.copy(clicks = hooks.clicks +% 1u32) }
+}
+
+private fun hlSmokeCountRepeat(ui: &mut Ui, hooks: &mut HlSmokeHooks) {
+  val repeatOutput = hlSmokeRepeatButton(ui)
+  hooks = hooks.copy(repeatTicks = hooks.repeatTicks +% repeatOutput.ticks)
+}
+
+// The light-dismiss overlay of the first two frames; returns whether its body ran.
+private fun hlSmokeOverlay(ui: &mut Ui, hooks: &mut HlSmokeHooks): Bool {
+  var bodyRan = false
+  val overlay = ui.headlessOverlayScope(
+    "ov",
+    hooks.overlayOpen,
+    Rect(100.0f32, 100.0f32, 80.0f32, 30.0f32),
+    120.0f32,
+    80.0f32,
+    OverlaySide.Bottom,
+    true
+  ) {
+    bodyRan = true
+  }
+  if (overlay.dismissed) { hooks = hooks.copy(overlayOpen = false) }
+  bodyRan
+}
+
+// Frame 1: every hook mounts once with separate non-overlapping bounds while the button is pressed
+// and the overlay opens.
+private fun hlSmokeMountAllHooks(runtime: &mut UiRuntime, hooks: &mut HlSmokeHooks): U32 {
+  var overlayBodyRan = false
+  var tooltipVisible = false
+  var narrowHandleWidth = 0.0f32
+  var editorText = ""
+  hlSmokeFrame(runtime, hlSmokePress(20.0f32, 20.0f32)) {
+    hlSmokeCountClick(this, hooks)
+    hlSmokeCountRepeat(this, hooks)
+    {
+      val _ = headlessCheckable(
+        "chk",
+        Rect(10.0f32, 50.0f32, 60.0f32, 24.0f32),
+        CheckState.Unchecked,
+        true
+      )
+    }
+    {
+      val _ =
+        headlessAdjustable("adj", Rect(10.0f32, 90.0f32, 100.0f32, 24.0f32), 50i32, 0i32, 100i32)
+    }
+    {
+      val _ =
+        headlessRadioOption("r1", Rect(10.0f32, 130.0f32, 60.0f32, 24.0f32), 0u32, 1u32, 3u32)
+    }
+    overlayBodyRan = hlSmokeOverlay(this, hooks)
+    val tooltip = headlessTooltip("tip", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32), 500u32)
+    tooltipVisible = tooltip.visible
+    {
+      val _ = headlessSplitPanel(
+        "spl",
+        Rect(200.0f32, 200.0f32, 300.0f32, 100.0f32),
+        500u32,
+        50u32,
+        50u32,
+        8u32
+      )
+    }
+    // NIT-5: clamp handleBounds width when totalPixels < handlePixels
+    val narrowSplit = headlessSplitPanel(
+      "spl-narrow",
+      Rect(520.0f32, 200.0f32, 4.0f32, 100.0f32),
+      500u32,
+      0u32,
+      0u32,
+      8u32
+    )
+    narrowHandleWidth = narrowSplit.handleBounds.width
+    editorText = hlSmokeEditor(this).text.share()
+  }
+  if (
+    !overlayBodyRan || !tooltipVisible || editorText.utf8 != b"hi" || runtime.openPopupId == 0u64 ||
+      narrowHandleWidth != 4.0f32
+  ) {
+    return 90u32
+  }
+  1u32
+}
+
+private fun hlSmokeReleaseAndRepeat(runtime: &mut UiRuntime, hooks: &mut HlSmokeHooks): U32 {
+  // Frame 2: Release pointer on button -> click fires, Escape dismisses overlay & clears openPopupId
+  var releaseEvents = Bytes()
+  encodeInputEvent(
+    releaseEvents,
+    InputEvent.PointerUp(20.0f32, 20.0f32, PointerButton.Primary, 0u32)
+  )
+  encodeInputEvent(releaseEvents, InputEvent.KeyDown(KEY_ESCAPE, 0u32, 0u32))
+  hlSmokeFrame(runtime, releaseEvents) {
+    hlSmokeCountClick(this, hooks)
+    val _ = hlSmokeOverlay(this, hooks)
+  }
+  if (hooks.clicks != 1u32 || hooks.overlayOpen || runtime.openPopupId != 0u64) { return 91u32 }
+
+  // Frame 2b: Press repeat button at (90, 20) -> 1 initial tick
+  hlSmokeFrame(runtime, hlSmokePress(90.0f32, 20.0f32)) {
+    hlSmokeCountRepeat(this, hooks)
+  }
+  if (hooks.repeatTicks != 1u32) { return 113u32 }
+  1u32
+}
+
+// Whether the editor shows `text` with exactly the given undo / redo availability after one frame.
+private fun hlSmokeEditorFrame(
+  runtime: &mut UiRuntime,
+  input: &Bytes,
+  text: &Bytes,
+  canUndo: Bool,
+  canRedo: Bool
+): Bool {
+  var passed = false
+  hlSmokeFrame(runtime, input) {
+    val editor = hlSmokeEditor(this)
+    passed = editor.text.utf8 == text && editor.canUndo == canUndo && editor.canRedo == canRedo
+  }
+  passed
+}
+
+private fun hlSmokeEditorUndo(runtime: &mut UiRuntime): U32 {
+  // Frame 3: Click past end of "hi" to focus + type "!" -> text becomes "hi!" with canUndo == true
+  var insertEvents = hlSmokePress(40.0f32, 210.0f32)
+  encodeInputEvent(insertEvents, InputEvent.TextInput(b"!"))
+  if (!hlSmokeEditorFrame(runtime, insertEvents, b"hi!", true, false)) { return 92u32 }
+
+  // Frame 4: Ctrl+Z -> Undo back to "hi" with canRedo == true
+  var undoEvents = Bytes()
+  encodeInputEvent(undoEvents, InputEvent.KeyDown(HEADLESS_KEY_Z, MOD_CONTROL, 0u32))
+  if (!hlSmokeEditorFrame(runtime, undoEvents, b"hi", false, true)) { return 93u32 }
+
+  // Frame 5: Ctrl+Y -> Redo back to "hi!"
+  var redoEvents = Bytes()
+  encodeInputEvent(redoEvents, InputEvent.KeyDown(HEADLESS_KEY_Y, MOD_CONTROL, 0u32))
+  if (!hlSmokeEditorFrame(runtime, redoEvents, b"hi!", true, false)) { return 94u32 }
+  1u32
+}
+
+// 9a. End-to-End `impl Ui` Headless Hooks inside `uiStepFast` (Frames 1-5)
+private fun hlSmokeUiHooksCore(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var hooks = HlSmokeHooks(true, 0u32, 0u32)
+  val mounted = hlSmokeMountAllHooks(runtime, hooks)
+  if (mounted != 1u32) { return mounted }
+  val released = hlSmokeReleaseAndRepeat(runtime, hooks)
+  if (released != 1u32) { return released }
+  hlSmokeEditorUndo(runtime)
+}
+
+private fun hlSmokeUiHooksLightDismiss(): U32 {
+  // 9b. Frame 6-8 (MUST_FIX-6): Outside light-dismiss consumes pointer so underneath button is NOT pressed,
+  // and dynamic lightDismiss=false while already open prevents outside click dismissal.
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  var secondOverlayOpen = true
+  var underPressed = false
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val _ = headlessOverlayScope(
+        "ov2",
+        secondOverlayOpen,
+        Rect(300.0f32, 300.0f32, 80.0f32, 30.0f32),
+        100.0f32,
+        60.0f32,
+        OverlaySide.Bottom,
+        true
+      ) {}
+    }
+  }
+  if (runtime.openPopupId == 0u64) { return 95u32 }
+
+  // Frame 7: Dynamically disable lightDismiss while open -> outside click does NOT dismiss
+  var outsideEvents = Bytes()
+  encodeInputEvent(outsideEvents, InputEvent.PointerMove(20.0f32, 20.0f32, 0u32))
+  encodeInputEvent(
+    outsideEvents,
+    InputEvent.PointerDown(20.0f32, 20.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  {
+    val _ = uiStepFast(
+      runtime,
+      outsideEvents,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val overlay = headlessOverlayScope(
+        "ov2",
+        secondOverlayOpen,
+        Rect(300.0f32, 300.0f32, 80.0f32, 30.0f32),
+        100.0f32,
+        60.0f32,
+        OverlaySide.Bottom,
+        false
+      ) {}
+      if (overlay.dismissed) { secondOverlayOpen = false }
+    }
+  }
+  if (!secondOverlayOpen || runtime.openPopupId != 0u64) { return 96u32 }
+
+  // Frame 8: Re-enable lightDismiss -> outside click dismisses AND consumes pointer so underneath button ignores it
+  {
+    val _ = uiStepFast(
+      runtime,
+      outsideEvents,
+      RenderMode.GpuScene.discriminant,
+      outputScene,
+      outputPaint,
+      outputCommands,
+      outputA11y
+    ) {
+      val overlay = headlessOverlayScope(
+        "ov2",
+        secondOverlayOpen,
+        Rect(300.0f32, 300.0f32, 80.0f32, 30.0f32),
+        100.0f32,
+        60.0f32,
+        OverlaySide.Bottom,
+        true
+      ) {}
+      if (overlay.dismissed) { secondOverlayOpen = false }
+      val underButton = headlessClickable("under-btn", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32))
+      underPressed = underButton.pressed
+    }
+  }
+  if (secondOverlayOpen || underPressed || runtime.openPopupId != 0u64) { return 97u32 }
+
+  1u32
+}
+
+// Keys on the focused button, repeat button and rich text link.
+@derive(Eq)
+private data HlSmokeKeys(val clicks: U32, val ticks: U32, val links: U32, val used: Bool)
+
+private fun hlSmokeKey(
+  runtime: &mut UiRuntime,
+  keys: &mut HlSmokeKeys,
+  keyCode: U32,
+  modifiers: U32
+) {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.KeyDown(keyCode, modifiers, 0u32))
+  encodeInputEvent(events, InputEvent.KeyUp(keyCode, modifiers))
+  var spans = Buf<RichTextSpan>()
+  spans.push(richHyperlinkSpan("go", "a"))
+  hlSmokeFrame(runtime, events) {
+    if (hlSmokeMainButton(this).clicked) { keys = keys.copy(clicks = keys.clicks +% 1u32) }
+    keys = keys.copy(ticks = keys.ticks +% hlSmokeRepeatButton(this).ticks)
+    val result = richText("rich", spans)
+    if (result.clickedLinkId.len > 0u64) { keys = keys.copy(links = keys.links +% 1u32) }
+    keys = keys.copy(used = this.st.keyConsumed)
+  }
+}
+
+// 10. Space and Enter activate with Shift and the lock keys; with Ctrl, Alt or Meta they are left
+// to others.
+private fun hlSmokeActivationKeys(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var keys = HlSmokeKeys(0u32, 0u32, 0u32, false)
+  hlSmokeKey(runtime, keys, KEY_ESCAPE, 0u32)
+  for (target in 0u32 until 3u32) {
+    hlSmokeKey(runtime, keys, KEY_TAB, 0u32)
+    keys = HlSmokeKeys(0u32, 0u32, 0u32, false)
+    for (modifierShift in 1u32 until 4u32) {
+      val held = (MOD_SHIFT << modifierShift) | MOD_NUM_LOCK
+      hlSmokeKey(runtime, keys, KEY_SPACE, held)
+      if (keys != HlSmokeKeys(0u32, 0u32, 0u32, false)) { return 120u32 + target }
+      hlSmokeKey(runtime, keys, KEY_ENTER, held | MOD_SHIFT)
+      if (keys != HlSmokeKeys(0u32, 0u32, 0u32, false)) { return 123u32 + target }
+    }
+    hlSmokeKey(runtime, keys, KEY_SPACE, MOD_SHIFT | MOD_CAPS_LOCK)
+    hlSmokeKey(runtime, keys, KEY_ESCAPE, 0u32)
+    hlSmokeKey(runtime, keys, KEY_ENTER, MOD_NUM_LOCK)
+    val all = [keys.clicks, keys.ticks, keys.links]
+    for (i in 0u32 until 3u32) {
+      val wanted = if (i == target) { 2u32 } else { 0u32 }
+      if (all[i.toU64()] != wanted) { return 126u32 + target }
+    }
+    if (!keys.used) { return 129u32 }
+  }
+  1u32
+}
+
+private data HlSmokeCaret(val cursor: U64, val anchor: U64)
+
+private fun hlSmokeOriginStep(
+  runtime: &mut UiRuntime,
+  events: &Bytes,
+  bounds: Rect,
+  fontSize: F32,
+  textOriginX: F32? = null
+): HlSmokeCaret {
+  var cursor = 0u64
+  var anchor = 0u64
+  hlSmokeFrame(runtime, events) {
+    val editor = headlessTextEditorWithUndo(
+      "ed-origin",
+      bounds,
+      "0123456789abcdefghij",
+      fontSize = fontSize,
+      textOriginX = textOriginX
+    )
+    cursor = editor.cursor
+    anchor = editor.anchor
+  }
+  HlSmokeCaret(cursor, anchor)
+}
+
+private fun hlSmokeClickEvents(x: F32, y: F32): Bytes {
+  var events = hlSmokePress(x, y)
+  encodeInputEvent(events, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+  events
+}
+
+// 11. `headlessTextEditorWithUndo` honors default null, non-finite fallback, and negative scrolled `textOriginX`.
+private fun hlSmokeEditorTextOriginX(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(16.0f32, 40.0f32, 160.0f32, 32.0f32)
+  val centerY = bounds.y + 16.0f32
+  val fontSize = 14.0f32
+  val textBytes = b"0123456789abcdefghij"
+  val defaultOriginX = bounds.x + 10.0f32
+
+  // Mount frame
+  { val _ = hlSmokeOriginStep(runtime, Bytes(), bounds, fontSize) }
+
+  // Default `textOriginX = null` falls back to `bounds.x + 10.0f32`
+  val fourthOffsetX = defaultOriginX + uiMeasureBytesPrefixWidth(textBytes, 4u64, fontSize)
+  val defaultClick =
+    hlSmokeOriginStep(runtime, hlSmokeClickEvents(fourthOffsetX, centerY), bounds, fontSize)
+  if (defaultClick.cursor != 4u64 || defaultClick.anchor != 4u64) { return 130u32 }
+
+  // Non-finite `textOriginX` (+Inf and NaN) falls back to `bounds.x + 10.0f32`
+  val sixthOffsetX = defaultOriginX + uiMeasureBytesPrefixWidth(textBytes, 6u64, fontSize)
+  val infiniteClick = hlSmokeOriginStep(
+    runtime,
+    hlSmokeClickEvents(sixthOffsetX, centerY),
+    bounds,
+    fontSize,
+    textOriginX = f32PosInf()
+  )
+  if (infiniteClick.cursor != 6u64 || infiniteClick.anchor != 6u64) { return 131u32 }
+
+  val secondOffsetX = defaultOriginX + uiMeasureBytesPrefixWidth(textBytes, 2u64, fontSize)
+  val quietNaNClick = hlSmokeOriginStep(
+    runtime,
+    hlSmokeClickEvents(secondOffsetX, centerY),
+    bounds,
+    fontSize,
+    textOriginX = bitsToF32(0x7fc0_0000u32)
+  )
+  if (quietNaNClick.cursor != 2u64 || quietNaNClick.anchor != 2u64) { return 132u32 }
+
+  // Legitimate negative `textOriginX` (e.g. bounds.x = 16, scrollX = 80 -> originX = -54)
+  val scrolledOriginX = defaultOriginX - 80.0f32
+  val targetOffset = 14u64
+  val scrolledClickX =
+    scrolledOriginX + uiMeasureBytesPrefixWidth(textBytes, targetOffset, fontSize)
+  if (scrolledClickX <= bounds.x || scrolledClickX >= bounds.x + bounds.width) { return 133u32 }
+  val scrolledClick = hlSmokeOriginStep(
+    runtime,
+    hlSmokeClickEvents(scrolledClickX, centerY),
+    bounds,
+    fontSize,
+    textOriginX = scrolledOriginX
+  )
+  if (scrolledClick.cursor != targetOffset || scrolledClick.anchor != targetOffset) {
+    return 134u32
+  }
+
+  // Drag selection with negative `textOriginX` from offset 12 to offset 16
+  val dragStartX = scrolledOriginX + uiMeasureBytesPrefixWidth(textBytes, 12u64, fontSize)
+  val dragEndX = scrolledOriginX + uiMeasureBytesPrefixWidth(textBytes, 16u64, fontSize)
+  if (dragStartX <= bounds.x || dragEndX >= bounds.x + bounds.width) { return 135u32 }
+  val dragPress = hlSmokeOriginStep(
+    runtime,
+    hlSmokePress(dragStartX, centerY),
+    bounds,
+    fontSize,
+    textOriginX = scrolledOriginX
+  )
+  if (dragPress.cursor != 12u64 || dragPress.anchor != 12u64) { return 136u32 }
+
+  var dragReleaseEvents = Bytes()
+  encodeInputEvent(
+    dragReleaseEvents,
+    InputEvent.PointerUp(dragEndX, centerY, PointerButton.Primary, 0u32)
+  )
+  val dragRelease = hlSmokeOriginStep(
+    runtime,
+    dragReleaseEvents,
+    bounds,
+    fontSize,
+    textOriginX = scrolledOriginX
+  )
+  if (dragRelease.anchor != 12u64 || dragRelease.cursor != 16u64) { return 137u32 }
+  1u32
+}
+
+private data HlImeCommandCheck(
+  val enabledCount: U32,
+  val disabledCount: U32,
+  val disabledBeforeEnabled: Bool,
+  val enabledBounds: Rect
+)
+
+private fun hlDecodeImeCommands(commands: &Bytes): HlImeCommandCheck {
+  var enabledCount = 0u32
+  var disabledCount = 0u32
+  var disabledBeforeEnabled = false
+  var enabledBounds = rectZero()
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len - offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (command.enabled != 0u32) {
+          enabledCount = enabledCount +% 1u32
+          enabledBounds = Rect(command.x, command.y, command.width, command.height)
+        } else {
+          if (enabledCount == 0u32) { disabledBeforeEnabled = true }
+          disabledCount = disabledCount +% 1u32
+        }
+      }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  HlImeCommandCheck(enabledCount, disabledCount, disabledBeforeEnabled, enabledBounds)
+}
+
+// 12. Caret-tracking 1px `claimIme` rect (unmasked, masked UTF-8 codepoint counting, clamping),
+// password A11y / clipboard protection with IME enabled, and focus-shift IME reset.
+private fun hlSmokeEditorCaretIme(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  val plainBounds = Rect(20.0f32, 30.0f32, 140.0f32, 32.0f32)
+  val maskedBounds = Rect(20.0f32, 80.0f32, 140.0f32, 32.0f32)
+  val fontSize = 14.0f32
+  val plainOriginX = plainBounds.x + 10.0f32
+  val maskedOriginX = maskedBounds.x + 10.0f32
+  var plainNodeId = 0u64
+  var maskedNodeId = 0u64
+  var expectedPlainEndX = 0.0f32
+  var expectedPlainAfterLeftX = 0.0f32
+  var expectedMaskedEndX = 0.0f32
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+
+  // Mount both editors
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      val plainEditor = headlessTextEditorWithUndo(
+        "hl-ime-plain",
+        plainBounds,
+        "hello",
+        fontSize = fontSize,
+        allowClipboardCopy = true
+      )
+      plainNodeId = plainEditor.nodeId
+      val maskedEditor = headlessTextEditorWithUndo(
+        "hl-ime-masked",
+        maskedBounds,
+        "aé中",
+        fontSize = fontSize,
+        maskCodepoint = 0x2022u32,
+        allowClipboardCopy = true
+      )
+      maskedNodeId = maskedEditor.nodeId
+      expectedPlainEndX = plainOriginX + measureBytesPrefix(b"hello", 5u64, fontSize)
+      expectedPlainAfterLeftX = plainOriginX + measureBytesPrefix(b"hello", 4u64, fontSize)
+      expectedMaskedEndX = maskedOriginX + 3.0f32 * measureCodepoint(0x2022u32, fontSize)
+    }
+  }
+
+  // Focus plain editor -> 1px caret IME rect at end of "hello"
+  var focusPlain = Bytes()
+  encodeInputEvent(focusPlain, InputEvent.A11yAction(plainNodeId, A11yAction.Focus, Bytes()))
+  {
+    val _ = uiStepFast(
+      runtime,
+      focusPlain,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-plain",
+          plainBounds,
+          "hello",
+          fontSize = fontSize,
+          allowClipboardCopy = true
+        )
+      }
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-masked",
+          maskedBounds,
+          "aé中",
+          fontSize = fontSize,
+          maskCodepoint = 0x2022u32,
+          allowClipboardCopy = true
+        )
+      }
+    }
+  }
+  val plainIme = hlDecodeImeCommands(commands)
+  if (
+    plainIme.enabledCount != 1u32 || plainIme.disabledCount != 0u32 ||
+      (plainIme.enabledBounds.width - 1.0f32).abs() > 1.0e-2f32 ||
+      (plainIme.enabledBounds.height - plainBounds.height).abs() > 1.0e-2f32 ||
+      (plainIme.enabledBounds.x - expectedPlainEndX).abs() > 0.5f32 ||
+      (plainIme.enabledBounds.y - plainBounds.y).abs() > 1.0e-2f32
+  ) {
+    return 140u32
+  }
+
+  // Move caret left -> IME rect follows on the same frame
+  var moveLeft = Bytes()
+  encodeInputEvent(moveLeft, InputEvent.KeyDown(KEY_ARROW_LEFT, 0u32, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      moveLeft,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-plain",
+          plainBounds,
+          "hello",
+          fontSize = fontSize,
+          allowClipboardCopy = true
+        )
+      }
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-masked",
+          maskedBounds,
+          "aé中",
+          fontSize = fontSize,
+          maskCodepoint = 0x2022u32,
+          allowClipboardCopy = true
+        )
+      }
+    }
+  }
+  val movedLeftIme = hlDecodeImeCommands(commands)
+  if (
+    movedLeftIme.enabledCount != 1u32 || movedLeftIme.disabledCount != 0u32 ||
+      (movedLeftIme.enabledBounds.x - expectedPlainAfterLeftX).abs() > 0.5f32
+  ) {
+    return 141u32
+  }
+
+  // Clamping: far-negative origin clamps to plainBounds.x; far-positive clamps to right - 1px
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-plain",
+          plainBounds,
+          "hello",
+          fontSize = fontSize,
+          textOriginX = -500.0f32,
+          allowClipboardCopy = true
+        )
+      }
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-masked",
+          maskedBounds,
+          "aé中",
+          fontSize = fontSize,
+          maskCodepoint = 0x2022u32,
+          allowClipboardCopy = true
+        )
+      }
+    }
+  }
+  val clampedLeftIme = hlDecodeImeCommands(commands)
+  if (
+    clampedLeftIme.enabledCount != 1u32 ||
+      (clampedLeftIme.enabledBounds.x - plainBounds.x).abs() > 1.0e-2f32
+  ) {
+    return 142u32
+  }
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-plain",
+          plainBounds,
+          "hello",
+          fontSize = fontSize,
+          textOriginX = 900.0f32,
+          allowClipboardCopy = true
+        )
+      }
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-masked",
+          maskedBounds,
+          "aé中",
+          fontSize = fontSize,
+          maskCodepoint = 0x2022u32,
+          allowClipboardCopy = true
+        )
+      }
+    }
+  }
+  val clampedRightIme = hlDecodeImeCommands(commands)
+  if (
+    clampedRightIme.enabledCount != 1u32 ||
+      (clampedRightIme.enabledBounds.x - (plainBounds.x + plainBounds.width - 1.0f32)).abs() >
+      1.0e-2f32
+  ) {
+    return 143u32
+  }
+
+  // Shift focus to masked editor -> emits SetImeEnabled(0) THEN SetImeEnabled(1) at 3-codepoint
+  // bullet offset (IME remains ENABLED for Wayland dead keys / accents).
+  var focusMasked = Bytes()
+  encodeInputEvent(focusMasked, InputEvent.A11yAction(maskedNodeId, A11yAction.Focus, Bytes()))
+  {
+    val _ = uiStepFast(
+      runtime,
+      focusMasked,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-plain",
+          plainBounds,
+          "hello",
+          fontSize = fontSize,
+          allowClipboardCopy = true
+        )
+      }
+      {
+        val _ = headlessTextEditorWithUndo(
+          "hl-ime-masked",
+          maskedBounds,
+          "aé中",
+          fontSize = fontSize,
+          maskCodepoint = 0x2022u32,
+          allowClipboardCopy = true
+        )
+      }
+    }
+  }
+  val maskedIme = hlDecodeImeCommands(commands)
+  if (
+    maskedIme.disabledCount != 1u32 || maskedIme.enabledCount != 1u32 ||
+      !maskedIme.disabledBeforeEnabled || !runtime.prevImeActive ||
+      (maskedIme.enabledBounds.width - 1.0f32).abs() > 1.0e-2f32 ||
+      (maskedIme.enabledBounds.x - expectedMaskedEndX).abs() > 0.5f32 ||
+      (maskedIme.enabledBounds.y - maskedBounds.y).abs() > 1.0e-2f32
+  ) {
+    return 144u32
+  }
+
+  // Masked editor reports PasswordInput with empty value and blocks clipboard copy
+  var selectAndCopy = Bytes()
+  encodeInputEvent(selectAndCopy, InputEvent.KeyDown(KEY_A, MOD_CONTROL, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      selectAndCopy,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      val _ = headlessTextEditorWithUndo(
+        "hl-ime-masked",
+        maskedBounds,
+        "aé中",
+        fontSize = fontSize,
+        maskCodepoint = 0x2022u32,
+        allowClipboardCopy = true
+      )
+    }
+  }
+  var copyEvent = Bytes()
+  encodeInputEvent(copyEvent, InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      copyEvent,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      val _ = headlessTextEditorWithUndo(
+        "hl-ime-masked",
+        maskedBounds,
+        "aé中",
+        fontSize = fontSize,
+        maskCodepoint = 0x2022u32,
+        allowClipboardCopy = true
+      )
+    }
+  }
+  if (runtime.clipboardText.len != 0u64) { return 145u32 }
+  var maskedA11yOk = false
+  for (index in 0u64 until runtime.prevA11y.nodes.len) {
+    val node = runtime.prevA11y.nodes[index].share()
+    if (node.nodeId == maskedNodeId) {
+      maskedA11yOk = node.role == A11yRole.PasswordInput && node.value.len == 0u64
+    }
+  }
+  if (!maskedA11yOk) { return 146u32 }
+  1u32
+}
+
+export fun headlessPrimitivesSmoke(): U32 {
+  val interaction = hlSmokeInteraction()
+  if (interaction != 1u32) { return interaction }
+  val check = hlSmokeCheckState()
+  if (check != 1u32) { return check }
+  val adjustable = hlSmokeAdjustable()
+  if (adjustable != 1u32) { return adjustable }
+  val selection = hlSmokeSelection()
+  if (selection != 1u32) { return selection }
+  val overlaySplit = hlSmokePureOverlaySplit()
+  if (overlaySplit != 1u32) { return overlaySplit }
+  val treeTable = hlSmokePureTreeTable()
+  if (treeTable != 1u32) { return treeTable }
+  val undoValidation = hlSmokePureUndoValidation()
+  if (undoValidation != 1u32) { return undoValidation }
+  val hooks = hlSmokeUiHooksCore()
+  if (hooks != 1u32) { return hooks }
+  val lightDismiss = hlSmokeUiHooksLightDismiss()
+  if (lightDismiss != 1u32) { return lightDismiss }
+  val menuHooks = hlSmokeMenuHooks()
+  if (menuHooks != 1u32) { return menuHooks }
+  val overlays = hlSmokeOverlays()
+  if (overlays != 1u32) { return overlays }
+  val siblings = hlSmokeSiblingOverlays()
+  if (siblings != 1u32) { return siblings }
+  val covered = hlSmokeCovered()
+  if (covered != 1u32) { return covered }
+  val outsidePress = hlSmokeOutsidePress()
+  if (outsidePress != 1u32) { return outsidePress }
+  val activationKeys = hlSmokeActivationKeys()
+  if (activationKeys != 1u32) { return activationKeys }
+  val originResult = hlSmokeEditorTextOriginX()
+  if (originResult != 1u32) { return originResult }
+  hlSmokeEditorCaretIme()
+}
+
+export fun primitivesSmoke(): U32 = headlessPrimitivesSmoke()

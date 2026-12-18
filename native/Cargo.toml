@@ -1,0 +1,146 @@
+[workspace]
+resolver = "2"
+members = [
+    "cuju-clever-build",
+    "cuju-host-abi",
+    "cuju-platform",
+    "cuju-abi",
+    "cuju-vulkan",
+    "cuju-wayland",
+    "cuju-windows",
+    "cuju-macos",
+    "cuju-ios",
+    "cuju-android",
+    "cuju-services",
+    "cuju-testing",
+    "cuju-runner",
+    "cuju-host",
+    "cuju-cli",
+]
+exclude = [
+    "cuju-host-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The oldest toolchain verified: `cargo check --locked --workspace --all-targets` here, and a
+# separate `cargo check` of `cuju-host-bridge`, pass on 1.95.0. 1.89 fails on
+# `AtomicU64::try_update` (`cuju-testing/src/headless/clock.rs`), although the locked
+# dependency graph alone would accept it (`uuid`). 1.90-1.94 were not tried, and the test
+# suite has only been run on newer toolchains. Keep `cuju-host-abi` and `cuju-host-bridge` in
+# step.
+rust-version = "1.95.0"
+# Cuju's own code. Material under other licenses is listed in THIRD-PARTY-NOTICES.md. The
+# crates that embed or translate Fuju-derived shaders or port Fuju code (`cuju-vulkan`,
+# `cuju-windows`, `cuju-macos`, `cuju-ios`, `cuju-testing`, `cuju-android`, `cuju-wayland`)
+# override this with "MIT AND Apache-2.0".
+license = "MIT"
+# Build scripts read `../../shaders`, `../../clever-toolchain` and other paths of the Cuju
+# checkout, so the crates cannot be built from a registry package.
+publish = false
+
+# Build profiles. The measurements behind them are in docs/native-build.zh-CN.md
+# ("构建 profile 与构建速度").
+#
+# Dev: line tables keep file:line in panics and backtraces (workspace and dependencies) while
+# halving the dev `libcuju_host.a` (685 MB -> 353 MB), which every `cuju dev` / `cuju build`
+# relink reads and hashes. For a debugger session with variables, build with
+# `CARGO_PROFILE_DEV_DEBUG=true`.
+[profile.dev]
+debug = "line-tables-only"
+
+# Release, for `libcuju_host.a` / `libcuju_host.so`: thin LTO, one codegen unit, `opt-level = 3`
+# for every crate except the short list below, which are shown to be off every per-frame,
+# per-input-event, text, image-decode and engine path. Listing cold crates (instead of hot ones on
+# top of an `"s"` default) means a crate nobody thought of stays fast: an omission only costs some
+# bytes. The measurements are in docs/native-build.zh-CN.md ("构建 profile 与构建速度").
+#
+# Thin LTO optimises and generates the code of every module at the opt-level of the crate that
+# produces the artifact (`cuju-host` for the `.a` / `.so`, here 3); the `"s"` of a listed crate
+# survives as an attribute of its functions.
+#
+# Only the top-level workspace's profile applies to a Rust staticlib, so a workspace that links
+# `cuju-host` into its own staticlib carries its own profile and cannot share this one:
+# fluent-combo's is in `fluent-combo/native/fluent-combo-static/Cargo.toml`, which
+# puts speed before size and builds every crate at 3. `cuju-host-bridge` is outside this workspace
+# and keeps its own `panic = "abort"` profile.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# `cuju-host`'s C ABI catches panics with `catch_unwind`, which needs unwinding.
+panic = "unwind"
+
+# Cold: D-Bus (portals, notifications, appearance settings) and the AT-SPI side of the
+# accessibility bridge, which only runs while an assistive technology is connected; the tree
+# mirror and the diffs it applies are in `cuju-services` and stay at 3. Together they save
+# 0.68 MB of the stripped `libcuju_host.so` and 1.65 MB of a stripped app executable. The async
+# runtime under zbus (`async-io`, `async-executor`, ...) and `accesskit_consumer` were measured
+# too: 16 more crates for 44 KB, so they stay at 3.
+[profile.release.package.zbus]
+opt-level = "s"
+[profile.release.package.zvariant]
+opt-level = "s"
+[profile.release.package.zbus_names]
+opt-level = "s"
+[profile.release.package.accesskit_unix]
+opt-level = "s"
+[profile.release.package.accesskit_atspi_common]
+opt-level = "s"
+[profile.release.package.atspi]
+opt-level = "s"
+[profile.release.package.atspi-common]
+opt-level = "s"
+[profile.release.package.atspi-proxies]
+opt-level = "s"
+
+[workspace.dependencies]
+# Internal workspace crates
+# Note: cuju-clever-build is for [build-dependencies] only.
+cuju-clever-build = { path = "cuju-clever-build" }
+cuju-host-abi = { path = "cuju-host-abi" }
+cuju-platform = { path = "cuju-platform" }
+cuju-abi = { path = "cuju-abi" }
+cuju-vulkan = { path = "cuju-vulkan" }
+cuju-wayland = { path = "cuju-wayland" }
+cuju-windows = { path = "cuju-windows" }
+cuju-macos = { path = "cuju-macos" }
+cuju-ios = { path = "cuju-ios" }
+cuju-android = { path = "cuju-android" }
+cuju-services = { path = "cuju-services" }
+cuju-testing = { path = "cuju-testing" }
+# Library consumers (`cuju-host`, and through it every app linking `libcuju_host.a`) never get
+# `cuju-runner`'s default `static-app` feature, so they never compile an example Clever app.
+cuju-runner = { path = "cuju-runner", default-features = false }
+cuju-host = { path = "cuju-host" }
+
+# Core / POD / FFI
+bytemuck = { version = "1.25", features = ["derive"] }
+bitflags = "2.13"
+libloading = "0.8.9"
+libc = "0.2"
+cc = "1.13"
+pkg-config = "0.3"
+
+# Vulkan & build-time WGSL -> SPIR-V
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+# Note: naga must NEVER appear in [dependencies]; build-dependencies-only across WGSL translation crates (cuju-vulkan, cuju-windows, cuju-macos, cuju-ios).
+naga = { version = "30.0.2", features = ["wgsl-in", "spv-out"] }
+
+# Wayland & XKB (strictly no x11 feature)
+xkbcommon = { version = "0.8", default-features = false, features = ["wayland"] }
+
+# Typography, vector/raster imaging, D-Bus, accessibility
+harfrust = "0.16.2"
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
+resvg = "0.49.0"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+png = "0.18.1"
+zune-jpeg = "0.5.15"
+zune-core = { version = "0.5.3", default-features = false, features = ["std"] }
+image-webp = { version = "0.2.4", default-features = false }
+gif = "0.14.2"
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+accesskit = "0.25.2"
+accesskit_unix = "0.24.1"

@@ -1,0 +1,143 @@
+package cuju
+
+import self.core.*
+
+// Binary codec for menu bar and native context menu specs, bounded in depth and item count.
+
+internal fun encodeMenuItemList(
+  output: &mut Buf<U8>,
+  items: &Buf<SystemMenuItem>,
+  remainingDepth: U32
+)
+  decreases (remainingDepth) {
+    writeU32Le(output, items.len.truncU32())
+    for (i in 0u64 until items.len) {
+      val itemOption = items.get(i)
+      if (itemOption != null) {
+        writeU32Le(output, itemOption.id)
+        writeU8(output, itemOption.kind.discriminant)
+        val flags = (if (itemOption.enabled) { 1u8 } else { 0u8 }) |
+          (if (itemOption.checked) { 2u8 } else { 0u8 })
+        writeU8(output, flags)
+        writeU32Le(output, itemOption.keyCode)
+        writeU32Le(output, itemOption.abstractModifiers)
+        writeU32Le(output, itemOption.radioGroup)
+        dskWriteString(output, itemOption.label)
+        if (itemOption.kind == SystemMenuItemKind.Submenu && remainingDepth > 0u32) {
+          encodeMenuItemList(output, itemOption.children, remainingDepth -% 1u32)
+        } else {
+          writeU32Le(output, 0u32)
+        }
+      }
+    }
+  }
+
+internal fun decodeMenuItemList(
+  bytes: &Bytes,
+  cursor: &mut U64,
+  limit: U64,
+  remainingDepth: U32
+): Buf<SystemMenuItem>?
+  decreases (remainingDepth) {
+    val countU32 = dskReadU32(bytes, cursor, limit) ?: return null
+    if (countU32 > DESKTOP_MAX_ITEMS) { return null }
+    val count = countU32.toU64()
+    // Each encoded menu item is at least 26 bytes (4+1+1+4+4+4+4+4)
+    if (count > (limit -% cursor) / 26u64) { return null }
+    var output = Buf<SystemMenuItem>.withCapacity(count)
+    for (_ in 0u64 until count) {
+      val id = dskReadU32(bytes, cursor, limit) ?: return null
+      val kindByte = dskReadU8(bytes, cursor, limit) ?: return null
+      val kind = SystemMenuItemKind.fromDiscriminant(kindByte) ?: return null
+      val flags = dskReadU8(bytes, cursor, limit) ?: return null
+      val keyCode = dskReadU32(bytes, cursor, limit) ?: return null
+      val abstractModifiers = dskReadU32(bytes, cursor, limit) ?: return null
+      val radioGroup = dskReadU32(bytes, cursor, limit) ?: return null
+      val label = dskReadString(bytes, cursor, limit) ?: return null
+      val children = if (remainingDepth > 0u32) {
+        decodeMenuItemList(bytes, cursor, limit, remainingDepth -% 1u32) ?: return null
+      } else {
+        val childCount = dskReadU32(bytes, cursor, limit) ?: return null
+        if (childCount != 0u32) { return null }
+        Buf<SystemMenuItem>()
+      }
+      output.push(
+        SystemMenuItem(
+          id = id,
+          kind = kind,
+          label = label,
+          keyCode = keyCode,
+          abstractModifiers = abstractModifiers,
+          enabled = (flags & 1u8) != 0u8,
+          checked = (flags & 2u8) != 0u8,
+          radioGroup = radioGroup,
+          children = children
+        )
+      )
+    }
+    Some(output)
+  }
+
+fun encodeSystemMenuBarSpec(output: &mut Buf<U8>, specification: &SystemMenuBarSpec) {
+  writeU32Le(output, DESKTOP_MENU_MAGIC)
+  writeU32Le(output, DESKTOP_WIRE_VERSION)
+  writeU8(output, 1u8) // tag 1 = MenuBar
+  writeU32Le(output, specification.menus.len.truncU32())
+  for (i in 0u64 until specification.menus.len) {
+    val menu = specification.menus.get(i)
+    if (menu != null) {
+      writeU32Le(output, menu.id)
+      dskWriteString(output, menu.label)
+      encodeMenuItemList(output, menu.items, DESKTOP_MAX_MENU_DEPTH)
+    }
+  }
+}
+
+fun decodeSystemMenuBarSpec(bytes: &Bytes, offset: U64 = 0u64): SystemMenuBarSpec? {
+  var cursor = offset
+  val limit = bytes.len
+  val magic = dskReadU32(bytes, cursor, limit) ?: return null
+  val version = dskReadU32(bytes, cursor, limit) ?: return null
+  if (!desktopWireHeaderValid(magic, DESKTOP_MENU_MAGIC, version)) { return null }
+  val tag = dskReadU8(bytes, cursor, limit) ?: return null
+  if (tag != 1u8) { return null }
+  val countU32 = dskReadU32(bytes, cursor, limit) ?: return null
+  if (countU32 > DESKTOP_MAX_ITEMS) { return null }
+  val count = countU32.toU64()
+  if (count > (limit -% cursor) / 12u64) { return null }
+  var menus = Buf<SystemMenuTop>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    val id = dskReadU32(bytes, cursor, limit) ?: return null
+    val label = dskReadString(bytes, cursor, limit) ?: return null
+    val items = decodeMenuItemList(bytes, cursor, limit, DESKTOP_MAX_MENU_DEPTH) ?: return null
+    menus.push(SystemMenuTop(id, label, items))
+  }
+  if (cursor != limit) { return null }
+  Some(SystemMenuBarSpec(menus))
+}
+
+fun encodeNativeContextMenuSpec(output: &mut Buf<U8>, specification: &NativeContextMenuSpec) {
+  writeU32Le(output, DESKTOP_MENU_MAGIC)
+  writeU32Le(output, DESKTOP_WIRE_VERSION)
+  writeU8(output, 2u8) // tag 2 = NativeContextMenu
+  writeU32Le(output, specification.requestId)
+  writeF32Bits(output, specification.anchorX)
+  writeF32Bits(output, specification.anchorY)
+  encodeMenuItemList(output, specification.items, DESKTOP_MAX_MENU_DEPTH)
+}
+
+fun decodeNativeContextMenuSpec(bytes: &Bytes, offset: U64 = 0u64): NativeContextMenuSpec? {
+  var cursor = offset
+  val limit = bytes.len
+  val magic = dskReadU32(bytes, cursor, limit) ?: return null
+  val version = dskReadU32(bytes, cursor, limit) ?: return null
+  if (!desktopWireHeaderValid(magic, DESKTOP_MENU_MAGIC, version)) { return null }
+  val tag = dskReadU8(bytes, cursor, limit) ?: return null
+  if (tag != 2u8) { return null }
+  val requestId = dskReadU32(bytes, cursor, limit) ?: return null
+  val anchorX = dskReadF32(bytes, cursor, limit) ?: return null
+  val anchorY = dskReadF32(bytes, cursor, limit) ?: return null
+  val items = decodeMenuItemList(bytes, cursor, limit, DESKTOP_MAX_MENU_DEPTH) ?: return null
+  if (cursor != limit) { return null }
+  Some(NativeContextMenuSpec(requestId, anchorX, anchorY, items))
+}

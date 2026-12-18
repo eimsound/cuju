@@ -1,0 +1,354 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.render.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+
+// Authoritative SubtreeRelocator boundary: post-hoc multi-tree translation, resize, Viewbox
+// transform, and z-order permutation across Arena, Accessibility, Memo, and PresentationTarget.
+//
+// Overlay viewport-space contract (P10):
+// All `Ui.beginOverlay()` content is positioned in viewport space (using absolute or previous-frame
+// anchor coordinates) and is NEVER shifted by an enclosing container's arrange/settle relocation.
+// In-flow layout coordinates inside `beginOverlay()` are unsupported. Every post-hoc relocation
+// pass here therefore skips nodes, clips, primitives, accessibility nodes, and memo snapshots whose
+// overlay layer/bucket is strictly deeper than the relocating container's active overlay depth.
+
+/// Relocation policy for post-hoc subtree translation.
+@derive(Eq, Show)
+internal enum RelocateMode {
+  MoveWithPaint,
+  SettledInvalidate
+}
+
+@noabort
+private fun arenaNodeOverlayLayer(flags: U32): U32 {
+  val layer = flags >> NODE_OVERLAY_LAYER_SHIFT
+  if (layer > 0u32) {
+    layer
+  } else if ((flags & NODE_FLAG_OVERLAY) != 0u32) {
+    1u32
+  } else {
+    0u32
+  }
+}
+
+/// Builds the opaque `PresentationClipHandle` associated with `frame`.
+internal fun uiContainerClipHandle(frame: &ContainerFrame): PresentationClipHandle {
+  val viewbox = frame.viewboxData
+  PresentationClipHandle(
+    clipIndex = frame.clipIndex,
+    parentClipIndex = frame.parentClipIndex,
+    paintClipOpened = frame.paintClipOpened,
+    paintClipOffset = if (viewbox != null) { viewbox.paintClipOffset } else { 0u64 },
+    paintTransformOpened = if (viewbox != null) { viewbox.paintTransformOpened } else { false },
+    paintTransformOffset = if (viewbox != null) { viewbox.paintTransformOffset } else { 0u64 }
+  )
+}
+
+private fun uiShiftA11yNode(a11y: &mut A11yTree, nodeId: U64, dx: F32, dy: F32) {
+  if (dx == 0.0f32 && dy == 0.0f32) { return }
+  val index = a11yFindNode(a11y, nodeId)
+  if (index != NODE_NONE && index.toU64() < a11y.nodes.len) {
+    val rectangle = rectFromBits(a11y.nodes[index.toU64()].boundsBits)
+    a11ySetBoundsAt(
+      a11y,
+      index,
+      Rect(rectangle.x + dx, rectangle.y + dy, rectangle.width, rectangle.height)
+    )
+  }
+}
+
+internal fun uiShiftArenaAndA11ySubtree(
+  arena: &mut UiArena,
+  a11y: &mut A11yTree,
+  rootIndex: U32,
+  dx: F32,
+  dy: F32
+) {
+  if ((dx == 0.0f32 && dy == 0.0f32) || rootIndex.toU64() >= arena.nodes.len) { return }
+  val rootOverlayLayer = arenaNodeOverlayLayer(arena.nodes[rootIndex.toU64()].flags)
+  var order = Buf<U32>()
+  arenaCollectPreorder(arena, rootIndex, order)
+  for (i in 0u64 until order.len) {
+    val index = order[i].toU64()
+    if (index < arena.nodes.len) {
+      val node = arena.nodes[index]
+      if (arenaNodeOverlayLayer(node.flags) <= rootOverlayLayer) {
+        val rectangle = rectFromBits(node.boundsBits)
+        val shifted = Rect(rectangle.x + dx, rectangle.y + dy, rectangle.width, rectangle.height)
+        if ((node.flags & NODE_FLAG_TRANSFORM) != 0u32) {
+          val scale = bitsToF32(node.transformScaleBits)
+          val nextTranslateX = bitsToF32(node.transformTranslateXBits) + dx * (1.0f32 - scale)
+          val nextTranslateY = bitsToF32(node.transformTranslateYBits) + dy * (1.0f32 - scale)
+          arena.nodes[index] = node.copy(
+            boundsBits = rectToBits(shifted),
+            transformTranslateXBits = f32ToBits(nextTranslateX),
+            transformTranslateYBits = f32ToBits(nextTranslateY)
+          )
+        } else {
+          arena.nodes[index] = node.copy(boundsBits = rectToBits(shifted))
+        }
+        uiShiftA11yNode(a11y, node.nodeId, dx, dy)
+      }
+    }
+  }
+}
+
+internal fun uiTransformA11ySubtree(
+  arena: &UiArena,
+  a11y: &mut A11yTree,
+  viewboxRootIndex: U32,
+  scale: F32,
+  translateX: F32,
+  translateY: F32
+) {
+  if (viewboxRootIndex.toU64() >= arena.nodes.len) { return }
+  val rootOverlayLayer = arenaNodeOverlayLayer(arena.nodes[viewboxRootIndex.toU64()].flags)
+  var order = Buf<U32>()
+  arenaCollectPreorder(arena, viewboxRootIndex, order)
+  for (i in 1u64 until order.len) {
+    val index = order[i].toU64()
+    if (index < arena.nodes.len) {
+      val arenaNode = arena.nodes[index]
+      if (arenaNodeOverlayLayer(arenaNode.flags) <= rootOverlayLayer) {
+        val nodeId = arenaNode.nodeId
+        val a11yIndex = a11yFindNode(a11y, nodeId)
+        if (a11yIndex != NODE_NONE && a11yIndex.toU64() < a11y.nodes.len) {
+          val rectangle = rectFromBits(a11y.nodes[a11yIndex.toU64()].boundsBits)
+          val mapped = Rect(
+            rectangle.x * scale + translateX,
+            rectangle.y * scale + translateY,
+            rectangle.width * scale,
+            rectangle.height * scale
+          )
+          a11ySetBoundsAt(a11y, a11yIndex, mapped)
+        }
+      }
+    }
+  }
+}
+
+internal fun uiSyncShiftedMemoSubtree(
+  arena: &UiArena,
+  memoTable: &mut MemoTable,
+  memoSnapshots: &mut Buf<UiMemoSnap>,
+  memoSnapshotsIndex: &Buf<U64>,
+  rootIndex: U32,
+  dx: F32,
+  dy: F32
+) {
+  if ((dx == 0.0f32 && dy == 0.0f32) || rootIndex.toU64() >= arena.nodes.len) { return }
+  val rootOverlayLayer = arenaNodeOverlayLayer(arena.nodes[rootIndex.toU64()].flags)
+  var order = Buf<U32>()
+  arenaCollectPreorder(arena, rootIndex, order)
+  for (i in 0u64 until order.len) {
+    val index = order[i].toU64()
+    if (index < arena.nodes.len) {
+      val node = arena.nodes[index]
+      if (arenaNodeOverlayLayer(node.flags) <= rootOverlayLayer) {
+        val memoOption = memoTableGet(memoTable, node.nodeId)
+        if (memoOption != null) {
+          val memoEntry = memoOption
+          if (memoEntry.alive) {
+            memoTablePut(memoTable, memoEntry.copy(boundsBits = node.boundsBits))
+          }
+        }
+        val snapshotIndex = uiSnapFindIndexed(memoSnapshots, memoSnapshotsIndex, node.nodeId)
+        if (snapshotIndex != NODE_NONE && snapshotIndex.toU64() < memoSnapshots.len) {
+          val snapshot = memoSnapshots[snapshotIndex.toU64()].share()
+          if (snapshot.alive) {
+            memoSnapshots[snapshotIndex.toU64()] = snapshot.copy(
+              originXBits = f32ToBits(bitsToF32(snapshot.originXBits) + dx),
+              originYBits = f32ToBits(bitsToF32(snapshot.originYBits) + dy)
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+// Shifts the arena and accessibility nodes of a subtree, and the memo records of one whose paint
+// moves along.
+internal fun uiShiftSubtreeNodes(
+  ui: &mut Ui,
+  arenaIndex: U32,
+  paintMoves: Bool,
+  dx: F32,
+  dy: F32
+) {
+  var arena = uiTake(ui.arena, arenaNew())
+  uiShiftArenaAndA11ySubtree(arena, ui.a11y, arenaIndex, dx, dy)
+  if (paintMoves) {
+    var memoTable = uiTake(ui.memoTable, memoTableNew())
+    val snapshotsIndex = ui.memoSnapshotsIndex.share()
+    uiSyncShiftedMemoSubtree(
+      arena,
+      memoTable,
+      ui.memoSnapshots,
+      snapshotsIndex,
+      arenaIndex,
+      dx,
+      dy
+    )
+    uiPut(ui.memoTable, memoTable)
+  }
+  uiPut(ui.arena, arena)
+}
+
+// Makes the next frame paint a subtree anew instead of replaying what this one recorded for it.
+internal fun uiForgetSubtreePaint(ui: &mut Ui, rootIndex: U32) {
+  if (rootIndex.toU64() >= ui.arena.nodes.len) { return }
+  val rootOverlayLayer = arenaNodeOverlayLayer(ui.arena.nodes[rootIndex.toU64()].flags)
+  var order = Buf<U32>()
+  arenaCollectPreorder(ui.arena, rootIndex, order)
+  val snapshotsIndex = ui.memoSnapshotsIndex.share()
+  for (i in 0u64 until order.len) {
+    val node = ui.arena.nodes[order[i].toU64()]
+    if (arenaNodeOverlayLayer(node.flags) <= rootOverlayLayer) {
+      val nodeId = node.nodeId
+      val entry = memoTableGet(ui.memoTable, nodeId)
+      if (entry != null) {
+        memoTablePut(ui.memoTable, memoEntryStale(entry))
+      }
+      val snapshotIndex = uiSnapFindIndexed(ui.memoSnapshots, snapshotsIndex, nodeId)
+      if (snapshotIndex != NODE_NONE) {
+        val snapshot = ui.memoSnapshots[snapshotIndex.toU64()].share()
+        ui.memoSnapshots[snapshotIndex.toU64()] = snapshot.copy(alwaysRebuild = true)
+      }
+    }
+  }
+}
+
+/// Authoritative post-hoc translation of a recorded subtree across presentation, arena, a11y, and memo trees.
+internal fun uiRelocateTranslate(
+  ui: &mut Ui,
+  arenaIndex: U32,
+  span: PrimitiveSpan,
+  dx: F32,
+  dy: F32,
+  mode: RelocateMode
+) {
+  if (arenaIndex.toU64() >= ui.arena.nodes.len) { return }
+  val activeOverlayLayer = minU32(ui.st.overlayDepth, NODE_OVERLAY_LAYER_MAX)
+  if (arenaNodeOverlayLayer(ui.arena.nodes[arenaIndex.toU64()].flags) > activeOverlayLayer) {
+    return
+  }
+  if (dx.abs() <= 1.0e-4f32 && dy.abs() <= 1.0e-4f32) { return }
+  when (mode) {
+    RelocateMode.MoveWithPaint -> {
+      val paintMoves = uiSupportsSpanShift(ui)
+      if (paintMoves) {
+        var target = uiTakeTarget(ui)
+        targetShiftSpan(target, span, dx, dy)
+        uiRestoreTarget(ui, target)
+      }
+      uiShiftSubtreeNodes(ui, arenaIndex, paintMoves, dx, dy)
+    }
+    RelocateMode.SettledInvalidate -> {
+      uiShiftSubtreeNodes(ui, arenaIndex, false, dx, dy)
+      uiForgetSubtreePaint(ui, arenaIndex)
+      // The damage its patched leaves recorded is where they were laid out.
+      ui.markFullRebuild()
+    }
+  }
+}
+
+/// Authoritative post-hoc resize of a child's arena and accessibility bounds.
+internal fun uiRelocateResize(ui: &mut Ui, arenaIndex: U32, targetRect: Rect) {
+  if (arenaIndex.toU64() >= ui.arena.nodes.len) { return }
+  val node = ui.arena.nodes[arenaIndex.toU64()]
+  val activeOverlayLayer = minU32(ui.st.overlayDepth, NODE_OVERLAY_LAYER_MAX)
+  if (arenaNodeOverlayLayer(node.flags) > activeOverlayLayer) { return }
+  val oldRectangle = rectFromBits(node.boundsBits)
+  if (
+    (targetRect.width - oldRectangle.width).abs() > 1.0e-4f32 ||
+      (targetRect.height - oldRectangle.height).abs() > 1.0e-4f32
+  ) {
+    val _ = arenaSetBounds(ui.arena, arenaIndex, targetRect)
+    a11ySetNodeBounds(ui.a11y, node.nodeId, targetRect)
+  }
+}
+
+/// Authoritative post-hoc Viewbox transform across arena, accessibility, and presentation target.
+internal fun uiRelocateTransform(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  bounds: Rect,
+  contentX: F32,
+  transform: ViewboxTransform
+) {
+  // Left edge of the unscaled content, which starts at the right edge in RTL.
+  val contentLeft = if (frame.rtl) {
+    frame.originX + frame.availableWidth - frame.contentWidth
+  } else {
+    bounds.x
+  }
+  val viewboxTranslateX = contentX + transform.offsetX - contentLeft * transform.scale
+  val viewboxTranslateY = bounds.y + transform.offsetY - bounds.y * transform.scale
+  var arena = uiTake(ui.arena, arenaNew())
+  val _ = arenaSetTransform(
+    arena,
+    frame.arenaIndex,
+    transform.scale,
+    viewboxTranslateX,
+    viewboxTranslateY
+  )
+  uiTransformA11ySubtree(
+    arena,
+    ui.a11y,
+    frame.arenaIndex,
+    transform.scale,
+    viewboxTranslateX,
+    viewboxTranslateY
+  )
+  uiPut(ui.arena, arena)
+
+  val clipHandle = uiContainerClipHandle(frame)
+  var target = uiTakeTarget(ui)
+  targetApplyViewboxTransform(
+    target,
+    clipHandle,
+    frame.clip,
+    bounds,
+    contentLeft,
+    contentX,
+    transform.scale,
+    transform.offsetX,
+    transform.offsetY,
+    viewboxTranslateX,
+    viewboxTranslateY
+  )
+  uiRestoreTarget(ui, target)
+}
+
+/// Authoritative post-hoc z-order permutation across arena children and presentation spans.
+internal fun uiRelocateReorder(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  zPermutation: &Buf<U64>
+) {
+  val placed = uiAbsoluteData(frame)
+  var orderedArena = Buf<U32>.withCapacity(zPermutation.len)
+  for (i in 0u64 until zPermutation.len) {
+    val childIndex = zPermutation[i]
+    if (childIndex < frame.childArenaIndices.len) {
+      orderedArena.push(frame.childArenaIndices[childIndex])
+    }
+  }
+  val _ = arenaReorderChildren(ui.arena, frame.arenaIndex, orderedArena)
+  var target = uiTakeTarget(ui)
+  targetReorderChildSpans(
+    target,
+    frame.childSpans,
+    placed.paintStarts,
+    placed.paintEnds,
+    zPermutation
+  )
+  uiRestoreTarget(ui, target)
+}

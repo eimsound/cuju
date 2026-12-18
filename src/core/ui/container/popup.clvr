@@ -1,0 +1,136 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Anchored popups with light dismiss.
+
+// Popup placement sides & flags live in `self.core.protocol` (SSOT); re-exported here
+// so existing callers importing `self.core.ui.container.*` remain source-compatible.
+public import self.core.protocol.{
+  POPUP_FLAG_LIGHT_DISMISS,
+  POPUP_FLAG_OPAQUE,
+  PopupPlacement
+}
+
+// Applies Escape and presses outside.
+private fun popupDismiss(ui: &mut Ui, nodeId: U64, bounds: Rect, anchor: Rect): Bool {
+  val escape = ui.input.keyDown && !ui.st.keyConsumed && ui.input.keyDownCode == KEY_ESCAPE
+  if (!escape && !ui.isPressedOutside(nodeId, bounds, anchor)) { return false }
+  ui.saveBoolById(nodeId, false)
+  ui.emitPlatformCmd(PlatformCmd.ClosePopup(nodeId))
+  val inside = ui.isPopupWithin(ui.st.openPopupId, nodeId)
+  uiSetState(
+    ui,
+    ui.st.copy(
+      openPopupId = if (inside) { 0u64 } else { ui.st.openPopupId },
+      focusedId = if (ui.isFocusInPopup(nodeId)) { 0u64 } else { ui.st.focusedId },
+      popupDismissedThisFrame = true,
+      keyConsumed = ui.st.keyConsumed || escape,
+      hasChanges = true
+    )
+  )
+  true
+}
+
+impl Ui {
+  fun popup(
+    &mut this,
+    id: String,
+    open: Bool,
+    anchor: Rect,
+    width: F32 = 220.0f32,
+    height: F32 = 160.0f32,
+    placement: PopupPlacement? = null,
+    style: Style? = null,
+    body: once(&mut Ui).() -> Unit
+  ): Bool {
+    val effectivePlacement = placement ?: PopupPlacement.Below
+    val resolvedStyle = style ?: Style()
+    val nodeId = childId(id)
+    val wasOpen = rememberBoolById(nodeId, false)
+
+    if (!open) {
+      if (wasOpen) {
+        saveBoolById(nodeId, false)
+        emitPlatformCmd(PlatformCmd.ClosePopup(nodeId))
+        if (isPopupWithin(this.st.openPopupId, nodeId)) {
+          uiSetState(this, this.st.copy(openPopupId = 0u64, hasChanges = true))
+        }
+      }
+      return false
+    }
+
+    val popupX = when (effectivePlacement) {
+      PopupPlacement.Left -> anchor.x - width
+      PopupPlacement.Right -> anchor.x + anchor.width
+      else -> anchor.x
+    }
+    val popupY = when (effectivePlacement) {
+      PopupPlacement.Above -> anchor.y - height
+      PopupPlacement.Below -> anchor.y + anchor.height + 2.0f32
+      else -> anchor.y
+    }
+    beginPopupInput()
+    val popupRectangle = Rect(f32Max(0.0f32, popupX), f32Max(0.0f32, popupY), width, height)
+
+    val held = takePopupHold(nodeId)
+    if (wasOpen && !held && popupDismiss(this, nodeId, popupRectangle, anchor)) {
+      endPopupInput()
+      return true
+    }
+
+    if (!wasOpen) {
+      saveBoolById(nodeId, true)
+      emitPlatformCmd(
+        PlatformCmd.OpenPopup(
+          nodeId,
+          anchor,
+          width,
+          height,
+          effectivePlacement.discriminant | POPUP_FLAG_LIGHT_DISMISS
+        )
+      )
+    }
+    noteOpenPopup(nodeId, !wasOpen)
+    val outer = enterPopupScope(nodeId, Some(anchor))
+    val firstNode = this.arena.nodes.len
+
+    val popupLabel = id.share()
+    beginPopupInput()
+    val _ = uiBeginContainer(
+      this,
+      id,
+      ContainerSpec(
+        kind = ContainerKind.Popup,
+        gap = resolvedStyle.gap,
+        padding = Some(edgesUniform(resolvedStyle.pad)),
+        width = width,
+        height = height,
+        background = resolvedStyle.bg,
+        border = resolvedStyle.border,
+        borderWidth = resolvedStyle.borderWidth,
+        radius = resolvedStyle.radius,
+        shadowSigma = resolvedStyle.shadowSigma,
+        clip = true,
+        fixedOrigin = Some(Point(popupRectangle.x, popupRectangle.y)),
+        a11yRole = Some(A11yRole.Dialog),
+        a11yLabel = popupLabel
+      )
+    )
+    body(this)
+    { val _ = uiEndContainer(this, false) }
+    endPopupInput()
+    leavePopupScope(outer)
+    noteOpenPopup(nodeId, false)
+
+    // What is inside had its turn.
+    val dismissed = wasOpen && held && popupDismiss(this, nodeId, popupRectangle, anchor)
+    if (dismissed) { hideDismissedPopup(firstNode) }
+    endPopupInput()
+    dismissed
+  }
+}

@@ -1,0 +1,364 @@
+package cuju
+
+// Pure shelf/free-slot packing and eviction rules of the glyph atlas, with their laws.
+
+const ATLAS_DEFAULT_SIZE: U32 = 1024u32
+
+const ATLAS_PADDING: U32 = 1u32
+
+const ATLAS_EVICT_AGE: U32 = 120u32
+
+@derive(Eq, Show)
+enum AtlasStatus {
+  Full,
+  Hit,
+  Allocated,
+  Invalid
+}
+
+@noabort
+fun shelfCanFit(
+  cursorX: U32,
+  shelfY: U32,
+  shelfHeight: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+): Bool =
+  requestedWidth > 0u32 && requestedHeight > 0u32 &&
+  requestedHeight <= shelfHeight &&
+  cursorX >= padding && shelfY >= padding &&
+  cursorX.toU64() +% requestedWidth.toU64() +% padding.toU64() <= atlasWidth.toU64() &&
+  shelfY.toU64() +% shelfHeight.toU64() +% padding.toU64() <= atlasHeight.toU64()
+
+@noabort
+fun shelfCanOpen(
+  nextY: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+): Bool =
+  requestedWidth > 0u32 && requestedHeight > 0u32 &&
+  nextY >= padding &&
+  padding.toU64() +% requestedWidth.toU64() +% padding.toU64() <= atlasWidth.toU64() &&
+  nextY.toU64() +% requestedHeight.toU64() +% padding.toU64() <= atlasHeight.toU64()
+
+@noabort
+fun shelfNextCursor(cursorX: U32, requestedWidth: U32, padding: U32): U32 =
+  (cursorX.toU64() +% requestedWidth.toU64() +% padding.toU64()).truncU32()
+
+@noabort
+fun shelfNextY(shelfY: U32, shelfHeight: U32, padding: U32): U32 =
+  (shelfY.toU64() +% shelfHeight.toU64() +% padding.toU64()).truncU32()
+
+@noabort
+fun atlasEntryCanEvict(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64,
+  pinned: Bool
+): Bool =
+  !pinned &&
+  lastUsedFrame < currentFrame &&
+  lastUsedFrame < minProtectedFrame &&
+  (currentFrame -% lastUsedFrame) > 1u64 &&
+  (currentFrame -% lastUsedFrame) >= ATLAS_EVICT_AGE.toU64()
+
+@noabort
+fun atlasEntryIsProtected(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64,
+  pinned: Bool
+): Bool =
+  pinned ||
+  lastUsedFrame >= currentFrame ||
+  lastUsedFrame >= minProtectedFrame ||
+  (currentFrame -% lastUsedFrame) <= 1u64
+
+@noabort
+fun atlasRetiredSlotCanReclaim(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64
+): Bool = !atlasEntryIsProtected(lastUsedFrame, currentFrame, minProtectedFrame, false)
+
+@noabort
+fun atlasTryCompactAllowed(hasProtectedLiveEntries: Bool): Bool = !hasProtectedLiveEntries
+
+@noabort
+fun atlasTryCompactAllowedForEntry(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64,
+  pinned: Bool
+): Bool =
+  atlasTryCompactAllowed(
+    atlasEntryIsProtected(lastUsedFrame, currentFrame, minProtectedFrame, pinned)
+  )
+
+@noabort
+fun atlasFreeSlotCanFit(
+  freeX: U32,
+  freeY: U32,
+  freeWidth: U32,
+  freeHeight: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+): Bool =
+  requestedWidth > 0u32 && requestedHeight > 0u32 &&
+  requestedWidth <= freeWidth && requestedHeight <= freeHeight &&
+  freeX >= padding && freeY >= padding &&
+  freeX.toU64() +% freeWidth.toU64() +% padding.toU64() <= atlasWidth.toU64() &&
+  freeY.toU64() +% freeHeight.toU64() +% padding.toU64() <= atlasHeight.toU64()
+
+@noabort
+fun atlasFreeSlotRightX(freeX: U32, requestedWidth: U32, padding: U32): U32 =
+  (freeX.toU64() +% requestedWidth.toU64() +% padding.toU64()).truncU32()
+
+@noabort
+fun atlasFreeSlotRightW(freeWidth: U32, requestedWidth: U32, padding: U32): U32 {
+  val used = requestedWidth.toU64() +% padding.toU64()
+  if (freeWidth.toU64() > used) { (freeWidth.toU64() -% used).truncU32() } else { 0u32 }
+}
+
+@noabort
+fun atlasFreeSlotBottomY(freeY: U32, requestedHeight: U32, padding: U32): U32 =
+  (freeY.toU64() +% requestedHeight.toU64() +% padding.toU64()).truncU32()
+
+@noabort
+fun atlasFreeSlotBottomH(freeHeight: U32, requestedHeight: U32, padding: U32): U32 {
+  val used = requestedHeight.toU64() +% padding.toU64()
+  if (freeHeight.toU64() > used) { (freeHeight.toU64() -% used).truncU32() } else { 0u32 }
+}
+
+law shelfCanFit_in_bounds(
+  cursorX: U32,
+  shelfY: U32,
+  shelfHeight: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+):
+  !shelfCanFit(
+    cursorX,
+    shelfY,
+    shelfHeight,
+    requestedWidth,
+    requestedHeight,
+    padding,
+    atlasWidth,
+    atlasHeight
+  ) ||
+  (
+    requestedWidth > 0u32 && requestedHeight > 0u32 &&
+      cursorX >= padding && shelfY >= padding &&
+      cursorX.toU64() +% requestedWidth.toU64() +% padding.toU64() <= atlasWidth.toU64() &&
+      shelfY.toU64() +% requestedHeight.toU64() +% padding.toU64() <= atlasHeight.toU64()
+  )
+  proof by bv
+
+law shelfCanOpen_in_bounds(
+  nextY: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+):
+  !shelfCanOpen(nextY, requestedWidth, requestedHeight, padding, atlasWidth, atlasHeight) ||
+  (
+    requestedWidth > 0u32 && requestedHeight > 0u32 &&
+      nextY >= padding &&
+      padding.toU64() +% requestedWidth.toU64() +% padding.toU64() <= atlasWidth.toU64() &&
+      nextY.toU64() +% requestedHeight.toU64() +% padding.toU64() <= atlasHeight.toU64()
+  )
+  proof by bv
+
+law shelfNextCursor_separates_by_padding(
+  cursorX: U32,
+  shelfY: U32,
+  shelfHeight: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+):
+  !shelfCanFit(
+    cursorX,
+    shelfY,
+    shelfHeight,
+    requestedWidth,
+    requestedHeight,
+    padding,
+    atlasWidth,
+    atlasHeight
+  ) ||
+  (
+    shelfNextCursor(cursorX, requestedWidth, padding).toU64() ==
+      cursorX.toU64() +% requestedWidth.toU64() +% padding.toU64() &&
+      shelfNextCursor(cursorX, requestedWidth, padding).toU64() >=
+      cursorX.toU64() +% requestedWidth.toU64() +% padding.toU64() &&
+      shelfNextCursor(cursorX, requestedWidth, padding) <= atlasWidth
+  )
+  proof by bv
+
+law shelfNextY_separates_by_padding(
+  nextY: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+):
+  !shelfCanOpen(nextY, requestedWidth, requestedHeight, padding, atlasWidth, atlasHeight) ||
+  (
+    shelfNextY(nextY, requestedHeight, padding).toU64() ==
+      nextY.toU64() +% requestedHeight.toU64() +% padding.toU64() &&
+      shelfNextY(nextY, requestedHeight, padding) <= atlasHeight
+  )
+  proof by bv
+
+law atlasEntryCanEvict_safety(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64,
+  pinned: Bool
+):
+  !atlasEntryCanEvict(lastUsedFrame, currentFrame, minProtectedFrame, pinned) ||
+  (
+    !pinned &&
+      lastUsedFrame < currentFrame &&
+      lastUsedFrame +% 1u64 < currentFrame &&
+      lastUsedFrame < minProtectedFrame &&
+      lastUsedFrame +% ATLAS_EVICT_AGE.toU64() <= currentFrame
+  )
+  proof by bv
+
+law atlasEntryCanEvict_allows_stale_unpinned(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64
+):
+  !(
+    lastUsedFrame < minProtectedFrame &&
+      lastUsedFrame < currentFrame &&
+      currentFrame -% lastUsedFrame >= ATLAS_EVICT_AGE.toU64()
+  ) ||
+  atlasEntryCanEvict(lastUsedFrame, currentFrame, minProtectedFrame, false)
+  proof by bv
+
+law atlasFreeSlotCanFit_in_bounds(
+  freeX: U32,
+  freeY: U32,
+  freeWidth: U32,
+  freeHeight: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+):
+  !atlasFreeSlotCanFit(
+    freeX,
+    freeY,
+    freeWidth,
+    freeHeight,
+    requestedWidth,
+    requestedHeight,
+    padding,
+    atlasWidth,
+    atlasHeight
+  ) ||
+  (
+    requestedWidth > 0u32 && requestedHeight > 0u32 &&
+      freeX >= padding && freeY >= padding &&
+      freeX.toU64() +% requestedWidth.toU64() <= freeX.toU64() +% freeWidth.toU64() &&
+      freeY.toU64() +% requestedHeight.toU64() <= freeY.toU64() +% freeHeight.toU64() &&
+      freeX.toU64() +% requestedWidth.toU64() +% padding.toU64() <= atlasWidth.toU64() &&
+      freeY.toU64() +% requestedHeight.toU64() +% padding.toU64() <= atlasHeight.toU64()
+  )
+  proof by bv
+
+law atlasFreeSlotSplit_separated(
+  freeX: U32,
+  freeY: U32,
+  freeWidth: U32,
+  freeHeight: U32,
+  requestedWidth: U32,
+  requestedHeight: U32,
+  padding: U32,
+  atlasWidth: U32,
+  atlasHeight: U32
+):
+  !atlasFreeSlotCanFit(
+    freeX,
+    freeY,
+    freeWidth,
+    freeHeight,
+    requestedWidth,
+    requestedHeight,
+    padding,
+    atlasWidth,
+    atlasHeight
+  ) ||
+  (
+    (
+      atlasFreeSlotRightW(freeWidth, requestedWidth, padding) == 0u32 ||
+        (
+          atlasFreeSlotRightX(freeX, requestedWidth, padding).toU64() ==
+            freeX.toU64() +% requestedWidth.toU64() +% padding.toU64() &&
+            atlasFreeSlotRightX(freeX, requestedWidth, padding).toU64() +%
+            atlasFreeSlotRightW(freeWidth, requestedWidth, padding).toU64() ==
+            freeX.toU64() +% freeWidth.toU64()
+        )
+    ) &&
+      (
+        atlasFreeSlotBottomH(freeHeight, requestedHeight, padding) == 0u32 ||
+          (
+            atlasFreeSlotBottomY(freeY, requestedHeight, padding).toU64() ==
+              freeY.toU64() +% requestedHeight.toU64() +% padding.toU64() &&
+              atlasFreeSlotBottomY(freeY, requestedHeight, padding).toU64() +%
+              atlasFreeSlotBottomH(freeHeight, requestedHeight, padding).toU64() ==
+              freeY.toU64() +% freeHeight.toU64()
+          )
+      )
+  )
+  proof by bv
+
+law atlasTryCompactAllowed_blocks_protected(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64,
+  pinned: Bool
+):
+  !atlasEntryIsProtected(lastUsedFrame, currentFrame, minProtectedFrame, pinned) ||
+  (
+    !atlasTryCompactAllowedForEntry(lastUsedFrame, currentFrame, minProtectedFrame, pinned) &&
+      !atlasEntryCanEvict(lastUsedFrame, currentFrame, minProtectedFrame, pinned)
+  )
+  proof by bv
+
+law atlasRetiredSlotReclaimable_respects_protection(
+  lastUsedFrame: U64,
+  currentFrame: U64,
+  minProtectedFrame: U64
+):
+  !atlasRetiredSlotCanReclaim(lastUsedFrame, currentFrame, minProtectedFrame) ||
+  (
+    !atlasEntryIsProtected(lastUsedFrame, currentFrame, minProtectedFrame, false) &&
+      lastUsedFrame < currentFrame &&
+      lastUsedFrame +% 1u64 < currentFrame &&
+      lastUsedFrame < minProtectedFrame
+  )
+  proof by bv

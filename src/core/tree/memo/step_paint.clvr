@@ -1,0 +1,129 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+
+// Retained stepping, paint-sink output.
+
+private fun paintStepChild(
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>,
+  rectangle: Rect,
+  child: &RetainedChildSpec,
+  scale: F32
+) {
+  psBeginNode(
+    paintSink,
+    output,
+    child.nodeId,
+    rectangle.x,
+    rectangle.y,
+    rectangle.width,
+    rectangle.height,
+    child.testId
+  )
+  if (child.hasShadow) {
+    psDrawShadow(
+      paintSink,
+      output,
+      rectangle,
+      child.radii,
+      0.0f32,
+      0.0f32,
+      child.shadowSigma,
+      0.0f32,
+      child.shadowColor,
+      0u32
+    )
+  }
+  psFillQuad(
+    paintSink,
+    output,
+    rectangle,
+    child.background,
+    child.borderColor,
+    child.borderWidths,
+    child.radii
+  )
+  if (child.hasUnderline) {
+    val underlineRectangle = childUnderlineRect(rectangle, child, scale, false)
+    psDrawUnderline(
+      paintSink,
+      output,
+      underlineRectangle,
+      child.underlineColor,
+      child.underlineThickness,
+      child.underlineWavy
+    )
+  }
+  psEndNode(paintSink, output)
+}
+
+// Opens the frame and its root node, resetting the sink first on a full rebuild.
+private fun beginStepPaint(
+  specification: &RetainedFrameSpec,
+  plan: &StepPlan,
+  paintSink: &mut PaintSink,
+  output: &mut Buf<U8>
+) {
+  psBeginFrame(paintSink)
+  if (plan.rebuild) {
+    psReset(paintSink, output)
+  }
+  psFrameClear(
+    paintSink,
+    output,
+    specification.clearColorRgba8,
+    specification.environment.scaleBits,
+    specification.environment.widthPx,
+    specification.environment.heightPx
+  )
+  val viewport = plan.viewport
+  psBeginNode(
+    paintSink,
+    output,
+    specification.rootId,
+    0.0f32,
+    0.0f32,
+    viewport.width,
+    viewport.height,
+    b"root"
+  )
+  psFillQuad(
+    paintSink,
+    output,
+    viewport,
+    specification.rootBackground,
+    specification.rootBorderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+}
+
+// Writes the op stream and this frame's memo entries; returns how many nodes were dropped.
+internal fun stepPaint(
+  specification: &RetainedFrameSpec,
+  plan: &StepPlan,
+  paintSink: &mut PaintSink,
+  memo: &mut MemoTable,
+  output: &mut Buf<U8>
+): U32 {
+  beginStepPaint(specification, plan, paintSink, output)
+  for (i in 0u64 until specification.children.len) {
+    val child = specification.children[i].share()
+    val rectangle = plan.rectangles[i]
+    val retained =
+      plan.decisions[i] == RetainedDecision.ReuseMemo &&
+      psRetainNode(paintSink, output, child.nodeId, rectangle.x, rectangle.y)
+    if (!retained) {
+      paintStepChild(paintSink, output, rectangle, child, plan.scale)
+    }
+    memoTablePut(memo, stepMemoEntry(plan, child, rectangle, primitiveSpanEmpty()))
+  }
+  psEndNode(paintSink, output)
+  psFlushDrops(paintSink, output)
+}

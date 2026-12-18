@@ -1,0 +1,36 @@
+package cuju
+
+// Virtual key codes and modifier masks live in `self.core.protocol` (SSOT); re-exported here
+// so existing callers importing `self.core.ui.*` remain source-compatible.
+
+public import self.core.protocol.{
+  KEY_A,
+  KEY_ARROW_DOWN,
+  KEY_ARROW_LEFT,
+  KEY_ARROW_RIGHT,
+  KEY_ARROW_UP,
+  KEY_BACKSPACE,
+  KEY_C,
+  KEY_CONTEXT_MENU,
+  KEY_DELETE,
+  KEY_END,
+  KEY_ENTER,
+  KEY_ESCAPE,
+  KEY_F10,
+  KEY_F4,
+  KEY_HOME,
+  KEY_PAGE_DOWN,
+  KEY_PAGE_UP,
+  KEY_SPACE,
+  KEY_TAB,
+  KEY_V,
+  KEY_X,
+  KEY_Y,
+  KEY_Z,
+  MOD_ALT,
+  MOD_CAPS_LOCK,
+  MOD_CONTROL,
+  MOD_META,
+  MOD_NUM_LOCK,
+  MOD_SHIFT
+}

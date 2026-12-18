@@ -1,0 +1,13 @@
+package cuju
+
+import self.core.*
+
+// Retained `Ui` slot access shared by the headless hooks.
+
+internal fun hlCopyBytes(source: &Bytes): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  output.append(source)
+  output
+}
+
+internal fun hlSlotKey(nodeId: U64, salt: U64): U64 = widgetIdMixU64(nodeId, salt)

@@ -1,0 +1,225 @@
+package cuju.testing.clever
+
+// Accessibility diff mirror application, node metadata sync, and canonical role names.
+
+@noabort
+internal fun inA11yRoleName(role: U32): String =
+  when (role) {
+    0u32 -> "Generic"
+    1u32 -> "Window"
+    2u32 -> "Group"
+    3u32 -> "Label"
+    4u32 -> "Button"
+    5u32 -> "TextInput"
+    6u32 -> "MultilineTextInput"
+    7u32 -> "PasswordInput"
+    8u32 -> "CheckBox"
+    9u32 -> "Switch"
+    10u32 -> "RadioButton"
+    11u32 -> "Slider"
+    12u32 -> "ProgressIndicator"
+    13u32 -> "Heading"
+    14u32 -> "Image"
+    15u32 -> "Link"
+    16u32 -> "List"
+    17u32 -> "ListItem"
+    18u32 -> "Menu"
+    19u32 -> "MenuItem"
+    20u32 -> "TabList"
+    21u32 -> "Tab"
+    22u32 -> "TabPanel"
+    23u32 -> "ScrollView"
+    24u32 -> "Dialog"
+    25u32 -> "Tooltip"
+    26u32 -> "Status"
+    27u32 -> "Alert"
+    else -> "Unknown"
+  }
+
+@noabort
+internal fun inApplyA11yOps(
+  wire: &Slice<U8>,
+  position: &mut U64,
+  hasRoot: &mut Bool,
+  rootId: &mut U64,
+  hasFocus: &mut Bool,
+  focusId: &mut U64,
+  a11yIndex: &mut Map<U64, U64>,
+  a11yEntries: &mut Buf<InA11yEntry>,
+  stringPool: &mut Buf<U8>,
+  upserted: &mut Set<U64>
+): Bool {
+  val (countOk, count) = inReadU32(wire, position)
+  if (!countOk) { return false }
+  for (_index in 0u64 until count.toU64()) {
+    val (tagOk, tag) = inReadU8(wire, position)
+    if (!tagOk) { return false }
+    if (tag == IN_A11Y_SET_ROOT) {
+      val (rootIdOk, nextRootId) = inReadU64(wire, position)
+      val (focusIdOk, nextFocusId) = inReadU64(wire, position)
+      if (!rootIdOk || !focusIdOk) { return false }
+      hasRoot = nextRootId != 0u64
+      rootId = nextRootId
+      hasFocus = nextFocusId != 0u64
+      focusId = nextFocusId
+    } else if (tag == IN_A11Y_UPSERT_NODE) {
+      val (nodeIdOk, nodeId) = inReadU64(wire, position)
+      val (roleOk, role) = inReadU32(wire, position)
+      val (flagsOk, flags) = inReadU32(wire, position)
+      val (boundsXOk, boundsX) = inReadU32(wire, position)
+      val (boundsYOk, boundsY) = inReadU32(wire, position)
+      val (boundsWidthOk, boundsWidth) = inReadU32(wire, position)
+      val (boundsHeightOk, boundsHeight) = inReadU32(wire, position)
+      val (labelOk, labelOffset, labelLength) = inReadStrIntoPool(wire, position, stringPool)
+      val (valueOk, valueOffset, valueLength) = inReadStrIntoPool(wire, position, stringPool)
+      if (
+        !nodeIdOk ||
+          !roleOk ||
+          !flagsOk ||
+          !boundsXOk ||
+          !boundsYOk ||
+          !boundsWidthOk ||
+          !boundsHeightOk ||
+          !labelOk ||
+          !valueOk
+      ) {
+        return false
+      }
+      if (nodeId != 0u64) {
+        val entry = InA11yEntry(
+          nodeId,
+          role,
+          flags,
+          boundsX,
+          boundsY,
+          boundsWidth,
+          boundsHeight,
+          labelOffset,
+          labelLength,
+          valueOffset,
+          valueLength
+        )
+        val maybeSlot = a11yIndex.get(nodeId)
+        if (maybeSlot != null) {
+          inSetA11y(a11yEntries, maybeSlot, entry)
+        } else {
+          val slot = a11yEntries.len
+          a11yEntries.push(entry)
+          a11yIndex.set(nodeId, slot)
+        }
+        upserted.add(nodeId)
+      }
+    } else if (tag == IN_A11Y_REMOVE_NODE) {
+      val (nodeIdOk, nodeId) = inReadU64(wire, position)
+      if (!nodeIdOk) { return false }
+      val _removed = a11yIndex.remove(nodeId)
+      upserted.remove(nodeId)
+      if (hasFocus && focusId == nodeId) {
+        hasFocus = hasRoot
+        focusId = rootId
+      }
+      if (hasRoot && rootId == nodeId) {
+        hasRoot = false
+        rootId = 0u64
+        hasFocus = false
+        focusId = 0u64
+      }
+    } else if (tag == IN_A11Y_SET_FOCUS) {
+      val (nodeIdOk, nodeId) = inReadU64(wire, position)
+      if (!nodeIdOk) { return false }
+      hasFocus = nodeId != 0u64
+      focusId = nodeId
+    }
+  }
+  true
+}
+
+@noabort
+private fun inBoundsHasArea(
+  boundsXBits: U32,
+  boundsYBits: U32,
+  boundsWidthBits: U32,
+  boundsHeightBits: U32
+): Bool {
+  val x = F32.fromBits(boundsXBits)
+  val y = F32.fromBits(boundsYBits)
+  val width = F32.fromBits(boundsWidthBits)
+  val height = F32.fromBits(boundsHeightBits)
+  inF32IsFinite(x) &&
+    inF32IsFinite(y) &&
+    inF32IsFinite(width) &&
+    inF32IsFinite(height) &&
+    width > 0.0f32 &&
+    height > 0.0f32
+}
+
+@noabort
+internal fun inSyncA11yOntoNodes(
+  hasFocus: Bool,
+  focusId: U64,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &mut Buf<InNode>,
+  a11yIndex: &Map<U64, U64>,
+  a11yEntries: &Buf<InA11yEntry>,
+  upserted: &Set<U64>
+) {
+  for ((nodeId, slot) in nodeIndex) {
+    val node = inNodeAt(nodes, slot)
+    val maybeA11ySlot = a11yIndex.get(nodeId)
+    val isFocused = hasFocus && focusId == nodeId
+    if (maybeA11ySlot != null) {
+      val a11y = inA11yAt(a11yEntries, maybeA11ySlot)
+      val a11yHasArea =
+        inBoundsHasArea(
+          a11y.boundsXBits,
+          a11y.boundsYBits,
+          a11y.boundsWidthBits,
+          a11y.boundsHeightBits
+        )
+      val nodeDegenerate = !inBoundsHasArea(
+        node.boundsXBits,
+        node.boundsYBits,
+        node.boundsWidthBits,
+        node.boundsHeightBits
+      )
+      val adopt = a11yHasArea && (nodeDegenerate || upserted.contains(nodeId))
+      val boundsXBits = if (adopt) { a11y.boundsXBits } else { node.boundsXBits }
+      val boundsYBits = if (adopt) { a11y.boundsYBits } else { node.boundsYBits }
+      val boundsWidthBits = if (adopt) { a11y.boundsWidthBits } else { node.boundsWidthBits }
+      val boundsHeightBits = if (adopt) { a11y.boundsHeightBits } else { node.boundsHeightBits }
+      inSetNode(
+        nodes,
+        slot,
+        node.copy(
+          boundsXBits = boundsXBits,
+          boundsYBits = boundsYBits,
+          boundsWidthBits = boundsWidthBits,
+          boundsHeightBits = boundsHeightBits,
+          hasRole = true,
+          role = a11y.role,
+          a11yFlags = a11y.flags,
+          labelOffset = a11y.labelOffset,
+          labelLength = a11y.labelLength,
+          valueOffset = a11y.valueOffset,
+          valueLength = a11y.valueLength,
+          focused = isFocused
+        )
+      )
+    } else {
+      inSetNode(
+        nodes,
+        slot,
+        node.copy(
+          hasRole = false,
+          role = 0u32,
+          a11yFlags = 0u32,
+          labelOffset = 0u32,
+          labelLength = 0u32,
+          valueOffset = 0u32,
+          valueLength = 0u32,
+          focused = isFocused
+        )
+      )
+    }
+  }
+}

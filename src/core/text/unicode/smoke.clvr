@@ -1,0 +1,483 @@
+package cuju
+
+import self.core.foundation.*
+
+// Smoke test for UTF-8, graphemes, line breaking and bidi.
+
+// UTF-8 decode: ASCII, 2-byte, 3-byte, 4-byte, invalid byte
+private fun utf8DecodeSmoke(): U32 {
+  val sample = x"41c3a9e4b8adf09f9880ff"
+  val decoded0 = unicodeDecodeUtf8At(sample, 0u64)
+  if (decoded0.codepoint != 0x41u32 || decoded0.nextPosition != 1u64) { return 10u32 }
+  val decoded1 = unicodeDecodeUtf8At(sample, 1u64)
+  if (decoded1.codepoint != 0xe9u32 || decoded1.nextPosition != 3u64) { return 11u32 }
+  val decoded2 = unicodeDecodeUtf8At(sample, 3u64)
+  if (decoded2.codepoint != 0x4e2du32 || decoded2.nextPosition != 6u64) { return 12u32 }
+  val decoded3 = unicodeDecodeUtf8At(sample, 6u64)
+  if (decoded3.codepoint != 0x1f600u32 || decoded3.nextPosition != 10u64) { return 13u32 }
+  val decoded4 = unicodeDecodeUtf8At(sample, 10u64)
+  if (decoded4.codepoint != UNICODE_REPLACEMENT_CHAR || decoded4.nextPosition != 11u64) { return 14u32 }
+  1u32
+}
+
+// Grapheme cluster boundaries
+private fun graphemeClusterSmoke(): U32 {
+  // 2. Grapheme clusters: CRLF stays together
+  val lineEndingText = b"a\r\nb"
+  val lineEndingBoundaries = graphemeFindBoundaries(lineEndingText)
+  if (
+    lineEndingBoundaries.len != 4u64 || lineEndingBoundaries[0u64] != 0u64 ||
+      lineEndingBoundaries[1u64] != 1u64 || lineEndingBoundaries[2u64] != 3u64 ||
+      lineEndingBoundaries[3u64] != 4u64
+  ) {
+    return 20u32
+  }
+
+  // 3. Combining acute: "e" (0x65) + U+0301 (CC 81) + "!" (0x21) -> boundaries [0, 3, 4]
+  val combiningText = x"65cc8121"
+  if (graphemeNextBoundary(combiningText, 0u64) != 3u64) { return 21u32 }
+  if (graphemePrevBoundary(combiningText, 3u64) != 0u64) { return 22u32 }
+  if (graphemeNextBoundary(combiningText, 3u64) != 4u64) { return 23u32 }
+  // Mid-UTF-8 byte offsets snap to enclosing grapheme cluster boundaries
+  if (graphemeNextBoundary(
+    combiningText,
+    1u64
+  ) != 3u64 || graphemeNextBoundary(combiningText, 2u64) != 3u64) {
+    return 231u32
+  }
+  if (graphemePrevBoundary(
+    combiningText,
+    1u64
+  ) != 0u64 || graphemePrevBoundary(combiningText, 2u64) != 0u64) {
+    return 232u32
+  }
+
+  // 4. ZWJ Emoji: U+1F469 (F0 9F 91 A9) + U+200D (E2 80 8D) + U+1F4BB (F0 9F 92 BB) = 11 bytes -> 1 cluster
+  val emojiJoinerText = x"f09f91a9e2808df09f92bb"
+  val emojiJoinerBoundaries = graphemeFindBoundaries(emojiJoinerText)
+  if (emojiJoinerBoundaries.len != 2u64 || emojiJoinerBoundaries[0u64] != 0u64 || emojiJoinerBoundaries[1u64] != 11u64) {
+    return 24u32
+  }
+  if (graphemeNextBoundary(
+    emojiJoinerText,
+    0u64
+  ) != 11u64 || graphemePrevBoundary(emojiJoinerText, 11u64) != 0u64) {
+    return 25u32
+  }
+  if (graphemeNextBoundary(
+    emojiJoinerText,
+    5u64
+  ) != 11u64 || graphemePrevBoundary(emojiJoinerText, 5u64) != 0u64) {
+    return 251u32
+  }
+
+  // 4b. Skin-tone + ZWJ Emoji: 👩🏽💻 = U+1F469 + U+1F3FD + U+200D + U+1F4BB (15 bytes -> 1 cluster)
+  val skinToneJoinerText = x"f09f91a9f09f8fbde2808df09f92bb"
+  val skinToneJoinerBoundaries = graphemeFindBoundaries(skinToneJoinerText)
+  if (
+    skinToneJoinerBoundaries.len != 2u64 ||
+      skinToneJoinerBoundaries[0u64] != 0u64 ||
+      skinToneJoinerBoundaries[1u64] != 15u64
+  ) {
+    return 252u32
+  }
+
+  // 5. Regional indicator flag pair parity:
+  //    4 RIs (16 bytes -> [0, 8, 16]), 3 RIs (12 bytes -> [0, 8, 12]), 5 RIs (20 bytes -> [0, 8, 16, 20])
+  // U+1F1FA (F0 9F 87 BA), U+1F1F8 (F0 9F 87 B8)
+  val flags = x"f09f87baf09f87b8f09f87baf09f87b8"
+  val flagBoundaries = graphemeFindBoundaries(flags)
+  if (flagBoundaries.len != 3u64 || flagBoundaries[1u64] != 8u64 || flagBoundaries[2u64] != 16u64) { return 26u32 }
+  val threeFlags = x"f09f87baf09f87b8f09f87ba"
+  val threeFlagBoundaries = graphemeFindBoundaries(threeFlags)
+  if (threeFlagBoundaries.len != 3u64 || threeFlagBoundaries[1u64] != 8u64 || threeFlagBoundaries[2u64] != 12u64) {
+    return 261u32
+  }
+  val fiveFlags = x"f09f87baf09f87b8f09f87baf09f87b8f09f87ba"
+  val fiveFlagBoundaries = graphemeFindBoundaries(fiveFlags)
+  if (
+    fiveFlagBoundaries.len != 4u64 || fiveFlagBoundaries[1u64] != 8u64 ||
+      fiveFlagBoundaries[2u64] != 16u64 || fiveFlagBoundaries[3u64] != 20u64
+  ) {
+    return 262u32
+  }
+
+  // 5b. Hangul Jamo L (U+1100: E1 84 80) + V (U+1161: E1 85 A1) + T (U+11A8: E1 86 A8) = 9 bytes -> 1 cluster
+  val hangul = x"e18480e185a1e186a8"
+  val hangulBoundaries = graphemeFindBoundaries(hangul)
+  if (hangulBoundaries.len != 2u64 || hangulBoundaries[1u64] != 9u64) { return 27u32 }
+
+  // 5c. Skin-tone modifier + VS16: U+1F44D (F0 9F 91 8D) + U+1F3FD (F0 9F 8F BD) + U+FE0F (EF B8 8F) = 11 bytes -> 1 cluster
+  val modifiedEmoji = x"f09f918df09f8fbdefb88f"
+  val modifiedEmojiBoundaries = graphemeFindBoundaries(modifiedEmoji)
+  if (modifiedEmojiBoundaries.len != 2u64 || modifiedEmojiBoundaries[1u64] != 11u64) { return 28u32 }
+  1u32
+}
+
+// CJK + ASCII line breaking (UAX #14)
+private fun lineBreakSmoke(): U32 {
+  // "Hi 中文\nend"
+  val lineBreakText = x"486920e4b8ade696870a656e64"
+  val opportunities = lineBreakFindOpportunities(lineBreakText)
+  // Expect soft break after "Hi " (offset 3), after "中" (offset 6), mandatory after "\n" (offset 10), mandatory at end (13)
+  var sawSpaceBreak = false
+  var sawIdeographBreak = false
+  var sawMandatoryBreak = false
+  for (i in 0u64 until opportunities.len) {
+    val opportunity = opportunities[i]
+    if (opportunity.offset == 3u64 && opportunity.kind == LineBreakKind.Allowed) { sawSpaceBreak = true }
+    if (opportunity.offset == 6u64 && opportunity.kind == LineBreakKind.Allowed) { sawIdeographBreak = true }
+    if (opportunity.offset == 10u64 && opportunity.kind == LineBreakKind.Mandatory) { sawMandatoryBreak = true }
+  }
+  if (!sawSpaceBreak || !sawIdeographBreak || !sawMandatoryBreak) { return 30u32 }
+
+  // Non-breaking space U+00A0 (C2 A0) and Word Joiner U+2060 (E2 81 A0) must NOT allow breaks
+  val nonBreakingSpaceText = x"61c2a062"
+  val nonBreakingSpaceOpportunities = lineBreakFindOpportunities(nonBreakingSpaceText)
+  if (
+    nonBreakingSpaceOpportunities.len != 1u64 ||
+      nonBreakingSpaceOpportunities[0u64].offset != 4u64 ||
+      nonBreakingSpaceOpportunities[0u64].kind != LineBreakKind.Mandatory
+  ) {
+    return 31u32
+  }
+  val wordJoinerText = x"61e281a062"
+  val wordJoinerOpportunities = lineBreakFindOpportunities(wordJoinerText)
+  if (
+    wordJoinerOpportunities.len != 1u64 ||
+      wordJoinerOpportunities[0u64].offset != 5u64 ||
+      wordJoinerOpportunities[0u64].kind != LineBreakKind.Mandatory
+  ) {
+    return 32u32
+  }
+  // Hyphen / slash allow break after; closing paren does not allow break before
+  val hyphenSlashText = b"foo-bar/baz)"
+  val hyphenSlashOpportunities = lineBreakFindOpportunities(hyphenSlashText)
+  var sawHyphen = false
+  var sawSlash = false
+  var sawBeforeClose = false
+  for (i in 0u64 until hyphenSlashOpportunities.len) {
+    val opportunity = hyphenSlashOpportunities[i]
+    if (opportunity.offset == 4u64 && opportunity.kind == LineBreakKind.Allowed) { sawHyphen = true }
+    if (opportunity.offset == 8u64 && opportunity.kind == LineBreakKind.Allowed) { sawSlash = true }
+    if (opportunity.offset == 11u64) { sawBeforeClose = true }
+  }
+  if (!sawHyphen || !sawSlash || sawBeforeClose) { return 33u32 }
+
+  // UAX #14: ']' is LineBreakClass.Cp (same as ')'), and CRLF must NOT break between '\r' and '\n'
+  if (unicodeLineBreakClass(0x005du32) != LineBreakClass.Cp) { return 34u32 }
+  val lineEndingText = b"a\r\nb"
+  val lineEndingOpportunities = lineBreakFindOpportunities(lineEndingText)
+  if (
+    lineEndingOpportunities.len != 2u64 ||
+      lineEndingOpportunities[0u64].offset != 3u64 ||
+      lineEndingOpportunities[0u64].kind != LineBreakKind.Mandatory ||
+      lineEndingOpportunities[1u64].offset != 4u64 ||
+      lineEndingOpportunities[1u64].kind != LineBreakKind.Mandatory
+  ) {
+    return 35u32
+  }
+  1u32
+}
+
+// Bidi base direction detection & visual run reordering
+private fun bidiRunsSmoke(): U32 {
+  // Hebrew "שלום 123": ש(D7 A9) ל(D7 9C) ו(D7 95) ם(D7 9D) ' '(20) "123"(31 32 33)
+  val hebrewWithDigits = x"d7a9d79cd795d79d20313233"
+  if (bidiDetectBaseDir(hebrewWithDigits) != BidiDirection.Rtl) { return 40u32 }
+  val hebrewRuns = bidiReorderRuns(hebrewWithDigits, BidiDirection.Auto)
+  // Logical: [0..9 lvl 1 ("שלום "), 9..12 lvl 2 ("123")]
+  // Visual L-to-R: [9..12 lvl 2 ("123"), 0..9 lvl 1 ("שלום ")]
+  if (hebrewRuns.len != 2u64) { return 41u32 }
+  if (hebrewRuns[0u64].startByte != 9u64 || hebrewRuns[0u64].endByte != 12u64 || hebrewRuns[0u64].level != 2u8) {
+    return 42u32
+  }
+  if (hebrewRuns[1u64].startByte != 0u64 || hebrewRuns[1u64].endByte != 9u64 || hebrewRuns[1u64].level != 1u8) {
+    return 43u32
+  }
+
+  // Mixed LTR + Arabic + Digits: "Hi " + Arabic "اب" (D8 A7 D8 A8) + " 42"
+  val mixedArabicText = x"486920d8a7d8a8203432"
+  if (bidiDetectBaseDir(mixedArabicText) != BidiDirection.Ltr) { return 44u32 }
+  val mixedRuns = bidiReorderRuns(mixedArabicText, BidiDirection.Auto)
+  // Logical: "Hi " (0..3, lvl 0), "اب " (3..8, lvl 1), "42" (8..10, lvl 2)
+  // Visual: "Hi " (0), "42" (2), "اب " (1)
+  if (mixedRuns.len != 3u64) { return 45u32 }
+  if (mixedRuns[0u64].startByte != 0u64 || mixedRuns[0u64].level != 0u8) { return 46u32 }
+  if (mixedRuns[1u64].startByte != 8u64 || mixedRuns[1u64].level != 2u8) { return 47u32 }
+  if (mixedRuns[2u64].startByte != 3u64 || mixedRuns[2u64].level != 1u8) { return 48u32 }
+  1u32
+}
+
+// RTL mirroring (including non-finite guard)
+private fun rtlMirrorSmoke(): U32 {
+  if (rtlMirrorIntX(10i32, 30i32, 100i32) != 60i32) { return 50u32 }
+  val mirroredRectangle = rtlMirrorRectX(Rect(10.0f32, 5.0f32, 30.0f32, 20.0f32), 100.0f32)
+  if (
+    mirroredRectangle.x != 60.0f32 || mirroredRectangle.y != 5.0f32 ||
+      mirroredRectangle.width != 30.0f32 || mirroredRectangle.height != 20.0f32
+  ) {
+    return 51u32
+  }
+  val mirroredInfiniteRectangle =
+    rtlMirrorRectX(Rect(10.0f32, 5.0f32, 30.0f32, 20.0f32), f32PosInf())
+  if (
+    mirroredInfiniteRectangle.x != 0.0f32 || mirroredInfiniteRectangle.width != 0.0f32 ||
+      mirroredInfiniteRectangle.height != 0.0f32
+  ) {
+    return 52u32
+  }
+  val notANumber = bitsToF32(0x7fc0_0000u32)
+  val mirroredInvalidRectangle =
+    rtlMirrorRectX(Rect(notANumber, 5.0f32, 30.0f32, 20.0f32), 100.0f32)
+  if (
+    mirroredInvalidRectangle.x != 0.0f32 || mirroredInvalidRectangle.width != 0.0f32 ||
+      mirroredInvalidRectangle.height != 0.0f32
+  ) {
+    return 53u32
+  }
+  1u32
+}
+
+// Monospace cells: defaults, reported widths, bold and rejected widths
+private fun monoAdvanceSmoke(): U32 {
+  val defaultCells = monoAdvancesDefault()
+  if (uiMonoCodepointAdvanceMilli(97u32, defaultCells) != 600u32) { return 60u32 }
+  if (uiMonoCodepointAdvanceMilli(0x4e2du32, defaultCells, true) != 1200u32) { return 61u32 }
+  val cells = MonoAdvances(500u32, 1000u32, 510u32, 1010u32, 1245u32)
+  if (
+    uiMonoCodepointAdvanceMilli(97u32, cells) != 500u32 ||
+      uiMonoCodepointAdvanceMilli(97u32, cells, true) != 510u32 ||
+      uiMonoCodepointAdvanceMilli(9u32, cells) != 2000u32 ||
+      uiMonoCodepointAdvanceMilli(0x4e2du32, cells) != 1000u32 ||
+      uiMonoCodepointAdvanceMilli(0x4e2du32, cells, true) != 1010u32 ||
+      uiMonoCodepointAdvanceMilli(0x1f680u32, cells) != 1245u32 ||
+      uiMonoCodepointAdvanceMilli(0x0301u32, cells) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0x3099u32, cells) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0x309au32, cells, true) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0x302au32, cells) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0x302eu32, cells) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0x302fu32, cells, true) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0xe0001u32, cells) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0xe0067u32, cells) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0xe007fu32, cells, true) != 0u32 ||
+      uiMonoCodepointAdvanceMilli(0x1f3fdu32, cells) != 0u32
+  ) {
+    return 62u32
+  }
+  if (!monoAdvancesValid(cells)) { return 63u32 }
+  if (monoAdvancesValid(cells.copy(bold = 0u32))) { return 64u32 }
+  if (monoAdvancesValid(cells.copy(emoji = 4001u32))) { return 65u32 }
+  1u32
+}
+
+// Proportional symbols, emoji, zero-width marks, and host regular/bold advance tables.
+private fun symbolAdvanceSmoke(): U32 {
+  val emojiAdvance = uiCodepointAdvanceMilli(0x1f600u32)
+  if (emojiAdvance != 1245u32 || uiCodepointAdvanceMilli(0x2764u32) != emojiAdvance) { return 70u32 }
+  if (
+    uiCodepointAdvanceMilli(0x231au32) != emojiAdvance ||
+      uiCodepointAdvanceMilli(0x2b50u32) != emojiAdvance
+  ) {
+    return 701u32
+  }
+  // Regional indicator pairs sum to an emoji width; skin tones have zero advance.
+  if (
+    uiCodepointAdvanceMilli(0x1f1e9u32) *% 2u32 +% 1u32 != emojiAdvance ||
+      uiCodepointAdvanceMilli(0x1f3fdu32) != 0u32
+  ) {
+    return 71u32
+  }
+  // Zero-width formatters, combining marks, combining half marks, and soft hyphen measure 0.
+  if (
+    uiCodepointAdvanceMilli(0x200du32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x0301u32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x094du32) != 0u32 ||
+      uiCodepointAdvanceMilli(0xfe0fu32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x00adu32) != 0u32
+  ) {
+    return 72u32
+  }
+  // Combining half marks U+FE20..U+FE2F are not wide, while adjacent U+FE1F / U+FE30 remain wide.
+  if (
+    uiIsWideCodepoint(0xfe20u32) || uiIsWideCodepoint(0xfe2fu32) ||
+      !uiIsWideCodepoint(0xfe1fu32) || !uiIsWideCodepoint(0xfe30u32) ||
+      uiCodepointAdvanceMilli(0xfe20u32) != 0u32 ||
+      uiCodepointAdvanceMilli(0xfe30u32) != 1000u32
+  ) {
+    return 721u32
+  }
+  // CJK combining marks (U+302A..U+302F, U+3099..U+309A) measure 0, while neighbors remain wide.
+  if (
+    uiIsWideCodepoint(0x302au32) || uiIsWideCodepoint(0x302eu32) || uiIsWideCodepoint(0x302fu32) ||
+      uiIsWideCodepoint(0x3099u32) || uiIsWideCodepoint(0x309au32) ||
+      !uiIsWideCodepoint(0x3029u32) || !uiIsWideCodepoint(0x3030u32) ||
+      !uiIsWideCodepoint(0x3098u32) || !uiIsWideCodepoint(0x309bu32) ||
+      uiCodepointAdvanceMilli(0x302au32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x302eu32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x302fu32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x3099u32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x309au32) != 0u32 ||
+      uiCodepointAdvanceMilli(0x304bu32) != 1000u32
+  ) {
+    return 722u32
+  }
+  // Subdivision flag TAG characters (U+E0000..U+E007F) are zero-width.
+  if (
+    !uiIsZeroWidthCodepoint(0xe0000u32) || !uiIsZeroWidthCodepoint(0xe0001u32) ||
+      !uiIsZeroWidthCodepoint(0xe0067u32) || !uiIsZeroWidthCodepoint(0xe007fu32) ||
+      uiIsZeroWidthCodepoint(0xdffffu32) || uiIsZeroWidthCodepoint(0xe0080u32) ||
+      uiCodepointAdvanceMilli(0xe0001u32) != 0u32 ||
+      uiCodepointAdvanceMilli(0xe0067u32) != 0u32 ||
+      uiCodepointAdvanceMilli(0xe007fu32) != 0u32
+  ) {
+    return 723u32
+  }
+  // Dingbats, stars, arrows, box/geometric shapes, minus, non-breaking space, half-width kana, blocks.
+  if (uiCodepointAdvanceMilli(0x2713u32) != 900u32 || uiCodepointAdvanceMilli(0x2605u32) != 900u32) {
+    return 73u32
+  }
+  if (
+    uiCodepointAdvanceMilli(0x2192u32) != 1000u32 ||
+      uiCodepointAdvanceMilli(0x25a0u32) != 1000u32 ||
+      uiCodepointAdvanceMilli(0x1f004u32) != 1000u32 ||
+      uiCodepointAdvanceMilli(0x2212u32) != 555u32 ||
+      uiCodepointAdvanceMilli(0x00a0u32) != 224u32
+  ) {
+    return 74u32
+  }
+  if (uiCodepointAdvanceMilli(0xff71u32) != 500u32) { return 75u32 }
+  // Letters stay as they are, and host regular/bold tables do not hijack symbols, emoji, or marks.
+  if (uiCodepointAdvanceMilli(0xe9u32) != 550u32) { return 76u32 }
+
+  var hostRegular = Buf<U32>()
+  var hostBold = Buf<U32>()
+  for (_index in 0u64 until BOLD_ADVANCE_COUNT) {
+    hostRegular.push(610u32)
+    hostBold.push(700u32)
+  }
+  if (
+    uiRegularCodepointAdvanceMilli(0x1f600u32, hostRegular) != emojiAdvance ||
+      uiRegularCodepointAdvanceMilli(0x2713u32, hostRegular) != 900u32 ||
+      uiRegularCodepointAdvanceMilli(0x1f1e9u32, hostRegular) != 622u32 ||
+      uiRegularCodepointAdvanceMilli(0x0301u32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x200du32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x1f3fdu32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0xfe20u32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x00adu32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x00a0u32, hostRegular) != 224u32 ||
+      uiRegularCodepointAdvanceMilli(0x00e9u32, hostRegular) != 610u32 ||
+      uiRegularCodepointAdvanceMilli(0x4e2du32, hostRegular) != 610u32
+  ) {
+    return 761u32
+  }
+  if (
+    uiBoldCodepointAdvanceMilli(0x1f600u32, hostBold) != emojiAdvance ||
+      uiBoldCodepointAdvanceMilli(0x2713u32, hostBold) != 900u32 ||
+      uiBoldCodepointAdvanceMilli(0x1f1e9u32, hostBold) != 622u32 ||
+      uiBoldCodepointAdvanceMilli(0x0301u32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xfe20u32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x1f3fdu32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x00adu32, hostBold) != 0u32
+  ) {
+    return 77u32
+  }
+  if (
+    uiBoldCodepointAdvanceMilli(0x1f600u32, Buf<U32>()) != emojiAdvance ||
+      uiBoldCodepointAdvanceMilli(0x2713u32, Buf<U32>()) != 900u32 ||
+      uiBoldCodepointAdvanceMilli(0x0301u32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x00e9u32, Buf<U32>()) != 591u32
+  ) {
+    return 78u32
+  }
+  if (uiBoldCodepointAdvanceMilli(0xe9u32, hostBold) != 700u32) { return 79u32 }
+  // CJK combining marks and TAG characters stay 0 with and without host advance tables.
+  if (
+    uiRegularCodepointAdvanceMilli(0x3099u32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x309au32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x302au32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x302eu32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0x302fu32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0xe0001u32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0xe0067u32, hostRegular) != 0u32 ||
+      uiRegularCodepointAdvanceMilli(0xe007fu32, hostRegular) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x3099u32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x309au32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x302au32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x302eu32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x302fu32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xe0001u32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xe0067u32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xe007fu32, hostBold) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x3099u32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x309au32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x302au32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x302eu32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0x302fu32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xe0001u32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xe0067u32, Buf<U32>()) != 0u32 ||
+      uiBoldCodepointAdvanceMilli(0xe007fu32, Buf<U32>()) != 0u32
+  ) {
+    return 791u32
+  }
+  // NFD Japanese ("か" + U+3099) and England/Scotland/Wales subdivision flags measure as one glyph.
+  val nfdKanaBytes = x"e3818be38299"
+  val englandFlagBytes = x"f09f8fb4f3a081a7f3a081a2f3a081a5f3a081aef3a081a7f3a081bf"
+  val scotlandFlagBytes = x"f09f8fb4f3a081a7f3a081a2f3a081b3f3a081a3f3a081b4f3a081bf"
+  val walesFlagBytes = x"f09f8fb4f3a081a7f3a081a2f3a081b7f3a081acf3a081b3f3a081bf"
+  val expectedEmojiPixels = 10.0f32 * (1245.0f32 * 0.001f32)
+  val hostRegularFace = TextFace(false, Buf<U32>(), hostRegular.share())
+  val hostBoldFace = TextFace(true, hostBold.share(), Buf<U32>())
+  val estimatedBoldFace = TextFace(true, Buf<U32>(), Buf<U32>())
+  if (
+    uiMeasureBytesPrefixWidth(nfdKanaBytes, nfdKanaBytes.len, 10.0f32) != 10.0f32 ||
+      uiMeasureBytesPrefixWidth(nfdKanaBytes, nfdKanaBytes.len, 10.0f32, hostRegularFace.share()) !=
+      10.0f32 * (610.0f32 * 0.001f32) ||
+      uiMeasureBytesPrefixWidth(nfdKanaBytes, nfdKanaBytes.len, 10.0f32, hostBoldFace.share()) !=
+      10.0f32 * (700.0f32 * 0.001f32) ||
+      uiMeasureBytesPrefixWidth(englandFlagBytes, englandFlagBytes.len, 10.0f32) !=
+      expectedEmojiPixels ||
+      uiMeasureBytesPrefixWidth(
+        scotlandFlagBytes,
+        scotlandFlagBytes.len,
+        10.0f32,
+        estimatedBoldFace.share()
+      ) !=
+      expectedEmojiPixels ||
+      uiMeasureBytesPrefixWidth(
+        walesFlagBytes,
+        walesFlagBytes.len,
+        10.0f32,
+        hostRegularFace.share()
+      ) !=
+      expectedEmojiPixels ||
+      uiMeasureBytesPrefixWidth(
+        englandFlagBytes,
+        englandFlagBytes.len,
+        10.0f32,
+        hostBoldFace.share()
+      ) !=
+      expectedEmojiPixels
+  ) {
+    return 792u32
+  }
+  1u32
+}
+
+fun unicodeSmoke(): U32 {
+  val utf8DecodeResult = utf8DecodeSmoke()
+  if (utf8DecodeResult != 1u32) { return utf8DecodeResult }
+  val graphemeClusterResult = graphemeClusterSmoke()
+  if (graphemeClusterResult != 1u32) { return graphemeClusterResult }
+  val graphemeNavigationResult = graphemeNavSmoke()
+  if (graphemeNavigationResult != 1u32) { return graphemeNavigationResult }
+  val lineBreakResult = lineBreakSmoke()
+  if (lineBreakResult != 1u32) { return lineBreakResult }
+  val bidiRunsResult = bidiRunsSmoke()
+  if (bidiRunsResult != 1u32) { return bidiRunsResult }
+  val rtlMirrorResult = rtlMirrorSmoke()
+  if (rtlMirrorResult != 1u32) { return rtlMirrorResult }
+  val symbolAdvanceResult = symbolAdvanceSmoke()
+  if (symbolAdvanceResult != 1u32) { return symbolAdvanceResult }
+  monoAdvanceSmoke()
+}

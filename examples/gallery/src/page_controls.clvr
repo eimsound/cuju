@@ -1,0 +1,111 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Controls page: buttons, flyout, switch, check boxes, slider and progress bar.
+
+private fun fmtSliderPct(percentInteger: I32): String = "Slider / Progress: $percentInteger%"
+
+impl Ui {
+  // Page 1: Controls Panel
+  fun pageControls(&mut this, model: &mut GalleryModel, contentWidth: F32) {
+    val palette = theme()
+    label(
+      "gallery.ctrl.heading",
+      "Controls Showcase",
+      fontSize = palette.fontSizeSubtitle,
+      bold = true
+    )
+
+    var flyoutAnchor = Rect(16.0f32, 140.0f32, 92.0f32, 30.0f32)
+    row(Style(id = "gallery.ctrl.buttons", gap = 8.0f32, align = Align.Center)) {
+      {
+        val _ = button("gallery.ctrl.btn.default", "Default", width = 84.0f32, height = 30.0f32) {
+          model = model.copy(clickCount = model.clickCount +% 1u32)
+        }
+      }
+      {
+        val _ = button(
+          "gallery.ctrl.btn.primary",
+          "Primary",
+          primary = true,
+          width = 84.0f32,
+          height = 30.0f32
+        ) {
+          model = model.copy(clickCount = model.clickCount +% 1u32, counter = model.counter +% 1i32)
+        }
+      }
+      {
+        val _ = button(
+          "gallery.ctrl.btn.disabled",
+          "Disabled",
+          enabled = false,
+          width = 84.0f32,
+          height = 30.0f32
+        ) {}
+      }
+      val flyoutOrigin = peekNextOriginForWidth(88.0f32)
+      flyoutAnchor = Rect(flyoutOrigin.x, flyoutOrigin.y, 88.0f32, 30.0f32)
+      {
+        val _ = button("gallery.ctrl.flyout.btn", "Flyout", width = 88.0f32, height = 30.0f32) {
+          model = model.copy(controlsFlyoutOpen = !model.controlsFlyoutOpen)
+        }
+      }
+    }
+
+    row(Style(id = "gallery.ctrl.toggles", gap = 12.0f32, align = Align.Center)) {
+      val nextToggle =
+        toggleSwitch("gallery.ctrl.toggle", model.toggleOn, label = "Toggle") { _ -> }
+      val nextTwoStateChecked =
+        checkBoxBool("gallery.ctrl.check2", model.twoStateChecked, label = "2-State")
+      val nextThreeStateCheck = checkBox(
+        "gallery.ctrl.check3",
+        model.threeStateCheck,
+        label = "3-State",
+        allowIndeterminate = true
+      )
+      model = model.copy(
+        toggleOn = nextToggle,
+        twoStateChecked = nextTwoStateChecked,
+        threeStateCheck = nextThreeStateCheck
+      )
+    }
+
+    val sliderWidth = f32Max(140.0f32, f32Min(280.0f32, contentWidth - 40.0f32))
+    val nextSlider =
+      slider("gallery.ctrl.slider", model.sliderValue, step = 5.0f32, width = sliderWidth)
+    model = model.copy(sliderValue = nextSlider)
+    val percentInteger = f32Round(nextSlider).truncI32()
+    label(
+      "gallery.ctrl.slider_val",
+      fmtSliderPct(percentInteger),
+      fontSize = palette.fontSizeCaption,
+      muted = true
+    )
+    progressBar(
+      "gallery.ctrl.progress",
+      nextSlider / 100.0f32,
+      width = sliderWidth,
+      height = 8.0f32
+    )
+
+    val flyoutDismissed =
+      flyout("gallery.ctrl.flyout", model.controlsFlyoutOpen, flyoutAnchor, 180.0f32, 72.0f32) {
+        {
+          val _ = menuItem("gallery.ctrl.flyout.reset", "Reset Slider to 50%") {
+            model = model.copy(sliderValue = 50.0f32, controlsFlyoutOpen = false)
+          }
+        }
+        {
+          val _ = menuItem("gallery.ctrl.flyout.close", "Close Flyout") {
+            model = model.copy(controlsFlyoutOpen = false)
+          }
+        }
+      }
+    if (flyoutDismissed) {
+      model = model.copy(controlsFlyoutOpen = false)
+    }
+  }
+}

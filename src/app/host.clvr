@@ -1,0 +1,740 @@
+package cuju
+
+import self.app.effect.*
+import self.core.*
+
+// =============================================================================
+// Native CujuHost Capability FFI & High-Level Clever App Session Helpers
+// =============================================================================
+
+const CUJU_HOST_ERR: U64 = 18446744073709551615u64
+const CUJU_HOST_RELOAD: U64 = 18446744073709551614u64
+private const CUJU_HOST_MAX_FRAMES: U64 = 18446744073709551615u64
+
+const CUJU_HOST_CONFIG_MAGIC: U32 = 0x434a_4843u32
+const CUJU_HOST_CONFIG_VERSION: U32 = 2u32
+
+@derive(Eq, Show)
+enum CujuTitleBarStyle: U32 { System = 0, Custom = 1 }
+
+/// Whether an app is light or dark. `System` follows the desktop (the browser on the web) as its
+/// setting changes; `Light` and `Dark` ignore it.
+///
+/// `dark_mode` in `cuju.toml` makes the same choice for web builds and for apps without their own
+/// `main`: left out for `System`, `true` for `Dark`, `false` for `Light`.
+@derive(Eq, Show)
+enum CujuThemeMode: U32 { System = 0, Light = 1, Dark = 2 }
+
+// ---- Capability model & `cap class CujuHost` --------------------------------
+
+data CujuHostModel(val operationCount: U64)
+
+fun CujuHostModel.step(&mut this, answer: U64): U64 {
+  this = CujuHostModel(this.operationCount +% 1u64)
+  answer
+}
+
+fun CujuHostModel.open(&mut this, configurationBytes: &Bytes): U64 = this.step(1u64)
+
+fun CujuHostModel.loadStateLen(&mut this, handle: U64): U64 = this.step(0u64)
+
+fun CujuHostModel.loadState(&mut this, handle: U64, output: &mut Bytes): U64 = this.step(0u64)
+
+fun CujuHostModel.saveState(&mut this, handle: U64, payload: &Bytes): U64 = this.step(0u64)
+
+fun CujuHostModel.pollLen(&mut this, handle: U64): U64 = this.step(0u64)
+
+fun CujuHostModel.pollRead(&mut this, handle: U64, output: &mut Bytes): U64 = this.step(0u64)
+
+fun CujuHostModel.present(&mut this, handle: U64, frameOutput: &Bytes): U64 = this.step(0u64)
+
+fun CujuHostModel.close(&mut this, handle: U64): U64 = this.step(0u64)
+
+cap class CujuHost models CujuHostModel {
+  @symbol("cuju_host_open")
+  extern fun open(&mut this, configurationBytes: &Bytes): U64
+
+  @symbol("cuju_host_load_state_len")
+  extern fun loadStateLen(&mut this, handle: U64): U64
+
+  @symbol("cuju_host_load_state")
+  extern fun loadState(&mut this, handle: U64, output: &mut Bytes): U64
+
+  @symbol("cuju_host_save_state")
+  extern fun saveState(&mut this, handle: U64, payload: &Bytes): U64
+
+  @symbol("cuju_host_poll_len")
+  extern fun pollLen(&mut this, handle: U64): U64
+
+  @symbol("cuju_host_poll_read")
+  extern fun pollRead(&mut this, handle: U64, output: &mut Bytes): U64
+
+  @symbol("cuju_host_present")
+  extern fun present(&mut this, handle: U64, frameOutput: &Bytes): U64
+
+  @symbol("cuju_host_close")
+  extern fun close(&mut this, handle: U64): U64
+}
+
+// ---- App Configuration & Binary Wire Codecs ---------------------------------
+
+@derive(Eq)
+data CujuAppConfig(
+  val title: String,
+  val appId: String,
+  val width: U32,
+  val height: U32,
+  val minWidth: U32,
+  val minHeight: U32,
+  val themeMode: CujuThemeMode,
+  val titleBar: CujuTitleBarStyle
+)
+
+fun cujuAppConfig(
+  title: String,
+  appId: String = "org.cuju.App",
+  width: U32 = 960u32,
+  height: U32 = 640u32,
+  minWidth: U32 = 320u32,
+  minHeight: U32 = 240u32,
+  themeMode: CujuThemeMode? = null,
+  titleBar: CujuTitleBarStyle? = null
+): CujuAppConfig = CujuAppConfig(
+  title = title,
+  appId = appId,
+  width = width,
+  height = height,
+  minWidth = minWidth,
+  minHeight = minHeight,
+  themeMode = themeMode ?: CujuThemeMode.System,
+  titleBar = titleBar ?: CujuTitleBarStyle.System
+)
+
+fun encodeCujuAppConfig(configuration: &CujuAppConfig, output: &mut Buf<U8>) {
+  output.clear()
+  writeU32Le(output, CUJU_HOST_CONFIG_MAGIC)
+  writeU32Le(output, CUJU_HOST_CONFIG_VERSION)
+  writeU32Le(output, configuration.width)
+  writeU32Le(output, configuration.height)
+  writeU32Le(output, configuration.minWidth)
+  writeU32Le(output, configuration.minHeight)
+  writeU32Le(output, configuration.themeMode.discriminant)
+  writeU32Le(output, configuration.titleBar.discriminant)
+  writeBytesPrefixed(output, configuration.title.utf8)
+  writeBytesPrefixed(output, configuration.appId.utf8)
+}
+
+fun decodeCujuAppConfig(bytes: &Bytes): CujuAppConfig? {
+  if (bytes.len < 32u64) { return null }
+  val magic = readU32Le(bytes, 0u64) ?: return null
+  val version = readU32Le(bytes, 4u64) ?: return null
+  if (magic != CUJU_HOST_CONFIG_MAGIC || version != CUJU_HOST_CONFIG_VERSION) { return null }
+  val width = readU32Le(bytes, 8u64) ?: return null
+  val height = readU32Le(bytes, 12u64) ?: return null
+  val minWidth = readU32Le(bytes, 16u64) ?: return null
+  val minHeight = readU32Le(bytes, 20u64) ?: return null
+  val themeModeRaw = readU32Le(bytes, 24u64) ?: return null
+  val themeMode = CujuThemeMode.fromDiscriminant(themeModeRaw) ?: return null
+  val titleBarRaw = readU32Le(bytes, 28u64) ?: return null
+  val titleBar = CujuTitleBarStyle.fromDiscriminant(titleBarRaw) ?: return null
+  val titleSpan = readBytesPrefixed(bytes, 32u64) ?: return null
+  val title = String.fromUtf8(sliceBytes(bytes, titleSpan)) ?: return null
+  val appIdOffset = titleSpan.offset + titleSpan.length
+  val appIdSpan = readBytesPrefixed(bytes, appIdOffset) ?: return null
+  if (appIdSpan.offset + appIdSpan.length != bytes.len) { return null }
+  val appId = String.fromUtf8(sliceBytes(bytes, appIdSpan)) ?: return null
+  CujuAppConfig(
+    title = title,
+    appId = appId,
+    width = width,
+    height = height,
+    minWidth = minWidth,
+    minHeight = minHeight,
+    themeMode = themeMode,
+    titleBar = titleBar
+  )
+}
+
+@derive(Eq)
+data HostPollFrame(val header: FrameHeader, val inputBytes: Bytes, val effectEventBytes: Bytes)
+
+enum HostPollStatus {
+  Frame(val frame: HostPollFrame),
+  Quit,
+  Reload,
+  Error
+}
+
+fun encodeHostPollPayload(
+  header: &FrameHeader,
+  inputBytes: &Bytes,
+  effectEventBytes: &Bytes,
+  output: &mut Buf<U8>
+) {
+  output.clear()
+  writeFrameHeader(output, header)
+  writeBytesPrefixed(output, inputBytes)
+  writeBytesPrefixed(output, effectEventBytes)
+}
+
+fun decodeHostPollPayload(bytes: &Bytes): HostPollFrame? {
+  val header = readFrameHeader(bytes, 0u64) ?: return null
+  val inputSpan = readBytesPrefixed(bytes, FRAME_HEADER_BYTES) ?: return null
+  val inputBytes = sliceBytes(bytes, inputSpan)
+  val effectOffset = inputSpan.offset + inputSpan.length
+  val effectSpan = readBytesPrefixed(bytes, effectOffset) ?: return null
+  if (effectSpan.offset + effectSpan.length != bytes.len) { return null }
+  val effectEventBytes = sliceBytes(bytes, effectSpan)
+  HostPollFrame(header = header, inputBytes = inputBytes, effectEventBytes = effectEventBytes)
+}
+
+fun encodeHostFrameOutput(
+  header: &FrameHeader,
+  sceneBytes: &Bytes,
+  paintSinkBytes: &Bytes,
+  platformCommandsBytes: &Bytes,
+  a11yBytes: &Bytes,
+  effectCommandsBytes: &Bytes,
+  output: &mut Buf<U8>
+) {
+  output.clear()
+  writeFrameHeader(output, header)
+  writeBytesPrefixed(output, sceneBytes)
+  writeBytesPrefixed(output, paintSinkBytes)
+  writeBytesPrefixed(output, platformCommandsBytes)
+  writeBytesPrefixed(output, a11yBytes)
+  writeBytesPrefixed(output, effectCommandsBytes)
+}
+
+// ---- Session Helper (`CujuHostApp`) & High-Level Frame Loop -----------------
+
+data CujuHostApp(
+  val handle: U64,
+  val runtime: UiRuntime,
+  val effects: EffectSession,
+  val pollBuffer: Buf<U8>,
+  val sceneBuffer: Buf<U8>,
+  val paintSinkBuffer: Buf<U8>,
+  val platformCommandsBuffer: Buf<U8>,
+  val a11yBuffer: Buf<U8>,
+  val effectCommandsBuffer: Buf<U8>,
+  val presentBuffer: Buf<U8>
+)
+
+data HostStepResult(val frame: UiFrameResult, val presentSucceeded: Bool)
+
+fun cujuHostOpen(host: &mut CujuHost, configuration: &CujuAppConfig): CujuHostApp? {
+  var configurationBytes = Bytes()
+  encodeCujuAppConfig(configuration, configurationBytes)
+  val handle = host.open(configurationBytes)
+  if (handle == 0u64 || handle == CUJU_HOST_ERR) { return null }
+  val themeMode = if (configuration.themeMode == CujuThemeMode.Dark) {
+    ThemeMode.Dark
+  } else {
+    ThemeMode.Light
+  }
+  val runtime = uiRuntimeNew(configuration.width, configuration.height, 1.0f32, themeMode)
+  CujuHostApp(
+    handle = handle,
+    runtime = runtime,
+    effects = effectSessionNew(),
+    pollBuffer = Bytes(),
+    sceneBuffer = Bytes(),
+    paintSinkBuffer = Bytes(),
+    platformCommandsBuffer = Bytes(),
+    a11yBuffer = Bytes(),
+    effectCommandsBuffer = Bytes(),
+    presentBuffer = Bytes()
+  )
+}
+
+fun cujuHostTryRestoreState(host: &mut CujuHost, app: &CujuHostApp): Bytes? {
+  if (app.handle == 0u64) { return null }
+  val stateLength = host.loadStateLen(app.handle)
+  if (stateLength == 0u64 || stateLength == CUJU_HOST_ERR) { return null }
+  var buffer = Bytes.zeros(stateLength)
+  val bytesRead = host.loadState(app.handle, buffer)
+  if (bytesRead == CUJU_HOST_ERR || bytesRead > stateLength) { return null }
+  buffer.truncate(bytesRead)
+  buffer
+}
+
+fun cujuHostSaveState(host: &mut CujuHost, app: &CujuHostApp, payload: &Bytes): Bool {
+  if (app.handle == 0u64) { return false }
+  host.saveState(app.handle, payload) == 0u64
+}
+
+private fun hostAppWithPollBuf(app: &CujuHostApp, pollBuffer: Buf<U8>): CujuHostApp = CujuHostApp(
+  handle = app.handle,
+  runtime = app.runtime.share(),
+  effects = app.effects.share(),
+  pollBuffer = pollBuffer,
+  sceneBuffer = app.sceneBuffer.share(),
+  paintSinkBuffer = app.paintSinkBuffer.share(),
+  platformCommandsBuffer = app.platformCommandsBuffer.share(),
+  a11yBuffer = app.a11yBuffer.share(),
+  effectCommandsBuffer = app.effectCommandsBuffer.share(),
+  presentBuffer = app.presentBuffer.share()
+)
+
+private fun hostAppWithPresentBuf(app: &CujuHostApp, presentBuffer: Buf<U8>): CujuHostApp =
+  CujuHostApp(
+    handle = app.handle,
+    runtime = app.runtime.share(),
+    effects = app.effects.share(),
+    pollBuffer = app.pollBuffer.share(),
+    sceneBuffer = app.sceneBuffer.share(),
+    paintSinkBuffer = app.paintSinkBuffer.share(),
+    platformCommandsBuffer = app.platformCommandsBuffer.share(),
+    a11yBuffer = app.a11yBuffer.share(),
+    effectCommandsBuffer = app.effectCommandsBuffer.share(),
+    presentBuffer = presentBuffer
+  )
+
+private fun hostAppWithEffects(app: &CujuHostApp, effects: EffectSession): CujuHostApp =
+  CujuHostApp(
+    handle = app.handle,
+    runtime = app.runtime.share(),
+    effects = effects,
+    pollBuffer = app.pollBuffer.share(),
+    sceneBuffer = app.sceneBuffer.share(),
+    paintSinkBuffer = app.paintSinkBuffer.share(),
+    platformCommandsBuffer = app.platformCommandsBuffer.share(),
+    a11yBuffer = app.a11yBuffer.share(),
+    effectCommandsBuffer = app.effectCommandsBuffer.share(),
+    presentBuffer = app.presentBuffer.share()
+  )
+
+private fun hostAppWithHandle(app: &CujuHostApp, handle: U64): CujuHostApp = CujuHostApp(
+  handle = handle,
+  runtime = app.runtime.share(),
+  effects = app.effects.share(),
+  pollBuffer = app.pollBuffer.share(),
+  sceneBuffer = app.sceneBuffer.share(),
+  paintSinkBuffer = app.paintSinkBuffer.share(),
+  platformCommandsBuffer = app.platformCommandsBuffer.share(),
+  a11yBuffer = app.a11yBuffer.share(),
+  effectCommandsBuffer = app.effectCommandsBuffer.share(),
+  presentBuffer = app.presentBuffer.share()
+)
+
+fun cujuHostNextFrame(host: &mut CujuHost, app: &mut CujuHostApp): HostPollStatus {
+  if (app.handle == 0u64) { return HostPollStatus.Error }
+  val pollLength = host.pollLen(app.handle)
+  if (pollLength == 0u64) { return HostPollStatus.Quit }
+  if (pollLength == CUJU_HOST_RELOAD) { return HostPollStatus.Reload }
+  if (pollLength == CUJU_HOST_ERR) { return HostPollStatus.Error }
+  var pollBuffer = app.pollBuffer.share()
+  if (pollBuffer.len < pollLength) {
+    pollBuffer = Bytes.zeros(pollLength)
+  }
+  if (pollLength > pollBuffer.len) {
+    app = hostAppWithPollBuf(app, pollBuffer)
+    return HostPollStatus.Error
+  }
+  val bytesRead = host.pollRead(app.handle, pollBuffer.sub(0u64, pollLength))
+  if (bytesRead == CUJU_HOST_ERR || bytesRead > pollLength || bytesRead > pollBuffer.len) {
+    app = hostAppWithPollBuf(app, pollBuffer)
+    return HostPollStatus.Error
+  }
+  val frameBytes = pollBuffer.sub(0u64, bytesRead).toBuf()
+  val frame = decodeHostPollPayload(frameBytes)
+  app = hostAppWithPollBuf(app, pollBuffer)
+  if (frame == null) {
+    HostPollStatus.Error
+  } else {
+    HostPollStatus.Frame(frame)
+  }
+}
+
+/// Calls `onEffect` with each result of an earlier effect that arrived with `poll`. Call it once for
+/// each `poll`, before `cujuHostStepFrameWithEffects`. `false` means the host sent a malformed batch.
+fun <M> cujuHostDeliverEffects(
+  app: &mut CujuHostApp,
+  poll: &HostPollFrame,
+  model: &mut M,
+  onEffect: (&mut M, &EffectEvent, &mut EffectQueue) -> Unit
+): Bool {
+  var effects = app.effects.share()
+  if (!effectSessionDeliver(effects, poll.effectEventBytes, model, onEffect)) { return false }
+  app = hostAppWithEffects(app, effects)
+  true
+}
+
+fun cujuHostPresent(host: &mut CujuHost, app: &mut CujuHostApp, header: &FrameHeader): Bool {
+  if (app.handle == 0u64) { return false }
+  var presentBuffer = app.presentBuffer.share()
+  encodeHostFrameOutput(
+    header,
+    app.sceneBuffer,
+    app.paintSinkBuffer,
+    app.platformCommandsBuffer,
+    app.a11yBuffer,
+    app.effectCommandsBuffer,
+    presentBuffer
+  )
+  val statusCode = host.present(app.handle, presentBuffer)
+  app = hostAppWithPresentBuf(app, presentBuffer)
+  statusCode == 0u64
+}
+
+fun cujuHostStepFrame(
+  host: &mut CujuHost,
+  app: &mut CujuHostApp,
+  poll: &HostPollFrame,
+  view: once(&mut Ui).() -> Unit
+): HostStepResult {
+  val queue = app.effects.queue.share()
+  var ui = hostBeginFrame(app, poll)
+  view(ui)
+  hostEndFrame(host, app, ui, queue)
+}
+
+/// Steps and presents one frame. Effects that `view` queues on its `EffectQueue` go to the host
+/// with the frame, and their results reach `cujuHostDeliverEffects` on a later one. A frame whose
+/// `view` queued something is followed by another at once, which draws the state as it is by then.
+fun cujuHostStepFrameWithEffects(
+  host: &mut CujuHost,
+  app: &mut CujuHostApp,
+  poll: &HostPollFrame,
+  view: once(&mut Ui).(&mut EffectQueue) -> Unit
+): HostStepResult {
+  var queue = app.effects.queue.share()
+  var ui = hostBeginFrame(app, poll)
+  effectRunView(ui, queue, view)
+  hostEndFrame(host, app, ui, queue)
+}
+
+private fun hostBeginFrame(app: &CujuHostApp, poll: &HostPollFrame): Ui {
+  val retainedConfiguration = retainedConfigFromRenderMode(poll.header.renderMode, false)
+  uiBeginFrame(
+    app.runtime,
+    poll.inputBytes,
+    poll.header.renderMode,
+    retainedConfiguration.useMemo,
+    retainedConfiguration.usePatch,
+    retainedConfiguration.forceFullRebuild
+  )
+}
+
+private fun hostEndFrame(
+  host: &mut CujuHost,
+  app: &mut CujuHostApp,
+  ui: &mut Ui,
+  queue: EffectQueue
+): HostStepResult {
+  var runtime = app.runtime.share()
+  var sceneBuffer = app.sceneBuffer.share()
+  var paintSinkBuffer = app.paintSinkBuffer.share()
+  var platformCommandsBuffer = app.platformCommandsBuffer.share()
+  var a11yBuffer = app.a11yBuffer.share()
+  var effectCommandsBuffer = app.effectCommandsBuffer.share()
+  var presentBuffer = app.presentBuffer.share()
+
+  val frameResult = uiEndFrame(
+    ui,
+    runtime,
+    sceneBuffer,
+    paintSinkBuffer,
+    platformCommandsBuffer,
+    a11yBuffer
+  )
+
+  var effects = EffectSession(queue, app.effects.inFlight.share(), app.effects.ready.share())
+  effectSessionFlush(effects, effectCommandsBuffer)
+
+  encodeHostFrameOutput(
+    frameResult.header,
+    sceneBuffer,
+    paintSinkBuffer,
+    platformCommandsBuffer,
+    a11yBuffer,
+    effectCommandsBuffer,
+    presentBuffer
+  )
+  val statusCode = if (app.handle == 0u64) {
+    CUJU_HOST_ERR
+  } else {
+    host.present(app.handle, presentBuffer)
+  }
+  val presentSucceeded = statusCode == 0u64
+  // `cujuHostPresent` sends these buffers again; the commands must not run twice.
+  effectCommandsBuffer.clear()
+
+  app = CujuHostApp(
+    handle = app.handle,
+    runtime = runtime,
+    effects = effects,
+    pollBuffer = app.pollBuffer.share(),
+    sceneBuffer = sceneBuffer,
+    paintSinkBuffer = paintSinkBuffer,
+    platformCommandsBuffer = platformCommandsBuffer,
+    a11yBuffer = a11yBuffer,
+    effectCommandsBuffer = effectCommandsBuffer,
+    presentBuffer = presentBuffer
+  )
+  HostStepResult(frame = frameResult, presentSucceeded = presentSucceeded)
+}
+
+fun cujuHostClose(host: &mut CujuHost, app: &mut CujuHostApp) {
+  if (app.handle != 0u64) {
+    val _ = host.close(app.handle)
+    app = hostAppWithHandle(app, 0u64)
+  }
+}
+
+/// Runs a complete native Cuju application loop with zero FFI boilerplate:
+/// opens the host window/headless session, restores any hot-reload state snapshot,
+/// steps & presents every frame, saves state cleanly on reload (`SIGTERM`), and closes.
+fun <M> cujuHostRun(
+  host: &mut CujuHost,
+  configuration: &CujuAppConfig,
+  initialModel: M,
+  onRestore: (&Slice<U8>) -> M?,
+  onSave: (&M, &mut Buf<U8>) -> Unit,
+  view: (&mut Ui).(&mut M) -> Unit
+): U8 = cujuHostRunWithEffects(
+  host,
+  configuration,
+  initialModel,
+  onRestore,
+  onSave,
+  onEffect = { model, event, effectQueue -> },
+  view = { model, effectQueue -> view(this, model) }
+)
+
+/// `cujuHostRun` for an app with effects (timers, HTTP, files, storage, opening a URL, notifications).
+///
+/// Both callbacks may queue work on their `EffectQueue` (`queueDelay`, `queueHttpGet`, ...) and keep the
+/// returned task id in the model. Each task ends in one `onEffect` call carrying that id, just before
+/// the next `view`; a task stopped with `queueCancel` ends in none. What happens to a notification
+/// after it is shown comes in further calls with its id. Ids stay unique across a hot
+/// reload, which runs unfinished reads and delays again and reports an unfinished write as a
+/// `TaskError` with `EFFECT_ERROR_INTERRUPTED`.
+fun <M> cujuHostRunWithEffects(
+  host: &mut CujuHost,
+  configuration: &CujuAppConfig,
+  initialModel: M,
+  onRestore: (&Slice<U8>) -> M?,
+  onSave: (&M, &mut Buf<U8>) -> Unit,
+  onEffect: (&mut M, &EffectEvent, &mut EffectQueue) -> Unit,
+  view: (&mut Ui).(&mut M, &mut EffectQueue) -> Unit
+): U8 {
+  val openedApp = cujuHostOpen(host, configuration)
+  if (openedApp == null) { return 1u8 }
+  var app = openedApp
+  var model = initialModel
+
+  val saved = cujuHostTryRestoreState(host, app)
+  if (saved != null) {
+    val snapshot = effectSessionLoad(saved)
+    if (snapshot != null) {
+      val restored = onRestore(snapshot.appState)
+      if (restored != null) {
+        model = restored
+        app = hostAppWithEffects(app, snapshot.session.share())
+      }
+    }
+  }
+
+  var exitCode = 0u8
+  var iteration = 0u64
+  while (iteration < CUJU_HOST_MAX_FRAMES) decreases (CUJU_HOST_MAX_FRAMES - iteration) {
+    iteration = iteration + 1u64
+    val next = cujuHostNextFrame(host, app)
+    when (next) {
+      is HostPollStatus.Frame -> {
+        if (!cujuHostDeliverEffects(app, next.frame, model, onEffect)) {
+          exitCode = 1u8
+          break
+        }
+        val step = cujuHostStepFrameWithEffects(host, app, next.frame) { effectQueue ->
+            view(this, model, effectQueue)
+        }
+        if (!step.presentSucceeded) {
+          exitCode = 1u8
+          break
+        }
+        if (step.frame.quitRequested) { break }
+      }
+      is HostPollStatus.Reload -> {
+        var modelOutput = Bytes()
+        onSave(model, modelOutput)
+        var stateOutput = Bytes()
+        effectSessionSave(app.effects, modelOutput, stateOutput)
+        val _ = cujuHostSaveState(host, app, stateOutput)
+        break
+      }
+      is HostPollStatus.Quit -> {
+        break
+      }
+      is HostPollStatus.Error -> {
+        exitCode = 1u8
+        break
+      }
+    }
+  }
+
+  cujuHostClose(host, app)
+  exitCode
+}
+
+// ---- Pure Clever Unit Tests & Smoke -----------------------------------------
+
+fun hostSmoke(): U32 {
+  val configuration = cujuAppConfig(
+    title = "Smoke App",
+    appId = "org.cuju.smoke",
+    width = 800u32,
+    height = 600u32,
+    minWidth = 320u32,
+    minHeight = 240u32,
+    themeMode = CujuThemeMode.Dark,
+    titleBar = CujuTitleBarStyle.Custom
+  )
+  var configurationBytes = Bytes()
+  encodeCujuAppConfig(configuration, configurationBytes)
+  val decodedConfiguration = decodeCujuAppConfig(configurationBytes)
+  if (decodedConfiguration == null) { return 0u32 }
+  if (decodedConfiguration != configuration) { return 0u32 }
+
+  val header = frameHeaderEmpty(
+    7u64,
+    RenderMode.GpuScene.discriminant | RENDER_FLAG_FORCE_FULL_REBUILD,
+    0x1122_33ffu32
+  )
+  var pollBytes = Bytes()
+  encodeHostPollPayload(header, b"in", b"ef", pollBytes)
+  val decodedPoll = decodeHostPollPayload(pollBytes)
+  if (decodedPoll == null) { return 0u32 }
+  if (decodedPoll.header != header) { return 0u32 }
+  if (decodedPoll.inputBytes != b"in") { return 0u32 }
+  if (decodedPoll.effectEventBytes != b"ef") { return 0u32 }
+
+  var model = CujuHostModel(0u64)
+  val handle = model.open(configurationBytes)
+  if (handle != 1u64) { return 0u32 }
+  val pollLength = model.pollLen(handle)
+  if (pollLength != 0u64) { return 0u32 }
+  val closeStatus = model.close(handle)
+  if (closeStatus != 0u64) { return 0u32 }
+  if (model.operationCount != 3u64) { return 0u32 }
+  1u32
+}
+
+test "CujuAppConfig roundtrip and truncation rejection" {
+  val configuration = cujuAppConfig(
+    title = "Hello Cuju",
+    appId = "org.example.hello",
+    width = 1024u32,
+    height = 768u32,
+    minWidth = 400u32,
+    minHeight = 300u32,
+    themeMode = CujuThemeMode.Dark,
+    titleBar = CujuTitleBarStyle.Custom
+  )
+  var encoded = Bytes()
+  encodeCujuAppConfig(configuration, encoded)
+  val decoded = decodeCujuAppConfig(encoded)
+  val matched =
+    if (decoded != null) {
+      decoded == configuration
+    } else {
+      false
+    }
+  check(matched)
+
+  val truncated = encoded.sub(0u64, 16u64).toBuf()
+  val bad = decodeCujuAppConfig(truncated)
+  val isBadNull = bad == null
+  check(isBadNull)
+
+  var badTitleBar = encoded.share()
+  badTitleBar.storeLe32(28u64, 99u32)
+  val badDiscriminant = decodeCujuAppConfig(badTitleBar)
+  val isBadDiscriminantNull = badDiscriminant == null
+  check(isBadDiscriminantNull)
+
+  var badThemeMode = encoded.share()
+  badThemeMode.storeLe32(24u64, 3u32)
+  val badTheme = decodeCujuAppConfig(badThemeMode)
+  val isBadThemeNull = badTheme == null
+  check(isBadThemeNull)
+}
+
+test "an app follows the desktop's theme unless it chooses one" {
+  for (choice in 0u32 until 3u32) {
+    val themeMode = CujuThemeMode.fromDiscriminant(choice)
+    val configuration = if (choice == 0u32) {
+      cujuAppConfig(title = "Themed")
+    } else {
+      cujuAppConfig(title = "Themed", themeMode = themeMode)
+    }
+    var encoded = Bytes()
+    encodeCujuAppConfig(configuration, encoded)
+    checkEq(readU32Le(encoded, 24u64) ?: 99u32, choice)
+    val decoded = decodeCujuAppConfig(encoded)
+    val kept = if (decoded != null) { decoded == configuration } else { false }
+    check(kept)
+  }
+}
+
+test "HostPollFrame roundtrip and trailing-byte rejection" {
+  val header =
+    frameHeaderEmpty(
+      42u64,
+      RenderMode.GpuScene.discriminant | RENDER_FLAG_DISABLE_MEMO,
+      0x0000_00ffu32
+    )
+  var payload = Bytes()
+  encodeHostPollPayload(header, b"input-events", b"effect-events", payload)
+  val decoded = decodeHostPollPayload(payload)
+  val matched =
+    if (decoded != null) {
+      decoded.header == header && decoded.inputBytes == b"input-events" &&
+        decoded.effectEventBytes == b"effect-events"
+    } else {
+      false
+    }
+  check(matched)
+
+  payload.push(0x99u8)
+  val bad = decodeHostPollPayload(payload)
+  val isBadNull = bad == null
+  check(isBadNull)
+}
+
+test "CujuHostModel tracks deterministic capability operations" {
+  var model = CujuHostModel(0u64)
+  val handle = model.open(b"")
+  checkEq(handle, 1u64)
+  checkEq(model.loadStateLen(handle), 0u64)
+  var output = Bytes.zeros(8u64)
+  checkEq(model.loadState(handle, output), 0u64)
+  checkEq(model.saveState(handle, b"abc"), 0u64)
+  checkEq(model.pollLen(handle), 0u64)
+  checkEq(model.pollRead(handle, output), 0u64)
+  checkEq(model.present(handle, b"frame"), 0u64)
+  checkEq(model.close(handle), 0u64)
+  checkEq(model.operationCount, 8u64)
+}
+
+test "cujuHostStepFrame draws and presents a frame" (host: &mut CujuHost) {
+  val opened = cujuHostOpen(host, cujuAppConfig(title = "Step"))
+  if (opened != null) {
+    var app = opened
+    val header = frameHeaderEmpty(1u64, RenderMode.GpuScene.discriminant, 0u32)
+    val poll = HostPollFrame(header, Bytes(), Bytes())
+    var views = 0u32
+    val step = cujuHostStepFrame(host, app, poll) {
+      views = views +% 1u32
+      paintUnderline(Rect(1.0f32, 2.0f32, 30.0f32, 4.0f32), 0xff00_00ffu32, 1.0f32)
+    }
+    check(step.presentSucceeded)
+    checkEq(views, 1u32)
+    checkEq(step.frame.header.underlineCount, 1u32)
+    check(app.sceneBuffer.len > 0u64)
+  } else {
+    check(false)
+  }
+}

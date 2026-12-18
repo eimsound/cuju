@@ -1,0 +1,256 @@
+package cuju
+
+import self.core.*
+
+// Drag payloads: text / URL / files / custom kinds, effect negotiation, filters and codec.
+
+const DRAG_EFFECT_NONE: U32 = 0u32
+const DRAG_EFFECT_COPY: U32 = 1u32
+const DRAG_EFFECT_MOVE: U32 = 2u32
+const DRAG_EFFECT_LINK: U32 = 4u32
+const DRAG_EFFECT_ALL: U32 = 7u32
+
+const DRAG_KIND_TEXT: U32 = 1u32
+const DRAG_KIND_URL: U32 = 2u32
+const DRAG_KIND_FILES: U32 = 4u32
+const DRAG_KIND_CUSTOM: U32 = 8u32
+const DRAG_KIND_ALL: U32 = 15u32
+
+/// Resolves the negotiated drag-and-drop effect from source `allowedEffects`,
+/// target `acceptedEffects`, and keyboard modifiers (Ctrl -> Copy, Shift -> Move, Alt -> Link).
+@noabort
+fun dragResolveEffect(allowedEffects: U32, acceptedEffects: U32, modifiers: U32): U32 {
+  val common = allowedEffects & acceptedEffects & DRAG_EFFECT_ALL
+  if (common == DRAG_EFFECT_NONE) {
+    DRAG_EFFECT_NONE
+  } else if ((modifiers & MOD_ALT) != 0u32 && (common & DRAG_EFFECT_LINK) != 0u32) {
+    DRAG_EFFECT_LINK
+  } else if ((modifiers & MOD_SHIFT) != 0u32 && (common & DRAG_EFFECT_MOVE) != 0u32) {
+    DRAG_EFFECT_MOVE
+  } else if (
+    (modifiers & (MOD_CONTROL | MOD_META)) != 0u32 && (common & DRAG_EFFECT_COPY) != 0u32
+  ) {
+    DRAG_EFFECT_COPY
+  } else if ((common & DRAG_EFFECT_COPY) != 0u32) {
+    DRAG_EFFECT_COPY
+  } else if ((common & DRAG_EFFECT_MOVE) != 0u32) {
+    DRAG_EFFECT_MOVE
+  } else if ((common & DRAG_EFFECT_LINK) != 0u32) {
+    DRAG_EFFECT_LINK
+  } else {
+    DRAG_EFFECT_NONE
+  }
+}
+
+@derive(Eq, Show)
+enum DragPayloadKind: U8 {
+  Text = 1,
+  Url = 2,
+  Files = 3,
+  Custom = 4
+}
+
+@noabort
+fun dragPayloadKindBit(kind: DragPayloadKind): U32 = when (kind) {
+  DragPayloadKind.Text -> DRAG_KIND_TEXT
+  DragPayloadKind.Url -> DRAG_KIND_URL
+  DragPayloadKind.Files -> DRAG_KIND_FILES
+  DragPayloadKind.Custom -> DRAG_KIND_CUSTOM
+}
+
+@noabort
+fun dragPayloadKindAccepted(kind: DragPayloadKind, acceptedKindsMask: U32): Bool =
+  (dragPayloadKindBit(kind) & acceptedKindsMask) != 0u32
+
+enum DragDropPayload {
+  Text(val text: String),
+  Url(val url: String, val title: String),
+  Files(val paths: Buf<String>),
+  Custom(val mime: String, val bytes: Bytes)
+}
+
+fun dragPayloadKind(payload: &DragDropPayload): DragPayloadKind = when (payload) {
+  is DragDropPayload.Text -> DragPayloadKind.Text
+  is DragDropPayload.Url -> DragPayloadKind.Url
+  is DragDropPayload.Files -> DragPayloadKind.Files
+  is DragDropPayload.Custom -> DragPayloadKind.Custom
+}
+
+fun dragPayloadCopy(payload: &DragDropPayload): DragDropPayload = when (payload) {
+  is DragDropPayload.Text -> DragDropPayload.Text(payload.text.share())
+  is DragDropPayload.Url -> DragDropPayload.Url(payload.url.share(), payload.title.share())
+  is DragDropPayload.Files -> {
+    var output = Buf<String>.withCapacity(payload.paths.len)
+    for (i in 0u64 until payload.paths.len) {
+      val path = payload.paths.get(i)
+      if (path != null) { output.push(path) }
+    }
+    DragDropPayload.Files(output)
+  }
+  is DragDropPayload.Custom ->
+    DragDropPayload.Custom(payload.mime.share(), dskCopyBytes(payload.bytes))
+}
+
+fun dragPayloadEq(left: &DragDropPayload, right: &DragDropPayload): Bool = when (left) {
+  is DragDropPayload.Text -> when (right) {
+    is DragDropPayload.Text -> left.text == right.text
+    else -> false
+  }
+  is DragDropPayload.Url -> when (right) {
+    is DragDropPayload.Url -> left.url == right.url && left.title == right.title
+    else -> false
+  }
+  is DragDropPayload.Files -> when (right) {
+    is DragDropPayload.Files -> {
+      if (left.paths.len != right.paths.len) {
+        false
+      } else {
+        var equal = true
+        for (i in 0u64 until left.paths.len) {
+          val leftPathOption = left.paths.get(i)
+          val rightPathOption = right.paths.get(i)
+          if (leftPathOption == null || rightPathOption == null) {
+            equal = false
+            break
+          }
+          val leftPath = leftPathOption
+          val rightPath = rightPathOption
+          if (leftPath != rightPath) {
+            equal = false
+            break
+          }
+        }
+        equal
+      }
+    }
+    else -> false
+  }
+  is DragDropPayload.Custom -> when (right) {
+    is DragDropPayload.Custom -> left.mime == right.mime && dskBytesEq(left.bytes, right.bytes)
+    else -> false
+  }
+}
+
+fun dragPayloadSummary(payload: &DragDropPayload): String = when (payload) {
+  is DragDropPayload.Text -> payload.text.share()
+  is DragDropPayload.Url ->
+    if (payload.title.len > 0u64) { payload.title.share() } else { payload.url.share() }
+  is DragDropPayload.Files -> {
+    val count = payload.paths.len.truncU32()
+    if (count == 1u32) {
+      val first = payload.paths.get(0u64) ?: "1 file"
+      first
+    } else {
+      "$count files"
+    }
+  }
+  is DragDropPayload.Custom -> payload.mime.share()
+}
+
+fun dragPayloadMatchesFilter(
+  payload: &DragDropPayload,
+  acceptedKindsMask: U32,
+  requiredCustomMime: &String
+): Bool {
+  val kind = dragPayloadKind(payload)
+  if (!dragPayloadKindAccepted(kind, acceptedKindsMask)) { return false }
+  if (kind == DragPayloadKind.Custom && requiredCustomMime.len > 0u64) {
+    when (payload) {
+      is DragDropPayload.Custom -> payload.mime == requiredCustomMime
+      else -> false
+    }
+  } else {
+    true
+  }
+}
+
+fun encodeDragDropPayload(output: &mut Buf<U8>, payload: &DragDropPayload) {
+  writeU32Le(output, DESKTOP_DRAG_MAGIC)
+  writeU32Le(output, DESKTOP_WIRE_VERSION)
+  val kind = dragPayloadKind(payload)
+  writeU8(output, kind.discriminant)
+  when (payload) {
+    is DragDropPayload.Text -> dskWriteString(output, payload.text)
+    is DragDropPayload.Url -> {
+      dskWriteString(output, payload.url)
+      dskWriteString(output, payload.title)
+    }
+    is DragDropPayload.Files -> {
+      writeU32Le(output, payload.paths.len.truncU32())
+      for (i in 0u64 until payload.paths.len) {
+        val path = payload.paths.get(i)
+        if (path != null) { dskWriteString(output, path) }
+      }
+    }
+    is DragDropPayload.Custom -> {
+      dskWriteString(output, payload.mime)
+      writeBytesPrefixed(output, payload.bytes)
+    }
+  }
+}
+
+fun decodeDragDropPayload(bytes: &Bytes, offset: U64 = 0u64): DragDropPayload? {
+  var cursor = offset
+  val limit = bytes.len
+  val magic = dskReadU32(bytes, cursor, limit) ?: return null
+  val version = dskReadU32(bytes, cursor, limit) ?: return null
+  if (!desktopWireHeaderValid(magic, DESKTOP_DRAG_MAGIC, version)) { return null }
+  val kindByte = dskReadU8(bytes, cursor, limit) ?: return null
+  val kind = DragPayloadKind.fromDiscriminant(kindByte) ?: return null
+  val result: DragDropPayload = when (kind) {
+    DragPayloadKind.Text -> {
+      val text = dskReadString(bytes, cursor, limit) ?: return null
+      DragDropPayload.Text(text)
+    }
+    DragPayloadKind.Url -> {
+      val url = dskReadString(bytes, cursor, limit) ?: return null
+      val title = dskReadString(bytes, cursor, limit) ?: return null
+      DragDropPayload.Url(url, title)
+    }
+    DragPayloadKind.Files -> {
+      val countU32 = dskReadU32(bytes, cursor, limit) ?: return null
+      if (countU32 > DESKTOP_MAX_ITEMS) { return null }
+      val count = countU32.toU64()
+      if (count > (limit -% cursor) / 4u64) { return null }
+      var paths = Buf<String>.withCapacity(count)
+      for (_ in 0u64 until count) {
+        val path = dskReadString(bytes, cursor, limit) ?: return null
+        paths.push(path)
+      }
+      DragDropPayload.Files(paths)
+    }
+    DragPayloadKind.Custom -> {
+      val mime = dskReadString(bytes, cursor, limit) ?: return null
+      val dataBytes = dskReadBytes(bytes, cursor, limit) ?: return null
+      DragDropPayload.Custom(mime, dataBytes)
+    }
+  }
+  if (cursor != limit) { return null }
+  Some(result)
+}
+
+law dragResolveEffect_subset_of_common(allowed: U32, accepted: U32, modifiers: U32):
+  {
+    val resolved = dragResolveEffect(allowed, accepted, modifiers)
+    (resolved & allowed & accepted & DRAG_EFFECT_ALL) == resolved
+  }
+  proof by bv
+
+law dragResolveEffect_zero_when_disjoint(allowed: U32, accepted: U32, modifiers: U32):
+  (allowed & accepted & DRAG_EFFECT_ALL) != 0u32 ||
+  dragResolveEffect(allowed, accepted, modifiers) == DRAG_EFFECT_NONE
+  proof by bv
+
+law dragPayloadKindAccepted_all_accepts():
+  dragPayloadKindAccepted(DragPayloadKind.Text, DRAG_KIND_ALL) &&
+  dragPayloadKindAccepted(DragPayloadKind.Url, DRAG_KIND_ALL) &&
+  dragPayloadKindAccepted(DragPayloadKind.Files, DRAG_KIND_ALL) &&
+  dragPayloadKindAccepted(DragPayloadKind.Custom, DRAG_KIND_ALL)
+  proof by simp
+
+law dragPayloadKindAccepted_none_rejects():
+  !dragPayloadKindAccepted(DragPayloadKind.Text, 0u32) &&
+  !dragPayloadKindAccepted(DragPayloadKind.Url, 0u32) &&
+  !dragPayloadKindAccepted(DragPayloadKind.Files, 0u32) &&
+  !dragPayloadKindAccepted(DragPayloadKind.Custom, 0u32)
+  proof by simp

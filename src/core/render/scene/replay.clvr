@@ -1,0 +1,618 @@
+package cuju
+
+import self.core.foundation.*
+
+// Replaying a recorded span from the previous frame, shifted and remapped into the new scene.
+
+/// Where a span is being replayed to: the offset plus the clip, layer and vertex remapping.
+private data ReplayTarget(
+  val span: PrimitiveSpan,
+  val destinationClipBase: U32,
+  val destinationVertexBase: U32,
+  val dx: F32,
+  val dy: F32,
+  val clipId: U32,
+  val layerId: U32
+)
+
+/// Offscreen sub-layers inside the span and their freshly allocated ids, index by index.
+private data ReplayLayerMap(val oldIds: Buf<U32>, val newIds: Buf<U32>)
+
+/// One value per primitive of the span, bucket by bucket.
+private data ReplayBuckets(
+  val shadows: Buf<U32>,
+  val quads: Buf<U32>,
+  val underlines: Buf<U32>,
+  val monochromeSprites: Buf<U32>,
+  val polychromeSprites: Buf<U32>,
+  val layers: Buf<U32>,
+  val pathFills: Buf<U32>
+)
+
+/// Re-emits the primitives `span` covers in `previous` into `destination`, offset by `(dx, dy)`. Clips and
+/// offscreen layers inside the span get new ids; everything else falls under `newClipId` and
+/// `newLayerId`. Cross-primitive z-order is preserved, and so is each primitive's position inside
+/// the span, so spans nested in it can be moved along. Returns the span in `destination`.
+fun sceneReplaySpan(
+  previous: &GpuScene,
+  span: PrimitiveSpan,
+  destination: &mut GpuScene,
+  dx: F32,
+  dy: F32,
+  newClipId: U32,
+  newLayerId: U32
+): PrimitiveSpan {
+  val outputStart = sceneBeginSpan(destination)
+  val target = ReplayTarget(
+    span = span,
+    destinationClipBase = outputStart.clipStart,
+    destinationVertexBase = outputStart.pathVertStart,
+    dx = dx,
+    dy = dy,
+    clipId = newClipId,
+    layerId = newLayerId
+  )
+  replayClips(previous, destination, target)
+  replayPathVertices(previous, destination, span)
+  val layerMap = replayAllocLayers(previous, span, destination)
+  val orders =
+    replayAllocOrders(previous, replayDrawOrder(previous, span), destination, target, layerMap)
+  replayPrimitives(previous, orders, destination, target, layerMap)
+  sceneEndSpan(destination, outputStart)
+}
+
+private fun shiftBitsF32(bits: U32, delta: F32): U32 =
+  if (delta == 0.0f32) { bits } else { f32ToBits(bitsToF32(bits) + delta) }
+
+private fun remapOverlayClipId(oldClip: U32, target: &ReplayTarget, deeperOverlay: Bool): U32 =
+  if (oldClip >= target.span.clipStart && oldClip < target.span.clipEnd) {
+    target.destinationClipBase +% (oldClip -% target.span.clipStart)
+  } else if (deeperOverlay) {
+    SCENE_CLIP_ROOT
+  } else {
+    target.clipId
+  }
+
+private fun remapLayerId(oldLayer: U32, map: &ReplayLayerMap, fallbackLayer: U32): U32 {
+  val count = if (map.oldIds.len < map.newIds.len) { map.oldIds.len } else { map.newIds.len }
+  for (i in 0u64 until count) {
+    if (map.oldIds[i] == oldLayer) {
+      return map.newIds[i]
+    }
+  }
+  fallbackLayer
+}
+
+private fun replayClips(previous: &GpuScene, destination: &mut GpuScene, target: &ReplayTarget) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val clipEnd = minU32(target.span.clipEnd, previous.clips.len.truncU32())
+  for (i in target.span.clipStart.toU64() until clipEnd.toU64()) {
+    val clip = previous.clips[i]
+    val shape = previous.clipShapes.get(i) ?: ClipShape(target.clipId, clipCmdBounds(clip))
+    val bounds = shape.bounds
+    val deeperOverlay = sceneOverlayBucket(shape.overlayDepth) > currentBucket
+    val replayedBounds = if (deeperOverlay) {
+      bounds
+    } else {
+      Rect(bounds.x + target.dx, bounds.y + target.dy, bounds.width, bounds.height)
+    }
+    sceneAppendClip(
+      destination,
+      clip,
+      ClipShape(
+        remapOverlayClipId(shape.around, target, deeperOverlay),
+        replayedBounds,
+        shape.overlayDepth
+      )
+    )
+  }
+}
+
+/// PathVertex.(x, y) are local offsets relative to PathFillCmd.bounds.(x, y): do NOT add (dx, dy).
+private fun replayPathVertices(
+  previous: &GpuScene,
+  destination: &mut GpuScene,
+  span: &PrimitiveSpan
+) {
+  val end = minU32(span.pathVertEnd, previous.pathVertices.len.truncU32())
+  for (i in span.pathVertStart.toU64() until end.toU64()) {
+    destination.pathVertices.push(previous.pathVertices[i])
+  }
+}
+
+private fun sceneContainsU32(buffer: &Buf<U32>, target: U32): Bool {
+  for (i in 0u64 until buffer.len) {
+    if (buffer[i] == target) { return true }
+  }
+  false
+}
+
+/// Finds the offscreen sub-layers referenced by LayerCmd.source and allocates their ids in ascending
+/// source order, so nested offscreen layer ordering (inner > outer) is preserved.
+private fun replayAllocLayers(
+  previous: &GpuScene,
+  span: &PrimitiveSpan,
+  destination: &mut GpuScene
+): ReplayLayerMap {
+  val layerEnd = minU32(span.layerEnd, previous.layers.len.truncU32())
+  var oldIds = Buf<U32>()
+  for (i in span.layerStart.toU64() until layerEnd.toU64()) {
+    val sourceId = previous.layers[i].source
+    if (sourceId != SCENE_LAYER_ROOT && !sceneContainsU32(oldIds, sourceId)) {
+      oldIds.push(sourceId)
+    }
+  }
+  sceneSortU32(oldIds)
+  var newIds = Buf<U32>.withCapacity(oldIds.len)
+  for (_ in 0u64 until oldIds.len) {
+    newIds.push(sceneAllocLayerId(destination))
+  }
+  ReplayLayerMap(oldIds, newIds)
+}
+
+/// Indices of `primitives[start, end)` stably sorted by `drawsBefore`.
+private fun <T> replaySortedIds(
+  primitives: &Buf<T>,
+  start: U32,
+  spanEnd: U32,
+  drawsBefore: (&T, &T) -> Bool
+): Buf<U32> {
+  val end = minU32(spanEnd, primitives.len.truncU32())
+  var ids = Buf<U32>.withCapacity(sceneSpanLen(start, end).toU64())
+  for (i in start.toU64() until end.toU64()) {
+    ids.push(i.truncU32())
+  }
+  for (i in 1u64 until ids.len) {
+    val current = ids[i]
+    var j = i
+    while (
+      j > 0u64 && drawsBefore(primitives[current.toU64()], primitives[ids[j - 1u64].toU64()])
+    ) decreases (j) {
+      ids[j] = ids[j - 1u64]
+      j = j - 1u64
+    }
+    ids[j] = current
+  }
+  ids
+}
+
+/// Source indices of every bucket, sorted by their original (layer, order) so the merge works even
+/// when `previous` contains interleaved sub-layers prior to `sceneSortByLayerAndOrder`.
+private fun replayDrawOrder(previous: &GpuScene, span: &PrimitiveSpan): ReplayBuckets {
+  val shadows =
+    replaySortedIds(previous.shadows, span.shadowStart, span.shadowEnd) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  val quads = replaySortedIds(previous.quads, span.quadStart, span.quadEnd) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  val underlines =
+    replaySortedIds(previous.underlines, span.underlineStart, span.underlineEnd) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  val monochromeSprites =
+    replaySortedIds(previous.monoSprites, span.monoStart, span.monoEnd) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  val polychromeSprites =
+    replaySortedIds(previous.polySprites, span.polyStart, span.polyEnd) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  val layers = replaySortedIds(previous.layers, span.layerStart, span.layerEnd) { first, second ->
+      primKeyLt(first.layer, first.order, second.layer, second.order)
+  }
+  val pathFills =
+    replaySortedIds(previous.pathFills, span.pathFillStart, span.pathFillEnd) { first, second ->
+        primKeyLt(first.layer, first.order, second.layer, second.order)
+    }
+  ReplayBuckets(shadows, quads, underlines, monochromeSprites, polychromeSprites, layers, pathFills)
+}
+
+/// Keeps the candidate that draws first; on equal keys the earlier offer wins.
+private fun replayOffer(
+  bestKind: &mut PrimRank?,
+  bestLayer: &mut U32,
+  bestOrder: &mut U32,
+  kind: PrimRank,
+  layer: U32,
+  order: U32
+) {
+  if (bestKind == null || primKeyLt(layer, order, bestLayer, bestOrder)) {
+    bestKind = Some(kind)
+    bestLayer = layer
+    bestOrder = order
+  }
+}
+
+private fun replayZeros(count: U64): Buf<U32> {
+  var output = Buf<U32>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    output.push(0u32)
+  }
+  output
+}
+
+/// Stores the order of the primitive next in line in its bucket and steps to the following one.
+private fun replayTakeOrder(
+  orders: &mut Buf<U32>,
+  ids: &Buf<U32>,
+  position: &mut U64,
+  spanStart: U32,
+  order: U32
+) {
+  val slotIndex = (ids[position] -% spanStart).toU64()
+  position = position +% 1u64
+  if (slotIndex < orders.len) { orders[slotIndex] = order }
+}
+
+/// New draw order of every primitive, by its position in the span: a 7-way merge of the buckets in
+/// their original (layer, order) sequence, which keeps cross-primitive z-order.
+private fun replayAllocOrders(
+  previous: &GpuScene,
+  ids: &ReplayBuckets,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+): ReplayBuckets {
+  var orders = ReplayBuckets(
+    replayZeros(ids.shadows.len),
+    replayZeros(ids.quads.len),
+    replayZeros(ids.underlines.len),
+    replayZeros(ids.monochromeSprites.len),
+    replayZeros(ids.polychromeSprites.len),
+    replayZeros(ids.layers.len),
+    replayZeros(ids.pathFills.len)
+  )
+  var shadowPosition = 0u64
+  var quadPosition = 0u64
+  var underlinePosition = 0u64
+  var monochromePosition = 0u64
+  var polychromePosition = 0u64
+  var layerPosition = 0u64
+  var pathFillPosition = 0u64
+  var remaining =
+    ids.shadows.len +% ids.quads.len +% ids.underlines.len +% ids.monochromeSprites.len +%
+    ids.polychromeSprites.len +% ids.layers.len +% ids.pathFills.len
+  while (remaining > 0u64) decreases (remaining) {
+    var kind: PrimRank? = null
+    var layer = 0xffff_ffffu32
+    var order = 0xffff_ffffu32
+    if (shadowPosition < ids.shadows.len) {
+      val index = ids.shadows[shadowPosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.Shadow,
+        previous.shadows[index].layer,
+        previous.shadows[index].order
+      )
+    }
+    if (quadPosition < ids.quads.len) {
+      val index = ids.quads[quadPosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.Quad,
+        previous.quads[index].layer,
+        previous.quads[index].order
+      )
+    }
+    if (underlinePosition < ids.underlines.len) {
+      val index = ids.underlines[underlinePosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.Underline,
+        previous.underlines[index].layer,
+        previous.underlines[index].order
+      )
+    }
+    if (monochromePosition < ids.monochromeSprites.len) {
+      val index = ids.monochromeSprites[monochromePosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.MonoSprite,
+        previous.monoSprites[index].layer,
+        previous.monoSprites[index].order
+      )
+    }
+    if (polychromePosition < ids.polychromeSprites.len) {
+      val index = ids.polychromeSprites[polychromePosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.PolySprite,
+        previous.polySprites[index].layer,
+        previous.polySprites[index].order
+      )
+    }
+    if (layerPosition < ids.layers.len) {
+      val index = ids.layers[layerPosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.Layer,
+        previous.layers[index].layer,
+        previous.layers[index].order
+      )
+    }
+    if (pathFillPosition < ids.pathFills.len) {
+      val index = ids.pathFills[pathFillPosition].toU64()
+      replayOffer(
+        kind,
+        layer,
+        order,
+        PrimRank.PathFill,
+        previous.pathFills[index].layer,
+        previous.pathFills[index].order
+      )
+    }
+    val next = kind ?: break
+    val allocatedOrder =
+      sceneAllocOrder(destination, remapLayerId(layer, map, target.layerId), next)
+    val span = target.span
+    when (next) {
+      PrimRank.Shadow ->
+        replayTakeOrder(
+          orders.shadows,
+          ids.shadows,
+          shadowPosition,
+          span.shadowStart,
+          allocatedOrder
+        )
+      PrimRank.Quad ->
+        replayTakeOrder(orders.quads, ids.quads, quadPosition, span.quadStart, allocatedOrder)
+      PrimRank.Underline -> replayTakeOrder(
+        orders.underlines,
+        ids.underlines,
+        underlinePosition,
+        span.underlineStart,
+        allocatedOrder
+      )
+      PrimRank.MonoSprite -> replayTakeOrder(
+        orders.monochromeSprites,
+        ids.monochromeSprites,
+        monochromePosition,
+        span.monoStart,
+        allocatedOrder
+      )
+      PrimRank.PolySprite -> replayTakeOrder(
+        orders.polychromeSprites,
+        ids.polychromeSprites,
+        polychromePosition,
+        span.polyStart,
+        allocatedOrder
+      )
+      PrimRank.Layer ->
+        replayTakeOrder(orders.layers, ids.layers, layerPosition, span.layerStart, allocatedOrder)
+      PrimRank.PathFill -> replayTakeOrder(
+        orders.pathFills,
+        ids.pathFills,
+        pathFillPosition,
+        span.pathFillStart,
+        allocatedOrder
+      )
+    }
+    remaining = remaining - 1u64
+  }
+  orders
+}
+
+private fun replayPrimitives(
+  previous: &GpuScene,
+  orders: &ReplayBuckets,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  replayShadows(previous, orders.shadows, destination, target, map)
+  replayQuads(previous, orders.quads, destination, target, map)
+  replayUnderlines(previous, orders.underlines, destination, target, map)
+  replayMonoSprites(previous, orders.monochromeSprites, destination, target, map)
+  replayPolySprites(previous, orders.polychromeSprites, destination, target, map)
+  replayLayers(previous, orders.layers, destination, target, map)
+  replayPathFills(previous, orders.pathFills, destination, target, map)
+}
+
+private fun replayShadows(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.shadowStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val shadow = previous.shadows[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(shadow.layer, shadow.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(shadow.layer, map, target.layerId)
+    destination.shadows.push(
+      shadow.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(shadow.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        boundsX = shiftBitsF32(shadow.boundsX, dx),
+        boundsY = shiftBitsF32(shadow.boundsY, dy),
+        shadowX = shiftBitsF32(shadow.shadowX, dx),
+        shadowY = shiftBitsF32(shadow.shadowY, dy)
+      )
+    )
+  }
+}
+
+private fun replayQuads(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.quadStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val quad = previous.quads[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(quad.layer, quad.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(quad.layer, map, target.layerId)
+    destination.quads.push(
+      quad.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(quad.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        boundsX = shiftBitsF32(quad.boundsX, dx),
+        boundsY = shiftBitsF32(quad.boundsY, dy)
+      )
+    )
+  }
+}
+
+private fun replayUnderlines(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.underlineStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val underline = previous.underlines[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(underline.layer, underline.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(underline.layer, map, target.layerId)
+    destination.underlines.push(
+      underline.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(underline.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        boundsX = shiftBitsF32(underline.boundsX, dx),
+        boundsY = shiftBitsF32(underline.boundsY, dy)
+      )
+    )
+  }
+}
+
+private fun replayMonoSprites(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.monoStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val sprite = previous.monoSprites[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(sprite.layer, sprite.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(sprite.layer, map, target.layerId)
+    destination.monoSprites.push(
+      sprite.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(sprite.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        boundsX = shiftBitsF32(sprite.boundsX, dx),
+        boundsY = shiftBitsF32(sprite.boundsY, dy)
+      )
+    )
+  }
+}
+
+private fun replayPolySprites(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.polyStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val sprite = previous.polySprites[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(sprite.layer, sprite.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(sprite.layer, map, target.layerId)
+    destination.polySprites.push(
+      sprite.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(sprite.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        boundsX = shiftBitsF32(sprite.boundsX, dx),
+        boundsY = shiftBitsF32(sprite.boundsY, dy)
+      )
+    )
+  }
+}
+
+private fun replayLayers(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.layerStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val layer = previous.layers[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(layer.layer, layer.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(layer.layer, map, target.layerId)
+    destination.layers.push(
+      layer.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(layer.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        source = remapLayerId(layer.source, map, layer.source),
+        boundsX = shiftBitsF32(layer.boundsX, dx),
+        boundsY = shiftBitsF32(layer.boundsY, dy),
+        contentBoundsX = shiftBitsF32(layer.contentBoundsX, dx),
+        contentBoundsY = shiftBitsF32(layer.contentBoundsY, dy)
+      )
+    )
+  }
+}
+
+private fun replayPathFills(
+  previous: &GpuScene,
+  orders: &Buf<U32>,
+  destination: &mut GpuScene,
+  target: &ReplayTarget,
+  map: &ReplayLayerMap
+) {
+  val currentBucket = sceneOverlayBucket(destination.overlayDepth)
+  val start = target.span.pathFillStart.toU64()
+  for (i in 0u64 until orders.len) {
+    val pathFill = previous.pathFills[start + i]
+    val deeperOverlay = isDeeperOverlayPrimitive(pathFill.layer, pathFill.order, currentBucket)
+    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
+    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val destinationLayer = remapLayerId(pathFill.layer, map, target.layerId)
+    destination.pathFills.push(
+      pathFill.copy(
+        order = orders[i],
+        clip = remapOverlayClipId(pathFill.clip, target, deeperOverlay),
+        layer = destinationLayer,
+        boundsX = shiftBitsF32(pathFill.boundsX, dx),
+        boundsY = shiftBitsF32(pathFill.boundsY, dy),
+        vertexStart =
+          target.destinationVertexBase +% (pathFill.vertexStart -% target.span.pathVertStart)
+      )
+    )
+  }
+}

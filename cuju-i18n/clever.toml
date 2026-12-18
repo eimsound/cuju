@@ -1,0 +1,6 @@
+[package]
+name = "cuju.i18n"
+
+[deps]
+cuju = { path = ".." }
+i18n = { path = "../../clever-i18n/runtime" }

@@ -1,0 +1,332 @@
+package cuju.wayland.clever
+
+// FrameHit wire values matching cuju_platform::FrameHit (#[repr(u8)]).
+const FRAME_HIT_CLIENT: U32 = 0u32
+const FRAME_HIT_CAPTION: U32 = 1u32
+const FRAME_HIT_CLOSE: U32 = 2u32
+const FRAME_HIT_MAXIMIZE: U32 = 3u32
+const FRAME_HIT_MINIMIZE: U32 = 4u32
+const FRAME_HIT_RESIZE_N: U32 = 5u32
+const FRAME_HIT_RESIZE_S: U32 = 6u32
+const FRAME_HIT_RESIZE_E: U32 = 7u32
+const FRAME_HIT_RESIZE_W: U32 = 8u32
+const FRAME_HIT_RESIZE_NE: U32 = 9u32
+const FRAME_HIT_RESIZE_NW: U32 = 10u32
+const FRAME_HIT_RESIZE_SE: U32 = 11u32
+const FRAME_HIT_RESIZE_SW: U32 = 12u32
+
+// CursorShape wire values matching cuju_platform::CursorShape (#[repr(u32)]).
+const CURSOR_SHAPE_NONE: U32 = 0xffff_ffffu32
+const CURSOR_SHAPE_RESIZE_N: U32 = 10u32
+const CURSOR_SHAPE_RESIZE_S: U32 = 11u32
+const CURSOR_SHAPE_RESIZE_E: U32 = 12u32
+const CURSOR_SHAPE_RESIZE_W: U32 = 13u32
+const CURSOR_SHAPE_RESIZE_NE: U32 = 14u32
+const CURSOR_SHAPE_RESIZE_NW: U32 = 15u32
+const CURSOR_SHAPE_RESIZE_SE: U32 = 16u32
+const CURSOR_SHAPE_RESIZE_SW: U32 = 17u32
+
+// Wayland xdg_toplevel::resize_edge values.
+const XDG_RESIZE_EDGE_NONE: U32 = 0u32
+const XDG_RESIZE_EDGE_TOP: U32 = 1u32
+const XDG_RESIZE_EDGE_BOTTOM: U32 = 2u32
+const XDG_RESIZE_EDGE_LEFT: U32 = 4u32
+const XDG_RESIZE_EDGE_TOP_LEFT: U32 = 5u32
+const XDG_RESIZE_EDGE_BOTTOM_LEFT: U32 = 6u32
+const XDG_RESIZE_EDGE_RIGHT: U32 = 8u32
+const XDG_RESIZE_EDGE_TOP_RIGHT: U32 = 9u32
+const XDG_RESIZE_EDGE_BOTTOM_RIGHT: U32 = 10u32
+
+// PointerButton wire values matching cuju_platform::PointerButton (#[repr(u32)]).
+const POINTER_BTN_PRIMARY: U32 = 1u32
+const POINTER_BTN_SECONDARY: U32 = 2u32
+
+// WindowState wire values matching cuju_platform::WindowState (#[repr(u8)]).
+const WINDOW_STATE_NORMAL: U32 = 0u32
+const WINDOW_STATE_MAXIMIZED: U32 = 2u32
+
+// WindowActionKind wire values matching cuju_platform::WindowActionKind (#[repr(u32)]).
+const WINDOW_ACTION_NONE: U32 = 0xffff_ffffu32
+const WINDOW_ACTION_CLOSE: U32 = 0u32
+const WINDOW_ACTION_MINIMIZE: U32 = 1u32
+const WINDOW_ACTION_MAXIMIZE: U32 = 2u32
+const WINDOW_ACTION_RESTORE: U32 = 3u32
+
+// CSD pointer-down command kinds returned to Rust for Wayland proxy dispatch.
+const CSD_DOWN_ACTION_NONE: U32 = 0u32
+const CSD_DOWN_ACTION_TOGGLE_STATE: U32 = 1u32
+const CSD_DOWN_ACTION_BEGIN_DRAG: U32 = 2u32
+const CSD_DOWN_ACTION_BEGIN_RESIZE: U32 = 3u32
+const CSD_DOWN_ACTION_SHOW_WINDOW_MENU: U32 = 4u32
+
+// Maps a FrameHit value to a CursorShape wire value, or CURSOR_SHAPE_NONE when not a resize edge.
+fun csd_frame_hit_to_cursor_shape(hit: U32): U32 {
+  when (hit) {
+    FRAME_HIT_RESIZE_N -> CURSOR_SHAPE_RESIZE_N
+    FRAME_HIT_RESIZE_S -> CURSOR_SHAPE_RESIZE_S
+    FRAME_HIT_RESIZE_E -> CURSOR_SHAPE_RESIZE_E
+    FRAME_HIT_RESIZE_W -> CURSOR_SHAPE_RESIZE_W
+    FRAME_HIT_RESIZE_NE -> CURSOR_SHAPE_RESIZE_NE
+    FRAME_HIT_RESIZE_NW -> CURSOR_SHAPE_RESIZE_NW
+    FRAME_HIT_RESIZE_SE -> CURSOR_SHAPE_RESIZE_SE
+    FRAME_HIT_RESIZE_SW -> CURSOR_SHAPE_RESIZE_SW
+    else -> CURSOR_SHAPE_NONE
+  }
+}
+
+// Maps a FrameHit value to an xdg_toplevel::resize_edge constant, or XDG_RESIZE_EDGE_NONE (0).
+fun csd_frame_hit_to_resize_edge(hit: U32): U32 {
+  when (hit) {
+    FRAME_HIT_RESIZE_N -> XDG_RESIZE_EDGE_TOP
+    FRAME_HIT_RESIZE_S -> XDG_RESIZE_EDGE_BOTTOM
+    FRAME_HIT_RESIZE_W -> XDG_RESIZE_EDGE_LEFT
+    FRAME_HIT_RESIZE_E -> XDG_RESIZE_EDGE_RIGHT
+    FRAME_HIT_RESIZE_NW -> XDG_RESIZE_EDGE_TOP_LEFT
+    FRAME_HIT_RESIZE_SW -> XDG_RESIZE_EDGE_BOTTOM_LEFT
+    FRAME_HIT_RESIZE_NE -> XDG_RESIZE_EDGE_TOP_RIGHT
+    FRAME_HIT_RESIZE_SE -> XDG_RESIZE_EDGE_BOTTOM_RIGHT
+    else -> XDG_RESIZE_EDGE_NONE
+  }
+}
+
+// Validates an xdg_toplevel::resize_edge flag value, returning the edge or XDG_RESIZE_EDGE_NONE (0).
+fun csd_validate_resize_edge(edgeFlags: U32): U32 {
+  when (edgeFlags) {
+    XDG_RESIZE_EDGE_TOP,
+    XDG_RESIZE_EDGE_BOTTOM,
+    XDG_RESIZE_EDGE_LEFT,
+    XDG_RESIZE_EDGE_TOP_LEFT,
+    XDG_RESIZE_EDGE_BOTTOM_LEFT,
+    XDG_RESIZE_EDGE_RIGHT,
+    XDG_RESIZE_EDGE_TOP_RIGHT,
+    XDG_RESIZE_EDGE_BOTTOM_RIGHT -> edgeFlags
+    else -> XDG_RESIZE_EDGE_NONE
+  }
+}
+
+// Resolves the window action triggered by releasing a CSD frame button.
+fun csd_frame_button_action(windowState: U32, buttonHit: U32): U32 {
+  when (buttonHit) {
+    FRAME_HIT_CLOSE -> WINDOW_ACTION_CLOSE
+    FRAME_HIT_MINIMIZE -> WINDOW_ACTION_MINIMIZE
+    FRAME_HIT_MAXIMIZE ->
+      if (windowState == WINDOW_STATE_MAXIMIZED) {
+        WINDOW_ACTION_RESTORE
+      } else {
+        WINDOW_ACTION_MAXIMIZE
+      }
+    else -> WINDOW_ACTION_NONE
+  }
+}
+
+// Computes whether a pointer move over `hit` requires updating the CSD resize-cursor override.
+fun csd_route_pointer_move(
+  hit: U32,
+  hasPreviousCursor: U32,
+  previousCursor: U32
+): CsdMoveDecision {
+  val target = csd_frame_hit_to_cursor_shape(hit)
+  val hasTarget = if (target != CURSOR_SHAPE_NONE) { 1u32 } else { 0u32 }
+  val previousPresent = if (hasPreviousCursor != 0u32) { 1u32 } else { 0u32 }
+  val changed =
+    if (hasTarget != previousPresent) {
+      1u32
+    } else if (hasTarget != 0u32 && target != previousCursor) {
+      1u32
+    } else {
+      0u32
+    }
+  CsdMoveDecision(changed, hasTarget, if (hasTarget != 0u32) { target } else { 0u32 })
+}
+
+// Pure CSD routing decision for PointerDown.
+fun csd_route_pointer_down(
+  hit: U32,
+  button: U32,
+  clickCount: U32,
+  windowState: U32,
+  previousPressed: U32
+): CsdDownDecision {
+  if (button == POINTER_BTN_PRIMARY) {
+    if (hit == FRAME_HIT_CAPTION) {
+      if (clickCount == 2u32) {
+        val nextState =
+          if (windowState == WINDOW_STATE_MAXIMIZED) {
+            WINDOW_STATE_NORMAL
+          } else {
+            WINDOW_STATE_MAXIMIZED
+          }
+        CsdDownDecision(1u32, previousPressed, CSD_DOWN_ACTION_TOGGLE_STATE, nextState)
+      } else {
+        CsdDownDecision(1u32, previousPressed, CSD_DOWN_ACTION_BEGIN_DRAG, 0u32)
+      }
+    } else {
+      val edge = csd_frame_hit_to_resize_edge(hit)
+      if (edge != XDG_RESIZE_EDGE_NONE) {
+        CsdDownDecision(1u32, previousPressed, CSD_DOWN_ACTION_BEGIN_RESIZE, edge)
+      } else if (hit == FRAME_HIT_CLOSE || hit == FRAME_HIT_MAXIMIZE || hit == FRAME_HIT_MINIMIZE) {
+        CsdDownDecision(0u32, hit, CSD_DOWN_ACTION_NONE, 0u32)
+      } else {
+        CsdDownDecision(0u32, FRAME_HIT_CLIENT, CSD_DOWN_ACTION_NONE, 0u32)
+      }
+    }
+  } else if (button == POINTER_BTN_SECONDARY && hit == FRAME_HIT_CAPTION) {
+    CsdDownDecision(1u32, previousPressed, CSD_DOWN_ACTION_SHOW_WINDOW_MENU, 0u32)
+  } else {
+    CsdDownDecision(0u32, previousPressed, CSD_DOWN_ACTION_NONE, 0u32)
+  }
+}
+
+// Pure CSD routing decision for PointerUp when button == Primary && previousPressed != Client.
+fun csd_route_pointer_up(
+  hit: U32,
+  button: U32,
+  windowState: U32,
+  previousPressed: U32
+): CsdUpDecision {
+  if (button == POINTER_BTN_PRIMARY && previousPressed != FRAME_HIT_CLIENT) {
+    val action =
+      if (hit == previousPressed) {
+        csd_frame_button_action(windowState, hit)
+      } else {
+        WINDOW_ACTION_NONE
+      }
+    CsdUpDecision(FRAME_HIT_CLIENT, action)
+  } else {
+    CsdUpDecision(previousPressed, WINDOW_ACTION_NONE)
+  }
+}
+
+test "csd resize edge and cursor shape mappings cover all 8 edges" {
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_N), CURSOR_SHAPE_RESIZE_N)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_S), CURSOR_SHAPE_RESIZE_S)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_E), CURSOR_SHAPE_RESIZE_E)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_W), CURSOR_SHAPE_RESIZE_W)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_NE), CURSOR_SHAPE_RESIZE_NE)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_NW), CURSOR_SHAPE_RESIZE_NW)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_SE), CURSOR_SHAPE_RESIZE_SE)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_RESIZE_SW), CURSOR_SHAPE_RESIZE_SW)
+  checkEq(csd_frame_hit_to_cursor_shape(FRAME_HIT_CAPTION), CURSOR_SHAPE_NONE)
+
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_N), XDG_RESIZE_EDGE_TOP)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_S), XDG_RESIZE_EDGE_BOTTOM)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_W), XDG_RESIZE_EDGE_LEFT)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_E), XDG_RESIZE_EDGE_RIGHT)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_NW), XDG_RESIZE_EDGE_TOP_LEFT)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_SW), XDG_RESIZE_EDGE_BOTTOM_LEFT)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_NE), XDG_RESIZE_EDGE_TOP_RIGHT)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_RESIZE_SE), XDG_RESIZE_EDGE_BOTTOM_RIGHT)
+  checkEq(csd_frame_hit_to_resize_edge(FRAME_HIT_CLIENT), XDG_RESIZE_EDGE_NONE)
+
+  checkEq(csd_validate_resize_edge(XDG_RESIZE_EDGE_BOTTOM_RIGHT), XDG_RESIZE_EDGE_BOTTOM_RIGHT)
+  checkEq(csd_validate_resize_edge(3u32), XDG_RESIZE_EDGE_NONE)
+  checkEq(csd_validate_resize_edge(7u32), XDG_RESIZE_EDGE_NONE)
+  checkEq(csd_validate_resize_edge(0u32), XDG_RESIZE_EDGE_NONE)
+}
+
+test "csd pointer move, down, and up routing covers caption, resize, menu, and buttons" {
+  // Move onto resize edge updates cursor; staying on same edge does not; leaving clears it.
+  checkEq(
+    csd_route_pointer_move(FRAME_HIT_RESIZE_SE, 0u32, 0u32),
+    CsdMoveDecision(1u32, 1u32, CURSOR_SHAPE_RESIZE_SE)
+  )
+  checkEq(
+    csd_route_pointer_move(FRAME_HIT_RESIZE_SE, 1u32, CURSOR_SHAPE_RESIZE_SE),
+    CsdMoveDecision(0u32, 1u32, CURSOR_SHAPE_RESIZE_SE)
+  )
+  checkEq(
+    csd_route_pointer_move(FRAME_HIT_CLIENT, 1u32, CURSOR_SHAPE_RESIZE_SE),
+    CsdMoveDecision(1u32, 0u32, 0u32)
+  )
+
+  // Caption single-click drags; double-click toggles Normal <-> Maximized; right-click opens menu.
+  checkEq(
+    csd_route_pointer_down(
+      FRAME_HIT_CAPTION,
+      POINTER_BTN_PRIMARY,
+      1u32,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_CLIENT
+    ),
+    CsdDownDecision(1u32, FRAME_HIT_CLIENT, CSD_DOWN_ACTION_BEGIN_DRAG, 0u32)
+  )
+  checkEq(
+    csd_route_pointer_down(
+      FRAME_HIT_CAPTION,
+      POINTER_BTN_PRIMARY,
+      2u32,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_CLIENT
+    ),
+    CsdDownDecision(1u32, FRAME_HIT_CLIENT, CSD_DOWN_ACTION_TOGGLE_STATE, WINDOW_STATE_MAXIMIZED)
+  )
+  checkEq(
+    csd_route_pointer_down(
+      FRAME_HIT_CAPTION,
+      POINTER_BTN_PRIMARY,
+      2u32,
+      WINDOW_STATE_MAXIMIZED,
+      FRAME_HIT_CLIENT
+    ),
+    CsdDownDecision(1u32, FRAME_HIT_CLIENT, CSD_DOWN_ACTION_TOGGLE_STATE, WINDOW_STATE_NORMAL)
+  )
+  checkEq(
+    csd_route_pointer_down(
+      FRAME_HIT_CAPTION,
+      POINTER_BTN_SECONDARY,
+      1u32,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_CLIENT
+    ),
+    CsdDownDecision(1u32, FRAME_HIT_CLIENT, CSD_DOWN_ACTION_SHOW_WINDOW_MENU, 0u32)
+  )
+
+  // Resize edge starts resize; button records pressed state; release triggers action only on match.
+  checkEq(
+    csd_route_pointer_down(
+      FRAME_HIT_RESIZE_NW,
+      POINTER_BTN_PRIMARY,
+      1u32,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_CLIENT
+    ),
+    CsdDownDecision(1u32, FRAME_HIT_CLIENT, CSD_DOWN_ACTION_BEGIN_RESIZE, XDG_RESIZE_EDGE_TOP_LEFT)
+  )
+  checkEq(
+    csd_route_pointer_down(
+      FRAME_HIT_MAXIMIZE,
+      POINTER_BTN_PRIMARY,
+      1u32,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_CLIENT
+    ),
+    CsdDownDecision(0u32, FRAME_HIT_MAXIMIZE, CSD_DOWN_ACTION_NONE, 0u32)
+  )
+  checkEq(
+    csd_route_pointer_up(
+      FRAME_HIT_MAXIMIZE,
+      POINTER_BTN_PRIMARY,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_MAXIMIZE
+    ),
+    CsdUpDecision(FRAME_HIT_CLIENT, WINDOW_ACTION_MAXIMIZE)
+  )
+  checkEq(
+    csd_route_pointer_up(
+      FRAME_HIT_MAXIMIZE,
+      POINTER_BTN_PRIMARY,
+      WINDOW_STATE_MAXIMIZED,
+      FRAME_HIT_MAXIMIZE
+    ),
+    CsdUpDecision(FRAME_HIT_CLIENT, WINDOW_ACTION_RESTORE)
+  )
+  checkEq(
+    csd_route_pointer_up(
+      FRAME_HIT_CLIENT,
+      POINTER_BTN_PRIMARY,
+      WINDOW_STATE_NORMAL,
+      FRAME_HIT_CLOSE
+    ),
+    CsdUpDecision(FRAME_HIT_CLIENT, WINDOW_ACTION_NONE)
+  )
+}

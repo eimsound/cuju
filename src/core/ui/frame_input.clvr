@@ -1,0 +1,600 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.unicode.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+
+// Frame input: folding the event stream into one FrameInput and routing hover and focus.
+
+// Window, theme and interaction state carried over from the runtime and updated by this frame's events.
+internal data FrameSession(
+  val widthPixels: U32,
+  val heightPixels: U32,
+  val scaleBits: U32,
+  val userScaleBits: U32,
+  val themeMode: ThemeMode,
+  val themeEpoch: U32,
+  val accentRgba8: U32,
+  val reducedMotion: Bool,
+  val systemAccentRgba8: U32,
+  val systemReducedMotion: Bool,
+  val windowFocused: Bool,
+  val pointerX: F32,
+  val pointerY: F32,
+  val pointerButtons: U32,
+  val hoveredId: U64,
+  val activeId: U64,
+  val focusedId: U64,
+  val focusVisible: Bool,
+  val lastInputWasKeyboard: Bool,
+  val keyConsumed: Bool,
+  val quitRequested: Bool,
+  val fontEpoch: U32,
+  val monospaceAdvances: MonoAdvances,
+  val hadInput: Bool,
+  // A press came in, and no other button was down before it (including after a lost release).
+  val pressStarts: Bool,
+  val closingPress: Bool
+)
+
+internal fun frameSessionStart(runtime: &UiRuntime): FrameSession {
+  val currentUserScale = validUserScale(bitsToF32(runtime.userScaleBits))
+  val previousUserScale = validUserScale(bitsToF32(runtime.prevUserScaleBits))
+  val currentUserScaleBits = f32ToBits(currentUserScale)
+  val previousUserScaleBits = f32ToBits(previousUserScale)
+  val away = pointerAway()
+  val pointerIsAway = runtime.pointerX <= away.x
+  val pointerX =
+    if (pointerIsAway) {
+      away.x
+    } else if (previousUserScaleBits != currentUserScaleBits) {
+      runtime.pointerX * (previousUserScale / currentUserScale)
+    } else {
+      runtime.pointerX
+    }
+  val pointerY =
+    if (pointerIsAway) {
+      away.y
+    } else if (previousUserScaleBits != currentUserScaleBits) {
+      runtime.pointerY * (previousUserScale / currentUserScale)
+    } else {
+      runtime.pointerY
+    }
+  FrameSession(
+    widthPixels = runtime.widthPx,
+    heightPixels = runtime.heightPx,
+    scaleBits = runtime.scaleBits,
+    userScaleBits = currentUserScaleBits,
+    themeMode = runtime.themeMode,
+    themeEpoch = runtime.themeEpoch,
+    accentRgba8 = runtime.accentRgba8,
+    reducedMotion = runtime.reducedMotion,
+    systemAccentRgba8 = runtime.systemAccentRgba8,
+    systemReducedMotion = runtime.systemReducedMotion,
+    windowFocused = runtime.windowFocused,
+    pointerX = pointerX,
+    pointerY = pointerY,
+    pointerButtons = runtime.pointerButtons,
+    hoveredId = runtime.hoveredId,
+    activeId = runtime.activeId,
+    focusedId = runtime.focusedId,
+    focusVisible = runtime.focusVisible,
+    lastInputWasKeyboard = runtime.lastInputWasKeyboard,
+    keyConsumed = false,
+    quitRequested = false,
+    fontEpoch = runtime.fontEpoch,
+    monospaceAdvances = runtime.monoAdvances,
+    hadInput = false,
+    pressStarts = false,
+    closingPress = false
+  )
+}
+
+private fun scaleInputCoord(value: F32, userScaleBits: U32): F32 {
+  val userScale = validUserScale(bitsToF32(userScaleBits))
+  if (userScale == 1.0f32) { value } else { value / userScale }
+}
+
+private fun pointerButtonBit(button: PointerButton): U32 =
+  if (button == PointerButton.Primary) {
+    1u32
+  } else if (button == PointerButton.Secondary) {
+    2u32
+  } else if (button == PointerButton.Middle) {
+    4u32
+  } else {
+    0u32
+  }
+
+private fun applyPointerDown(
+  session: &mut FrameSession,
+  input: &mut FrameInput,
+  x: F32,
+  y: F32,
+  button: PointerButton,
+  clickCount: U32,
+  modifiers: U32
+) {
+  // Of a button that is down already, the previous release got lost.
+  val otherButtons = session.pointerButtons & ~pointerButtonBit(button)
+  session = session.copy(
+    lastInputWasKeyboard = false,
+    focusVisible = false,
+    pointerX = x,
+    pointerY = y,
+    pointerButtons = otherButtons | pointerButtonBit(button),
+    pressStarts = session.pressStarts || otherButtons == 0u32
+  )
+  input = input.copy(
+    pointerDown = true,
+    pointerX = x,
+    pointerY = y,
+    pointerButton = button,
+    pointerClickCount = clickCount,
+    pointerModifiers = modifiers
+  )
+}
+
+private fun applyPointerUp(
+  session: &mut FrameSession,
+  input: &mut FrameInput,
+  x: F32,
+  y: F32,
+  button: PointerButton,
+  modifiers: U32
+) {
+  session = session.copy(
+    pointerX = x,
+    pointerY = y,
+    pointerButtons = session.pointerButtons & (~pointerButtonBit(button))
+  )
+  input = input.copy(
+    pointerUp = true,
+    pointerX = x,
+    pointerY = y,
+    pointerButton = button,
+    pointerModifiers = modifiers
+  )
+}
+
+private fun applyScroll(
+  session: &mut FrameSession,
+  input: &mut FrameInput,
+  x: F32,
+  y: F32,
+  dx: F32,
+  dy: F32,
+  modifiers: U32
+) {
+  session = session.copy(pointerX = x, pointerY = y)
+  input = input.copy(
+    hasScroll = true,
+    pointerModifiers = modifiers,
+    scrollX = x,
+    scrollY = y,
+    scrollDeltaX = input.scrollDeltaX + dx,
+    scrollDeltaY = input.scrollDeltaY + dy
+  )
+}
+
+/// Ctrl, Alt or Meta turns a key into a command.
+fun hasCommandModifier(modifiers: U32): Bool =
+  (modifiers & (MOD_CONTROL | MOD_ALT | MOD_META)) != 0u32
+
+// Keys that move focus also make the focus ring visible.
+private fun isFocusNavigationKey(keyCode: U32, modifiers: U32): Bool =
+  (keyCode == KEY_TAB && !hasCommandModifier(modifiers)) || keyCode == KEY_ARROW_UP ||
+  keyCode == KEY_ARROW_DOWN ||
+  keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_RIGHT || keyCode == KEY_HOME ||
+  keyCode == KEY_END
+
+private fun applyKeyDown(
+  session: &mut FrameSession,
+  input: &mut FrameInput,
+  keyCode: U32,
+  modifiers: U32,
+  repeat: Bool
+) {
+  session = session.copy(
+    lastInputWasKeyboard = true,
+    focusVisible = session.focusVisible || isFocusNavigationKey(keyCode, modifiers)
+  )
+  input = input.copy(
+    keyDown = true,
+    keyDownCode = keyCode,
+    keyDownModifiers = modifiers,
+    keyRepeat = repeat
+  )
+}
+
+private fun applyWindowFocus(session: &mut FrameSession, focused: Bool) {
+  session = session.copy(windowFocused = focused)
+  if (!focused) {
+    session = session.copy(activeId = 0u64, pointerButtons = 0u32)
+  }
+}
+
+private fun applyAppearance(
+  session: &mut FrameSession,
+  nextMode: ThemeMode,
+  accentRgba8: U32,
+  reducedMotion: Bool
+) {
+  if (
+    nextMode != session.themeMode || accentRgba8 != session.accentRgba8 ||
+      reducedMotion != session.reducedMotion || accentRgba8 != session.systemAccentRgba8 ||
+      reducedMotion != session.systemReducedMotion
+  ) {
+    session = session.copy(
+      themeMode = nextMode,
+      accentRgba8 = accentRgba8,
+      reducedMotion = reducedMotion,
+      systemAccentRgba8 = accentRgba8,
+      systemReducedMotion = reducedMotion,
+      themeEpoch = session.themeEpoch +% 1u32
+    )
+  }
+}
+
+// New widths move every glyph, so the font epoch changes with them.
+private fun applyFontMetrics(session: &mut FrameSession, next: MonoAdvances) {
+  if (monoAdvancesValid(next) && next != session.monospaceAdvances) {
+    session = session.copy(monospaceAdvances = next, fontEpoch = session.fontEpoch +% 1u32)
+  }
+}
+
+private fun applyProportionalAdvances(
+  session: &mut FrameSession,
+  current: &mut Buf<U32>,
+  next: Buf<U32>
+) {
+  if (boldAdvancesValid(next) && next != current) {
+    current = next
+    session = session.copy(fontEpoch = session.fontEpoch +% 1u32)
+  }
+}
+
+private fun focusNode(session: &mut FrameSession, nodeId: U64) {
+  session = session.copy(focusedId = nodeId)
+}
+
+private fun blurNode(session: &mut FrameSession, nodeId: U64) {
+  if (session.focusedId == nodeId) {
+    session = session.copy(focusedId = 0u64)
+  }
+}
+
+private fun applyInputEvent(
+  session: &mut FrameSession,
+  input: &mut FrameInput,
+  clipboardText: &mut String,
+  boldAdvances: &mut Buf<U32>,
+  regularAdvances: &mut Buf<U32>,
+  event: InputEvent
+) {
+  when (event) {
+    is InputEvent.PointerMove -> {
+      val x = scaleInputCoord(event.x, session.userScaleBits)
+      val y = scaleInputCoord(event.y, session.userScaleBits)
+      session = session.copy(pointerX = x, pointerY = y)
+      input = input.copy(
+        pointerMoved = true,
+        pointerX = x,
+        pointerY = y,
+        pointerModifiers = event.modifiers
+      )
+    }
+    is InputEvent.PointerDown ->
+      applyPointerDown(
+        session,
+        input,
+        scaleInputCoord(event.x, session.userScaleBits),
+        scaleInputCoord(event.y, session.userScaleBits),
+        event.button,
+        event.clickCount,
+        event.modifiers
+      )
+    is InputEvent.PointerUp ->
+      applyPointerUp(
+        session,
+        input,
+        scaleInputCoord(event.x, session.userScaleBits),
+        scaleInputCoord(event.y, session.userScaleBits),
+        event.button,
+        event.modifiers
+      )
+    InputEvent.PointerLeave -> {
+      if (session.pointerButtons == 0u32) {
+        val away = pointerAway()
+        session = session.copy(pointerX = away.x, pointerY = away.y)
+      }
+      input = input.copy(pointerLeave = true)
+    }
+    InputEvent.PointerCancel -> {
+      session = session.copy(pointerButtons = 0u32, activeId = 0u64)
+      input = input.copy(pointerCancel = true)
+    }
+    is InputEvent.Scroll ->
+      applyScroll(
+        session,
+        input,
+        scaleInputCoord(event.x, session.userScaleBits),
+        scaleInputCoord(event.y, session.userScaleBits),
+        scaleInputCoord(event.dx, session.userScaleBits),
+        scaleInputCoord(event.dy, session.userScaleBits),
+        event.modifiers
+      )
+    is InputEvent.KeyDown ->
+      applyKeyDown(session, input, event.keyCode, event.modifiers, event.repeat != 0u32)
+    is InputEvent.KeyUp -> {
+      input = input.copy(keyUp = true, keyUpCode = event.keyCode, keyUpModifiers = event.modifiers)
+    }
+    is InputEvent.TextInput -> {
+      var merged = uiCopyBytes(input.textInput)
+      merged.append(event.utf8)
+      input = input.copy(hasTextInput = true, textInput = merged)
+    }
+    is InputEvent.ImePreedit -> {
+      input = input.copy(
+        hasImePreedit = true,
+        imePreedit = uiCopyBytes(event.utf8),
+        imeCursorStart = event.cursorStart,
+        imeCursorEnd = event.cursorEnd
+      )
+    }
+    is InputEvent.Resize -> {
+      session = session.copy(
+        widthPixels = event.widthPixels,
+        heightPixels = event.heightPixels,
+        scaleBits = f32ToBits(validScale(bitsToF32(event.scaleBits)))
+      )
+    }
+    is InputEvent.Focus -> applyWindowFocus(session, event.focused != 0u32)
+    is InputEvent.Appearance ->
+      applyAppearance(
+        session,
+        uiThemeModePack(event.dark != 0u32, event.highContrast != 0u32),
+        event.accentRgba8,
+        event.reducedMotion != 0u32
+      )
+    is InputEvent.ClipboardData -> {
+      val decodedText = String.fromUtf8(uiCopyBytes(event.utf8))
+      if (decodedText != null) {
+        clipboardText = decodedText
+      }
+      input = input.copy(hasClipboardData = true, clipboardData = uiCopyBytes(event.utf8))
+    }
+    is InputEvent.NativeTextFieldEvent -> {
+      input = input.copy(
+        hasNativeTextEvent = true,
+        nativeTextFieldId = event.fieldId,
+        nativeTextKind = event.kind,
+        nativeTextSelectionStart = event.selectionStart,
+        nativeTextSelectionEnd = event.selectionEnd,
+        nativeTextUtf8 = uiCopyBytes(event.utf8)
+      )
+      if (event.kind == NativeTextEventKind.Focus) { focusNode(session, event.fieldId) }
+      if (event.kind == NativeTextEventKind.Blur) { blurNode(session, event.fieldId) }
+    }
+    is InputEvent.Tick -> {
+      input = input.copy(timestampMilliseconds = event.timestampMilliseconds)
+    }
+    is InputEvent.A11yAction -> {
+      input = input.copy(
+        hasA11yAction = true,
+        a11yTargetId = event.nodeId,
+        a11yAction = event.action,
+        a11yValue = uiCopyBytes(event.value)
+      )
+      if (event.action == A11yAction.Focus) { focusNode(session, event.nodeId) }
+      if (event.action == A11yAction.Blur) { blurNode(session, event.nodeId) }
+    }
+    InputEvent.CloseRequested -> {
+      session = session.copy(quitRequested = true)
+      input = input.copy(closeRequested = true)
+    }
+    is InputEvent.FileDialogResult -> {
+      var results = input.fileDialogResults.share()
+      results.push(FileDialogOutcome(
+        event.requestId,
+        event.accepted != 0u32,
+        uiCopyBytes(event.path)
+      ))
+      input = input.copy(fileDialogResults = results)
+    }
+    is InputEvent.ImageDecoded -> {
+      var results = input.imageDecodeResults.share()
+      results.push(
+        ImageDecodeOutcome(
+          event.requestId,
+          event.bitmapId,
+          event.width,
+          event.height,
+          event.succeeded != 0u32
+        )
+      )
+      input = input.copy(imageDecodeResults = results)
+    }
+    is InputEvent.FontMetrics ->
+      applyFontMetrics(
+        session,
+        MonoAdvances(event.regular, event.regularWide, event.bold, event.boldWide, event.emoji)
+      )
+    is InputEvent.BoldAdvances -> applyProportionalAdvances(
+      session,
+      boldAdvances,
+      event.thousandths.share()
+    )
+    is InputEvent.RegularAdvances -> applyProportionalAdvances(
+      session,
+      regularAdvances,
+      event.thousandths.share()
+    )
+  }
+}
+
+private fun isTick(event: &InputEvent): Bool = when (event) {
+  is InputEvent.Tick -> true
+  else -> false
+}
+
+// Decodes events until the stream ends or a record does not parse.
+internal fun foldInputEvents(
+  inputBytes: &Bytes,
+  session: &mut FrameSession,
+  input: &mut FrameInput,
+  clipboardText: &mut String,
+  boldAdvances: &mut Buf<U32>,
+  regularAdvances: &mut Buf<U32>
+) {
+  var offset = 0u64
+  while (offset < inputBytes.len) decreases (inputBytes.len - offset) {
+    val decodedOption = decodeInputEvent(inputBytes, offset)
+    if (decodedOption == null) { break }
+    val decoded = decodedOption
+    offset = decoded.nextOffset
+    input = input.copy(hadAnyEvent = true)
+    if (!isTick(decoded.event)) { session = session.copy(hadInput = true) }
+    applyInputEvent(
+      session,
+      input,
+      clipboardText,
+      boldAdvances,
+      regularAdvances,
+      decoded.event.share()
+    )
+  }
+}
+
+// Hit-tests the pointer against the previous frame's arena, including when resting while layout shifts.
+private fun routeHover(runtime: &UiRuntime, input: &FrameInput, session: &mut FrameSession) {
+  if (input.pointerLeave || input.pointerCancel) {
+    session = session.copy(hoveredId = 0u64)
+  } else {
+    session = session.copy(
+      hoveredId = hoveredAt(runtime.prevArena, runtime.prevA11y, session.pointerX, session.pointerY)
+    )
+  }
+}
+
+// The interactive node at (`pointerX`, `pointerY`), unless a modal is in front of it.
+internal fun hoveredAt(
+  arena: &UiArena,
+  a11y: &A11yTree,
+  pointerX: F32,
+  pointerY: F32
+): U64 {
+  val node = arena.nodes.get(arenaHitTestInteractive(arena, pointerX, pointerY).toU64())
+    ?: return 0u64
+  val modal = topModal(arena)
+  if (modal != NODE_NONE && !isIdInFrontOfModal(arena, a11y, modal, node.nodeId)) { return 0u64 }
+  node.nodeId
+}
+
+// Leaves what is behind the modal at `modal` without pointer capture.
+private fun releaseBehindModal(runtime: &UiRuntime, modal: U32, session: &mut FrameSession) {
+  if (!isIdInFrontOfModal(runtime.prevArena, runtime.prevA11y, modal, session.activeId)) {
+    session = session.copy(activeId = 0u64)
+  }
+}
+
+private fun isFocusTarget(arena: &UiArena, nodeId: U64): Bool {
+  if (nodeId == 0u64) { return false }
+  val index = arenaFindByNodeId(arena, nodeId)
+  if (index == NODE_NONE || index.toU64() >= arena.nodes.len) { return false }
+  val flags = arena.nodes[index.toU64()].flags
+  (flags & NODE_FLAG_FOCUSABLE) != 0u32 && (flags & NODE_FLAG_DISABLED) == 0u32
+}
+
+// Pointer capture & focus-on-press (logical focus updates, visual focus stays hidden)
+private fun routePress(
+  runtime: &UiRuntime,
+  input: &FrameInput,
+  modal: U32,
+  pressedAwayPopups: &Buf<U32>,
+  session: &mut FrameSession
+) {
+  if (
+    input.pointerDown && input.pointerButton != PointerButton.Secondary &&
+      isClosingPress(runtime, modal, pressedAwayPopups)
+  ) {
+    session = session.copy(closingPress = true)
+  } else if (input.pointerDown && input.pointerButton == PointerButton.Primary) {
+    val focusId = if (isFocusTarget(runtime.prevArena, session.hoveredId)) {
+      session.hoveredId
+    } else if (modal != NODE_NONE && session.hoveredId == 0u64) {
+      session.focusedId
+    } else {
+      0u64
+    }
+    session = session.copy(activeId = session.hoveredId, focusedId = focusId)
+  }
+}
+
+// Where Tab goes: the focusable nodes, without those behind a modal.
+private fun tabStops(runtime: &UiRuntime, modal: U32): Buf<U64> {
+  if (modal == NODE_NONE) { return runtime.prevFocusOrder.share() }
+  var stops = Buf<U64>()
+  for (i in 0u64 until runtime.prevFocusOrder.len) {
+    val id = runtime.prevFocusOrder[i]
+    if (isIdInFrontOfModal(runtime.prevArena, runtime.prevA11y, modal, id)) { stops.push(id) }
+  }
+  stops
+}
+
+// Takes back a focus that assistive technology or a native field moved behind the modal.
+private fun refuseFocusBehindModal(runtime: &UiRuntime, modal: U32, session: &mut FrameSession) {
+  val moved = session.focusedId != runtime.focusedId && session.focusedId != 0u64
+  if (moved && !isIdInFrontOfModal(runtime.prevArena, runtime.prevA11y, modal, session.focusedId)) {
+    session = session.copy(focusedId = runtime.focusedId)
+  }
+}
+
+// Tab / Shift+Tab focus ring navigation over prevFocusOrder; other modifiers leave Tab to widgets
+private fun routeTabKey(
+  runtime: &UiRuntime,
+  input: &FrameInput,
+  modal: U32,
+  session: &mut FrameSession
+) {
+  if (
+    input.keyDown && input.keyDownCode == KEY_TAB && !hasCommandModifier(input.keyDownModifiers) &&
+      runtime.prevFocusOrder.len > 0u64
+  ) {
+    val stops = tabStops(runtime, modal)
+    val reverse = (input.keyDownModifiers & MOD_SHIFT) != 0u32
+    val currentIndex = uiFindU64Index(stops, session.focusedId)
+    val nextIndex = focusRingStep(currentIndex, stops.len.truncU32(), reverse)
+    if (nextIndex != NODE_NONE && nextIndex.toU64() < stops.len) {
+      session = session.copy(
+        focusedId = stops[nextIndex.toU64()],
+        focusVisible = true,
+        lastInputWasKeyboard = true,
+        keyConsumed = true
+      )
+    }
+  }
+}
+
+internal fun routeFrameInput(
+  runtime: &UiRuntime,
+  input: &FrameInput,
+  session: &mut FrameSession
+): Buf<U32> {
+  val modal = topModal(runtime.prevArena)
+  routeHover(runtime, input, session)
+  if (modal != NODE_NONE) {
+    releaseBehindModal(runtime, modal, session)
+    refuseFocusBehindModal(runtime, modal, session)
+  }
+  val pressedAwayPopups = if (input.pointerDown) {
+    popupsPressedAway(runtime, session.pointerX, session.pointerY)
+  } else {
+    Buf<U32>()
+  }
+  routePress(runtime, input, modal, pressedAwayPopups, session)
+  routeTabKey(runtime, input, modal, session)
+  pressedAwayPopups
+}

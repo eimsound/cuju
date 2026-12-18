@@ -1,0 +1,554 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Viewbox smoke: scaled clips, hit-testing, overlays, accessibility and retained parity.
+
+// What the two viewbox buttons saw; clicks and hovers stay set across frames.
+private data VbProbe(
+  val clickedDouble: Bool = false,
+  val localDoubleX: F32 = 0.0f32,
+  val localDoubleY: F32 = 0.0f32,
+  val clickedHalf: Bool = false,
+  val phantomHoverHalf: Bool = false
+)
+
+private fun uiSmokeBuildVbTest(ui: &mut Ui, probe: &mut VbProbe) {
+  ui.column(Style(id = "vb_col", pad = 10.0f32, gap = 20.0f32)) {
+    // 2.0x Viewbox at (10, 10) size 200x100 with child 50x50 -> scale=2.0, offsetX=50, offsetY=0
+    // Visual child rect in logical screen coords: [60..160, 10..110]
+    viewbox(
+      "vb2",
+      200.0f32,
+      100.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      val rectangle = allocRect(50.0f32, 50.0f32)
+      val doubleButtonId = childId("btn2")
+      probe = probe.copy(localDoubleX = this.st.pointerX, localDoubleY = this.st.pointerY)
+      val hovered =
+        isHovered(doubleButtonId) || rectContains(rectangle, this.st.pointerX, this.st.pointerY)
+      if (hovered && this.input.pointerUp && this.st.activeId == doubleButtonId) {
+        probe = probe.copy(clickedDouble = true)
+      }
+      val arenaIndex = pushArenaNode(
+        doubleButtonId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+        doubleButtonId,
+        0u64,
+        rectangle,
+        NODE_NONE
+      )
+      val _ = paintQuad(rectangle, 0x3366_ccffu32, 0u32, 0.0f32, 0.0f32)
+      recordChildMeta(arenaIndex, primitiveSpanEmpty())
+    }
+    // 0.5x Viewbox at (10, 130) size 50x50 with child 100x100 -> scale=0.5, offsetX=0, offsetY=0
+    // Visual child rect in logical screen coords: [10..60, 130..180]
+    // Unscaled child rect: [10..110, 130..230]
+    viewbox(
+      "vb_half",
+      50.0f32,
+      50.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      val rectangle = allocRect(100.0f32, 100.0f32)
+      val halfButtonId = childId("btn_half")
+      val hovered =
+        isHovered(halfButtonId) || rectContains(rectangle, this.st.pointerX, this.st.pointerY)
+      if (hovered && this.input.pointerMoved) {
+        probe = probe.copy(phantomHoverHalf = true)
+      }
+      if (hovered && this.input.pointerUp && this.st.activeId == halfButtonId) {
+        probe = probe.copy(clickedHalf = true)
+      }
+      val arenaIndex = pushArenaNode(
+        halfButtonId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+        halfButtonId,
+        0u64,
+        rectangle,
+        NODE_NONE
+      )
+      val _ = paintQuad(rectangle, 0xcc66_33ffu32, 0u32, 0.0f32, 0.0f32)
+      recordChildMeta(arenaIndex, primitiveSpanEmpty())
+    }
+  }
+}
+
+private fun uiSmokeVbFrame(runtime: &mut UiRuntime, input: &Bytes, probe: &mut VbProbe) {
+  val _ = uiSmokeFrame(runtime, input) { uiSmokeBuildVbTest(this, probe) }
+}
+
+private fun uiSmokeBuildLayoutParity(ui: &mut Ui) {
+  ui.memo("m_layouts", true, 999u64) {
+    absolute(Style(id = "par_abs", width = 160.0f32, height = 80.0f32)) {
+      absoluteItem("hi", absoluteAt(5.0f32, 5.0f32, 10i32)) {
+        val rectangle = allocRect(40.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xff00_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+      absoluteItem("lo", absoluteAt(5.0f32, 5.0f32, 1i32)) {
+        val rectangle = allocRect(40.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0x00ff_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+    relativePanel(Style(id = "par_rel", width = 160.0f32, height = 40.0f32, gap = 8.0f32)) {
+      relativeItem("r1", RelativePlacement(alignStartWithPanel = true)) {
+        val rectangle = allocRect(30.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0x2244_88ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+      relativeItem("r2", RelativePlacement(endOf = "r1")) {
+        val rectangle = allocRect(30.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0x8844_22ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+    viewbox(
+      "par_vb",
+      100.0f32,
+      50.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      val rectangle = allocRect(25.0f32, 25.0f32)
+      val _ = paintQuad(rectangle, 0x4488_44ffu32, 0u32, 0.0f32, 0.0f32)
+    }
+  }
+}
+
+private fun uiSmokeBuildVbMemoA11y(ui: &mut Ui) {
+  ui.viewbox(
+    "vb_memo_outer",
+    200.0f32,
+    100.0f32,
+    StretchMode.Uniform,
+    StretchDirection.Both,
+    0.5f32,
+    0.5f32,
+    true
+  ) {
+    memo("vb_inner_memo", true, 555u64) {
+      val rectangle = allocRect(50.0f32, 50.0f32)
+      val nodeId = childId("vb_memo_btn")
+      val arenaIndex = pushArenaNode(
+        nodeId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+        nodeId,
+        0u64,
+        rectangle,
+        NODE_NONE
+      )
+      pushA11yNode(nodeId, A11yRole.Button, A11Y_FLAG_CLICKABLE, rectangle, "MemoInVb", "")
+      val _ = paintQuad(rectangle, 0x3399_ccffu32, 0u32, 0.0f32, 0.0f32)
+      recordChildMeta(arenaIndex, primitiveSpanEmpty())
+    }
+  }
+}
+
+// GPU ClipRect transforms of a 2.0x and a 0.5x viewbox
+private fun uiSmokeViewboxClips(runtime: &UiRuntime): U32 {
+  // Check GPU ClipRect transform at dpr=2.0 for vb2:
+  // vTx = 10 + 50 - 10*2 = 40, vTy = 10 + 0 - 10*2 = -10
+  // physical transformScale = dpr*scale = 4.0, tx = 40*2 = 80, ty = -10*2 = -20
+  if (runtime.prevScene.clips.len < 3u64) { return 140u32 }
+  val doubleClip = runtime.prevScene.clips[1u64]
+  val halfClip = runtime.prevScene.clips[2u64]
+  if (
+    (bitsToF32(doubleClip.transformScale) - 4.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(doubleClip.transformTranslateX) - 80.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(doubleClip.transformTranslateY) + 20.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(doubleClip.boundsX) - 20.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(doubleClip.boundsWidth) - 400.0f32).abs() > 1.0e-4f32
+  ) {
+    return 141u32
+  }
+  // Check vb_half at dpr=2.0: scale=0.5 => physScale=1.0, vTx = 10 - 5 = 5 => physTx=10, vTy = 130 - 65 = 65 => physTy=130
+  if (
+    (bitsToF32(halfClip.transformScale) - 1.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(halfClip.transformTranslateX) - 10.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(halfClip.transformTranslateY) - 130.0f32).abs() > 1.0e-4f32
+  ) {
+    return 142u32
+  }
+  1u32
+}
+
+// Click and drag in the 2.0x viewbox arrive in its local coordinates
+private fun uiSmokeHitDoubleViewbox(runtime: &mut UiRuntime, probe: &mut VbProbe): U32 {
+  // Frame 2 & 3: Click inside 2.0x Viewbox at visual (150, 90) -> local ((150-40)/2=55, (90+10)/2=50)
+  // Plus active-drag frame past right edge of clipped Viewbox (300, 90) -> local ((300-40)/2=130, 50)
+  var downEvent = Bytes()
+  encodeInputEvent(
+    downEvent,
+    InputEvent.PointerDown(150.0f32, 90.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  uiSmokeVbFrame(runtime, downEvent, probe)
+  var dragOutEvent = Bytes()
+  encodeInputEvent(dragOutEvent, InputEvent.PointerMove(300.0f32, 90.0f32, 0u32))
+  uiSmokeVbFrame(runtime, dragOutEvent, probe)
+  if (
+    (probe.localDoubleX - 130.0f32).abs() > 1.0e-3f32 ||
+      (probe.localDoubleY - 50.0f32).abs() > 1.0e-3f32
+  ) {
+    return 149u32
+  }
+  var upEvent = Bytes()
+  encodeInputEvent(upEvent, InputEvent.PointerUp(150.0f32, 90.0f32, PointerButton.Primary, 0u32))
+  uiSmokeVbFrame(runtime, upEvent, probe)
+  if (
+    !probe.clickedDouble || (probe.localDoubleX - 55.0f32).abs() > 1.0e-3f32 ||
+      (probe.localDoubleY - 50.0f32).abs() > 1.0e-3f32
+  ) {
+    return 143u32
+  }
+  1u32
+}
+
+// The 0.5x viewbox reacts inside its visual rect only
+private fun uiSmokeHitHalfViewbox(runtime: &mut UiRuntime, probe: &mut VbProbe): U32 {
+  // Frame 4: Move pointer to (85, 200) — inside UNSCALED [10..110, 130..230] of vb_half,
+  // but OUTSIDE clipped visual [10..60, 130..180]! Must NOT hover!
+  var outsideMoveEvent = Bytes()
+  encodeInputEvent(outsideMoveEvent, InputEvent.PointerMove(85.0f32, 200.0f32, 0u32))
+  uiSmokeVbFrame(runtime, outsideMoveEvent, probe)
+  if (probe.phantomHoverHalf) { return 144u32 }
+  // Frame 5 & 6: Click inside 0.5x Viewbox visual [10..60, 130..180] at (35, 155) -> local (60, 180)
+  var downEvent = Bytes()
+  encodeInputEvent(
+    downEvent,
+    InputEvent.PointerDown(35.0f32, 155.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  uiSmokeVbFrame(runtime, downEvent, probe)
+  var upEvent = Bytes()
+  encodeInputEvent(upEvent, InputEvent.PointerUp(35.0f32, 155.0f32, PointerButton.Primary, 0u32))
+  uiSmokeVbFrame(runtime, upEvent, probe)
+  if (!probe.clickedHalf) { return 145u32 }
+
+  1u32
+}
+
+// Viewbox: 2.0x and 0.5x GPU ClipRect transform formula + interactive scaled click hit-testing
+internal fun uiSmokeViewboxTransformAndHit(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 2.0f32, ThemeMode.Light)
+  var probe = VbProbe()
+  // Frame 1: initial layout at dpr = 2.0
+  uiSmokeVbFrame(runtime, Bytes(), probe)
+  val clips = uiSmokeViewboxClips(runtime)
+  if (clips != 1u32) { return clips }
+  val hitDouble = uiSmokeHitDoubleViewbox(runtime, probe)
+  if (hitDouble != 1u32) { return hitDouble }
+  uiSmokeHitHalfViewbox(runtime, probe)
+}
+
+// PaintSink balance & PushTransform patched parameters for Absolute, RelativePanel, Viewbox
+internal fun uiSmokePositionedPaintSink(): U32 {
+  var sceneBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var paintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var paintSinkBytes = Bytes()
+  val _ = uiStepFast(
+    paintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    absolute(Style(id = "ps_abs", width = 120.0f32, height = 60.0f32, clip = true)) {
+      absoluteItem("z2", absoluteAt(0.0f32, 0.0f32, 5i32)) {
+        val rectangle = allocRect(40.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0xff00_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+      absoluteItem("z1", absoluteAt(10.0f32, 10.0f32, 1i32)) {
+        val rectangle = allocRect(40.0f32, 20.0f32)
+        val _ = paintQuad(rectangle, 0x00ff_00ffu32, 0u32, 0.0f32, 0.0f32)
+      }
+    }
+    relativePanel(Style(id = "ps_rel", width = 120.0f32, height = 40.0f32, clip = true)) {
+      relativeItem("k1", RelativePlacement(alignStartWithPanel = true)) {
+        val _ = allocRect(30.0f32, 20.0f32)
+      }
+      relativeItem("k2", RelativePlacement(endOf = "k1")) {
+        val _ = allocRect(30.0f32, 20.0f32)
+      }
+    }
+    viewbox(
+      "ps_vb",
+      200.0f32,
+      100.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      val rectangle = allocRect(50.0f32, 50.0f32)
+      val _ = paintQuad(rectangle, 0x0000_ffffu32, 0u32, 0.0f32, 0.0f32)
+    }
+  }
+  if (!psIsBalanced(paintSinkRuntime.prevPaintSink)) { return 146u32 }
+  // Decode PaintSink stream and verify patched PushTransform(scale=2.0, tx=50.0, ty=0.0) exists
+  var foundViewboxTransform = false
+  var paintSinkOffset = 0u64
+  while (paintSinkOffset < paintSinkBytes.len) decreases (paintSinkBytes.len - paintSinkOffset) {
+    val decodedOption = decodePaintOp(paintSinkBytes, paintSinkOffset)
+    if (decodedOption == null) { break }
+    val decoded = decodedOption
+    paintSinkOffset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.PushTransform -> {
+        if (
+          (operation.scale - 2.0f32).abs() < 1.0e-4f32 &&
+            (operation.translateX - 50.0f32).abs() < 1.0e-4f32 &&
+            operation.translateY.abs() < 1.0e-4f32
+        ) {
+          foundViewboxTransform = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!foundViewboxTransform) { return 147u32 }
+
+  1u32
+}
+
+// Retained parity: stepFast == stepNaive byte-for-byte with memo wrapping Absolute/RelativePanel/Viewbox
+internal fun uiSmokePositionedMemoParity(): U32 {
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var firstFastScene = Bytes()
+  var firstNaiveScene = Bytes()
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      firstFastScene,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) { uiSmokeBuildLayoutParity(this) }
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      firstNaiveScene,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) { uiSmokeBuildLayoutParity(this) }
+  }
+  var secondFastScene = Bytes()
+  var secondNaiveScene = Bytes()
+  val secondFastResult = uiStepFast(
+    fastRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    secondFastScene,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) { uiSmokeBuildLayoutParity(this) }
+  val _ = uiStepNaive(
+    naiveRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    secondNaiveScene,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) { uiSmokeBuildLayoutParity(this) }
+  if (secondFastResult.memoHits == 0u32 || secondFastScene != secondNaiveScene) { return 148u32 }
+
+  1u32
+}
+
+// Ui.memo inside Ui.viewbox: a11yBytes & sceneBytes parity across 3 frames (no double-transform)
+internal fun uiSmokeViewboxMemoA11y(): U32 {
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  for (frameIndex in 0u32 until 3u32) {
+    var fastSceneBytes = Bytes()
+    var naiveSceneBytes = Bytes()
+    var fastA11yBytes = Bytes()
+    var naiveA11yBytes = Bytes()
+    val fastResult = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      paintBytes,
+      platformCommands,
+      fastA11yBytes
+    ) { uiSmokeBuildVbMemoA11y(this) }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        naiveSceneBytes,
+        paintBytes,
+        platformCommands,
+        naiveA11yBytes
+      ) { uiSmokeBuildVbMemoA11y(this) }
+    }
+    var fastFullA11y = Bytes()
+    val emptyA11y = a11yTreeNew()
+    val _ = a11yComputeDiff(emptyA11y, fastRuntime.prevA11y, true, fastFullA11y)
+    if (fastSceneBytes != naiveSceneBytes || fastFullA11y != naiveA11yBytes) { return 150u32 }
+    if (frameIndex == 0u32 && fastA11yBytes != naiveA11yBytes) { return 239u32 }
+    if (frameIndex > 0u32 && fastResult.a11yOperations != 0u32) { return 240u32 }
+  }
+
+  1u32
+}
+
+// Overlay/popup opened inside a 2.0x Viewbox keeps unscaled screen coordinates in ClipCmd & A11y
+internal fun uiSmokeViewboxOverlay(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var overlayRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var normalChildId = 0u64
+  var popupChildId = 0u64
+  val _ = uiStepFast(
+    overlayRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    viewbox(
+      "vb_with_overlay",
+      200.0f32,
+      100.0f32,
+      StretchMode.Uniform,
+      StretchDirection.Both,
+      0.5f32,
+      0.5f32,
+      true
+    ) {
+      val rectangle = allocRect(50.0f32, 50.0f32)
+      normalChildId = childId("vb_norm")
+      val normalArenaIndex = pushArenaNode(
+        normalChildId,
+        NodeKind.Button,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+        normalChildId,
+        0u64,
+        rectangle,
+        NODE_NONE
+      )
+      pushA11yNode(normalChildId, A11yRole.Button, A11Y_FLAG_CLICKABLE, rectangle, "Norm", "")
+      recordChildMeta(normalArenaIndex, primitiveSpanEmpty())
+
+      beginOverlay()
+      val _ = popup(
+        "vb_ov_popup",
+        true,
+        Rect(10.0f32, 20.0f32, 40.0f32, 20.0f32),
+        120.0f32,
+        60.0f32,
+        PopupPlacement.Below
+      ) {
+        val popupRectangle = allocRect(80.0f32, 24.0f32)
+        popupChildId = childId("pop_btn")
+        val popupArenaIndex = pushArenaNode(
+          popupChildId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+          popupChildId,
+          0u64,
+          popupRectangle,
+          NODE_NONE
+        )
+        pushA11yNode(
+          popupChildId,
+          A11yRole.Button,
+          A11Y_FLAG_CLICKABLE,
+          popupRectangle,
+          "PopBtn",
+          ""
+        )
+        recordChildMeta(popupArenaIndex, primitiveSpanEmpty())
+      }
+      endOverlay()
+    }
+  }
+  // Clips: [0]=root, [1]=viewbox (scale=2, tx=50), [2]=popup overlay (CLIP_FLAG_OVERLAY, unscaled)
+  if (overlayRuntime.prevScene.clips.len < 3u64) { return 158u32 }
+  val popupClip = overlayRuntime.prevScene.clips[2u64]
+  if (
+    (popupClip.clipFlags & CLIP_FLAG_OVERLAY) == 0u32 ||
+      (bitsToF32(popupClip.transformScale) - 1.0f32).abs() > 1.0e-4f32 ||
+      bitsToF32(popupClip.transformTranslateX).abs() > 1.0e-4f32 ||
+      bitsToF32(popupClip.transformTranslateY).abs() > 1.0e-4f32 ||
+      (bitsToF32(popupClip.boundsX) - 10.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(popupClip.boundsY) - 42.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(popupClip.boundsWidth) - 120.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(popupClip.boundsHeight) - 60.0f32).abs() > 1.0e-4f32
+  ) {
+    return 159u32
+  }
+  // Verify A11y: normal Viewbox child is scaled 2.0x with tx=50 -> Rect(50, 0, 100, 100);
+  // overlay popup child stays unscaled at Rect(10, 42, 80, 24)
+  val normalA11yIndex = a11yFindNode(overlayRuntime.prevA11y, normalChildId)
+  val popupA11yIndex = a11yFindNode(overlayRuntime.prevA11y, popupChildId)
+  if (
+    normalA11yIndex == NODE_NONE || popupA11yIndex == NODE_NONE ||
+      normalA11yIndex.toU64() >= overlayRuntime.prevA11y.nodes.len ||
+      popupA11yIndex.toU64() >= overlayRuntime.prevA11y.nodes.len
+  ) {
+    return 160u32
+  }
+  val normalA11yRectangle =
+    rectFromBits(overlayRuntime.prevA11y.nodes[normalA11yIndex.toU64()].boundsBits)
+  val popupA11yRectangle =
+    rectFromBits(overlayRuntime.prevA11y.nodes[popupA11yIndex.toU64()].boundsBits)
+  if (
+    (normalA11yRectangle.x - 50.0f32).abs() > 1.0e-3f32 ||
+      (normalA11yRectangle.width - 100.0f32).abs() > 1.0e-3f32 ||
+      (popupA11yRectangle.x - 10.0f32).abs() > 1.0e-3f32 ||
+      (popupA11yRectangle.y - 42.0f32).abs() > 1.0e-3f32 ||
+      (popupA11yRectangle.width - 80.0f32).abs() > 1.0e-3f32 ||
+      (popupA11yRectangle.height - 24.0f32).abs() > 1.0e-3f32
+  ) {
+    return 161u32
+  }
+
+  1u32
+}

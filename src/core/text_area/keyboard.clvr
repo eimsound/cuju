@@ -1,0 +1,355 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.ui.*
+
+// Edits, shortcuts and caret navigation from text input, clipboard, accessibility and keys.
+
+/// What this frame's editing input did: `changed` marks a text edit, `revealCaret` asks the viewport
+/// to scroll the caret back into view.
+internal data TaEditEffects(val changed: Bool, val revealCaret: Bool)
+
+private data TaKeyPress(val code: U32, val shift: Bool, val control: Bool)
+
+private fun taSelectionSpan(viewState: &TaViewState): ByteSpan {
+  val low = if (viewState.cursor < viewState.anchor) { viewState.cursor } else { viewState.anchor }
+  val high = if (viewState.cursor > viewState.anchor) { viewState.cursor } else { viewState.anchor }
+  ByteSpan(low, high -% low)
+}
+
+/// Moves the collapsed caret to the result of an applied edit.
+private fun taCommitEdit(
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  anchor: U64,
+  cursor: U64
+) {
+  viewState = viewState.copy(anchor = anchor, cursor = cursor, preferredX = -1.0f32)
+  effects = TaEditEffects(changed = true, revealCaret = true)
+}
+
+/// Replaces `span` through the undo history; on success the caret collapses to `caretAfter`.
+private fun taReplaceSpan(
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  span: ByteSpan,
+  replacement: &Bytes,
+  kind: TextDocEditKind,
+  caretAfter: U64
+) {
+  val change = textDocReplaceWithHistory(
+    document,
+    span.offset,
+    span.offset +% span.length,
+    replacement,
+    kind,
+    viewState.anchor,
+    viewState.cursor,
+    caretAfter,
+    caretAfter
+  )
+  if (change != null) {
+    taCommitEdit(viewState, effects, caretAfter, caretAfter)
+  }
+}
+
+/// Assistive technology replaced the whole value.
+internal fun taApplyA11ySetValue(
+  ui: &Ui,
+  nodeId: U64,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  metrics: &TaMetrics
+) {
+  if (
+    !metrics.disabled && !metrics.readOnly && ui.input.hasA11yAction &&
+      ui.input.a11yTargetId == nodeId &&
+      ui.input.a11yAction == A11yAction.SetValue
+  ) {
+    if (isValidUtf8(ui.input.a11yValue)) {
+      val normalized = taNormalizeNewlines(ui.input.a11yValue)
+      val all = ByteSpan(0u64, document.totalLength)
+      taReplaceSpan(
+        document,
+        viewState,
+        effects,
+        all,
+        normalized,
+        TextDocEditKind.Other,
+        normalized.len
+      )
+    }
+  }
+}
+
+/// Replaces the selection with text arriving from typing, IME commit or the clipboard.
+private fun taInsertText(
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  text: &Bytes,
+  kind: TextDocEditKind
+) {
+  val selection = taSelectionSpan(viewState)
+  val normalized = taNormalizeNewlines(text)
+  taReplaceSpan(
+    document,
+    viewState,
+    effects,
+    selection,
+    text,
+    kind,
+    selection.offset +% normalized.len
+  )
+}
+
+/// Typed text, pasted text and keys, in that order. Call only while the editor has focus.
+internal fun taHandleEditingInput(
+  ui: &mut Ui,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  metrics: &TaMetrics
+) {
+  if (ui.input.hasTextInput && !metrics.readOnly && ui.input.textInput.len > 0u64) {
+    taInsertText(document, viewState, effects, ui.input.textInput, TextDocEditKind.Typing)
+  }
+  if (ui.input.hasClipboardData && !metrics.readOnly && ui.input.clipboardData.len > 0u64) {
+    taInsertText(document, viewState, effects, ui.input.clipboardData, TextDocEditKind.Other)
+  }
+  if (ui.input.keyDown && !ui.st.keyConsumed) {
+    val key = TaKeyPress(
+      code = ui.input.keyDownCode,
+      shift = (ui.input.keyDownModifiers & MOD_SHIFT) != 0u32,
+      control = (ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32
+    )
+    if (key.control && taHandleShortcut(ui, document, viewState, effects, metrics, key)) { return }
+    if (!metrics.readOnly && taHandleEditKey(ui, document, viewState, effects, key)) { return }
+    if (taIsNavigationKey(key.code)) {
+      taNavigate(ui, document, viewState, metrics, key)
+      effects = effects.copy(revealCaret = true)
+    }
+  }
+}
+
+private fun taCopySelection(ui: &mut Ui, document: &TextDocument, selection: ByteSpan) {
+  val selectedBytes =
+    textDocGetRangeBytes(document, selection.offset, selection.offset +% selection.length)
+  ui.emitPlatformCmd(PlatformCmd.SetClipboard(selectedBytes.share()))
+  val stringOption = String.fromUtf8(selectedBytes)
+  if (stringOption != null) { ui.setClipboard(stringOption) }
+}
+
+private fun taApplyHistoryStep(
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  step: &TextDocUndoResult
+) {
+  if (step.applied) {
+    taCommitEdit(
+      viewState,
+      effects,
+      textDocClampOffset(document, step.anchor),
+      textDocClampOffset(document, step.cursor)
+    )
+  }
+}
+
+/// Ctrl/Cmd shortcuts: select all, copy, cut, paste, undo, redo. Returns whether the key was one.
+private fun taHandleShortcut(
+  ui: &mut Ui,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  metrics: &TaMetrics,
+  key: TaKeyPress
+): Bool {
+  val selection = taSelectionSpan(viewState)
+  if (key.code == KEY_A) {
+    viewState = viewState.copy(anchor = 0u64, cursor = document.totalLength, preferredX = -1.0f32)
+    textDocEndCoalescing(document)
+    ui.markKeyConsumed()
+    ui.markChanged()
+    return true
+  }
+  if (key.code == KEY_C) {
+    if (selection.length > 0u64) { taCopySelection(ui, document, selection) }
+    ui.markKeyConsumed()
+    return true
+  }
+  if (metrics.readOnly) { return false }
+  if (key.code == KEY_X) {
+    if (selection.length > 0u64) {
+      taCopySelection(ui, document, selection)
+      taReplaceSpan(
+        document,
+        viewState,
+        effects,
+        selection,
+        Bytes(),
+        TextDocEditKind.Other,
+        selection.offset
+      )
+    }
+  } else if (key.code == KEY_V) {
+    ui.emitPlatformCmd(PlatformCmd.RequestClipboard)
+  } else if (key.code == KEY_Z && !key.shift) {
+    val step = textDocUndo(document)
+    taApplyHistoryStep(document, viewState, effects, step)
+  } else if (key.code == KEY_Y || key.code == KEY_Z) {
+    val step = textDocRedo(document)
+    taApplyHistoryStep(document, viewState, effects, step)
+  } else {
+    return false
+  }
+  ui.markKeyConsumed()
+  true
+}
+
+/// Enter, Backspace and Delete. Returns whether the key was one of them.
+private fun taHandleEditKey(
+  ui: &mut Ui,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  key: TaKeyPress
+): Bool {
+  val selection = taSelectionSpan(viewState)
+  if (key.code == KEY_ENTER) {
+    taReplaceSpan(
+      document,
+      viewState,
+      effects,
+      selection,
+      b"\n",
+      TextDocEditKind.Other,
+      selection.offset +% 1u64
+    )
+  } else if (key.code == KEY_BACKSPACE) {
+    if (selection.length > 0u64) {
+      taReplaceSpan(
+        document,
+        viewState,
+        effects,
+        selection,
+        Bytes(),
+        TextDocEditKind.Other,
+        selection.offset
+      )
+    } else if (viewState.cursor > 0u64) {
+      val previous = textDocPrevChar(document, viewState.cursor)
+      val characterSpan = ByteSpan(previous, viewState.cursor -% previous)
+      taReplaceSpan(
+        document,
+        viewState,
+        effects,
+        characterSpan,
+        Bytes(),
+        TextDocEditKind.DeleteBackward,
+        previous
+      )
+    }
+  } else if (key.code == KEY_DELETE) {
+    if (selection.length > 0u64) {
+      taReplaceSpan(
+        document,
+        viewState,
+        effects,
+        selection,
+        Bytes(),
+        TextDocEditKind.Other,
+        selection.offset
+      )
+    } else if (viewState.cursor < document.totalLength) {
+      val next = textDocNextChar(document, viewState.cursor)
+      val characterSpan = ByteSpan(viewState.cursor, next -% viewState.cursor)
+      taReplaceSpan(
+        document,
+        viewState,
+        effects,
+        characterSpan,
+        Bytes(),
+        TextDocEditKind.DeleteForward,
+        viewState.cursor
+      )
+    }
+  } else {
+    return false
+  }
+  ui.markKeyConsumed()
+  true
+}
+
+private fun taIsNavigationKey(code: U32): Bool =
+  code == KEY_ARROW_LEFT || code == KEY_ARROW_RIGHT || taIsVerticalKey(code) || code == KEY_HOME ||
+  code == KEY_END
+
+private fun taIsVerticalKey(code: U32): Bool =
+  code == KEY_ARROW_UP || code == KEY_ARROW_DOWN || code == KEY_PAGE_UP || code == KEY_PAGE_DOWN
+
+/// Moves the caret; without Shift the anchor follows and the selection collapses.
+private fun taNavigate(
+  ui: &mut Ui,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  key: TaKeyPress
+) {
+  textDocEndCoalescing(document)
+  // Vertical movement keeps the preferred column; every other movement resets it.
+  var preferredX = viewState.preferredX
+  val target =
+    if (taIsVerticalKey(key.code)) {
+      val lines = taVerticalStep(metrics, key.code)
+      taVerticalMove(document, viewState.cursor, lines, preferredX, metrics.fontSize, metrics.face)
+    } else {
+      preferredX = -1.0f32
+      taHorizontalTarget(document, viewState, key)
+    }
+  viewState = viewState.copy(
+    cursor = target,
+    anchor = if (key.shift) { viewState.anchor } else { target },
+    preferredX = preferredX
+  )
+  ui.markKeyConsumed()
+  ui.markChanged()
+}
+
+private fun taVerticalStep(metrics: &TaMetrics, code: U32): I32 {
+  if (code == KEY_ARROW_UP) { return -1i32 }
+  if (code == KEY_ARROW_DOWN) { return 1i32 }
+  val pageLines =
+    f32Max(1.0f32, f32Floor(metrics.innerHeight / metrics.lineHeight)).truncU32().truncI32()
+  if (code == KEY_PAGE_UP) { 0i32 -% pageLines } else { pageLines }
+}
+
+private fun taHorizontalTarget(
+  document: &TextDocument,
+  viewState: &TaViewState,
+  key: TaKeyPress
+): U64 {
+  val selection = taSelectionSpan(viewState)
+  val collapse = !key.shift && selection.length > 0u64
+  if (key.code == KEY_ARROW_LEFT) {
+    return if (collapse) { selection.offset } else { textDocPrevChar(document, viewState.cursor) }
+  }
+  if (key.code == KEY_ARROW_RIGHT) {
+    return if (collapse) { selection.offset +% selection.length } else { textDocNextChar(
+      document,
+      viewState.cursor
+    ) }
+  }
+  val atHome = key.code == KEY_HOME
+  if (key.control) {
+    return if (atHome) { 0u64 } else { document.totalLength }
+  }
+  val position = textDocPosOf(document, viewState.cursor)
+  val lineStart = textDocLineStart(document, position.line)
+  if (atHome) { lineStart } else { lineStart +% textDocLineLen(document, position.line) }
+}

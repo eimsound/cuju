@@ -1,0 +1,76 @@
+package cuju
+
+import self.core.*
+
+// Typed asset descriptors: path-derived ids and the asset manifest.
+
+// Asset kind enum
+const ASSET_ID_INVALID: U32 = 0u32
+@derive(Eq, Show)
+enum AssetKind: U32 {
+  Image = 1,
+  Svg = 2,
+  Font = 3,
+  Raw = 4
+}
+
+@derive(Eq)
+data AssetId(val id: U32)
+
+@derive(Eq)
+data AssetEntry(
+  val id: AssetId,
+  val kind: AssetKind,
+  val logicalPath: String,
+  val contentHash: U64,
+  val byteLength: U32
+)
+
+data AssetManifest(val entries: Buf<AssetEntry>)
+
+/// Deterministic stable non-zero `AssetId` hash derived from a logical asset path.
+fun assetIdFromPath(path: &String): AssetId {
+  val mixed = foldHash64(widgetIdMixTag(FNV1A_OFFSET_64, path))
+  val folded = (mixed ^ (mixed >> 32u64)).truncU32()
+  AssetId(if (folded == ASSET_ID_INVALID) { 1u32 } else { folded })
+}
+
+fun assetManifestNew(): AssetManifest = AssetManifest(Buf<AssetEntry>())
+
+fun assetManifestLen(manifest: &AssetManifest): U32 = manifest.entries.len.truncU32()
+
+fun assetManifestRegister(
+  manifest: &mut AssetManifest,
+  kind: AssetKind,
+  logicalPath: String,
+  contentHash: U64,
+  byteLength: U32
+): AssetId {
+  val id = assetIdFromPath(logicalPath)
+  val entry = AssetEntry(id, kind, logicalPath, contentHash, byteLength)
+  var entries = manifest.entries.share()
+  for (i in 0u64 until entries.len) {
+    val current = entries.get(i)
+    if (current != null && current.id == id) {
+      entries[i] = entry
+      manifest = AssetManifest(entries)
+      return id
+    }
+  }
+  entries.push(entry)
+  manifest = AssetManifest(entries)
+  id
+}
+
+fun assetManifestFindById(manifest: &AssetManifest, id: AssetId): AssetEntry? {
+  for (i in 0u64 until manifest.entries.len) {
+    val current = manifest.entries.get(i)
+    if (current != null && current.id == id) {
+      return Some(current)
+    }
+  }
+  null
+}
+
+fun assetManifestFindByPath(manifest: &AssetManifest, path: &String): AssetEntry? =
+  assetManifestFindById(manifest, assetIdFromPath(path))

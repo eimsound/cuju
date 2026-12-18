@@ -1,0 +1,391 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// GridView: responsive, virtualized tiles with single / multiple / extended selection,
+// painted to both GpuScene and PaintSink (ADR-008, ADR-009, ADR-011).
+
+const GRID_VIEW_DEFAULT_ITEM_WIDTH: F32 = 160.0f32
+const GRID_VIEW_DEFAULT_ITEM_HEIGHT: F32 = 120.0f32
+const GRID_VIEW_DEFAULT_SPACING: F32 = 8.0f32
+
+data GridViewStyle(
+  val itemWidth: F32 = 160.0f32,
+  val itemHeight: F32 = 120.0f32,
+  val spacing: F32 = 8.0f32,
+  val tileRadius: F32 = 4.0f32,
+  val tileRestBackground: U32 = 0u32,
+  val tileHoverBackground: U32 = 0u32,
+  val tilePressedBackground: U32 = 0u32,
+  val tileSelectedBackground: U32 = 0u32,
+  val selectionBorderColor: U32 = 0u32,
+  val selectionBadgeBackground: U32 = 0u32,
+  val selectionBadgeForeground: U32 = 0u32,
+  val selectionBadgeDisabledForeground: U32 = 0u32,
+  val focusRingColor: U32 = 0u32,
+  val containerBackground: U32 = 0u32,
+  val containerBorder: U32 = 0u32,
+  val containerBorderWidth: F32 = 0.0f32,
+  val containerRadius: F32 = 0.0f32,
+  val disabled: Bool = false,
+  val overscanRows: U32 = 1u32,
+  val scrollbar: ScrollbarStyle? = null
+)
+
+data GridViewResult(
+  val columnCount: U32,
+  val rowCount: U32,
+  val visibleRows: VisibleRange,
+  val visibleItems: VisibleRange,
+  val scrollY: F32,
+  val contentHeight: F32,
+  val invokedIndex: U32,
+  val selectionChanged: Bool
+)
+
+private data GridViewMetrics(
+  val itemWidth: F32,
+  val itemHeight: F32,
+  val spacing: F32,
+  val strideY: F32,
+  val columns: U32,
+  val rows: U32,
+  val contentHeight: F32,
+  val maxScroll: F32
+)
+
+private fun gridViewMetrics(
+  style: &GridViewStyle,
+  itemCount: U32,
+  viewport: CollectionViewport
+): GridViewMetrics {
+  val itemWidth = gridViewSanitizeDim(style.itemWidth, GRID_VIEW_DEFAULT_ITEM_WIDTH)
+  val itemHeight = gridViewSanitizeDim(style.itemHeight, GRID_VIEW_DEFAULT_ITEM_HEIGHT)
+  val spacing = gridViewSanitizeSpacing(style.spacing)
+  val columns = gridViewColumnCountF32(viewport.width, itemWidth, spacing)
+  val rows = gridViewRowCount(itemCount, columns)
+  val contentHeight = if (rows == 0u32) {
+    0.0f32
+  } else {
+    rows.toF32() * itemHeight + (rows -% 1u32).toF32() * spacing
+  }
+  GridViewMetrics(
+    itemWidth,
+    itemHeight,
+    spacing,
+    itemHeight + spacing,
+    columns,
+    rows,
+    contentHeight,
+    f32Max(0.0f32, contentHeight - viewport.height)
+  )
+}
+
+// Theme-aware Fuju GridViewStyles colors; a non-zero style color wins over the theme default.
+private fun gridViewColors(
+  style: &GridViewStyle,
+  mode: ThemeMode,
+  runtimeAccent: U32
+): GridViewColors {
+  val hoverBackground =
+    if (style.tileHoverBackground != 0u32) {
+      style.tileHoverBackground
+    } else {
+      colHoverFillDefault(mode)
+    }
+  val accent = if (style.disabled) {
+    colAccentDisabledDefault(mode)
+  } else if (style.selectionBorderColor != 0u32) {
+    style.selectionBorderColor
+  } else {
+    colAccentDefault(mode, runtimeAccent)
+  }
+  val badgeBackground = if (style.disabled) {
+    colAccentDisabledDefault(mode)
+  } else if (style.selectionBadgeBackground != 0u32) {
+    style.selectionBadgeBackground
+  } else {
+    accent
+  }
+  val badgeForeground = if (style.disabled) {
+    if (style.selectionBadgeDisabledForeground != 0u32) {
+      style.selectionBadgeDisabledForeground
+    } else {
+      colOnAccentDisabledDefault(mode)
+    }
+  } else if (style.selectionBadgeForeground != 0u32) {
+    style.selectionBadgeForeground
+  } else {
+    colOnAccentDefault(mode)
+  }
+  GridViewColors(
+    restBackground = style.tileRestBackground,
+    hoverBackground = hoverBackground,
+    pressedBackground =
+      if (style.tilePressedBackground != 0u32) {
+    style.tilePressedBackground
+  } else {
+    colPressedFillDefault(mode)
+  },
+    selectedBackground =
+      if (style.tileSelectedBackground != 0u32) {
+    style.tileSelectedBackground
+  } else {
+    hoverBackground
+  },
+    accent = accent,
+    badgeBackground = badgeBackground,
+    badgeForeground = badgeForeground,
+    focusRing =
+      if (style.focusRingColor != 0u32) { style.focusRingColor } else { colFocusRingDefault(mode) }
+  )
+}
+
+private fun gridViewLoadScroll(ui: &Ui, nodeId: U64): F32 {
+  var scrollY = 0.0f32
+  val _ = ui.withSlotBytesOfKind(nodeId, SlotKind.Scroll) { payload ->
+      val saved = readF32Bits(payload, 0u64)
+    if (saved != null && f32IsFinite(saved)) { scrollY = saved }
+  }
+  scrollY
+}
+
+private fun gridViewSaveScroll(ui: &mut Ui, nodeId: U64, scrollY: F32, contentHeight: F32) {
+  var payload = Bytes()
+  writeF32Bits(payload, scrollY)
+  writeF32Bits(payload, contentHeight)
+  ui.putSlot(nodeId, SlotKind.Scroll, payload)
+}
+
+private fun gridViewIsNavKey(keyCode: U32): Bool =
+  keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_RIGHT || keyCode == KEY_ARROW_UP ||
+  keyCode == KEY_ARROW_DOWN || keyCode == KEY_HOME || keyCode == KEY_END ||
+  keyCode == KEY_PAGE_UP || keyCode == KEY_PAGE_DOWN
+
+private fun gridViewScrollToTile(
+  index: U32,
+  metrics: &GridViewMetrics,
+  viewportHeight: F32,
+  scrollY: F32
+): F32 {
+  val top = (index / metrics.columns).toF32() * metrics.strideY
+  collectionScrollIntoView(
+    top,
+    top + metrics.itemHeight,
+    scrollY,
+    viewportHeight,
+    metrics.maxScroll
+  )
+}
+
+// 2D keyboard navigation, Space / Enter / select all. Returns the scroll offset that keeps the
+// active tile in view.
+private fun gridViewHandleKey(
+  ui: &mut Ui,
+  itemCount: U32,
+  metrics: &GridViewMetrics,
+  viewportHeight: F32,
+  scrollY: F32,
+  selection: &mut SelectionModel,
+  actions: &mut GridViewActions
+): F32 {
+  val keyCode = ui.input.keyDownCode
+  val modifiers = ui.input.keyDownModifiers
+  if ((modifiers & MOD_ALT) != 0u32) { return scrollY }
+  val shiftHeld = (modifiers & MOD_SHIFT) != 0u32
+  val controlHeld = (modifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  val currentActive = if (selection.activeIndex < itemCount) { selection.activeIndex } else { 0u32 }
+
+  if (gridViewIsNavKey(keyCode)) {
+    val pageRows =
+      f32Max(
+        1.0f32,
+        f32Floor((viewportHeight + metrics.spacing) / f32Max(1.0f32, metrics.strideY))
+      ).truncU32()
+    val nextIndex =
+      gridViewNavStep(currentActive, itemCount, metrics.columns, pageRows, keyCode, ui.st.isRtl)
+    if (nextIndex >= itemCount) { return scrollY }
+    if (selectionModelReach(selection, nextIndex, modifiers)) {
+      actions = actions.copy(selectionChanged = true)
+    }
+    ui.markKeyConsumed()
+    return gridViewScrollToTile(nextIndex, metrics, viewportHeight, scrollY)
+  }
+  if (keyCode == KEY_SPACE) {
+    selectionModelPress(selection, currentActive, modifiers)
+    actions = actions.copy(selectionChanged = true)
+    ui.markKeyConsumed()
+  } else if (ui.activationKeyPressed()) {
+    actions = actions.copy(invokedIndex = currentActive)
+    ui.markKeyConsumed()
+  } else if (
+    keyCode == KEY_A && controlHeld && !shiftHeld && selection.mode != SelectionMode.Single
+  ) {
+    selectionModelSelectAll(selection)
+    actions = actions.copy(selectionChanged = true)
+    ui.markKeyConsumed()
+  }
+  scrollY
+}
+
+// Typing moves to the next tile whose label starts with the typed text, as an arrow key would. Returns the
+// scroll offset that keeps the active tile in view.
+private fun gridViewHandleTyping(
+  ui: &mut Ui,
+  nodeId: U64,
+  labels: &Buf<String>,
+  metrics: &GridViewMetrics,
+  viewportHeight: F32,
+  scrollY: F32,
+  selection: &mut SelectionModel,
+  actions: &mut GridViewActions
+): F32 {
+  val hit = ui.headlessTypeAheadFind(nodeId, labels, selection.activeIndex)
+  if (hit >= selection.itemCount) { return scrollY }
+  if (selectionModelReach(selection, hit, 0u32)) {
+    actions = actions.copy(selectionChanged = true)
+  }
+  gridViewScrollToTile(hit, metrics, viewportHeight, scrollY)
+}
+
+private fun gridViewVisibleRows(
+  metrics: &GridViewMetrics,
+  scrollY: F32,
+  viewportHeight: F32,
+  overscanRows: U32
+): VisibleRange {
+  val itemHeightPixels = f32Max(1.0f32, f32Round(metrics.itemHeight)).truncU32()
+  val spacingPixels = f32Max(0.0f32, f32Round(metrics.spacing)).truncU32()
+  val scrollYPixels = f32Max(0.0f32, f32Floor(scrollY)).truncU32()
+  val viewportHeightPixels = f32Max(1.0f32, f32Ceil(viewportHeight)).truncU32()
+  gridViewVisibleRowRange(
+    metrics.rows,
+    itemHeightPixels,
+    spacingPixels,
+    scrollYPixels,
+    viewportHeightPixels,
+    overscanRows
+  )
+}
+
+impl Ui {
+  /// Fuju-parity virtualized `GridView`:
+  /// - Default `160x120px` uniform tiles, `8px` spacing, responsive columns
+  /// - Single / Multi / Extended selection (`SelectionModel`)
+  /// - Full 2D keyboard navigation (Arrows, Home/End, PageUp/PageDown, Space, Enter, Ctrl/Cmd+A) + RTL mirroring
+  /// - Subtle hover/pressed tile fill, `2px` accent selection border, `18x18px` top-end checkmark badge
+  ///   (`4px` inset, `2px` radius, `12px` checkmark), focus ring
+  /// - `itemLabels`, one per item, name the tiles for assistive technology and let typing find them
+  /// - Two-phase `interactiveScrollBarStep` / `interactiveScrollBarPaint`, dual `GpuScene` + `PaintSink`
+  fun gridView(
+    &mut this,
+    id: String,
+    itemCount: U32,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    selection: &mut SelectionModel,
+    style: GridViewStyle? = null,
+    itemLabels: Buf<String>? = null,
+    itemBuilder: (&mut Ui).(U32, Rect, Bool) -> Unit
+  ): GridViewResult {
+    val labels = itemLabels ?: Buf<String>()
+    val resolvedStyle = style ?: GridViewStyle()
+    val disabled = resolvedStyle.disabled
+    selectionModelResize(selection, itemCount)
+    val viewport = collectionViewport(this, id, viewportWidth, viewportHeight)
+    val metrics = gridViewMetrics(resolvedStyle, itemCount, viewport)
+    var scrollY = collectionWheelOffset(
+      this,
+      viewport,
+      gridViewLoadScroll(this, viewport.nodeId),
+      metrics.maxScroll,
+      disabled
+    )
+    val scrollbar = collectionScrollbarStep(
+      this,
+      id,
+      viewport,
+      scrollY,
+      metrics.contentHeight,
+      resolvedStyle.scrollbar ?: ScrollbarStyle(),
+      disabled
+    )
+    scrollY = clampF32(scrollbar.nextOffset, 0.0f32, metrics.maxScroll)
+
+    registerFocusable(viewport.nodeId, disabled)
+    var actions = GridViewActions(INDEX_NONE, false)
+    val gridFocused = isFocused(viewport.nodeId) && !disabled
+    if (gridFocused && !this.st.keyConsumed) {
+      scrollY = gridViewHandleTyping(
+        this,
+        viewport.nodeId,
+        labels,
+        metrics,
+        viewport.height,
+        scrollY,
+        selection,
+        actions
+      )
+    } else {
+      headlessTypeAheadReset(viewport.nodeId)
+    }
+    if (gridFocused && this.input.keyDown && !this.st.keyConsumed && itemCount > 0u32) {
+      scrollY =
+        gridViewHandleKey(this, itemCount, metrics, viewport.height, scrollY, selection, actions)
+      if (this.st.keyConsumed) { headlessTypeAheadReset(viewport.nodeId) }
+    }
+
+    val visibleRows =
+      gridViewVisibleRows(metrics, scrollY, viewport.height, resolvedStyle.overscanRows)
+    val tiles = GridViewTiles(
+      nodeId = viewport.nodeId,
+      itemCount = itemCount,
+      columns = metrics.columns,
+      viewportWidth = viewport.width,
+      itemWidth = metrics.itemWidth,
+      itemHeight = metrics.itemHeight,
+      spacing = metrics.spacing,
+      radius = f32Max(0.0f32, resolvedStyle.tileRadius),
+      colors = gridViewColors(resolvedStyle, this.st.themeMode, this.st.accentRgba8),
+      pointer = collectionPointer(this, viewport, scrollbar, disabled),
+      showFocus = isFocusVisible(viewport.nodeId),
+      isRtl = this.st.isRtl,
+      disabled = disabled
+    )
+    scrollContainer(
+      id.share(),
+      viewport.width,
+      viewport.height,
+      metrics.spacing,
+      0.0f32,
+      scrollY - visibleRows.startIndex.toF32() * metrics.strideY,
+      A11yRole.List,
+      "",
+      Style(
+        bg = resolvedStyle.containerBackground,
+        border = resolvedStyle.containerBorder,
+        borderWidth = resolvedStyle.containerBorderWidth,
+        radius = resolvedStyle.containerRadius
+      )
+    ) {
+      for (rowIndex in visibleRows.startIndex until visibleRows.endIndex) {
+        gridViewRow(this, tiles, rowIndex, labels, selection, actions, itemBuilder)
+      }
+      // Phase 2: paint the scrollbar on top of the rows, right before the container closes
+      interactiveScrollBarPaint(scrollbar, viewport.bounds, scrollY, metrics.contentHeight)
+    }
+    gridViewSaveScroll(this, viewport.nodeId, scrollY, metrics.contentHeight)
+
+    GridViewResult(
+      columnCount = metrics.columns,
+      rowCount = metrics.rows,
+      visibleRows = visibleRows,
+      visibleItems = gridViewVisibleItemRange(itemCount, metrics.columns, visibleRows),
+      scrollY = scrollY,
+      contentHeight = metrics.contentHeight,
+      invokedIndex = actions.invokedIndex,
+      selectionChanged = actions.selectionChanged
+    )
+  }
+}

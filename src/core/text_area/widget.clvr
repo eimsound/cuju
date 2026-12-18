@@ -1,0 +1,176 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.text.edit.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.scrollbar.*
+
+// The virtualized multi-line editor widget.
+
+impl Ui {
+  /// Multi-line virtualized text editor bound directly to a `TextDocument`.
+  /// Only lays out and paints the visible line window, scaling cleanly to 100,000+ lines.
+  fun textAreaDoc(
+    &mut this,
+    id: String,
+    document: &mut TextDocument,
+    width: F32 = 320.0f32,
+    height: F32 = 140.0f32,
+    wrap: Bool = true,
+    readOnly: Bool = false,
+    enabled: Bool = true,
+    placeholder: String = "",
+    style: TextAreaStyle? = null
+  ): TextAreaResult {
+    val disabled = !enabled
+    val resolvedStyle = style ?: TextAreaStyle()
+    val nodeId = childId(id)
+    val stateSlotId = widgetIdMixTag(nodeId, "__ta_state")
+    val bounds = allocRect(f32Max(80.0f32, width), f32Max(44.0f32, height))
+    val hitBounds = taPreviousBounds(this, nodeId, bounds)
+
+    registerFocusable(nodeId, disabled)
+    val hovered = isHovered(nodeId) && !disabled
+    val focusVisible = isFocusVisible(nodeId) && !disabled
+
+    val metrics = taResolveMetrics(
+      this,
+      resolvedStyle,
+      bounds,
+      hitBounds,
+      wrap,
+      readOnly || document.readOnly,
+      disabled
+    )
+    var viewState = taLoadClampedViewState(this, stateSlotId, document)
+    var rows = Buf<TaVisualRow>()
+    val extentBefore = taMeasureExtent(document, viewState, metrics, rows)
+
+    // Scrollbars step before the pointer reaches the text
+    taHandleWheel(this, viewState, metrics, extentBefore)
+    var bars = taStepScrollBars(this, id, viewState, metrics, extentBefore, resolvedStyle)
+    taUpdateHoverCursor(
+      this,
+      metrics,
+      taTextClipRect(metrics, extentBefore, taRtlBarInset(this, metrics, extentBefore))
+    )
+    taHandlePointerSelection(this, nodeId, document, viewState, metrics, extentBefore, rows)
+
+    // Re-read focus after click handling
+    val focusedNow = isFocused(nodeId) && !disabled
+    var effects = TaEditEffects(changed = false, revealCaret = false)
+    taApplyA11ySetValue(this, nodeId, document, viewState, effects, metrics)
+    if (focusedNow) {
+      taHandleEditingInput(this, document, viewState, effects, metrics)
+    }
+
+    // Recompute the layout window after potential edits
+    val extentEdited =
+      taRemeasureExtent(document, viewState, metrics, extentBefore, effects.changed, rows)
+    if (effects.revealCaret) {
+      taRevealCaret(document, viewState, metrics, extentEdited, rows)
+    }
+    val visible = taResolveVisibleWindow(document, viewState.scrollY, metrics, extentEdited, rows)
+    val extent = taSyncHorizontalScroll(
+      this,
+      id,
+      document,
+      viewState,
+      metrics,
+      extentEdited,
+      resolvedStyle,
+      visible,
+      bars
+    )
+    taSaveViewState(this, stateSlotId, viewState)
+    if (effects.changed) { markChanged() }
+
+    val look = taResolvePaintState(this, resolvedStyle, disabled, hovered, focusedNow, focusVisible)
+    val spanStart = beginSceneSpan()
+    val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
+    taPaintFrame(this, bounds, resolvedStyle, look)
+    val name = if (placeholder.len > 0u64) { placeholder.share() } else { id.share() }
+    taPaintContent(
+      this,
+      document,
+      viewState,
+      metrics,
+      extent,
+      resolvedStyle,
+      visible,
+      look,
+      placeholder
+    )
+    // Push TextArea arena node BEFORE painting scrollbars so scrollbar arena nodes
+    // sit on top of `nodeId` in hit-testing order (matching `scrollView`).
+    val arenaIndex =
+      taPushNode(this, nodeId, id, document, viewState, metrics, extent, look, spanStart.quadStart)
+    interactiveScrollBarPaint(bars.vertical, bounds, viewState.scrollY, extent.contentHeight)
+    if (taNeedsHBar(metrics, extent)) {
+      interactiveScrollBarPaint(bars.horizontal, bounds, viewState.scrollX, extent.contentWidth)
+    }
+    if (paintOpened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    recordChildMeta(arenaIndex, span)
+    taPushA11y(this, nodeId, name, document, metrics)
+
+    TextAreaResult(
+      changed = effects.changed,
+      focused = focusedNow,
+      cursor = viewState.cursor,
+      anchor = viewState.anchor,
+      scrollX = viewState.scrollX,
+      scrollY = viewState.scrollY,
+      visibleFirstLine = visible.firstLine,
+      visibleLastLine = visible.lastLine,
+      lineCount = extent.lineCount
+    )
+  }
+
+  /// Multi-line text editor bound to a `&mut String`.
+  /// Persists undo/redo history in `SlotTable` across frames (resetting automatically if `text`
+  /// is replaced externally) so `Ctrl+Z` / `Ctrl+Y` work across frames.
+  /// Returns `true` when the text was modified by user input this frame.
+  fun textArea(
+    &mut this,
+    id: String,
+    text: &mut String,
+    width: F32 = 320.0f32,
+    height: F32 = 140.0f32,
+    wrap: Bool = true,
+    readOnly: Bool = false,
+    enabled: Bool = true,
+    placeholder: String = "",
+    style: TextAreaStyle? = null
+  ): Bool {
+    val nodeId = childId(id)
+    val historySlotId = widgetIdMixTag(nodeId, "__ta_history")
+    var document = textDocNew(text, readOnly)
+    val currentHash = widgetIdMixBytes(FNV1A_OFFSET_64, text.utf8)
+    val currentLength = text.utf8.len
+    val historyOption = taLoadUndoHistory(this, historySlotId)
+    if (historyOption != null) {
+      val history = historyOption
+      if (history.lastTextHash == currentHash && history.lastTextLength == currentLength) {
+        document = document.copy(
+          version = history.documentVersion,
+          coalesce = history.coalesce,
+          undoStack = history.undoStack.share(),
+          redoStack = history.redoStack.share()
+        )
+      } else {
+        document = document.copy(version = history.documentVersion +% 1u64)
+      }
+    }
+    val result =
+      textAreaDoc(id, document, width, height, wrap, readOnly, enabled, placeholder, style)
+    if (result.changed) {
+      text = textDocToString(document)
+    }
+    val nextHash = widgetIdMixBytes(FNV1A_OFFSET_64, text.utf8)
+    val nextLength = text.utf8.len
+    taSaveUndoHistory(this, historySlotId, nextHash, nextLength, document)
+    result.changed
+  }
+}

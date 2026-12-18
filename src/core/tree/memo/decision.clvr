@@ -1,0 +1,192 @@
+package cuju
+
+import self.core.protocol.*
+
+// Memo / patch / rebuild policy and environment boundaries.
+
+@derive(Eq)
+data RetainedConfig(val useMemo: Bool, val usePatch: Bool, val forceFullRebuild: Bool)
+
+@derive(Eq)
+data FrameEnv(
+  val frameId: U64,
+  val widthPx: U32,
+  val heightPx: U32,
+  val scaleBits: U32,
+  val themeEpoch: U32
+)
+
+@derive(Eq)
+enum RetainedDecision: U8 {
+  FullRebuild = 0,
+  ReuseMemo = 1,
+  PatchAppearance = 2
+}
+
+@noabort
+fun frameEnvZero(): FrameEnv = FrameEnv(0u64, 0u32, 0u32, 0u32, 0u32)
+
+@noabort
+fun isBoundaryTransition(previous: FrameEnv, current: FrameEnv): Bool =
+  previous.frameId == 0u64 || current.frameId == 0u64 || previous.widthPx != current.widthPx ||
+  previous.heightPx != current.heightPx || previous.scaleBits != current.scaleBits ||
+  previous.themeEpoch != current.themeEpoch
+
+@noabort
+fun isRenderModeSwitch(previousFrameId: U64, previousMode: U32, currentMode: U32): Bool =
+  previousFrameId != 0u64 && (previousMode & RENDER_MODE_MASK) != (currentMode & RENDER_MODE_MASK)
+
+@noabort
+fun retainedConfigFromRenderMode(renderMode: U32, isBoundaryFrame: Bool): RetainedConfig {
+  val forceRebuild = isBoundaryFrame || (renderMode & RENDER_FLAG_FORCE_FULL_REBUILD) != 0u32
+  val useMemo = !forceRebuild && (renderMode & RENDER_FLAG_DISABLE_MEMO) == 0u32
+  val usePatch = !forceRebuild && (renderMode & RENDER_FLAG_DISABLE_PATCH) == 0u32
+  RetainedConfig(useMemo, usePatch, forceRebuild)
+}
+
+@noabort
+fun decideSubtreeUpdate(
+  configuration: RetainedConfig,
+  hasPrevious: Bool,
+  propertiesEqual: Bool,
+  appearanceEqual: Bool,
+  geometryEqual: Bool,
+  environmentEqual: Bool
+): RetainedDecision =
+  if (
+    configuration.forceFullRebuild || !hasPrevious || !environmentEqual || !geometryEqual
+  ) {
+    RetainedDecision.FullRebuild
+  } else if (propertiesEqual && appearanceEqual && configuration.useMemo) {
+    RetainedDecision.ReuseMemo
+  } else if (propertiesEqual && !appearanceEqual && configuration.usePatch) {
+    RetainedDecision.PatchAppearance
+  } else {
+    RetainedDecision.FullRebuild
+  }
+
+law decideSubtreeUpdate_force_rebuild(
+  useMemo: Bool,
+  usePatch: Bool,
+  hasPrevious: Bool,
+  propertiesEqual: Bool,
+  appearanceEqual: Bool,
+  geometryEqual: Bool,
+  environmentEqual: Bool
+):
+  decideSubtreeUpdate(
+    RetainedConfig(useMemo, usePatch, true),
+    hasPrevious,
+    propertiesEqual,
+    appearanceEqual,
+    geometryEqual,
+    environmentEqual
+  ) == RetainedDecision.FullRebuild
+  proof by simp
+
+law decideSubtreeUpdate_no_memo(
+  usePatch: Bool,
+  forceFull: Bool,
+  hasPrevious: Bool,
+  propertiesEqual: Bool,
+  appearanceEqual: Bool,
+  geometryEqual: Bool,
+  environmentEqual: Bool
+):
+  decideSubtreeUpdate(
+    RetainedConfig(false, usePatch, forceFull),
+    hasPrevious,
+    propertiesEqual,
+    appearanceEqual,
+    geometryEqual,
+    environmentEqual
+  ) != RetainedDecision.ReuseMemo
+  proof by simp
+
+law decideSubtreeUpdate_no_patch(
+  useMemo: Bool,
+  forceFull: Bool,
+  hasPrevious: Bool,
+  propertiesEqual: Bool,
+  appearanceEqual: Bool,
+  geometryEqual: Bool,
+  environmentEqual: Bool
+):
+  decideSubtreeUpdate(
+    RetainedConfig(useMemo, false, forceFull),
+    hasPrevious,
+    propertiesEqual,
+    appearanceEqual,
+    geometryEqual,
+    environmentEqual
+  ) != RetainedDecision.PatchAppearance
+  proof by simp
+
+law decideSubtreeUpdate_boundary_forces_rebuild(
+  renderMode: U32,
+  hasPrevious: Bool,
+  propertiesEqual: Bool,
+  appearanceEqual: Bool,
+  geometryEqual: Bool,
+  environmentEqual: Bool
+):
+  decideSubtreeUpdate(
+    retainedConfigFromRenderMode(renderMode, true),
+    hasPrevious,
+    propertiesEqual,
+    appearanceEqual,
+    geometryEqual,
+    environmentEqual
+  ) == RetainedDecision.FullRebuild
+  proof by simp
+
+law retainedConfigFromRenderMode_bits(renderMode: U32, isBoundary: Bool):
+  {
+    val configuration = retainedConfigFromRenderMode(renderMode, isBoundary)
+    val expectedForce = isBoundary || (renderMode & RENDER_FLAG_FORCE_FULL_REBUILD) != 0u32
+    val expectedMemo = !expectedForce && (renderMode & RENDER_FLAG_DISABLE_MEMO) == 0u32
+    val expectedPatch = !expectedForce && (renderMode & RENDER_FLAG_DISABLE_PATCH) == 0u32
+    configuration.forceFullRebuild == expectedForce && configuration.useMemo == expectedMemo &&
+      configuration.usePatch == expectedPatch
+  }
+  proof by simp
+
+law isBoundaryTransition_same_env(
+  firstFrameId: U64,
+  secondFrameId: U64,
+  width: U32,
+  height: U32,
+  scaleBits: U32,
+  themeEpoch: U32
+):
+  (firstFrameId == 0u64 || secondFrameId == 0u64) ||
+  !isBoundaryTransition(
+    FrameEnv(firstFrameId, width, height, scaleBits, themeEpoch),
+    FrameEnv(secondFrameId, width, height, scaleBits, themeEpoch)
+  )
+  proof by simp
+
+law isBoundaryTransition_detects_change(
+  firstFrameId: U64,
+  secondFrameId: U64,
+  firstWidth: U32,
+  secondWidth: U32,
+  height: U32,
+  scaleBits: U32,
+  themeEpoch: U32
+):
+  firstWidth == secondWidth ||
+  isBoundaryTransition(
+    FrameEnv(firstFrameId, firstWidth, height, scaleBits, themeEpoch),
+    FrameEnv(secondFrameId, secondWidth, height, scaleBits, themeEpoch)
+  )
+  proof by simp
+
+law isRenderModeSwitch_same_mode(frameId: U64, mode: U32):
+  !isRenderModeSwitch(frameId, mode, mode)
+  proof by bv
+
+law isRenderModeSwitch_detects_switch(frameId: U64, firstMode: U32, secondMode: U32):
+  frameId == 0u64 || (firstMode & RENDER_MODE_MASK) == (secondMode & RENDER_MODE_MASK) ||
+  isRenderModeSwitch(frameId, firstMode, secondMode)
+  proof by bv

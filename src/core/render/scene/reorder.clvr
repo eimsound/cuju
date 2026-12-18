@@ -1,0 +1,218 @@
+package cuju
+
+import self.core.foundation.*
+
+// Child z-reordering: permuting the draw order of sibling spans in place.
+
+private data SceneDrawKey(val layer: U32, val order: U32)
+
+private data SceneOrderRef(val kind: PrimRank, val index: U64, val order: U32)
+
+/// Reassigns primitive `order` values across `childSpans` according to `orderPermutation`
+/// (ascending Z-index order) while preserving exact internal draw order within each child
+/// and reusing the exact original sequence-number pool so surrounding scene order is untouched.
+fun sceneReorderChildSpans(
+  scene: &mut GpuScene,
+  childSpans: &Buf<PrimitiveSpan>,
+  orderPermutation: &Buf<U64>,
+  targetLayer: U32
+) {
+  val count = orderPermutation.len
+  if (count <= 1u64 || childSpans.len == 0u64) { return }
+  if (isIdentityPerm(orderPermutation)) { return }
+
+  val bucket = if (scene.overlayDepth > 0u32 && targetLayer == SCENE_LAYER_ROOT) {
+    if (scene.overlayDepth >= 3u32) { 3u32 } else { scene.overlayDepth }
+  } else {
+    0u32
+  }
+
+  var orderedReferences = Buf<SceneOrderRef>()
+  var sequencePool = Buf<U32>()
+  var childReferences = Buf<SceneOrderRef>()
+  for (position in 0u64 until count) {
+    val childIndex = orderPermutation[position]
+    if (childIndex < childSpans.len) {
+      childReferences.clear()
+      sceneCollectSpanRefs(
+        scene,
+        childSpans[childIndex],
+        SceneDrawSlot(targetLayer, bucket),
+        childReferences
+      )
+      // Preserve exact internal paint order within this child
+      sceneSortRefsByOrder(childReferences)
+      for (i in 0u64 until childReferences.len) {
+        val reference = childReferences[i]
+        orderedReferences.push(reference)
+        sequencePool.push((reference.order & 0x3fff_ffffu32) >> 3u32)
+      }
+    }
+  }
+
+  if (orderedReferences.len <= 1u64 || sequencePool.len != orderedReferences.len) { return }
+  sceneSortU32(sequencePool)
+  for (k in 0u64 until orderedReferences.len) {
+    val reference = orderedReferences[k]
+    val newOrder = (bucket << 30u32) | (orderPack(sequencePool[k], reference.kind) & 0x3fff_ffffu32)
+    sceneSetPrimOrder(scene, reference, newOrder)
+  }
+}
+
+private fun isIdentityPerm(permutation: &Buf<U64>): Bool {
+  for (i in 0u64 until permutation.len) {
+    if (permutation[i] != i) { return false }
+  }
+  true
+}
+
+/// Draw slot being reordered: one layer, and within the root layer one overlay bucket.
+private data SceneDrawSlot(val layer: U32, val bucket: U32)
+
+/// Appends the primitives of `primitives[start, end)` that draw into `slot`.
+private fun <T> sceneCollectRefs(
+  output: &mut Buf<SceneOrderRef>,
+  slot: SceneDrawSlot,
+  kind: PrimRank,
+  primitives: &Buf<T>,
+  start: U32,
+  end: U32,
+  keyOf: (&T) -> SceneDrawKey
+) {
+  for (i in start.toU64() until minU32(end, primitives.len.truncU32()).toU64()) {
+    val key = keyOf(primitives[i])
+    if (key.layer == slot.layer && (key.order >> 30u32) == slot.bucket) {
+      output.push(SceneOrderRef(kind, i, key.order))
+    }
+  }
+}
+
+private fun sceneCollectSpanRefs(
+  scene: &GpuScene,
+  span: PrimitiveSpan,
+  slot: SceneDrawSlot,
+  output: &mut Buf<SceneOrderRef>
+) {
+  sceneCollectRefs(
+    output,
+    slot,
+    PrimRank.Shadow,
+    scene.shadows,
+    span.shadowStart,
+    span.shadowEnd
+  ) { primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+  sceneCollectRefs(output, slot, PrimRank.Quad, scene.quads, span.quadStart, span.quadEnd) {
+    primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+  sceneCollectRefs(
+    output,
+    slot,
+    PrimRank.Underline,
+    scene.underlines,
+    span.underlineStart,
+    span.underlineEnd
+  ) { primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+  sceneCollectRefs(
+    output,
+    slot,
+    PrimRank.MonoSprite,
+    scene.monoSprites,
+    span.monoStart,
+    span.monoEnd
+  ) { primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+  sceneCollectRefs(
+    output,
+    slot,
+    PrimRank.PolySprite,
+    scene.polySprites,
+    span.polyStart,
+    span.polyEnd
+  ) { primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+  sceneCollectRefs(output, slot, PrimRank.Layer, scene.layers, span.layerStart, span.layerEnd) {
+    primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+  sceneCollectRefs(
+    output,
+    slot,
+    PrimRank.PathFill,
+    scene.pathFills,
+    span.pathFillStart,
+    span.pathFillEnd
+  ) { primitive ->
+      SceneDrawKey(primitive.layer, primitive.order)
+  }
+}
+
+private fun sceneSortRefsByOrder(references: &mut Buf<SceneOrderRef>) {
+  for (i in 1u64 until references.len) {
+    val current = references[i]
+    var j = i
+    while (j > 0u64 && current.order < references[j - 1u64].order) decreases (j) {
+      references[j] = references[j - 1u64]
+      j = j - 1u64
+    }
+    references[j] = current
+  }
+}
+
+internal fun sceneSortU32(values: &mut Buf<U32>) {
+  for (i in 1u64 until values.len) {
+    val current = values[i]
+    var j = i
+    while (j > 0u64 && current < values[j - 1u64]) decreases (j) {
+      values[j] = values[j - 1u64]
+      j = j - 1u64
+    }
+    values[j] = current
+  }
+}
+
+private fun sceneSetPrimOrder(scene: &mut GpuScene, reference: SceneOrderRef, order: U32) {
+  when (reference.kind) {
+    PrimRank.Shadow -> {
+      if (reference.index < scene.shadows.len) {
+        scene.shadows[reference.index] = scene.shadows[reference.index].copy(order = order)
+      }
+    }
+    PrimRank.Quad -> {
+      if (reference.index < scene.quads.len) {
+        scene.quads[reference.index] = scene.quads[reference.index].copy(order = order)
+      }
+    }
+    PrimRank.Underline -> {
+      if (reference.index < scene.underlines.len) {
+        scene.underlines[reference.index] = scene.underlines[reference.index].copy(order = order)
+      }
+    }
+    PrimRank.MonoSprite -> {
+      if (reference.index < scene.monoSprites.len) {
+        scene.monoSprites[reference.index] = scene.monoSprites[reference.index].copy(order = order)
+      }
+    }
+    PrimRank.PolySprite -> {
+      if (reference.index < scene.polySprites.len) {
+        scene.polySprites[reference.index] = scene.polySprites[reference.index].copy(order = order)
+      }
+    }
+    PrimRank.Layer -> {
+      if (reference.index < scene.layers.len) {
+        scene.layers[reference.index] = scene.layers[reference.index].copy(order = order)
+      }
+    }
+    PrimRank.PathFill -> {
+      if (reference.index < scene.pathFills.len) {
+        scene.pathFills[reference.index] = scene.pathFills[reference.index].copy(order = order)
+      }
+    }
+  }
+}

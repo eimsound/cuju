@@ -1,0 +1,163 @@
+package cuju
+
+import self.core.foundation.*
+
+// Absolute placement with flow-relative edges and z-ordering.
+
+/// Placement offsets and Z stacking order for a child inside `Ui.absolute`.
+/// Horizontal offsets (`start`/`end`) are flow-relative and mirror automatically in RTL.
+/// `null` means unset; negative finite values are supported for overhang positioning.
+data AbsolutePlacement(
+  val start: F32? = null,
+  val top: F32? = null,
+  val end: F32? = null,
+  val bottom: F32? = null,
+  val zIndex: I32 = 0i32
+)
+
+fun absoluteAt(x: F32, y: F32, zIndex: I32 = 0i32): AbsolutePlacement =
+  AbsolutePlacement(start = Some(x), top = Some(y), end = null, bottom = null, zIndex = zIndex)
+
+fun absoluteEdges(
+  start: F32? = null,
+  top: F32? = null,
+  end: F32? = null,
+  bottom: F32? = null,
+  zIndex: I32 = 0i32
+): AbsolutePlacement =
+  AbsolutePlacement(start = start, top = top, end = end, bottom = bottom, zIndex = zIndex)
+
+/// Computes stable ascending `zIndex` permutation over `placements[0..count)`.
+/// Returns `true` if the resulting order differs from identity `0, 1, ..., count - 1`.
+fun absoluteSortOrder(
+  placements: &Buf<AbsolutePlacement>,
+  count: U64,
+  outputOrder: &mut Buf<U64>
+): Bool {
+  outputOrder.clear()
+  if (count == 0u64) { return false }
+  var hasNonZeroZ = false
+  for (i in 0u64 until count) {
+    outputOrder.push(i)
+    val z = if (i < placements.len) { placements[i].zIndex } else { 0i32 }
+    if (z != 0i32) {
+      hasNonZeroZ = true
+    }
+  }
+  if (!hasNonZeroZ || count <= 1u64) { return false }
+  var changed = false
+  for (i in 1u64 until count) {
+    val keyIndex = outputOrder[i]
+    val keyZ = if (keyIndex < placements.len) { placements[keyIndex].zIndex } else { 0i32 }
+    var j = i
+    while (j > 0u64) decreases (j) {
+      val previousIndex = outputOrder[j - 1u64]
+      val previousZ =
+        if (previousIndex < placements.len) { placements[previousIndex].zIndex } else { 0i32 }
+      if (previousZ <= keyZ) { break }
+      outputOrder[j] = previousIndex
+      j = j - 1u64
+      changed = true
+    }
+    outputOrder[j] = keyIndex
+  }
+  changed
+}
+
+fun absoluteLayout(
+  originX: F32,
+  originY: F32,
+  explicitWidth: F32,
+  explicitHeight: F32,
+  itemSizes: &Buf<Size>,
+  placements: &Buf<AbsolutePlacement>,
+  rtl: Bool,
+  outputRectangles: &mut Buf<Rect>
+): Size {
+  outputRectangles.clear()
+  val count = itemSizes.len
+  val hasFixedWidth = f32IsFinite(explicitWidth) && explicitWidth > 0.0f32
+  val hasFixedHeight = f32IsFinite(explicitHeight) && explicitHeight > 0.0f32
+  if (count == 0u64) {
+    return Size(
+      if (hasFixedWidth) { explicitWidth } else { 0.0f32 },
+      if (hasFixedHeight) { explicitHeight } else { 0.0f32 }
+    )
+  }
+  var maxWidth = 0.0f32
+  var maxHeight = 0.0f32
+  for (i in 0u64 until count) {
+    val size = itemSizes[i]
+    val width = if (f32IsFinite(size.width) && size.width > 0.0f32) { size.width } else { 0.0f32 }
+    val height =
+      if (f32IsFinite(size.height) && size.height > 0.0f32) { size.height } else { 0.0f32 }
+    val placement = if (i < placements.len) { placements[i] } else { AbsolutePlacement() }
+    val startOption = placement.start
+    val endOption = placement.end
+    val topOption = placement.top
+    val bottomOption = placement.bottom
+    val startOffset =
+      if (startOption != null && f32IsFinite(startOption)) { startOption } else { 0.0f32 }
+    val endOffset = if (endOption != null && f32IsFinite(endOption)) { endOption } else { 0.0f32 }
+    val topOffset = if (topOption != null && f32IsFinite(topOption)) { topOption } else { 0.0f32 }
+    val bottomOffset =
+      if (bottomOption != null && f32IsFinite(bottomOption)) { bottomOption } else { 0.0f32 }
+    val spanWidth = f32Max(0.0f32, startOffset + width + endOffset)
+    val spanHeight = f32Max(0.0f32, topOffset + height + bottomOffset)
+    if (f32IsFinite(spanWidth)) { maxWidth = f32Max(maxWidth, spanWidth) }
+    if (f32IsFinite(spanHeight)) { maxHeight = f32Max(maxHeight, spanHeight) }
+  }
+  val ownWidth = if (hasFixedWidth) { explicitWidth } else { maxWidth }
+  val ownHeight = if (hasFixedHeight) { explicitHeight } else { maxHeight }
+
+  for (i in 0u64 until count) {
+    val size = itemSizes[i]
+    val width = if (f32IsFinite(size.width) && size.width > 0.0f32) { size.width } else { 0.0f32 }
+    val height =
+      if (f32IsFinite(size.height) && size.height > 0.0f32) { size.height } else { 0.0f32 }
+    val placement = if (i < placements.len) { placements[i] } else { AbsolutePlacement() }
+    val startOption = placement.start
+    val endOption = placement.end
+    val topOption = placement.top
+    val bottomOption = placement.bottom
+    val hasStart = startOption != null && f32IsFinite(startOption)
+    val hasEnd = endOption != null && f32IsFinite(endOption)
+    val hasTop = topOption != null && f32IsFinite(topOption)
+    val hasBottom = bottomOption != null && f32IsFinite(bottomOption)
+    val startValue = if (hasStart && startOption != null) { startOption } else { 0.0f32 }
+    val endValue = if (hasEnd && endOption != null) { endOption } else { 0.0f32 }
+    val topValue = if (hasTop && topOption != null) { topOption } else { 0.0f32 }
+    val bottomValue = if (hasBottom && bottomOption != null) { bottomOption } else { 0.0f32 }
+
+    val effectiveWidth =
+      if (hasStart && hasEnd) { f32Max(0.0f32, ownWidth - startValue - endValue) } else { width }
+    val effectiveHeight =
+      if (hasTop && hasBottom) {
+        f32Max(0.0f32, ownHeight - topValue - bottomValue)
+      } else {
+        height
+      }
+
+    val flowX = if (hasStart) {
+      startValue
+    } else if (hasEnd) {
+      ownWidth - endValue - effectiveWidth
+    } else {
+      0.0f32
+    }
+    val physicalX = if (rtl) {
+      originX + ownWidth - flowX - effectiveWidth
+    } else {
+      originX + flowX
+    }
+    val physicalY = if (hasTop) {
+      originY + topValue
+    } else if (hasBottom) {
+      originY + ownHeight - bottomValue - effectiveHeight
+    } else {
+      originY
+    }
+    outputRectangles.push(Rect(physicalX, physicalY, effectiveWidth, effectiveHeight))
+  }
+  Size(ownWidth, ownHeight)
+}

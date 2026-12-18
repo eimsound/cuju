@@ -1,0 +1,64 @@
+package cuju
+
+// Standard virtual key codes and modifier masks shared across protocol, UI, and downstream kits.
+// Virtual key codes match `cuju-wayland/src/keyboard.rs` and host backends.
+
+const KEY_BACKSPACE: U32 = 8u32
+
+const KEY_TAB: U32 = 9u32
+
+const KEY_ENTER: U32 = 13u32
+
+const KEY_ESCAPE: U32 = 27u32
+
+const KEY_SPACE: U32 = 32u32
+
+const KEY_PAGE_UP: U32 = 33u32
+
+const KEY_PAGE_DOWN: U32 = 34u32
+
+const KEY_END: U32 = 35u32
+
+const KEY_HOME: U32 = 36u32
+
+const KEY_ARROW_LEFT: U32 = 37u32
+
+const KEY_ARROW_UP: U32 = 38u32
+
+const KEY_ARROW_RIGHT: U32 = 39u32
+
+const KEY_ARROW_DOWN: U32 = 40u32
+
+const KEY_DELETE: U32 = 46u32
+
+const KEY_A: U32 = 65u32
+
+const KEY_C: U32 = 67u32
+
+const KEY_V: U32 = 86u32
+
+const KEY_X: U32 = 88u32
+
+const KEY_Y: U32 = 89u32
+
+const KEY_Z: U32 = 90u32
+
+const KEY_CONTEXT_MENU: U32 = 93u32
+
+const KEY_F4: U32 = 115u32
+
+const KEY_F10: U32 = 121u32
+
+// Keyboard modifier bitmask matching `cuju-platform` `KeyModifiers`.
+
+const MOD_SHIFT: U32 = 1u32
+
+const MOD_CONTROL: U32 = 2u32
+
+const MOD_ALT: U32 = 4u32
+
+const MOD_META: U32 = 8u32
+
+const MOD_CAPS_LOCK: U32 = 16u32
+
+const MOD_NUM_LOCK: U32 = 32u32

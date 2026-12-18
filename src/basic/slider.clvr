@@ -1,0 +1,199 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Slider with pointer drag, keyboard and accessibility adjustment.
+
+private const SLIDER_TRACK_PAD: F32 = 8.0f32
+private const SLIDER_TRACK_H: F32 = 4.0f32
+private const SLIDER_THUMB_R: F32 = 7.0f32
+
+private data SliderRange(val minimum: F32, val maximum: F32, val step: F32)
+
+// Value under the pointer; the axis runs right to left under RTL.
+private fun sliderValueAtPointer(
+  ui: &Ui,
+  bounds: Rect,
+  trackWidth: F32,
+  range: SliderRange
+): F32 {
+  val raw = clampF32((ui.st.pointerX - (bounds.x + SLIDER_TRACK_PAD)) / trackWidth, 0.0f32, 1.0f32)
+  val ratio = if (ui.st.isRtl) { 1.0f32 - raw } else { raw }
+  sliderValueFromRatio(ratio, range.minimum, range.maximum, range.step)
+}
+
+private fun sliderIsAdjustKey(keyCode: U32): Bool =
+  keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_RIGHT || keyCode == KEY_ARROW_UP ||
+  keyCode == KEY_ARROW_DOWN || keyCode == KEY_HOME || keyCode == KEY_END ||
+  keyCode == KEY_PAGE_UP || keyCode == KEY_PAGE_DOWN
+
+// Keyboard navigation & A11y Increment/Decrement/SetValue via the proven `cuju.headless` adjustable state
+// machine, which works in integer thousandths.
+private fun sliderAdjust(
+  ui: &mut Ui,
+  nodeId: U64,
+  value: F32,
+  range: SliderRange,
+  focused: Bool,
+  disabled: Bool
+): F32 {
+  val minThousandths = f32Round(range.minimum * 1000.0f32).truncI32()
+  val maxThousandths = f32Round(range.maximum * 1000.0f32).truncI32()
+  val stepThousandths = f32Round(f32Max(0.001f32, range.step) * 1000.0f32).truncI32()
+  val pageThousandths =
+    if (stepThousandths > 0i32 && stepThousandths <= 214_748_364i32) {
+      stepThousandths *% 10i32
+    } else {
+      stepThousandths
+    }
+  var next = value
+  if (focused && ui.input.keyDown && !ui.st.keyConsumed && sliderIsAdjustKey(ui.input.keyDownCode)) {
+    val valueThousandths = f32Round(next * 1000.0f32).truncI32()
+    val nextThousandths = adjustableHandleKey(
+      valueThousandths,
+      minThousandths,
+      maxThousandths,
+      stepThousandths,
+      pageThousandths,
+      ui.input.keyDownCode,
+      ui.st.isRtl
+    )
+    next = nextThousandths.toF32() * 0.001f32
+    ui.markKeyConsumed()
+  }
+  if (disabled) { return next }
+  val stepDirection = ui.a11yStepDirection(nodeId)
+  if (stepDirection != null) {
+    val valueThousandths = f32Round(next * 1000.0f32).truncI32()
+    next =
+      adjustableStep(
+        valueThousandths,
+        minThousandths,
+        maxThousandths,
+        stepThousandths,
+        stepDirection
+      ).toF32() *
+      0.001f32
+    ui.markKeyConsumed()
+  }
+  val target = ui.a11yNumericValue(nodeId)
+  if (target != null) {
+    val ratio = sliderNormalized(target, range.minimum, range.maximum)
+    next = sliderValueFromRatio(ratio, range.minimum, range.maximum, range.step)
+  }
+  next
+}
+
+private fun sliderFillColor(
+  palette: &ThemePalette,
+  active: Bool,
+  hovered: Bool,
+  disabled: Bool
+): U32 =
+  if (disabled) {
+    palette.accentDisabled
+  } else if (active) {
+    palette.accentPressed
+  } else if (hovered) {
+    palette.accentHover
+  } else {
+    palette.accent
+  }
+
+private fun sliderPaint(
+  ui: &mut Ui,
+  palette: &ThemePalette,
+  bounds: Rect,
+  trackWidth: F32,
+  normalized: F32,
+  fillColor: U32,
+  focusVisible: Bool
+) {
+  val trackY = bounds.y + (bounds.height - SLIDER_TRACK_H) * 0.5f32
+  val trackBounds = Rect(bounds.x + SLIDER_TRACK_PAD, trackY, trackWidth, SLIDER_TRACK_H)
+  val fillWidth = trackWidth * normalized
+  val fillX = if (ui.st.isRtl) { trackBounds.x + trackWidth - fillWidth } else { trackBounds.x }
+  val thumbCenterX =
+    if (ui.st.isRtl) { trackBounds.x + trackWidth - fillWidth } else { trackBounds.x + fillWidth }
+  val thumbSize = SLIDER_THUMB_R * 2.0f32
+  val thumbBounds = Rect(
+    thumbCenterX - SLIDER_THUMB_R,
+    bounds.y + (bounds.height - thumbSize) * 0.5f32,
+    thumbSize,
+    thumbSize
+  )
+
+  { val _ = ui.paintQuad(trackBounds, palette.divider, 0u32, 0.0f32, 2.0f32) }
+  if (fillWidth > 0.0f32) {
+    val _ =
+      ui.paintQuad(Rect(fillX, trackY, fillWidth, SLIDER_TRACK_H), fillColor, 0u32, 0.0f32, 2.0f32)
+  }
+  { val _ = ui.paintQuad(thumbBounds, fillColor, palette.textOnAccent, 2.0f32, SLIDER_THUMB_R) }
+  if (focusVisible) { ui.paintFocusRing(thumbBounds, SLIDER_THUMB_R, palette.focusRingOuter) }
+}
+
+impl Ui {
+  // slider (pointer drag capture + keyboard Left/Right/Home/End + A11y Inc/Dec/SetValue)
+  fun slider(
+    &mut this,
+    id: String,
+    value: F32,
+    minValue: F32 = 0.0f32,
+    maxValue: F32 = 100.0f32,
+    step: F32 = 1.0f32,
+    width: F32 = 180.0f32,
+    enabled: Bool = true
+  ): F32 {
+    val disabled = !enabled
+    val nodeId = childId(id)
+    val bounds = allocRect(f32Max(48.0f32, width), 24.0f32)
+    registerFocusable(nodeId, disabled)
+    val hovered = isHovered(nodeId)
+    val active = isActive(nodeId) && !disabled
+    val focused = isFocused(nodeId) && !disabled
+    val focusVisible = isFocusVisible(nodeId) && !disabled
+
+    val range = SliderRange(minValue, maxValue, step)
+    val trackWidth = f32Max(1.0f32, bounds.width - SLIDER_TRACK_PAD * 2.0f32)
+    var currentValue = clampF32(value, minValue, maxValue)
+    // Pointer press/drag capture
+    val pressed =
+      hovered && this.input.pointerDown && this.input.pointerButton == PointerButton.Primary
+    if (!disabled && (active || pressed) && (this.input.pointerDown || this.input.pointerMoved)) {
+      currentValue = sliderValueAtPointer(this, bounds, trackWidth, range)
+      markChanged()
+    }
+    currentValue = sliderAdjust(this, nodeId, currentValue, range, focused, disabled)
+
+    val palette = theme()
+    val fillColor = sliderFillColor(palette, active, hovered, disabled)
+    val leaf = CtrlLeaf(
+      nodeId,
+      NodeKind.Custom,
+      bounds,
+      propertiesHash = ctrlHash2(
+        nodeId,
+        f32ToBits(currentValue).toU64() ^ (if (focusVisible) { 1u64 << 32u64 } else { 0u64 })
+      ),
+      appearanceHash = ctrlHash2(FNV1A_OFFSET_64, fillColor.toU64())
+    )
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    val normalized = sliderNormalized(currentValue, minValue, maxValue)
+    sliderPaint(this, palette, bounds, trackWidth, normalized, fillColor, focusVisible)
+    if (opened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    markFullRebuild()
+    ctrlCommitLeaf(this, leaf, span, disabled)
+
+    var a11yFlags = A11Y_FLAG_FOCUSABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    var valueBuffer = Bytes()
+    appendI32(valueBuffer, f32Round(currentValue).truncI32())
+    val valueText = String.fromUtf8(valueBuffer) ?: "0"
+    pushA11yNode(nodeId, A11yRole.Slider, a11yFlags, bounds, id, valueText)
+    currentValue
+  }
+}

@@ -1,0 +1,751 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Smoke test for scene recording, replay, patching and output.
+
+// Record a span, replay it translated, patch it in place, then sort and serialize.
+private fun sceneRecordReplaySmoke(): U32 {
+  var scene = sceneNew(800.0f32, 600.0f32, 2.0f32)
+  val background = ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+
+  // Culled primitive outside viewport
+  val culled = scenePushQuad(
+    scene,
+    Rect(900.0f32, 10.0f32, 50.0f32, 50.0f32),
+    background,
+    borderColor,
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(4.0f32)
+  )
+  if (culled != NODE_NONE || scene.quads.len != 0u64) { return 10u32 }
+
+  val spanStart = sceneBeginSpan(scene)
+  val shadowIndex = scenePushShadow(
+    scene,
+    Rect(8.0f32, 8.0f32, 104.0f32, 44.0f32),
+    cornerRadiiUniform(6.0f32),
+    Rect(10.0f32, 10.0f32, 100.0f32, 40.0f32),
+    cornerRadiiUniform(4.0f32),
+    ColorF32(0.0f32, 0.0f32, 0.0f32, 0.3f32),
+    4.0f32,
+    0u32
+  )
+  val quadIndex = scenePushQuad(
+    scene,
+    Rect(10.0f32, 10.0f32, 100.0f32, 40.0f32),
+    background,
+    borderColor,
+    edgesUniform(1.0f32),
+    cornerRadiiUniform(4.0f32)
+  )
+  val underlineIndex = scenePushUnderline(
+    scene,
+    Rect(14.0f32, 44.0f32, 80.0f32, 2.0f32),
+    borderColor,
+    2.0f32,
+    1.0f32,
+    4.0f32,
+    1u32
+  )
+  val monochromeSpriteIndex = scenePushMonoSprite(
+    scene,
+    1u32,
+    Rect(16.0f32, 18.0f32, 12.0f32, 16.0f32),
+    borderColor,
+    0.0f32,
+    0.0f32,
+    12.0f32,
+    16.0f32
+  )
+  val span = sceneEndSpan(scene, spanStart)
+  if (
+    shadowIndex != 0u32 || quadIndex != 0u32 || underlineIndex != 0u32 ||
+      monochromeSpriteIndex != 0u32
+  ) {
+    return 11u32
+  }
+  if (
+    scene.shadows[0u64].order >= scene.quads[0u64].order ||
+      scene.quads[0u64].order >= scene.underlines[0u64].order
+  ) {
+    return 12u32
+  }
+
+  // Replay span into fresh scene with translation delta (20, 30)
+  var replayedScene = sceneNew(800.0f32, 600.0f32, 2.0f32)
+  val replayed = sceneReplaySpan(
+    scene,
+    span,
+    replayedScene,
+    20.0f32,
+    30.0f32,
+    SCENE_CLIP_ROOT,
+    SCENE_LAYER_ROOT
+  )
+  if (replayed.quadEnd != 1u32 || replayedScene.quads.len != 1u64) { return 20u32 }
+  if (
+    bitsToF32(replayedScene.quads[0u64].boundsX) != 30.0f32 ||
+      bitsToF32(replayedScene.quads[0u64].boundsY) != 40.0f32
+  ) {
+    return 21u32
+  }
+
+  // In-place appearance patches must update fields & append DamageRectCmds
+  val newBackground = ColorF32(0.9f32, 0.1f32, 0.2f32, 1.0f32)
+  if (!scenePatchQuadAppearance(
+    replayedScene,
+    0u32,
+    newBackground,
+    borderColor,
+    edgesUniform(2.0f32),
+    cornerRadiiUniform(8.0f32)
+  )) {
+    return 22u32
+  }
+  if (!scenePatchUnderline(
+    replayedScene,
+    0u32,
+    Rect(36.0f32, 74.0f32, 70.0f32, 2.0f32),
+    newBackground,
+    2.0f32,
+    0u32
+  )) {
+    return 23u32
+  }
+  if (!scenePatchMonoSpriteColor(replayedScene, 0u32, newBackground)) { return 24u32 }
+  val firstClip = scenePushClip(
+    replayedScene,
+    Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+    cornerRadiiZero(),
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    0u32
+  )
+  if (!scenePatchClipTransform(replayedScene, firstClip, 1.0f32, 0.0f32, -24.0f32)) { return 25u32 }
+  if (!scenePopClip(replayedScene)) { return 26u32 }
+  if (replayedScene.damageRects.len != 4u64) { return 27u32 }
+  if (
+    replayedScene.quads[0u64].backgroundRed != f32ToBits(newBackground.r) ||
+      replayedScene.clips[firstClip.toU64()].transformTranslateY != f32ToBits(-24.0f32)
+  ) {
+    return 28u32
+  }
+
+  // Sort & serialize via writeSceneStream
+  sceneSortByLayerAndOrder(replayedScene)
+  var wire = Bytes()
+  val header = sceneSerialize(replayedScene, wire)
+  if (
+    wire.len != sceneExpectedByteLen(header) || header.quadCount != 1u32 ||
+      header.damageRectCount != 4u32
+  ) {
+    return 30u32
+  }
+  val decodedHeader = readSceneHeader(wire, 0u64) ?: return 31u32
+  if (decodedHeader != header) { return 32u32 }
+  1u32
+}
+
+// MF-1 & NIT 1: Scrolled (ty = -300) and 2x-scaled clip culling + patch damage + child clip intersection
+private fun sceneClipTransformSmoke(): U32 {
+  val background = ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+  val newBackground = ColorF32(0.9f32, 0.1f32, 0.2f32, 1.0f32)
+  var clipScene = sceneNew(400.0f32, 400.0f32, 1.0f32)
+  scenePushClip(
+    clipScene,
+    Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+    cornerRadiiZero(),
+    1.0f32,
+    0.0f32,
+    -300.0f32,
+    0u32
+  )
+  // Local y=10 maps to y=-290 -> culled; local y=350 maps to y=50 -> visible!
+  val scrolledCulled = scenePushQuad(
+    clipScene,
+    Rect(10.0f32, 10.0f32, 50.0f32, 40.0f32),
+    background,
+    borderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  if (scrolledCulled != NODE_NONE) { return 40u32 }
+  val scrolledVisible = scenePushQuad(
+    clipScene,
+    Rect(10.0f32, 350.0f32, 50.0f32, 40.0f32),
+    background,
+    borderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  if (scrolledVisible != 0u32) { return 41u32 }
+  if (
+    !scenePatchQuadAppearance(
+      clipScene,
+      scrolledVisible,
+      newBackground,
+      borderColor,
+      edgesZero(),
+      cornerRadiiZero()
+    )
+  ) {
+    return 42u32
+  }
+  if (clipScene.damageRects.len != 1u64) { return 43u32 }
+  val scrolledDamage = clipScene.damageRects[0u64]
+  if (
+    bitsToI32(scrolledDamage.xBits) != 10i32 || bitsToI32(scrolledDamage.yBits) != 50i32 ||
+      scrolledDamage.width != 50u32 || scrolledDamage.height != 40u32
+  ) {
+    return 44u32
+  }
+  // NIT 1: child clip with non-identity transform still intersects parent clip [0,0,200,200]
+  val nestedClip = scenePushClip(
+    clipScene,
+    Rect(150.0f32, 150.0f32, 200.0f32, 200.0f32),
+    cornerRadiiZero(),
+    1.0f32,
+    0.0f32,
+    -50.0f32,
+    0u32
+  )
+  val nestedBounds = clipCmdBounds(clipScene.clips[nestedClip.toU64()])
+  if (
+    nestedBounds.x != 150.0f32 || nestedBounds.y != 150.0f32 || nestedBounds.width != 50.0f32 ||
+      nestedBounds.height != 50.0f32
+  ) {
+    return 45u32
+  }
+  if (!scenePopClip(clipScene) || !scenePopClip(clipScene)) { return 46u32 }
+
+  // 2x-scaled clip: bounds [0,0,200,200], scale=2, tx=10, ty=20
+  scenePushClip(
+    clipScene,
+    Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+    cornerRadiiZero(),
+    2.0f32,
+    10.0f32,
+    20.0f32,
+    0u32
+  )
+  // Local [120, 20, 40, 30] maps to [250, 60, 80, 60] -> culled
+  if (
+    scenePushQuad(
+      clipScene,
+      Rect(120.0f32, 20.0f32, 40.0f32, 30.0f32),
+      background,
+      borderColor,
+      edgesZero(),
+      cornerRadiiZero()
+    ) != NODE_NONE
+  ) {
+    return 47u32
+  }
+  // Local [10, 20, 40, 30] maps to [30, 60, 80, 60] -> visible, patch damage == [30, 60, 80, 60]
+  val scaledVisible = scenePushQuad(
+    clipScene,
+    Rect(10.0f32, 20.0f32, 40.0f32, 30.0f32),
+    background,
+    borderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  if (scaledVisible != 1u32) { return 48u32 }
+  if (
+    !scenePatchQuadAppearance(
+      clipScene,
+      scaledVisible,
+      newBackground,
+      borderColor,
+      edgesZero(),
+      cornerRadiiZero()
+    )
+  ) {
+    return 49u32
+  }
+  if (clipScene.damageRects.len != 2u64) { return 50u32 }
+  val scaledDamage = clipScene.damageRects[1u64]
+  if (
+    bitsToI32(scaledDamage.xBits) != 30i32 || bitsToI32(scaledDamage.yBits) != 60i32 ||
+      scaledDamage.width != 80u32 || scaledDamage.height != 60u32
+  ) {
+    return 51u32
+  }
+  if (!scenePopClip(clipScene)) { return 52u32 }
+  1u32
+}
+
+// MF-2: Outward pixel-boundary rounding in rectToSnappedDamage
+private fun sceneDamageRoundingSmoke(): U32 {
+  var damageScene = sceneNew(400.0f32, 400.0f32, 1.0f32)
+  sceneAddDamageRect(damageScene, Rect(10.1f32, 20.1f32, 0.2f32, 0.2f32))
+  sceneAddDamageRect(damageScene, Rect(10.6f32, 20.0f32, 10.0f32, 10.0f32))
+  if (damageScene.damageRects.len != 2u64) { return 55u32 }
+  val firstDamage = damageScene.damageRects[0u64]
+  val secondDamage = damageScene.damageRects[1u64]
+  if (
+    bitsToI32(firstDamage.xBits) != 10i32 || bitsToI32(firstDamage.yBits) != 20i32 ||
+      firstDamage.width != 1u32 || firstDamage.height != 1u32
+  ) {
+    return 56u32
+  }
+  if (
+    bitsToI32(secondDamage.xBits) != 10i32 || bitsToI32(secondDamage.yBits) != 20i32 ||
+      secondDamage.width != 11u32 || secondDamage.height != 10u32
+  ) {
+    return 57u32
+  }
+  1u32
+}
+
+// Triangle (0, 0), (baseX, 0), (apexX, apexY) in path-local coordinates.
+private fun trianglePath(baseX: F32, apexX: F32, apexY: F32): Buf<PathVertexCmd> {
+  var triangle = Buf<PathVertexCmd>()
+  triangle.push(PathVertexCmd(f32ToBits(0.0f32), f32ToBits(0.0f32), 0u32, 0u32))
+  triangle.push(PathVertexCmd(f32ToBits(baseX), f32ToBits(0.0f32), 0u32, 0u32))
+  triangle.push(PathVertexCmd(f32ToBits(apexX), f32ToBits(apexY), 0u32, 0u32))
+  triangle
+}
+
+// The span replayed by `sceneReplayOrderSmoke`, at offset (25, 40) into a scene that already holds
+// one offscreen layer and six path vertices.
+private fun checkInterleavedReplay(
+  destinationScene: &GpuScene,
+  replayedSpan: PrimitiveSpan
+): U32 {
+  if (
+    sceneSpanLen(replayedSpan.quadStart, replayedSpan.quadEnd) != 3u32 ||
+      sceneSpanLen(replayedSpan.underlineStart, replayedSpan.underlineEnd) != 1u32 ||
+      sceneSpanLen(replayedSpan.shadowStart, replayedSpan.shadowEnd) != 1u32 ||
+      sceneSpanLen(replayedSpan.layerStart, replayedSpan.layerEnd) != 1u32 ||
+      sceneSpanLen(replayedSpan.pathFillStart, replayedSpan.pathFillEnd) != 1u32
+  ) {
+    return 63u32
+  }
+  // Check interleaved Z-order on root layer: firstQuad < firstUnderline < secondShadow < secondQuad
+  val replayedFirstQuad = destinationScene.quads[replayedSpan.quadStart.toU64()]
+  val replayedSecondQuad = destinationScene.quads[(replayedSpan.quadStart +% 1u32).toU64()]
+  val replayedSublayerQuad = destinationScene.quads[(replayedSpan.quadStart +% 2u32).toU64()]
+  val replayedUnderline = destinationScene.underlines[replayedSpan.underlineStart.toU64()]
+  val replayedShadow = destinationScene.shadows[replayedSpan.shadowStart.toU64()]
+  if (
+    !(
+      replayedFirstQuad.order < replayedUnderline.order &&
+        replayedUnderline.order < replayedShadow.order &&
+        replayedShadow.order < replayedSecondQuad.order
+    )
+  ) {
+    return 64u32
+  }
+  // Check sub-layer remapping: destination already used layer 1, so replayed sub-layer must be 2
+  val replayedLayer = destinationScene.layers[replayedSpan.layerStart.toU64()]
+  if (
+    replayedLayer.layer != SCENE_LAYER_ROOT || replayedLayer.source != 2u32 ||
+      replayedSublayerQuad.layer != 2u32
+  ) {
+    return 65u32
+  }
+  // Check PathFill bounds translated (+25, +40), vertexStart remapped to 6, vertices NOT double-translated
+  val replayedPathFill = destinationScene.pathFills[replayedSpan.pathFillStart.toU64()]
+  if (
+    bitsToF32(replayedPathFill.boundsX) != 30.0f32 ||
+      bitsToF32(replayedPathFill.boundsY) != 46.0f32 ||
+      replayedPathFill.vertexStart != 6u32
+  ) {
+    return 66u32
+  }
+  val vertex0 = destinationScene.pathVertices[6u64]
+  val vertex1 = destinationScene.pathVertices[7u64]
+  val vertex2 = destinationScene.pathVertices[8u64]
+  if (
+    bitsToF32(vertex0.x) != 0.0f32 || bitsToF32(vertex0.y) != 0.0f32 ||
+      bitsToF32(vertex1.x) != 12.0f32 || bitsToF32(vertex2.y) != 14.0f32
+  ) {
+    return 67u32
+  }
+  1u32
+}
+
+// MF-3: Interleaved Z-order replay, sub-layer remapping, and PathFill vertexStart contract
+private fun sceneReplayOrderSmoke(): U32 {
+  val background = ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+  val newBackground = ColorF32(0.9f32, 0.1f32, 0.2f32, 1.0f32)
+  var sourceScene = sceneNew(400.0f32, 400.0f32, 1.0f32)
+  val prefixTriangle = trianglePath(10.0f32, 5.0f32, 10.0f32)
+  scenePushPathFill(
+    sourceScene,
+    Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32),
+    background,
+    0u32,
+    prefixTriangle
+  )
+
+  val replaySpanStart = sceneBeginSpan(sourceScene)
+  // Interleaved Z-order: Quad A -> Underline A -> Shadow B -> Quad B
+  scenePushQuad(
+    sourceScene,
+    Rect(10.0f32, 10.0f32, 40.0f32, 40.0f32),
+    background,
+    borderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  scenePushUnderline(
+    sourceScene,
+    Rect(12.0f32, 48.0f32, 36.0f32, 2.0f32),
+    borderColor,
+    2.0f32,
+    1.0f32,
+    4.0f32,
+    0u32
+  )
+  scenePushShadow(
+    sourceScene,
+    Rect(20.0f32, 20.0f32, 50.0f32, 50.0f32),
+    cornerRadiiZero(),
+    Rect(22.0f32, 22.0f32, 46.0f32, 46.0f32),
+    cornerRadiiZero(),
+    background,
+    4.0f32,
+    0u32
+  )
+  scenePushQuad(
+    sourceScene,
+    Rect(22.0f32, 22.0f32, 46.0f32, 46.0f32),
+    newBackground,
+    borderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  // Internal offscreen sub-layer
+  val subLayer = scenePushLayer(sourceScene)
+  scenePushQuad(
+    sourceScene,
+    Rect(30.0f32, 30.0f32, 20.0f32, 20.0f32),
+    background,
+    borderColor,
+    edgesZero(),
+    cornerRadiiZero()
+  )
+  if (!scenePopLayer(sourceScene)) { return 60u32 }
+  scenePushLayerComposite(
+    sourceScene,
+    subLayer,
+    Rect(30.0f32, 30.0f32, 20.0f32, 20.0f32),
+    cornerRadiiZero(),
+    Rect(30.0f32, 30.0f32, 20.0f32, 20.0f32),
+    0.8f32,
+    0.0f32,
+    0u32
+  )
+  // PathFill inside span starts at vertex index 3; local vertices (0,0), (12,0), (6,14)
+  val spanTriangle = trianglePath(12.0f32, 6.0f32, 14.0f32)
+  val pathFillIndex = scenePushPathFill(
+    sourceScene,
+    Rect(5.0f32, 6.0f32, 12.0f32, 14.0f32),
+    newBackground,
+    0u32,
+    spanTriangle
+  )
+  val recordedSpan = sceneEndSpan(sourceScene, replaySpanStart)
+  if (pathFillIndex != 1u32 || sourceScene.pathFills[1u64].vertexStart != 3u32) { return 61u32 }
+
+  // Target scene already has an offscreen layer 1 and 6 existing path vertices
+  var destinationScene = sceneNew(400.0f32, 400.0f32, 1.0f32)
+  val existingDestinationLayer = scenePushLayer(destinationScene)
+  if (existingDestinationLayer != 1u32 || !scenePopLayer(destinationScene)) { return 62u32 }
+  scenePushPathFill(
+    destinationScene,
+    Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32),
+    background,
+    0u32,
+    prefixTriangle
+  )
+  scenePushPathFill(
+    destinationScene,
+    Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32),
+    background,
+    0u32,
+    prefixTriangle
+  )
+
+  val replayedSpan = sceneReplaySpan(
+    sourceScene,
+    recordedSpan,
+    destinationScene,
+    25.0f32,
+    40.0f32,
+    SCENE_CLIP_ROOT,
+    SCENE_LAYER_ROOT
+  )
+  checkInterleavedReplay(destinationScene, replayedSpan)
+}
+
+// Test sceneReorderChildSpans (Z-index reordering across two child spans)
+private fun sceneReorderSpansSmoke(reorderScene: &mut GpuScene): U32 {
+  val background = ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+  val firstSpanStart = sceneBeginSpan(reorderScene)
+  val firstQuad = scenePushQuad(
+    reorderScene,
+    Rect(10.0f32, 10.0f32, 50.0f32, 50.0f32),
+    background,
+    borderColor,
+    edgesUniform(0.0f32),
+    cornerRadiiUniform(0.0f32)
+  )
+  val firstSpan = sceneEndSpan(reorderScene, firstSpanStart)
+  val secondSpanStart = sceneBeginSpan(reorderScene)
+  val secondQuad = scenePushQuad(
+    reorderScene,
+    Rect(20.0f32, 20.0f32, 50.0f32, 50.0f32),
+    background,
+    borderColor,
+    edgesUniform(0.0f32),
+    cornerRadiiUniform(0.0f32)
+  )
+  val secondSpan = sceneEndSpan(reorderScene, secondSpanStart)
+  var childSpans = Buf<PrimitiveSpan>()
+  childSpans.push(firstSpan)
+  childSpans.push(secondSpan)
+  var zOrderPermutation = Buf<U64>()
+  zOrderPermutation.push(1u64)
+  zOrderPermutation.push(0u64)
+  sceneReorderChildSpans(reorderScene, childSpans, zOrderPermutation, SCENE_LAYER_ROOT)
+  if (firstQuad == NODE_NONE || secondQuad == NODE_NONE) { return 68u32 }
+  if (!(reorderScene.quads[secondQuad.toU64()].order < reorderScene.quads[firstQuad.toU64()].order)) {
+    return 69u32
+  }
+  1u32
+}
+
+// Test sceneReorderChildSpans inside overlayDepth > 0 (must reorder current overlay bucket and leave deeper overlays untouched)
+private fun sceneReorderOverlaySmoke(reorderScene: &mut GpuScene): U32 {
+  val background = ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+  var zOrderPermutation = Buf<U64>()
+  zOrderPermutation.push(1u64)
+  zOrderPermutation.push(0u64)
+  sceneBeginOverlay(reorderScene)
+  val firstOverlayStart = sceneBeginSpan(reorderScene)
+  val firstOverlayQuad = scenePushQuad(
+    reorderScene,
+    Rect(10.0f32, 10.0f32, 50.0f32, 50.0f32),
+    background,
+    borderColor,
+    edgesUniform(0.0f32),
+    cornerRadiiUniform(0.0f32)
+  )
+  sceneBeginOverlay(reorderScene)
+  val nestedOverlayQuad = scenePushQuad(
+    reorderScene,
+    Rect(12.0f32, 12.0f32, 20.0f32, 20.0f32),
+    background,
+    borderColor,
+    edgesUniform(0.0f32),
+    cornerRadiiUniform(0.0f32)
+  )
+  sceneEndOverlay(reorderScene)
+  val firstOverlaySpan = sceneEndSpan(reorderScene, firstOverlayStart)
+  val secondOverlayStart = sceneBeginSpan(reorderScene)
+  val secondOverlayQuad = scenePushQuad(
+    reorderScene,
+    Rect(20.0f32, 20.0f32, 50.0f32, 50.0f32),
+    background,
+    borderColor,
+    edgesUniform(0.0f32),
+    cornerRadiiUniform(0.0f32)
+  )
+  val secondOverlaySpan = sceneEndSpan(reorderScene, secondOverlayStart)
+  var overlaySpans = Buf<PrimitiveSpan>()
+  overlaySpans.push(firstOverlaySpan)
+  overlaySpans.push(secondOverlaySpan)
+  val nestedOrderBefore = reorderScene.quads[nestedOverlayQuad.toU64()].order
+  sceneReorderChildSpans(reorderScene, overlaySpans, zOrderPermutation, SCENE_LAYER_ROOT)
+  sceneEndOverlay(reorderScene)
+  if (
+    firstOverlayQuad == NODE_NONE || secondOverlayQuad == NODE_NONE ||
+      nestedOverlayQuad == NODE_NONE
+  ) {
+    return 73u32
+  }
+  val firstOverlayOrder = reorderScene.quads[firstOverlayQuad.toU64()].order
+  val secondOverlayOrder = reorderScene.quads[secondOverlayQuad.toU64()].order
+  if (
+    (firstOverlayOrder >> 30u32) != 1u32 || (secondOverlayOrder >> 30u32) != 1u32 ||
+      !(secondOverlayOrder < firstOverlayOrder) ||
+      reorderScene.quads[nestedOverlayQuad.toU64()].order != nestedOrderBefore
+  ) {
+    return 74u32
+  }
+  1u32
+}
+
+// Test scenePushClipUnclipped + sceneUpdateClipTransform
+private fun sceneUnclippedClipSmoke(reorderScene: &mut GpuScene): U32 {
+  val background = ColorF32(0.2f32, 0.4f32, 0.8f32, 1.0f32)
+  val borderColor = ColorF32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+  val viewboxClipId = scenePushClipUnclipped(
+    reorderScene,
+    Rect(-10000.0f32, -10000.0f32, 20000.0f32, 20000.0f32),
+    cornerRadiiUniform(0.0f32),
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    1u32
+  )
+  val viewboxQuad = scenePushQuad(
+    reorderScene,
+    Rect(500.0f32, 500.0f32, 100.0f32, 100.0f32),
+    background,
+    borderColor,
+    edgesUniform(0.0f32),
+    cornerRadiiUniform(0.0f32)
+  )
+  if (viewboxQuad == NODE_NONE) { return 70u32 }
+  if (
+    !sceneUpdateClipTransform(
+      reorderScene,
+      viewboxClipId,
+      Rect(0.0f32, 0.0f32, 200.0f32, 200.0f32),
+      0.5f32,
+      -200.0f32,
+      -200.0f32
+    )
+  ) {
+    return 71u32
+  }
+  scenePopClip(reorderScene)
+  val viewboxClip = reorderScene.clips[viewboxClipId.toU64()]
+  if (
+    bitsToF32(viewboxClip.transformScale) != 0.5f32 ||
+      bitsToF32(viewboxClip.transformTranslateX) != -200.0f32 ||
+      bitsToF32(viewboxClip.boundsWidth) != 200.0f32
+  ) {
+    return 72u32
+  }
+  1u32
+}
+
+// Test sceneTransformDescendantClips skips clips with CLIP_FLAG_OVERLAY
+private fun sceneOverlayClipTransformSmoke(reorderScene: &mut GpuScene): U32 {
+  val descendantStart = reorderScene.clips.len.truncU32()
+  val normalClipId = scenePushClip(
+    reorderScene,
+    Rect(10.0f32, 10.0f32, 40.0f32, 20.0f32),
+    cornerRadiiUniform(0.0f32),
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    1u32
+  )
+  sceneBeginOverlay(reorderScene)
+  val overlayClipId = scenePushClip(
+    reorderScene,
+    Rect(15.0f32, 25.0f32, 80.0f32, 40.0f32),
+    cornerRadiiUniform(0.0f32),
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    1u32
+  )
+  scenePopClip(reorderScene)
+  sceneEndOverlay(reorderScene)
+  scenePopClip(reorderScene)
+  sceneTransformDescendantClips(
+    reorderScene,
+    descendantStart,
+    reorderScene.clips.len.truncU32(),
+    2.0f32,
+    50.0f32,
+    10.0f32
+  )
+  val normalClip = reorderScene.clips[normalClipId.toU64()]
+  val overlayClip = reorderScene.clips[overlayClipId.toU64()]
+  if (
+    (normalClip.clipFlags & CLIP_FLAG_OVERLAY) != 0u32 ||
+      (overlayClip.clipFlags & CLIP_FLAG_OVERLAY) == 0u32 ||
+      (bitsToF32(normalClip.transformScale) - 2.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(normalClip.boundsX) - 70.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(overlayClip.transformScale) - 1.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(overlayClip.transformTranslateX)).abs() > 1.0e-4f32 ||
+      (bitsToF32(overlayClip.boundsX) - 15.0f32).abs() > 1.0e-4f32 ||
+      (bitsToF32(overlayClip.boundsWidth) - 80.0f32).abs() > 1.0e-4f32
+  ) {
+    return 75u32
+  }
+  1u32
+}
+
+// The shape a clip had before the clip around it cut it (including `overlayDepth`) comes back from its words.
+private fun sceneClipShapeWordsSmoke(): U32 {
+  var scene = sceneNew(100.0f32, 100.0f32, 1.0f32)
+  val clip = scenePushClip(
+    scene,
+    Rect(60.0f32, 10.0f32, 80.0f32, 20.0f32),
+    cornerRadiiUniform(0.0f32),
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    1u32
+  )
+  sceneBeginOverlay(scene)
+  val overlayClip = scenePushClip(
+    scene,
+    Rect(12.0f32, 14.0f32, 40.0f32, 30.0f32),
+    cornerRadiiUniform(0.0f32),
+    1.0f32,
+    0.0f32,
+    0.0f32,
+    1u32
+  )
+  val _ = scenePopClip(scene)
+  sceneEndOverlay(scene)
+  val words = sceneClipShapeWords(scene)
+  val shapes = clipShapesFromWords(words, scene.clips.len) ?: return 80u32
+  val shape = shapes[clip.toU64()]
+  val overlayShape = shapes[overlayClip.toU64()]
+  if (clipCmdBounds(scene.clips[clip.toU64()]).width != 40.0f32) { return 81u32 }
+  if (
+    shape.around != SCENE_CLIP_ROOT || shape.overlayDepth != 0u32 || shape.bounds.x != 60.0f32 ||
+      shape.bounds.y != 10.0f32 || shape.bounds.width != 80.0f32 || shape.bounds.height != 20.0f32
+  ) {
+    return 82u32
+  }
+  if (
+    overlayShape.around != SCENE_CLIP_ROOT || overlayShape.overlayDepth != 1u32 ||
+      overlayShape.bounds.x != 12.0f32 || overlayShape.bounds.y != 14.0f32 ||
+      overlayShape.bounds.width != 40.0f32 || overlayShape.bounds.height != 30.0f32
+  ) {
+    return 84u32
+  }
+  if (clipShapesFromWords(words, scene.clips.len + 1u64) != null) { return 83u32 }
+  1u32
+}
+
+fun sceneSmoke(): U32 {
+  val recordReplay = sceneRecordReplaySmoke()
+  if (recordReplay != 1u32) { return recordReplay }
+  val clipTransform = sceneClipTransformSmoke()
+  if (clipTransform != 1u32) { return clipTransform }
+  val damageRounding = sceneDamageRoundingSmoke()
+  if (damageRounding != 1u32) { return damageRounding }
+  val replayOrder = sceneReplayOrderSmoke()
+  if (replayOrder != 1u32) { return replayOrder }
+  var reorderScene = sceneNew(400.0f32, 300.0f32, 1.0f32)
+  val reorderSpans = sceneReorderSpansSmoke(reorderScene)
+  if (reorderSpans != 1u32) { return reorderSpans }
+  val reorderOverlay = sceneReorderOverlaySmoke(reorderScene)
+  if (reorderOverlay != 1u32) { return reorderOverlay }
+  val unclippedClip = sceneUnclippedClipSmoke(reorderScene)
+  if (unclippedClip != 1u32) { return unclippedClip }
+  val overlayClip = sceneOverlayClipTransformSmoke(reorderScene)
+  if (overlayClip != 1u32) { return overlayClip }
+  sceneClipShapeWordsSmoke()
+}

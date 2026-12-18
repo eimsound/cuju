@@ -1,0 +1,761 @@
+package cuju.cli.clever
+
+// `cuju.toml` and `clever.toml` manifest schema parsing and validation.
+// Exact parity with `native/cuju-cli/src/manifest/parse.rs`.
+
+internal const DEFAULT_APP_WIDTH: U32 = 960u32
+internal const DEFAULT_APP_HEIGHT: U32 = 640u32
+internal const DEFAULT_APP_MIN_WIDTH: U32 = 320u32
+internal const DEFAULT_APP_MIN_HEIGHT: U32 = 240u32
+
+internal const TITLE_BAR_SYSTEM: U8 = 0u8
+internal const TITLE_BAR_CUSTOM: U8 = 1u8
+
+internal const DARK_MODE_SYSTEM: U8 = 0u8
+internal const DARK_MODE_LIGHT: U8 = 1u8
+internal const DARK_MODE_DARK: U8 = 2u8
+
+const MANIFEST_OK: U8 = 0u8
+const MANIFEST_ERR: U8 = 1u8
+const MANIFEST_ERR_DEBUG_SUFFIX: U8 = 2u8
+
+private fun encodeManifestErr(error: &TomlErr): Bytes {
+  var output = Bytes()
+  if (error.hasDebugSuffix) {
+    output.push(MANIFEST_ERR_DEBUG_SUFFIX)
+  } else {
+    output.push(MANIFEST_ERR)
+  }
+  if (error.hasLine) {
+    output.push(1u8)
+    pushLe32(output, error.line.truncU32())
+  } else {
+    output.push(0u8)
+    pushLe32(output, 0u32)
+  }
+  pushLpBytes(output, error.message)
+  if (error.hasDebugSuffix) {
+    pushLpBytes(output, error.debugSuffix)
+  }
+  output
+}
+
+private fun sortSectionIndices(sections: &Buf<TomlSection>): Buf<U64> {
+  val sectionCount = sections.len
+  var order = Buf<U64>()
+  for (i in 0u64 until sectionCount) {
+    order.push(i)
+  }
+  for (i in 1u64 until sectionCount) {
+    val currentIndex = if (i < order.len) {
+      order[i]
+    } else {
+      0u64
+    }
+    var j = i
+    for (_ in 0u64 until i) {
+      if (j == 0u64) {
+        break
+      }
+      val previousPosition = j -% 1u64
+      val previousIndex = if (previousPosition < order.len) {
+        order[previousPosition]
+      } else {
+        0u64
+      }
+      val shouldSwap = if (previousIndex < sections.len && currentIndex < sections.len) {
+        bytesCmp(sections[previousIndex].name, sections[currentIndex].name) > 0i32
+      } else {
+        false
+      }
+      if (!shouldSwap) {
+        break
+      }
+      if (j < order.len) {
+        order[j] = previousIndex
+      }
+      j = previousPosition
+    }
+    if (j < order.len) {
+      order[j] = currentIndex
+    }
+  }
+  order
+}
+
+private fun sortEntryIndices(entries: &Buf<TomlEntry>): Buf<U64> {
+  val entryCount = entries.len
+  var order = Buf<U64>()
+  for (i in 0u64 until entryCount) {
+    order.push(i)
+  }
+  for (i in 1u64 until entryCount) {
+    val currentIndex = if (i < order.len) {
+      order[i]
+    } else {
+      0u64
+    }
+    var j = i
+    for (_ in 0u64 until i) {
+      if (j == 0u64) {
+        break
+      }
+      val previousPosition = j -% 1u64
+      val previousIndex = if (previousPosition < order.len) {
+        order[previousPosition]
+      } else {
+        0u64
+      }
+      val shouldSwap = if (previousIndex < entries.len && currentIndex < entries.len) {
+        bytesCmp(entries[previousIndex].key, entries[currentIndex].key) > 0i32
+      } else {
+        false
+      }
+      if (!shouldSwap) {
+        break
+      }
+      if (j < order.len) {
+        order[j] = previousIndex
+      }
+      j = previousPosition
+    }
+    if (j < order.len) {
+      order[j] = currentIndex
+    }
+  }
+  order
+}
+
+private fun expectStringNode(
+  nodes: &Buf<TomlNode>,
+  key: &Bytes,
+  line: U64,
+  valueIndex: U64
+): Result<Bytes, TomlErr> {
+  if (valueIndex < nodes.len) {
+    val node = nodes[valueIndex].share()
+    when (node) {
+      is TomlNode.Str -> return Ok(node.text.share())
+      else -> {}
+    }
+  }
+  var message = Bytes()
+  pushBytes(message, b"expected string for `")
+  pushBytes(message, key)
+  pushBytes(message, b"`")
+  Err(tomlErrLine(line, message))
+}
+
+private fun expectBoolNode(
+  nodes: &Buf<TomlNode>,
+  key: &Bytes,
+  line: U64,
+  valueIndex: U64
+): Result<Bool, TomlErr> {
+  if (valueIndex < nodes.len) {
+    val node = nodes[valueIndex].share()
+    when (node) {
+      is TomlNode.BoolVal -> return Ok(node.value)
+      else -> {}
+    }
+  }
+  var message = Bytes()
+  pushBytes(message, b"expected boolean for `")
+  pushBytes(message, key)
+  pushBytes(message, b"`")
+  Err(tomlErrLine(line, message))
+}
+
+private fun expectPositiveU32Node(
+  nodes: &Buf<TomlNode>,
+  key: &Bytes,
+  line: U64,
+  valueIndex: U64
+): Result<U32, TomlErr> {
+  if (valueIndex < nodes.len) {
+    val node = nodes[valueIndex].share()
+    when (node) {
+      is TomlNode.Int -> {
+        if (node.isNegative || node.magnitude == 0u64 || node.magnitude > 0xFFFF_FFFFu64) {
+          var message = Bytes()
+          pushBytes(message, b"expected positive 32-bit integer for `")
+          pushBytes(message, key)
+          pushBytes(message, b"`, got ")
+          pushSignedDecimal(message, node.isNegative, node.magnitude)
+          return Err(tomlErrLine(line, message))
+        }
+        return Ok(node.magnitude.truncU32())
+      }
+      else -> {}
+    }
+  }
+  var message = Bytes()
+  pushBytes(message, b"expected positive integer for `")
+  pushBytes(message, key)
+  pushBytes(message, b"`")
+  Err(tomlErrLine(line, message))
+}
+
+private fun expectSingleLineNode(
+  nodes: &Buf<TomlNode>,
+  key: &Bytes,
+  field: &Bytes,
+  line: U64,
+  valueIndex: U64
+): Result<Bytes, TomlErr> {
+  val value = expectStringNode(nodes, key, line, valueIndex)?
+  if (isBytesTrimEmpty(value)) {
+    var message = Bytes()
+    pushBytes(message, field)
+    pushBytes(message, b" must not be empty")
+    return Err(tomlErrLine(line, message))
+  }
+  if (bytesHasControlChar(value)) {
+    var message = Bytes()
+    pushBytes(message, field)
+    pushBytes(message, b" must not contain control characters")
+    return Err(tomlErrLine(line, message))
+  }
+  Ok(value)
+}
+
+private fun expectRelativePathNode(
+  nodes: &Buf<TomlNode>,
+  key: &Bytes,
+  field: &Bytes,
+  line: U64,
+  valueIndex: U64
+): Result<Bytes, TomlErr> {
+  val value = expectStringNode(nodes, key, line, valueIndex)?
+  val errorOption =
+    validateSafeRelativePathErr(field.sub(0u64, field.len), value.sub(0u64, value.len))
+  if (errorOption != null) {
+    val error = errorOption
+    when (error) {
+      is ValidateErr.Plain -> return Err(tomlErrLine(line, error.message.share()))
+      is ValidateErr.DebugSuffix -> return Err(
+        tomlErrLineDebug(line, error.prefix.share(), error.raw.share())
+      )
+    }
+  }
+  Ok(value)
+}
+
+private fun makeUnknownKeyErr(key: &Bytes, section: &Bytes, line: U64): TomlErr {
+  var message = Bytes()
+  pushBytes(message, b"unknown key `")
+  pushBytes(message, key)
+  pushBytes(message, b"` in [")
+  pushBytes(message, section)
+  pushBytes(message, b"]")
+  tomlErrLine(line, message)
+}
+
+private fun resolveMinExtent(
+  axis: &Bytes,
+  hasExplicit: Bool,
+  explicitMinimum: U32,
+  explicitLine: U64,
+  extent: U32,
+  defaultMinimum: U32
+): Result<U32, TomlErr> {
+  if (hasExplicit) {
+    if (explicitMinimum > extent) {
+      var message = Bytes()
+      pushBytes(message, b"app.min_")
+      pushBytes(message, axis)
+      pushBytes(message, b" (")
+      pushDecimalU64(message, explicitMinimum.toU64())
+      pushBytes(message, b") cannot exceed app.")
+      pushBytes(message, axis)
+      pushBytes(message, b" (")
+      pushDecimalU64(message, extent.toU64())
+      pushBytes(message, b")")
+      return Err(tomlErrLine(explicitLine, message))
+    }
+    return Ok(explicitMinimum)
+  }
+  if (defaultMinimum < extent) {
+    Ok(defaultMinimum)
+  } else {
+    Ok(extent)
+  }
+}
+
+private fun parseCujuManifestInner(source: &Slice<U8>): Result<Bytes, TomlErr> {
+  val document = parseTomlSubset(source, true)?
+  val sectionOrder = sortSectionIndices(document.sections)
+
+  var hasName = false
+  var appName = Bytes()
+  var hasAppId = false
+  var appId = Bytes()
+  var appVersion = cloneBytes(b"0.1.0")
+  var hasTitle = false
+  var appTitle = Bytes()
+  var appEntry = cloneBytes(b"src/main.clvr")
+  var hasIcon = false
+  var appIcon = Bytes()
+  var appWidth = DEFAULT_APP_WIDTH
+  var appHeight = DEFAULT_APP_HEIGHT
+  var hasMinWidth = false
+  var appMinWidth = 0u32
+  var appMinWidthLine = 0u64
+  var hasMinHeight = false
+  var appMinHeight = 0u32
+  var appMinHeightLine = 0u64
+  var appDarkMode = DARK_MODE_SYSTEM
+  var appTitleBar = TITLE_BAR_SYSTEM
+
+  var assetsDirectory = cloneBytes(b"assets")
+  var assetsEmbed = true
+
+  var i18nEnabled = false
+  var i18nLocalesDirectory = cloneBytes(b"locales")
+  var i18nOutputDirectory = cloneBytes(b"src/i18n")
+  var i18nDefaultLocale = cloneBytes(b"en")
+  var hasI18nGenerator = false
+  var i18nGenerator = Bytes()
+
+  var permissionNetwork = false
+  var permissionFilesystem = false
+  var permissionOpenUrl = true
+
+  for (orderIndex in 0u64 until sectionOrder.len) {
+    val sectionIndex = if (orderIndex < sectionOrder.len) {
+      sectionOrder[orderIndex]
+    } else {
+      0u64
+    }
+    if (sectionIndex < document.sections.len) {
+      val sectionName = document.sections[sectionIndex].name.share()
+      val sectionHasLine = document.sections[sectionIndex].hasLine
+      val sectionLine = document.sections[sectionIndex].line
+      val sectionEntries = document.sections[sectionIndex].entries.share()
+      val entryOrder = sortEntryIndices(sectionEntries)
+
+      if (bytesEq(sectionName, b"")) {
+        if (entryOrder.len > 0u64) {
+          val firstIndex = entryOrder[0u64]
+          val firstLine = if (firstIndex < sectionEntries.len) {
+            sectionEntries[firstIndex].line
+          } else {
+            1u64
+          }
+          return Err(
+            tomlErrLine(
+              firstLine,
+              cloneBytes(
+                b"top-level keys are not allowed in cuju.toml; place keys under [app], [assets], [i18n], or [permissions]"
+              )
+            )
+          )
+        }
+      } else if (bytesEq(sectionName, b"app")) {
+        for (entryOrderIndex in 0u64 until entryOrder.len) {
+          val entryIndex = entryOrder[entryOrderIndex]
+          if (entryIndex < sectionEntries.len) {
+            val key = sectionEntries[entryIndex].key.share()
+            val line = sectionEntries[entryIndex].line
+            val valueIndex = sectionEntries[entryIndex].valueIndex
+            if (bytesEq(key, b"name")) {
+              appName = expectSingleLineNode(document.nodes, key, b"app.name", line, valueIndex)?
+              hasName = true
+            } else if (bytesEq(key, b"app_id")) {
+              val value = expectStringNode(document.nodes, key, line, valueIndex)?
+              val errorOption = validateAppIdErr(value.sub(0u64, value.len))
+              if (errorOption != null) {
+                return Err(tomlErrLine(line, errorOption))
+              }
+              appId = value
+              hasAppId = true
+            } else if (bytesEq(key, b"version")) {
+              appVersion =
+                expectSingleLineNode(document.nodes, key, b"app.version", line, valueIndex)?
+            } else if (bytesEq(key, b"title")) {
+              appTitle =
+                expectSingleLineNode(document.nodes, key, b"app.title", line, valueIndex)?
+              hasTitle = true
+            } else if (bytesEq(key, b"entry")) {
+              appEntry =
+                expectRelativePathNode(document.nodes, key, b"app.entry", line, valueIndex)?
+            } else if (bytesEq(key, b"icon")) {
+              appIcon =
+                expectRelativePathNode(document.nodes, key, b"app.icon", line, valueIndex)?
+              hasIcon = true
+            } else if (bytesEq(key, b"width")) {
+              appWidth = expectPositiveU32Node(document.nodes, key, line, valueIndex)?
+            } else if (bytesEq(key, b"height")) {
+              appHeight = expectPositiveU32Node(document.nodes, key, line, valueIndex)?
+            } else if (bytesEq(key, b"min_width")) {
+              appMinWidth = expectPositiveU32Node(document.nodes, key, line, valueIndex)?
+              appMinWidthLine = line
+              hasMinWidth = true
+            } else if (bytesEq(key, b"min_height")) {
+              appMinHeight = expectPositiveU32Node(document.nodes, key, line, valueIndex)?
+              appMinHeightLine = line
+              hasMinHeight = true
+            } else if (bytesEq(key, b"dark_mode")) {
+              appDarkMode = if (expectBoolNode(document.nodes, key, line, valueIndex)?) {
+                DARK_MODE_DARK
+              } else {
+                DARK_MODE_LIGHT
+              }
+            } else if (bytesEq(key, b"title_bar")) {
+              val value = expectStringNode(document.nodes, key, line, valueIndex)?
+              if (bytesEq(value, b"system")) {
+                appTitleBar = TITLE_BAR_SYSTEM
+              } else if (bytesEq(value, b"custom")) {
+                appTitleBar = TITLE_BAR_CUSTOM
+              } else {
+                var message = Bytes()
+                pushBytes(message, b"invalid app.title_bar `")
+                pushBytes(message, value)
+                pushBytes(message, b"`: expected \"system\" or \"custom\"")
+                return Err(tomlErrLine(line, message))
+              }
+            } else {
+              return Err(makeUnknownKeyErr(key, b"app", line))
+            }
+          }
+        }
+      } else if (bytesEq(sectionName, b"assets")) {
+        for (entryOrderIndex in 0u64 until entryOrder.len) {
+          val entryIndex = entryOrder[entryOrderIndex]
+          if (entryIndex < sectionEntries.len) {
+            val key = sectionEntries[entryIndex].key.share()
+            val line = sectionEntries[entryIndex].line
+            val valueIndex = sectionEntries[entryIndex].valueIndex
+            if (bytesEq(key, b"dir")) {
+              assetsDirectory =
+                expectRelativePathNode(document.nodes, key, b"assets.dir", line, valueIndex)?
+            } else if (bytesEq(key, b"embed")) {
+              assetsEmbed = expectBoolNode(document.nodes, key, line, valueIndex)?
+            } else {
+              return Err(makeUnknownKeyErr(key, b"assets", line))
+            }
+          }
+        }
+      } else if (bytesEq(sectionName, b"i18n")) {
+        for (entryOrderIndex in 0u64 until entryOrder.len) {
+          val entryIndex = entryOrder[entryOrderIndex]
+          if (entryIndex < sectionEntries.len) {
+            val key = sectionEntries[entryIndex].key.share()
+            val line = sectionEntries[entryIndex].line
+            val valueIndex = sectionEntries[entryIndex].valueIndex
+            if (bytesEq(key, b"enabled")) {
+              i18nEnabled = expectBoolNode(document.nodes, key, line, valueIndex)?
+            } else if (bytesEq(key, b"locales_dir")) {
+              i18nLocalesDirectory =
+                expectRelativePathNode(document.nodes, key, b"i18n.locales_dir", line, valueIndex)?
+            } else if (bytesEq(key, b"out_dir")) {
+              i18nOutputDirectory =
+                expectRelativePathNode(document.nodes, key, b"i18n.out_dir", line, valueIndex)?
+            } else if (bytesEq(key, b"default_locale")) {
+              val value = expectStringNode(document.nodes, key, line, valueIndex)?
+              val errorOption = validateLocaleTagErr(value.sub(0u64, value.len))
+              if (errorOption != null) {
+                return Err(tomlErrLine(line, errorOption))
+              }
+              i18nDefaultLocale = value
+            } else if (bytesEq(key, b"generator")) {
+              val value = expectStringNode(document.nodes, key, line, valueIndex)?
+              if (isBytesTrimEmpty(value) || bytesHasControlChar(value)) {
+                return Err(
+                  tomlErrLine(
+                    line,
+                    cloneBytes(
+                      b"i18n.generator must be a non-empty path without control characters"
+                    )
+                  )
+                )
+              }
+              i18nGenerator = value
+              hasI18nGenerator = true
+            } else {
+              return Err(makeUnknownKeyErr(key, b"i18n", line))
+            }
+          }
+        }
+      } else if (bytesEq(sectionName, b"permissions")) {
+        for (entryOrderIndex in 0u64 until entryOrder.len) {
+          val entryIndex = entryOrder[entryOrderIndex]
+          if (entryIndex < sectionEntries.len) {
+            val key = sectionEntries[entryIndex].key.share()
+            val line = sectionEntries[entryIndex].line
+            val valueIndex = sectionEntries[entryIndex].valueIndex
+            if (bytesEq(key, b"network")) {
+              permissionNetwork = expectBoolNode(document.nodes, key, line, valueIndex)?
+            } else if (bytesEq(key, b"filesystem")) {
+              permissionFilesystem = expectBoolNode(document.nodes, key, line, valueIndex)?
+            } else if (bytesEq(key, b"open_url")) {
+              permissionOpenUrl = expectBoolNode(document.nodes, key, line, valueIndex)?
+            } else {
+              return Err(makeUnknownKeyErr(key, b"permissions", line))
+            }
+          }
+        }
+      } else {
+        var message = Bytes()
+        pushBytes(message, b"unknown section `[")
+        pushBytes(message, sectionName)
+        pushBytes(
+          message,
+          b"]` in cuju.toml (expected [app], [assets], [i18n], or [permissions])"
+        )
+        return Err(TomlErr(sectionHasLine, sectionLine, message, false, Bytes()))
+      }
+    }
+  }
+
+  if (!hasName) {
+    return Err(tomlErrNoLine(cloneBytes(b"missing required field `[app].name`")))
+  }
+
+  val resolvedAppId = if (hasAppId) {
+    appId
+  } else {
+    defaultAppIdForNameBytes(appName.sub(0u64, appName.len))
+  }
+  val appIdError = validateAppIdErr(resolvedAppId.sub(0u64, resolvedAppId.len))
+  if (appIdError != null) {
+    return Err(tomlErrNoLine(appIdError))
+  }
+
+  val resolvedMinWidth = resolveMinExtent(
+    b"width",
+    hasMinWidth,
+    appMinWidth,
+    appMinWidthLine,
+    appWidth,
+    DEFAULT_APP_MIN_WIDTH
+  )?
+  val resolvedMinHeight = resolveMinExtent(
+    b"height",
+    hasMinHeight,
+    appMinHeight,
+    appMinHeightLine,
+    appHeight,
+    DEFAULT_APP_MIN_HEIGHT
+  )?
+  val resolvedTitle = if (hasTitle) {
+    appTitle
+  } else {
+    cloneBytes(appName)
+  }
+
+  var output = Bytes()
+  output.push(MANIFEST_OK)
+  // AppConfig
+  pushLpBytes(output, appName)
+  pushLpBytes(output, resolvedAppId)
+  pushLpBytes(output, appVersion)
+  pushLpBytes(output, resolvedTitle)
+  pushLpBytes(output, appEntry)
+  pushOptLpBytes(output, hasIcon, appIcon)
+  pushLe32(output, appWidth)
+  pushLe32(output, appHeight)
+  pushLe32(output, resolvedMinWidth)
+  pushLe32(output, resolvedMinHeight)
+  output.push(appDarkMode)
+  output.push(appTitleBar)
+  // AssetsConfig
+  pushLpBytes(output, assetsDirectory)
+  output.push(if (assetsEmbed) { 1u8 } else { 0u8 })
+  // I18nConfig
+  output.push(if (i18nEnabled) { 1u8 } else { 0u8 })
+  pushLpBytes(output, i18nLocalesDirectory)
+  pushLpBytes(output, i18nOutputDirectory)
+  pushLpBytes(output, i18nDefaultLocale)
+  pushOptLpBytes(output, hasI18nGenerator, i18nGenerator)
+  // PermissionsConfig
+  output.push(if (permissionNetwork) { 1u8 } else { 0u8 })
+  output.push(if (permissionFilesystem) { 1u8 } else { 0u8 })
+  output.push(if (permissionOpenUrl) { 1u8 } else { 0u8 })
+  Ok(output)
+}
+
+internal fun parseCujuManifestWire(source: &Slice<U8>): Bytes {
+  val result = parseCujuManifestInner(source)
+  when (result) {
+    is Ok -> result.value.share()
+    is Err -> encodeManifestErr(result.error)
+  }
+}
+
+private data PathDepPair(val name: Bytes, val path: Bytes)
+
+private fun parseCleverManifestInner(source: &Slice<U8>): Result<Bytes, TomlErr> {
+  val document = parseTomlSubset(source, false)?
+
+  val packageSectionIndex = findSectionIdx(document.sections, b"package") ?: return Err(
+    tomlErrNoLine(cloneBytes(b"missing `[package]` section in clever.toml"))
+  )
+  val packageEntries = if (packageSectionIndex < document.sections.len) {
+    document.sections[packageSectionIndex].entries.share()
+  } else {
+    Buf<TomlEntry>()
+  }
+  val nameEntryIndex = findEntryIdx(packageEntries, b"name") ?: return Err(
+    tomlErrNoLine(cloneBytes(b"missing `[package].name` in clever.toml"))
+  )
+  val nameLine = if (nameEntryIndex < packageEntries.len) {
+    packageEntries[nameEntryIndex].line
+  } else {
+    1u64
+  }
+  val nameValueIndex = if (nameEntryIndex < packageEntries.len) {
+    packageEntries[nameEntryIndex].valueIndex
+  } else {
+    0u64
+  }
+  val packageName = expectStringNode(document.nodes, b"package.name", nameLine, nameValueIndex)?
+  val packageError = validateCleverPackageNameErr(packageName.sub(0u64, packageName.len))
+  if (packageError != null) {
+    return Err(tomlErrLine(nameLine, packageError))
+  }
+
+  var pathDependencies = Buf<PathDepPair>()
+  var allDependencies = Buf<Bytes>()
+
+  val dependenciesSectionOption = findSectionIdx(document.sections, b"deps")
+  if (dependenciesSectionOption != null) {
+    val dependenciesSectionIndex = dependenciesSectionOption
+    if (dependenciesSectionIndex < document.sections.len) {
+      val dependencyEntries = document.sections[dependenciesSectionIndex].entries.share()
+      val dependencyOrder = sortEntryIndices(dependencyEntries)
+      for (dependencyOrderIndex in 0u64 until dependencyOrder.len) {
+        val entryIndex = dependencyOrder[dependencyOrderIndex]
+        if (entryIndex < dependencyEntries.len) {
+          val dependencyName = dependencyEntries[entryIndex].key.share()
+          val dependencyLine = dependencyEntries[entryIndex].line
+          val dependencyValueIndex = dependencyEntries[entryIndex].valueIndex
+          allDependencies.push(cloneBytes(dependencyName))
+
+          if (dependencyValueIndex < document.nodes.len) {
+            val dependencyNode = document.nodes[dependencyValueIndex].share()
+            when (dependencyNode) {
+              is TomlNode.InlineTbl -> {
+                for (fieldIndex in 0u64 until dependencyNode.entries.len) {
+                  if (
+                    fieldIndex < dependencyNode.entries.len &&
+                      bytesEq(dependencyNode.entries[fieldIndex].key, b"path")
+                  ) {
+                    val pathValueIndex = dependencyNode.entries[fieldIndex].valueIndex
+                    var foundString = false
+                    var relativePath = Bytes()
+                    if (pathValueIndex < document.nodes.len) {
+                      val pathNode = document.nodes[pathValueIndex].share()
+                      when (pathNode) {
+                        is TomlNode.Str -> {
+                          foundString = true
+                          relativePath = pathNode.text.share()
+                        }
+                        else -> {}
+                      }
+                    }
+                    if (!foundString) {
+                      var message = Bytes()
+                      pushBytes(message, b"dependency `")
+                      pushBytes(message, dependencyName)
+                      pushBytes(message, b"`.path must be a string")
+                      return Err(tomlErrLine(dependencyLine, message))
+                    }
+                    if (relativePath.len == 0u64 || bytesHasControlChar(relativePath)) {
+                      var message = Bytes()
+                      pushBytes(message, b"dependency `")
+                      pushBytes(message, dependencyName)
+                      pushBytes(message, b"` has an invalid `path` value")
+                      return Err(tomlErrLine(dependencyLine, message))
+                    }
+                    pathDependencies.push(PathDepPair(cloneBytes(dependencyName), relativePath))
+                    break
+                  }
+                }
+              }
+              else -> {}
+            }
+          }
+        }
+      }
+    }
+  }
+
+  var output = Bytes()
+  output.push(MANIFEST_OK)
+  pushLpBytes(output, packageName)
+  pushLe32(output, pathDependencies.len.truncU32())
+  for (i in 0u64 until pathDependencies.len) {
+    if (i < pathDependencies.len) {
+      pushLpBytes(output, pathDependencies[i].name)
+      pushLpBytes(output, pathDependencies[i].path)
+    }
+  }
+  pushLe32(output, allDependencies.len.truncU32())
+  for (i in 0u64 until allDependencies.len) {
+    if (i < allDependencies.len) {
+      pushLpBytes(output, allDependencies[i])
+    }
+  }
+  Ok(output)
+}
+
+internal fun parseCleverManifestWire(source: &Slice<U8>): Bytes {
+  val result = parseCleverManifestInner(source)
+  when (result) {
+    is Ok -> result.value.share()
+    is Err -> encodeManifestErr(result.error)
+  }
+}
+
+// --- Unit tests ---
+
+test "parseCujuManifestWire parses minimal and full manifests" {
+  val minimalSource = b"[app]\nname = \"hello-cuju\"\n"
+  val minimalOutput = parseCujuManifestWire(minimalSource.sub(0u64, minimalSource.len))
+  checkEq(bytesByteAt(minimalOutput, 0u64), MANIFEST_OK)
+
+  val unknownSectionSource = b"[app]\nname = \"ok\"\n\n[unknown]\nfoo = 1\n"
+  val unknownSectionOutput =
+    parseCujuManifestWire(unknownSectionSource.sub(0u64, unknownSectionSource.len))
+  checkEq(bytesByteAt(unknownSectionOutput, 0u64), MANIFEST_ERR)
+  checkEq(bytesByteAt(unknownSectionOutput, 1u64), 1u8)
+  checkEq(readLe32(unknownSectionOutput.sub(0u64, unknownSectionOutput.len), 2u64), 4u32)
+
+  val invalidMinWidthSource = b"[app]\nname = \"ok\"\nwidth = 400\nmin_width = 500\n"
+  val invalidMinWidthOutput =
+    parseCujuManifestWire(invalidMinWidthSource.sub(0u64, invalidMinWidthSource.len))
+  checkEq(bytesByteAt(invalidMinWidthOutput, 0u64), MANIFEST_ERR)
+  checkEq(readLe32(invalidMinWidthOutput.sub(0u64, invalidMinWidthOutput.len), 2u64), 4u32)
+}
+
+test "parseCleverManifestWire parses deps and ignores [[test]]" {
+  val source =
+    b"[package]\nname = \"org.demo.app\"\n[deps]\ncuju = { path = \"../../cuju\" }\n\"cuju.i18n\" = { path = \"../cuju-i18n\", caps = [] }\n[[test]]\nname = \"smoke\"\n"
+  val output = parseCleverManifestWire(source.sub(0u64, source.len))
+  checkEq(bytesByteAt(output, 0u64), MANIFEST_OK)
+
+  val missingPackageSource = b"[deps]\ncuju = { path = \".\" }\n"
+  val errorOutput =
+    parseCleverManifestWire(missingPackageSource.sub(0u64, missingPackageSource.len))
+  checkEq(bytesByteAt(errorOutput, 0u64), MANIFEST_ERR)
+  checkEq(bytesByteAt(errorOutput, 1u64), 0u8)
+}
+
+test "parseCujuManifestWire rejects top-level keys, unknown keys, and caps default min extents" {
+  val topLevel = b"name = \"bad\"\n[app]\nname = \"ok\"\n"
+  val topLevelOutput = parseCujuManifestWire(topLevel.sub(0u64, topLevel.len))
+  checkEq(bytesByteAt(topLevelOutput, 0u64), MANIFEST_ERR)
+  checkEq(readLe32(topLevelOutput.sub(0u64, topLevelOutput.len), 2u64), 1u32)
+
+  val smallWindowSource = b"[app]\nname = \"tiny\"\nwidth = 200\nheight = 150\n"
+  val smallWindowOutput =
+    parseCujuManifestWire(smallWindowSource.sub(0u64, smallWindowSource.len))
+  checkEq(bytesByteAt(smallWindowOutput, 0u64), MANIFEST_OK)
+
+  val badPermissionSource = b"[app]\nname = \"ok\"\n[permissions]\nunknown_perm = true\n"
+  val badPermissionOutput =
+    parseCujuManifestWire(badPermissionSource.sub(0u64, badPermissionSource.len))
+  checkEq(bytesByteAt(badPermissionOutput, 0u64), MANIFEST_ERR)
+  checkEq(readLe32(badPermissionOutput.sub(0u64, badPermissionOutput.len), 2u64), 4u32)
+}

@@ -1,0 +1,17 @@
+# Rust build artifacts
+/native/target/
+
+# Native & Clever compilation artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.proofs.json
+out/
+.clever/
+
+# Temporary debug / test dumps
+*.ppm
+*.tmp
+*.bak

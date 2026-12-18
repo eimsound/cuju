@@ -1,0 +1,200 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Replaying an unchanged memo subtree from the previous frame's scene, arena, accessibility and focus data.
+
+private fun uiRemapArenaChild(
+  index: U32,
+  previousStart: U32,
+  previousEnd: U32,
+  newStart: U32
+): U32 =
+  if (index != NODE_NONE && index >= previousStart && index < previousEnd) {
+    newStart +% (index -% previousStart)
+  } else {
+    NODE_NONE
+  }
+
+// Copies the recorded paint output; null when the paint sink no longer holds the node.
+private fun replayMemoPaint(ui: &mut Ui, previous: &UiMemoSnap, origin: Point): PrimitiveSpan? {
+  val previousScene = ui.previousScene.share()
+  var target = uiTakeTarget(ui)
+  val replayed =
+    targetReplaySubtree(target, previousScene, previous.sceneSpan, previous.nodeId, origin)
+  uiRestoreTarget(ui, target)
+  replayed
+}
+
+// Entry of a replayed node, its span moved along; an entry that cannot be moved is made stale.
+private fun replayedMemoEntry(
+  entry: MemoEntry,
+  previous: &UiMemoSnap,
+  newSpan: PrimitiveSpan,
+  supportsSpanShift: Bool
+): MemoEntry {
+  val canRemapSpan =
+    supportsSpanShift && previous.sceneSpan.layerStart == previous.sceneSpan.layerEnd
+  if (canRemapSpan && sceneSpanContains(previous.sceneSpan, entry.span)) {
+    entry.copy(span = sceneRemapSpan(previous.sceneSpan, newSpan, entry.span), alive = true)
+  } else if (!supportsSpanShift) {
+    entry.copy(alive = true)
+  } else {
+    memoEntryStale(entry).copy(alive = true)
+  }
+}
+
+// Pushes the subtree's nodes under `baseParent`, keeping their transforms.
+private fun replayArenaNodes(
+  previousArena: &UiArena,
+  previous: &UiMemoSnap,
+  previousEnd: U32,
+  baseParent: U32,
+  arena: &mut UiArena
+) {
+  val newStart = arena.nodes.len.truncU32()
+  for (i in previous.arenaStart.toU64() until previousEnd.toU64()) {
+    val previousNode = previousArena.nodes[i]
+    val isRoot = i == previous.arenaStart.toU64()
+    val inside = !isRoot && previousNode.parent >= previous.arenaStart &&
+      previousNode.parent < previousEnd
+    val pushed = arenaPushNode(
+      arena,
+      if (inside) { newStart +% (previousNode.parent -% previous.arenaStart) } else { baseParent },
+      previousNode.nodeId,
+      previousNode.kind,
+      previousNode.flags,
+      previousNode.propsHash,
+      previousNode.appearanceHash,
+      rectFromBits(previousNode.boundsBits),
+      previousNode.paintSpanIdx
+    )
+    if ((previousNode.flags & NODE_FLAG_TRANSFORM) != 0u32 && pushed != NODE_NONE) {
+      val _ = arenaSetTransformBits(
+        arena,
+        pushed,
+        previousNode.transformScaleBits,
+        previousNode.transformTranslateXBits,
+        previousNode.transformTranslateYBits
+      )
+    }
+  }
+}
+
+// Preserve any z-reordered sibling chains inside the replayed arena subtree
+private fun replaySiblingOrder(
+  previousArena: &UiArena,
+  previous: &UiMemoSnap,
+  previousEnd: U32,
+  newStart: U32,
+  arena: &mut UiArena
+) {
+  for (i in previous.arenaStart.toU64() until previousEnd.toU64()) {
+    val previousNode = previousArena.nodes[i]
+    val newIndex = (newStart +% (i.truncU32() -% previous.arenaStart)).toU64()
+    if (newIndex < arena.nodes.len) {
+      val currentNode = arena.nodes[newIndex]
+      val isTopLevelInMemo =
+        previousNode.parent < previous.arenaStart || previousNode.parent >= previousEnd
+      arena.nodes[newIndex] = currentNode.copy(
+        firstChild = uiRemapArenaChild(
+          previousNode.firstChild,
+          previous.arenaStart,
+          previousEnd,
+          newStart
+        ),
+        lastChild = uiRemapArenaChild(
+          previousNode.lastChild,
+          previous.arenaStart,
+          previousEnd,
+          newStart
+        ),
+        nextSibling = if (isTopLevelInMemo) {
+          currentNode.nextSibling
+        } else {
+          uiRemapArenaChild(previousNode.nextSibling, previous.arenaStart, previousEnd, newStart)
+        }
+      )
+    }
+  }
+}
+
+private fun replayMemoArena(ui: &mut Ui, previous: &UiMemoSnap, newSpan: PrimitiveSpan) {
+  val supportsSpanShift = uiSupportsSpanShift(ui)
+  val newStart = ui.arena.nodes.len.truncU32()
+  val baseParent = ui.currentArenaParent()
+  val previousEnd = minU32(previous.arenaEnd, ui.previousArena.nodes.len.truncU32())
+  val previousArena = ui.previousArena.share()
+  replayArenaNodes(previousArena, previous, previousEnd, baseParent, ui.arena)
+  replaySiblingOrder(previousArena, previous, previousEnd, newStart, ui.arena)
+
+  for (i in previous.arenaStart.toU64() until previousEnd.toU64()) {
+    val entry = memoTableGet(ui.previousMemoTable, previousArena.nodes[i].nodeId)
+    if (entry != null) {
+      memoTablePut(ui.memoTable, replayedMemoEntry(entry, previous, newSpan, supportsSpanShift))
+    }
+  }
+}
+
+private fun replayMemoA11y(ui: &mut Ui, previous: &UiMemoSnap) {
+  val a11yParent = ui.currentA11yParent()
+  val previousEnd = minU32(previous.a11yEnd, ui.previousA11y.nodes.len.truncU32())
+  for (i in previous.a11yStart.toU64() until previousEnd.toU64()) {
+    val a11yNode = ui.previousA11y.nodes[i].share()
+    val _ = a11yAddNode(
+      ui.a11y,
+      a11yNode.nodeId,
+      if (i == previous.a11yStart.toU64()) { a11yParent } else { a11yNode.parentId },
+      a11yNode.role,
+      a11yNode.flags,
+      rectFromBits(a11yNode.boundsBits),
+      a11yNode.label.share(),
+      a11yNode.value.share()
+    )
+  }
+}
+
+private fun replayMemoFocus(ui: &mut Ui, previous: &UiMemoSnap) {
+  for (i in 0u64 until previous.focusIds.len) {
+    ui.focusOrder.push(previous.focusIds[i])
+  }
+}
+
+// Replays the whole subtree of `previous` at `origin`; false when it must be rebuilt.
+internal fun uiReplayMemo(ui: &mut Ui, previous: &UiMemoSnap, origin: Point): Bool {
+  val replayed = replayMemoPaint(ui, previous, origin)
+  if (replayed == null) { return false }
+  val newSpan = replayed
+  val start = uiMemoCursor(ui)
+  replayMemoArena(ui, previous, newSpan)
+  replayMemoA11y(ui, previous)
+  replayMemoFocus(ui, previous)
+  val end = uiMemoCursor(ui)
+  for (i in 0u64 until previous.slotIds.len) {
+    ui.touchSlot(previous.slotIds[i])
+  }
+  val _ = ui.allocRect(bitsToF32(previous.widthBits), bitsToF32(previous.heightBits))
+  ui.recordChildMeta(start.arena, newSpan)
+
+  // A hit matches `previous` in every key field, so only the recorded ranges move.
+  uiPutMemoSnap(
+    ui,
+    previous.copy(
+      sceneSpan = newSpan,
+      arenaStart = start.arena,
+      arenaEnd = end.arena,
+      a11yStart = start.a11y,
+      a11yEnd = end.a11y,
+      focusIds = previous.focusIds.share(),
+      slotIds = previous.slotIds.share(),
+      alive = true
+    )
+  )
+  true
+}

@@ -1,0 +1,788 @@
+package cuju.services.clever
+
+// Pure HTTP/1.1 response header parsing, chunked transfer-encoding validation/decoding,
+// and complete response buffer decoding matching `native/cuju-services/src/effects/http/response.rs`.
+
+const HTTP_RESP_INCOMPLETE: U8 = 0u8
+const HTTP_RESP_OK: U8 = 1u8
+const HTTP_RESP_ERR_MSG: U8 = 2u8
+const HTTP_RESP_ERR_STATUS_LINE: U8 = 3u8
+const HTTP_RESP_ERR_CHUNK_HEX: U8 = 4u8
+
+const HTTP_DECODE_OK: U8 = 0u8
+const HTTP_DECODE_CHUNKED: U8 = 5u8
+
+const HTTP_CHUNK_PAGE_MAX_SPANS_LIMIT: U64 = 65536u64
+
+const U64_MAX: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+internal fun findCrlfInRange(slice: &Slice<U8>, start: U64, end: U64): U64? {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (clampedEnd < start || clampedEnd -% start < 2u64) {
+    return null
+  }
+  val limit = clampedEnd -% 1u64
+  for (i in start until limit) {
+    if (sliceByteAt(slice, i) == 0x0Du8 && sliceByteAt(slice, i +% 1u64) == 0x0Au8) {
+      return Some(i)
+    }
+  }
+  null
+}
+
+internal fun findCrlfCrlfInRange(slice: &Slice<U8>, start: U64, end: U64): U64? {
+  val clampedEnd = if (end <= slice.len) {
+    end
+  } else {
+    slice.len
+  }
+  if (clampedEnd < start || clampedEnd -% start < 4u64) {
+    return null
+  }
+  val limit = clampedEnd -% 3u64
+  for (i in start until limit) {
+    if (
+      sliceByteAt(slice, i) == 0x0Du8 &&
+        sliceByteAt(slice, i +% 1u64) == 0x0Au8 &&
+        sliceByteAt(slice, i +% 2u64) == 0x0Du8 &&
+        sliceByteAt(slice, i +% 3u64) == 0x0Au8
+    ) {
+      return Some(i)
+    }
+  }
+  null
+}
+
+private fun makeRespErrMsg(message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(HTTP_RESP_ERR_MSG)
+  pushLe32(output, 502u32)
+  pushLe32(output, message.len.truncU32())
+  pushBytesLit(output, message)
+  output
+}
+
+private fun makeRespErrSpan(tag: U8, source: &Slice<U8>, start: U64, end: U64): Bytes {
+  val clampedEnd = if (end <= source.len) {
+    end
+  } else {
+    source.len
+  }
+  val spanLength = if (start < clampedEnd) {
+    clampedEnd -% start
+  } else {
+    0u64
+  }
+  var output = Bytes()
+  output.push(tag)
+  pushLe32(output, 502u32)
+  pushLe32(output, spanLength.truncU32())
+  pushSliceRange(output, source, start, clampedEnd)
+  output
+}
+
+// Extracts the 2nd whitespace-separated token from valid UTF-8 `[start, end)` and parses it as U32.
+private fun parseStatusCodeFromLine(slice: &Slice<U8>, start: U64, end: U64): U32? {
+  if (start >= end || end > slice.len) {
+    return null
+  }
+  val maxSteps = end -% start
+  var position = start
+  var tokenIndex = 0u32
+  for (_ in 0u64 until maxSteps) {
+    if (position >= end) {
+      break
+    }
+    // Skip whitespace
+    val whitespaceRemaining = end -% position
+    for (_ in 0u64 until whitespaceRemaining) {
+      if (position >= end) {
+        break
+      }
+      val (codepoint, step) = utf8CodepointLenAt(slice, position, end)
+      if (step == 0u64 || !isUnicodeWhitespace(codepoint)) {
+        break
+      }
+      position = position +% step
+    }
+    if (position >= end) {
+      break
+    }
+    val tokenStart = position
+    val tokenRemaining = end -% position
+    for (_ in 0u64 until tokenRemaining) {
+      if (position >= end) {
+        break
+      }
+      val (codepoint, step) = utf8CodepointLenAt(slice, position, end)
+      if (step == 0u64 || isUnicodeWhitespace(codepoint)) {
+        break
+      }
+      position = position +% step
+    }
+    val tokenEnd = position
+    if (tokenIndex == 1u32) {
+      return parseDecU32Range(slice, tokenStart, tokenEnd)
+    }
+    tokenIndex = tokenIndex +% 1u32
+  }
+  null
+}
+
+private data ParsedRespHeaders(
+  val statusCode: U32,
+  val isChunked: Bool,
+  val hasContentLength: Bool,
+  val contentLength: U64
+)
+
+private enum HeaderParseOutcome {
+  Ok(val headers: ParsedRespHeaders),
+  ErrBytes(val wire: Bytes)
+}
+
+private fun parseResponseHeadersSlice(
+  raw: &Slice<U8>,
+  headerEnd: U64,
+  maxBodyBytes: U64
+): HeaderParseOutcome {
+  if (!isValidUtf8Range(raw, 0u64, headerEnd)) {
+    return HeaderParseOutcome.ErrBytes(makeRespErrMsg(b"HTTP response headers are not valid UTF-8"))
+  }
+
+  val firstCrlfOption = findCrlfInRange(raw, 0u64, headerEnd)
+  val statusLineEnd = firstCrlfOption ?: headerEnd
+  val statusCode = parseStatusCodeFromLine(raw, 0u64, statusLineEnd)
+    ?: return HeaderParseOutcome.ErrBytes(
+      makeRespErrSpan(HTTP_RESP_ERR_STATUS_LINE, raw, 0u64, statusLineEnd)
+    )
+
+  var isChunked = false
+  var hasContentLength = false
+  var contentLength = 0u64
+
+  if (firstCrlfOption != null) {
+    var lineStart = firstCrlfOption +% 2u64
+    val maxLines = headerEnd
+    for (_ in 0u64 until maxLines) {
+      val nextCrlfOption = findCrlfInRange(raw, lineStart, headerEnd)
+      val lineEnd = nextCrlfOption ?: headerEnd
+      val colonOption = findByteInRange(raw, lineStart, lineEnd, 0x3Au8)
+      if (colonOption != null) {
+        val (nameStart, nameEnd) = trimUnicodeWhitespaceRange(raw, lineStart, colonOption)
+        val (valueStart, valueEnd) = trimUnicodeWhitespaceRange(raw, colonOption +% 1u64, lineEnd)
+        if (
+          sliceEqIgnoreAsciiCase(raw, nameStart, nameEnd, b"transfer-encoding") &&
+            sliceContainsIgnoreAsciiCase(raw, valueStart, valueEnd, b"chunked")
+        ) {
+          isChunked = true
+        } else if (sliceEqIgnoreAsciiCase(raw, nameStart, nameEnd, b"content-length")) {
+          val lengthOption = parseDecU64Range(raw, valueStart, valueEnd)
+          if (lengthOption != null) {
+            if (lengthOption > maxBodyBytes) {
+              return HeaderParseOutcome.ErrBytes(
+                makeRespErrMsg(b"HTTP Content-Length exceeds max_body_bytes")
+              )
+            }
+            hasContentLength = true
+            contentLength = lengthOption
+          }
+        }
+      }
+      if (nextCrlfOption == null) {
+        break
+      }
+      lineStart = nextCrlfOption +% 2u64
+    }
+  }
+
+  HeaderParseOutcome.Ok(ParsedRespHeaders(statusCode, isChunked, hasContentLength, contentLength))
+}
+
+// Inspects `raw` for `\r\n\r\n` and parses response headers if present.
+// Incomplete: [0u8]
+// OK:         [1u8 | headerEnd: u64 LE | statusCode: u32 LE | isChunked: u8 | hasContentLength: u8 | contentLength: u64 LE]
+// Err msg:    [2u8 | 502: u32 LE | messageLength: u32 LE | message]
+// Err status: [3u8 | 502: u32 LE | lineLength: u32 LE | statusLine]
+internal fun httpParseResponseHeadersWire(raw: &Slice<U8>, maxBodyBytes: U64): Bytes {
+  val headerEndOption = findCrlfCrlfInRange(raw, 0u64, raw.len)
+  if (headerEndOption == null) {
+    var output = Bytes()
+    output.push(HTTP_RESP_INCOMPLETE)
+    return output
+  }
+  val outcome = parseResponseHeadersSlice(raw, headerEndOption, maxBodyBytes)
+  when (outcome) {
+    is HeaderParseOutcome.ErrBytes -> outcome.wire.share()
+    is HeaderParseOutcome.Ok -> {
+      val headers = outcome.headers
+      var output = Bytes()
+      output.push(HTTP_RESP_OK)
+      pushLe64(output, headerEndOption)
+      pushLe32(output, headers.statusCode)
+      output.push(if (headers.isChunked) {
+        1u8
+      } else {
+        0u8
+      })
+      output.push(if (headers.hasContentLength) {
+        1u8
+      } else {
+        0u8
+      })
+      pushLe64(output, headers.contentLength)
+      output
+    }
+  }
+}
+
+// Checks whether a chunked body buffer has received a complete terminating zero-chunk + trailer CRLF.
+// Incomplete: [0u8]
+// Complete:   [1u8]
+// Err msg:    [2u8 | 502: u32 LE | messageLength: u32 LE | message]
+// Err hex:    [4u8 | 502: u32 LE | hexLength: u32 LE | sizeHex]
+internal fun httpChunkedIsCompleteWire(raw: &Slice<U8>): Bytes {
+  val length = raw.len
+  var position = 0u64
+  for (_ in 0u64 until length) {
+    if (position >= length) {
+      break
+    }
+    val lineEndOption = findCrlfInRange(raw, position, length)
+    if (lineEndOption == null) {
+      var output = Bytes()
+      output.push(HTTP_RESP_INCOMPLETE)
+      return output
+    }
+    val lineEnd = lineEndOption
+    if (!isValidUtf8Range(raw, position, lineEnd)) {
+      return makeRespErrMsg(b"invalid UTF-8 in chunk size")
+    }
+    val hexadecimalEndRaw = findByteInRange(raw, position, lineEnd, 0x3Bu8) ?: lineEnd
+    val (hexadecimalStart, hexadecimalEnd) =
+      trimUnicodeWhitespaceRange(raw, position, hexadecimalEndRaw)
+    val chunkLength = parseHexU64Range(raw, hexadecimalStart, hexadecimalEnd)
+      ?: return makeRespErrSpan(HTTP_RESP_ERR_CHUNK_HEX, raw, hexadecimalStart, hexadecimalEnd)
+    position = lineEnd +% 2u64
+    if (chunkLength == 0u64) {
+      val remainingLength = length -% position
+      val isComplete =
+        (remainingLength >= 2u64 && sliceByteAt(raw, position) == 0x0Du8 && sliceByteAt(
+          raw,
+          position +% 1u64
+        ) == 0x0Au8) ||
+        findCrlfCrlfInRange(raw, position, length) != null
+      var output = Bytes()
+      output.push(if (isComplete) {
+        HTTP_RESP_OK
+      } else {
+        HTTP_RESP_INCOMPLETE
+      })
+      return output
+    }
+    if (chunkLength > U64_MAX -% 2u64) {
+      return makeRespErrMsg(b"chunk size overflow")
+    }
+    val chunkWithCrlf = chunkLength +% 2u64
+    if (position > U64_MAX -% chunkWithCrlf) {
+      return makeRespErrMsg(b"chunk size overflow")
+    }
+    val nextPosition = position +% chunkWithCrlf
+    if (nextPosition > length) {
+      var output = Bytes()
+      output.push(HTTP_RESP_INCOMPLETE)
+      return output
+    }
+    val crlfPosition = position +% chunkLength
+    if (sliceByteAt(raw, crlfPosition) != 0x0Du8 || sliceByteAt(
+      raw,
+      crlfPosition +% 1u64
+    ) != 0x0Au8) {
+      return makeRespErrMsg(b"missing CRLF after chunk payload")
+    }
+    position = nextPosition
+  }
+  var output = Bytes()
+  output.push(HTTP_RESP_INCOMPLETE)
+  output
+}
+
+// Decodes at most `maxSpans` (clamped to 1..=65536) HTTP/1.1 chunks starting at `position` in `raw`,
+// writing spans directly into a single bounded output buffer (O(1) Clever heap, no second copy).
+// OK:      [0u8 | done: u8 (0 or 1) | nextPosition: u64 LE | newTotal: u64 LE | spanCount: u64 LE |
+//           (offset: u64 LE, length: u64 LE) * spanCount]
+// Err msg: [2u8 | 502: u32 LE | messageLength: u32 LE | message]
+// Err hex: [4u8 | 502: u32 LE | hexLength: u32 LE | sizeHex]
+internal fun httpDecodeChunkedPageWire(
+  raw: &Slice<U8>,
+  position: U64,
+  totalSoFar: U64,
+  maxBodyBytes: U64,
+  maxSpans: U64
+): Bytes {
+  val length = raw.len
+  if (totalSoFar > maxBodyBytes) {
+    return makeRespErrMsg(b"chunked body exceeds max_body_bytes")
+  }
+  if (position >= length) {
+    return makeRespErrMsg(b"truncated chunked size line")
+  }
+  val spanLimit = if (maxSpans == 0u64) {
+    1u64
+  } else if (maxSpans > HTTP_CHUNK_PAGE_MAX_SPANS_LIMIT) {
+    HTTP_CHUNK_PAGE_MAX_SPANS_LIMIT
+  } else {
+    maxSpans
+  }
+
+  // Reserve 26-byte header and patch done/nextPosition/newTotal/spanCount in place at the end.
+  var output = Bytes()
+  output.push(HTTP_DECODE_OK)
+  output.push(0u8)
+  pushLe64(output, position)
+  pushLe64(output, totalSoFar)
+  pushLe64(output, 0u64)
+
+  var currentPosition = position
+  var totalLength = totalSoFar
+  var spanCount = 0u64
+  var done = false
+
+  for (_ in 0u64 until spanLimit) {
+    if (currentPosition >= length) {
+      return makeRespErrMsg(b"truncated chunked size line")
+    }
+    val lineEnd = findCrlfInRange(raw, currentPosition, length)
+      ?: return makeRespErrMsg(b"truncated chunked size line")
+    if (!isValidUtf8Range(raw, currentPosition, lineEnd)) {
+      return makeRespErrMsg(b"invalid UTF-8 in chunk size")
+    }
+    val hexadecimalEndRaw = findByteInRange(raw, currentPosition, lineEnd, 0x3Bu8) ?: lineEnd
+    val (hexadecimalStart, hexadecimalEnd) =
+      trimUnicodeWhitespaceRange(raw, currentPosition, hexadecimalEndRaw)
+    val chunkLength = parseHexU64Range(raw, hexadecimalStart, hexadecimalEnd)
+      ?: return makeRespErrSpan(HTTP_RESP_ERR_CHUNK_HEX, raw, hexadecimalStart, hexadecimalEnd)
+    currentPosition = lineEnd +% 2u64
+    if (chunkLength == 0u64) {
+      done = true
+      break
+    }
+    val remaining = length -% currentPosition
+    if (chunkLength > remaining || remaining -% chunkLength < 2u64) {
+      return makeRespErrMsg(b"truncated chunk payload")
+    }
+    if (chunkLength > maxBodyBytes || totalLength > maxBodyBytes -% chunkLength) {
+      return makeRespErrMsg(b"chunked body exceeds max_body_bytes")
+    }
+    val dataStart = currentPosition
+    currentPosition = currentPosition +% chunkLength
+    if (
+      sliceByteAt(raw, currentPosition) != 0x0Du8 ||
+        sliceByteAt(raw, currentPosition +% 1u64) != 0x0Au8
+    ) {
+      return makeRespErrMsg(b"missing CRLF after chunk payload")
+    }
+    pushLe64(output, dataStart)
+    pushLe64(output, chunkLength)
+    spanCount = spanCount +% 1u64
+    totalLength = totalLength +% chunkLength
+    currentPosition = currentPosition +% 2u64
+  }
+
+  writeByteAt(output, 1u64, if (done) {
+    1u8
+  } else {
+    0u8
+  })
+  writeLe64At(output, 2u64, currentPosition)
+  writeLe64At(output, 10u64, totalLength)
+  writeLe64At(output, 18u64, spanCount)
+  output
+}
+
+// Validates a complete HTTP/1.1 response buffer and returns zero-copy body spans into `raw`
+// (or a chunked handoff marker so callers page through chunks with bounded O(1) Clever heap):
+// OK (non-chunked): [0u8 | statusCode: u32 LE | totalBodyLength: u64 LE | spanCount: u64 LE | (offset: u64 LE, length: u64 LE)*]
+// Chunked handoff:  [5u8 | statusCode: u32 LE | bodyStart: u64 LE]
+// Err msg:          [2u8 | 502: u32 LE | messageLength: u32 LE | message]
+// Err status:       [3u8 | 502: u32 LE | lineLength: u32 LE | statusLine]
+internal fun httpDecodeResponseWire(raw: &Slice<U8>, maxBodyBytes: U64): Bytes {
+  val headerEnd = findCrlfCrlfInRange(raw, 0u64, raw.len)
+    ?: return makeRespErrMsg(b"malformed HTTP response: missing header terminator")
+  val headerOutcome = parseResponseHeadersSlice(raw, headerEnd, maxBodyBytes)
+  val headers = when (headerOutcome) {
+    is HeaderParseOutcome.ErrBytes -> return headerOutcome.wire.share()
+    is HeaderParseOutcome.Ok -> headerOutcome.headers
+  }
+
+  val bodyStart = headerEnd +% 4u64
+  val bodyAvailable = raw.len -% bodyStart
+
+  if (headers.isChunked) {
+    var output = Bytes()
+    output.push(HTTP_DECODE_CHUNKED)
+    pushLe32(output, headers.statusCode)
+    pushLe64(output, bodyStart)
+    return output
+  } else if (headers.hasContentLength) {
+    if (bodyAvailable < headers.contentLength) {
+      return makeRespErrMsg(b"truncated HTTP response body")
+    }
+    var output = Bytes()
+    output.push(HTTP_DECODE_OK)
+    pushLe32(output, headers.statusCode)
+    pushLe64(output, headers.contentLength)
+    pushLe64(output, 1u64)
+    pushLe64(output, bodyStart)
+    pushLe64(output, headers.contentLength)
+    return output
+  } else if (headers.statusCode == 204u32 || headers.statusCode == 304u32) {
+    var output = Bytes()
+    output.push(HTTP_DECODE_OK)
+    pushLe32(output, headers.statusCode)
+    pushLe64(output, 0u64)
+    pushLe64(output, 0u64)
+    return output
+  } else {
+    if (bodyAvailable > maxBodyBytes) {
+      return makeRespErrMsg(b"HTTP response body exceeds max_body_bytes")
+    }
+    var output = Bytes()
+    output.push(HTTP_DECODE_OK)
+    pushLe32(output, headers.statusCode)
+    pushLe64(output, bodyAvailable)
+    pushLe64(output, 1u64)
+    pushLe64(output, bodyStart)
+    pushLe64(output, bodyAvailable)
+    return output
+  }
+}
+
+test "http response parses headers, content-length, 204, and connection-close body spans" {
+  val responseWithLength =
+    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhelloEXTRA"
+  val decodedWithLength =
+    httpDecodeResponseWire(responseWithLength.sub(0u64, responseWithLength.len), 1024u64)
+  checkEq(decodedWithLength[0u64], HTTP_DECODE_OK)
+  checkEq(readLe32(decodedWithLength.sub(0u64, decodedWithLength.len), 1u64), 200u32)
+  checkEq(readLe64(decodedWithLength.sub(0u64, decodedWithLength.len), 5u64), 5u64)
+  checkEq(readLe64(decodedWithLength.sub(0u64, decodedWithLength.len), 13u64), 1u64)
+  val spanOffset = readLe64(decodedWithLength.sub(0u64, decodedWithLength.len), 21u64)
+  val spanLength = readLe64(decodedWithLength.sub(0u64, decodedWithLength.len), 29u64)
+  checkEq(spanLength, 5u64)
+  checkEq(
+    sliceEqBytes(
+      responseWithLength.sub(0u64, responseWithLength.len),
+      spanOffset,
+      spanOffset +% spanLength,
+      b"hello"
+    ),
+    true
+  )
+
+  // 204 No Content ignores body bytes
+  val response204 = b"HTTP/1.1 204 No Content\r\n\r\nignored"
+  val decoded204 = httpDecodeResponseWire(response204.sub(0u64, response204.len), 1024u64)
+  checkEq(decoded204[0u64], HTTP_DECODE_OK)
+  checkEq(readLe32(decoded204.sub(0u64, decoded204.len), 1u64), 204u32)
+  checkEq(readLe64(decoded204.sub(0u64, decoded204.len), 5u64), 0u64)
+  checkEq(readLe64(decoded204.sub(0u64, decoded204.len), 13u64), 0u64)
+
+  // Connection-close body without Content-Length
+  val responseClose = b"HTTP/1.0 201 Created\r\n\r\nok"
+  val decodedClose = httpDecodeResponseWire(responseClose.sub(0u64, responseClose.len), 1024u64)
+  checkEq(decodedClose[0u64], HTTP_DECODE_OK)
+  checkEq(readLe32(decodedClose.sub(0u64, decodedClose.len), 1u64), 201u32)
+  checkEq(readLe64(decodedClose.sub(0u64, decodedClose.len), 5u64), 2u64)
+  checkEq(readLe64(decodedClose.sub(0u64, decodedClose.len), 13u64), 1u64)
+  val closeOffset = readLe64(decodedClose.sub(0u64, decodedClose.len), 21u64)
+  val closeLength = readLe64(decodedClose.sub(0u64, decodedClose.len), 29u64)
+  checkEq(
+    sliceEqBytes(
+      responseClose.sub(0u64, responseClose.len),
+      closeOffset,
+      closeOffset +% closeLength,
+      b"ok"
+    ),
+    true
+  )
+
+  // Content-Length exceeding max_body_bytes -> 502 error
+  val oversizedResponse = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc"
+  val oversizedDecoded =
+    httpDecodeResponseWire(oversizedResponse.sub(0u64, oversizedResponse.len), 10u64)
+  checkEq(oversizedDecoded[0u64], HTTP_RESP_ERR_MSG)
+  checkEq(readLe32(oversizedDecoded.sub(0u64, oversizedDecoded.len), 1u64), 502u32)
+}
+
+test "http chunked completeness and span decoding handle extensions, trailers, and errors" {
+  // Chunked with chunk extension and trailing header
+  val body = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n"
+  val completeStatus = httpChunkedIsCompleteWire(body.sub(0u64, body.len))
+  checkEq(completeStatus[0u64], HTTP_RESP_OK)
+
+  // Incomplete chunked body
+  val partialBody = b"5\r\nhello\r\n6\r\n wo"
+  val partialStatus = httpChunkedIsCompleteWire(partialBody.sub(0u64, partialBody.len))
+  checkEq(partialStatus[0u64], HTTP_RESP_INCOMPLETE)
+
+  // Full response decode with chunked body hands off status + bodyStart for paged decoding
+  val chunkedResponse =
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, CHUNKED\r\n\r\n5;foo=bar\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+  val decodedChunked =
+    httpDecodeResponseWire(chunkedResponse.sub(0u64, chunkedResponse.len), 1024u64)
+  checkEq(decodedChunked[0u64], HTTP_DECODE_CHUNKED)
+  checkEq(readLe32(decodedChunked.sub(0u64, decodedChunked.len), 1u64), 200u32)
+  val bodyStart = readLe64(decodedChunked.sub(0u64, decodedChunked.len), 5u64)
+
+  // Single-page chunk decode with maxSpans = 16 decodes both chunks + terminating 0-chunk
+  val singlePage = httpDecodeChunkedPageWire(
+    chunkedResponse.sub(0u64, chunkedResponse.len),
+    bodyStart,
+    0u64,
+    1024u64,
+    16u64
+  )
+  checkEq(singlePage[0u64], HTTP_DECODE_OK)
+  checkEq(singlePage[1u64], 1u8)
+  checkEq(readLe64(singlePage.sub(0u64, singlePage.len), 10u64), 11u64)
+  checkEq(readLe64(singlePage.sub(0u64, singlePage.len), 18u64), 2u64)
+  val chunk0Offset = readLe64(singlePage.sub(0u64, singlePage.len), 26u64)
+  val chunk0Length = readLe64(singlePage.sub(0u64, singlePage.len), 34u64)
+  val chunk1Offset = readLe64(singlePage.sub(0u64, singlePage.len), 42u64)
+  val chunk1Length = readLe64(singlePage.sub(0u64, singlePage.len), 50u64)
+  checkEq(
+    sliceEqBytes(
+      chunkedResponse.sub(0u64, chunkedResponse.len),
+      chunk0Offset,
+      chunk0Offset +% chunk0Length,
+      b"hello"
+    ),
+    true
+  )
+  checkEq(
+    sliceEqBytes(
+      chunkedResponse.sub(0u64, chunkedResponse.len),
+      chunk1Offset,
+      chunk1Offset +% chunk1Length,
+      b" world"
+    ),
+    true
+  )
+
+  // Chunked body exceeding max_body_bytes -> 502
+  val limitDecoded = httpDecodeChunkedPageWire(
+    chunkedResponse.sub(0u64, chunkedResponse.len),
+    bodyStart,
+    0u64,
+    8u64,
+    16u64
+  )
+  checkEq(limitDecoded[0u64], HTTP_RESP_ERR_MSG)
+
+  // Invalid hex chunk size -> ERR_CHUNK_HEX
+  val badHexadecimal = b"ZZ\r\nab\r\n0\r\n\r\n"
+  val badHexadecimalDecoded =
+    httpDecodeChunkedPageWire(
+      badHexadecimal.sub(0u64, badHexadecimal.len),
+      0u64,
+      0u64,
+      1024u64,
+      16u64
+    )
+  checkEq(badHexadecimalDecoded[0u64], HTTP_RESP_ERR_CHUNK_HEX)
+
+  // Missing CRLF after chunk payload -> ERR_MSG
+  val badCrlf = b"2\r\nabXX0\r\n\r\n"
+  val badCrlfDecoded = httpDecodeChunkedPageWire(
+    badCrlf.sub(0u64, badCrlf.len),
+    0u64,
+    0u64,
+    1024u64,
+    16u64
+  )
+  checkEq(badCrlfDecoded[0u64], HTTP_RESP_ERR_MSG)
+
+  // Chunk size overflow in completeness check -> ERR_MSG
+  val overflowChunk = b"FFFFFFFFFFFFFFFF\r\n"
+  val overflowStatus = httpChunkedIsCompleteWire(overflowChunk.sub(0u64, overflowChunk.len))
+  checkEq(overflowStatus[0u64], HTTP_RESP_ERR_MSG)
+
+  // Missing header terminator -> ERR_MSG
+  val unterminatedResponse = b"HTTP/1.1 200 OK\r\nContent-Length: 0"
+  val incompleteHeaders = httpParseResponseHeadersWire(
+    unterminatedResponse.sub(0u64, unterminatedResponse.len),
+    1024u64
+  )
+  checkEq(incompleteHeaders[0u64], HTTP_RESP_INCOMPLETE)
+  val unterminatedDecoded =
+    httpDecodeResponseWire(unterminatedResponse.sub(0u64, unterminatedResponse.len), 1024u64)
+  checkEq(unterminatedDecoded[0u64], HTTP_RESP_ERR_MSG)
+
+  // Invalid UTF-8 in response headers -> ERR_MSG
+  val badUtf8Headers = x"485454502f312e312032303020ff0d0a0d0a"
+  val badUtf8Decoded =
+    httpDecodeResponseWire(badUtf8Headers.sub(0u64, badUtf8Headers.len), 1024u64)
+  checkEq(badUtf8Decoded[0u64], HTTP_RESP_ERR_MSG)
+
+  // Invalid status line -> ERR_STATUS_LINE
+  val badStatus = b"HTTP/1.1 NOTNUM OK\r\n\r\n"
+  val badStatusDecoded = httpDecodeResponseWire(badStatus.sub(0u64, badStatus.len), 1024u64)
+  checkEq(badStatusDecoded[0u64], HTTP_RESP_ERR_STATUS_LINE)
+
+  // Truncated Content-Length body -> ERR_MSG
+  val truncatedContentLength = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"
+  val truncatedDecoded = httpDecodeResponseWire(
+    truncatedContentLength.sub(0u64, truncatedContentLength.len),
+    1024u64
+  )
+  checkEq(truncatedDecoded[0u64], HTTP_RESP_ERR_MSG)
+
+  // 304 Not Modified ignores body
+  val response304 = b"HTTP/1.1 304 Not Modified\r\n\r\nextra"
+  val decoded304 = httpDecodeResponseWire(response304.sub(0u64, response304.len), 1024u64)
+  checkEq(decoded304[0u64], HTTP_DECODE_OK)
+  checkEq(readLe32(decoded304.sub(0u64, decoded304.len), 1u64), 304u32)
+  checkEq(readLe64(decoded304.sub(0u64, decoded304.len), 5u64), 0u64)
+  checkEq(readLe64(decoded304.sub(0u64, decoded304.len), 13u64), 0u64)
+}
+
+test "http paged chunked decoding handles multi-page boundaries, extensions, trailers, and limit overflow" {
+  // 5 chunks with extensions and trailing header decoded with maxSpans = 2 (3 pages)
+  val raw =
+    b"2;a=1\r\nab\r\n3\r\ncde\r\n1;b=2\r\nf\r\n2\r\ngh\r\n3;c=3\r\nijk\r\n0;last=1\r\nX-Trailer: yes\r\n\r\n"
+
+  // Page 1: "ab" + "cde" (done = 0, newTotal = 5, spanCount = 2)
+  val page1 = httpDecodeChunkedPageWire(raw.sub(0u64, raw.len), 0u64, 0u64, 1024u64, 2u64)
+  checkEq(page1[0u64], HTTP_DECODE_OK)
+  checkEq(page1[1u64], 0u8)
+  val page1Next = readLe64(page1.sub(0u64, page1.len), 2u64)
+  val page1Total = readLe64(page1.sub(0u64, page1.len), 10u64)
+  val page1Count = readLe64(page1.sub(0u64, page1.len), 18u64)
+  check(page1Next > 0u64 && page1Next < raw.len)
+  checkEq(page1Total, 5u64)
+  checkEq(page1Count, 2u64)
+  val page1Span0Offset = readLe64(page1.sub(0u64, page1.len), 26u64)
+  val page1Span0Length = readLe64(page1.sub(0u64, page1.len), 34u64)
+  val page1Span1Offset = readLe64(page1.sub(0u64, page1.len), 42u64)
+  val page1Span1Length = readLe64(page1.sub(0u64, page1.len), 50u64)
+  checkEq(
+    sliceEqBytes(
+      raw.sub(0u64, raw.len),
+      page1Span0Offset,
+      page1Span0Offset +% page1Span0Length,
+      b"ab"
+    ),
+    true
+  )
+  checkEq(
+    sliceEqBytes(
+      raw.sub(0u64, raw.len),
+      page1Span1Offset,
+      page1Span1Offset +% page1Span1Length,
+      b"cde"
+    ),
+    true
+  )
+
+  // Page 2: "f" + "gh" (done = 0, newTotal = 8, spanCount = 2)
+  val page2 =
+    httpDecodeChunkedPageWire(raw.sub(0u64, raw.len), page1Next, page1Total, 1024u64, 2u64)
+  checkEq(page2[0u64], HTTP_DECODE_OK)
+  checkEq(page2[1u64], 0u8)
+  val page2Next = readLe64(page2.sub(0u64, page2.len), 2u64)
+  val page2Total = readLe64(page2.sub(0u64, page2.len), 10u64)
+  val page2Count = readLe64(page2.sub(0u64, page2.len), 18u64)
+  check(page2Next > page1Next && page2Next < raw.len)
+  checkEq(page2Total, 8u64)
+  checkEq(page2Count, 2u64)
+  val page2Span0Offset = readLe64(page2.sub(0u64, page2.len), 26u64)
+  val page2Span0Length = readLe64(page2.sub(0u64, page2.len), 34u64)
+  val page2Span1Offset = readLe64(page2.sub(0u64, page2.len), 42u64)
+  val page2Span1Length = readLe64(page2.sub(0u64, page2.len), 50u64)
+  checkEq(
+    sliceEqBytes(
+      raw.sub(0u64, raw.len),
+      page2Span0Offset,
+      page2Span0Offset +% page2Span0Length,
+      b"f"
+    ),
+    true
+  )
+  checkEq(
+    sliceEqBytes(
+      raw.sub(0u64, raw.len),
+      page2Span1Offset,
+      page2Span1Offset +% page2Span1Length,
+      b"gh"
+    ),
+    true
+  )
+
+  // Page 3: "ijk" + terminating 0-chunk with extension and trailer (done = 1, newTotal = 11, spanCount = 1)
+  val page3 =
+    httpDecodeChunkedPageWire(raw.sub(0u64, raw.len), page2Next, page2Total, 1024u64, 2u64)
+  checkEq(page3[0u64], HTTP_DECODE_OK)
+  checkEq(page3[1u64], 1u8)
+  val page3Total = readLe64(page3.sub(0u64, page3.len), 10u64)
+  val page3Count = readLe64(page3.sub(0u64, page3.len), 18u64)
+  checkEq(page3Total, 11u64)
+  checkEq(page3Count, 1u64)
+  val page3Span0Offset = readLe64(page3.sub(0u64, page3.len), 26u64)
+  val page3Span0Length = readLe64(page3.sub(0u64, page3.len), 34u64)
+  checkEq(
+    sliceEqBytes(
+      raw.sub(0u64, raw.len),
+      page3Span0Offset,
+      page3Span0Offset +% page3Span0Length,
+      b"ijk"
+    ),
+    true
+  )
+
+  // max_body_bytes overflow across page boundaries: page 1 (5 <= 7) succeeds, page 2 (5 + 1 + 2 = 8 > 7) fails
+  val overflowPage1 = httpDecodeChunkedPageWire(raw.sub(0u64, raw.len), 0u64, 0u64, 7u64, 2u64)
+  checkEq(overflowPage1[0u64], HTTP_DECODE_OK)
+  checkEq(overflowPage1[1u64], 0u8)
+  val overflowPage1Next = readLe64(overflowPage1.sub(0u64, overflowPage1.len), 2u64)
+  val overflowPage1Total = readLe64(overflowPage1.sub(0u64, overflowPage1.len), 10u64)
+  checkEq(overflowPage1Total, 5u64)
+  val overflowPage2 = httpDecodeChunkedPageWire(
+    raw.sub(0u64, raw.len),
+    overflowPage1Next,
+    overflowPage1Total,
+    7u64,
+    2u64
+  )
+  checkEq(overflowPage2[0u64], HTTP_RESP_ERR_MSG)
+  checkEq(readLe32(overflowPage2.sub(0u64, overflowPage2.len), 1u64), 502u32)
+
+  // Exact multiple of maxSpans (2 chunks with maxSpans = 2): page 2 returns done = 1, spanCount = 0
+  val exact = b"2\r\nhi\r\n1\r\n!\r\n0\r\nX-End: 1\r\n\r\n"
+  val exactPage1 = httpDecodeChunkedPageWire(exact.sub(0u64, exact.len), 0u64, 0u64, 1024u64, 2u64)
+  checkEq(exactPage1[0u64], HTTP_DECODE_OK)
+  checkEq(exactPage1[1u64], 0u8)
+  checkEq(readLe64(exactPage1.sub(0u64, exactPage1.len), 18u64), 2u64)
+  val exactPage2 = httpDecodeChunkedPageWire(
+    exact.sub(0u64, exact.len),
+    readLe64(exactPage1.sub(0u64, exactPage1.len), 2u64),
+    readLe64(exactPage1.sub(0u64, exactPage1.len), 10u64),
+    1024u64,
+    2u64
+  )
+  checkEq(exactPage2[0u64], HTTP_DECODE_OK)
+  checkEq(exactPage2[1u64], 1u8)
+  checkEq(readLe64(exactPage2.sub(0u64, exactPage2.len), 10u64), 3u64)
+  checkEq(readLe64(exactPage2.sub(0u64, exactPage2.len), 18u64), 0u64)
+
+  // maxSpans = 0 clamps to 1 without stalling
+  val clampedPage =
+    httpDecodeChunkedPageWire(exact.sub(0u64, exact.len), 0u64, 0u64, 1024u64, 0u64)
+  checkEq(clampedPage[0u64], HTTP_DECODE_OK)
+  checkEq(clampedPage[1u64], 0u8)
+  checkEq(readLe64(clampedPage.sub(0u64, clampedPage.len), 18u64), 1u64)
+}

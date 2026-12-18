@@ -1,0 +1,218 @@
+import cuju.*
+
+// Desktop services: notification codec, system menu bar / context menu and tray icon, with codecs.
+
+private fun testSystemNotifications(): I32 {
+  // Wire codec roundtrip for Post (with actions) and Withdraw + malformed rejection
+  var actions = Buf<SystemNotificationAction>()
+  actions.push(SystemNotificationAction("view", "View"))
+  val postCommand = SystemNotificationCmd(
+    SystemNotificationCmdKind.Post,
+    42u64,
+    SystemNotificationSpec(
+      title = "Deploy Done",
+      body = "v1.4 live",
+      subtitle = "Prod",
+      tag = "deploy",
+      urgency = Some(NotificationUrgency.Critical),
+      actions = Some(actions)
+    )
+  )
+  var encodedPost = Bytes()
+  encodeSystemNotificationCmd(encodedPost, postCommand)
+  val decodedPost = decodeSystemNotificationCmd(encodedPost) ?: return 514i32
+  if (!systemNotificationCmdEq(postCommand, decodedPost)) { return 515i32 }
+
+  val withdrawCommand = SystemNotificationCmd(
+    SystemNotificationCmdKind.Withdraw,
+    42u64,
+    SystemNotificationSpec(title = "")
+  )
+  var encodedWithdraw = Bytes()
+  encodeSystemNotificationCmd(encodedWithdraw, withdrawCommand)
+  val decodedWithdraw = decodeSystemNotificationCmd(encodedWithdraw) ?: return 516i32
+  if (!systemNotificationCmdEq(withdrawCommand, decodedWithdraw)) { return 517i32 }
+
+  if (decodeSystemNotificationCmd(x"deadbeef") != null) { return 518i32 }
+  0i32
+}
+
+private fun testSystemMenus(): I32 {
+  var state = systemMenuStateNew(true, true)
+
+  var exportSubmenu = Buf<SystemMenuItem>()
+  exportSubmenu.push(systemMenuAction(101u32, "PDF"))
+  exportSubmenu.push(systemMenuAction(102u32, "HTML"))
+
+  var documentItems = Buf<SystemMenuItem>()
+  documentItems.push(systemMenuAction(10u32, "New", Some(KeyChord(78u32, SHORTCUT_PRIMARY))))
+  documentItems.push(
+    systemMenuAction(11u32, "Print", Some(KeyChord(80u32, SHORTCUT_PRIMARY)), false)
+  )
+  documentItems.push(systemMenuSeparator())
+  documentItems.push(systemMenuSubmenu(100u32, "Export", exportSubmenu))
+
+  var viewItems = Buf<SystemMenuItem>()
+  viewItems.push(systemMenuToggle(20u32, "Ruler", false, Some(KeyChord(82u32, SHORTCUT_PRIMARY))))
+  viewItems.push(systemMenuRadio(
+    21u32,
+    "100 %",
+    true,
+    1u32,
+    Some(KeyChord(49u32, SHORTCUT_PRIMARY))
+  ))
+  viewItems.push(systemMenuRadio(
+    22u32,
+    "200 %",
+    false,
+    1u32,
+    Some(KeyChord(50u32, SHORTCUT_PRIMARY))
+  ))
+
+  var menus = Buf<SystemMenuTop>()
+  menus.push(SystemMenuTop(1u32, "Document", documentItems))
+  menus.push(SystemMenuTop(2u32, "View", viewItems))
+  val menuBarSpecification = SystemMenuBarSpec(menus)
+
+  systemMenuBarSet(state, menuBarSpecification)
+  if (!state.menuBarRegistered) { return 601i32 }
+
+  // Disabled item refuses activation
+  if (systemMenuActivateItem(state, 11u32, false) != null) { return 602i32 }
+
+  // Nested submenu item activates cleanly
+  val submenuActivation = systemMenuActivateItem(state, 102u32, false) ?: return 603i32
+  if (submenuActivation.menuItemId != 102u32) { return 604i32 }
+
+  // Toggle flips checked false -> true -> false
+  val firstToggle = systemMenuActivateItem(state, 20u32, false) ?: return 605i32
+  if (!firstToggle.checkedAfter) { return 606i32 }
+  val secondToggle = systemMenuActivateItem(state, 20u32, false) ?: return 607i32
+  if (secondToggle.checkedAfter) { return 608i32 }
+
+  // Shortcut dispatch (Primary+2 -> Cmd+2 on macOS, Ctrl+2 on Linux) selects radio 22 & clears radio 21
+  val shortcutActivation =
+    systemMenuDispatchShortcut(state, 50u32, MOD_META, HostPlatform.MacOS) ?: return 609i32
+  if (shortcutActivation.menuItemId != 22u32 || !shortcutActivation.checkedAfter) { return 610i32 }
+  // Wrong platform modifier fails
+  if (systemMenuDispatchShortcut(state, 50u32, MOD_META, HostPlatform.Linux) != null) {
+    return 611i32
+  }
+
+  // Codec roundtrip for MenuBar
+  var encodedMenuBar = Bytes()
+  encodeSystemMenuBarSpec(encodedMenuBar, state.menuBar)
+  val decodedMenuBar = decodeSystemMenuBarSpec(encodedMenuBar) ?: return 612i32
+  if (!systemMenuBarSpecEq(state.menuBar, decodedMenuBar)) { return 613i32 }
+
+  // NativeContextMenu request, codec roundtrip & activation
+  var contextItems = Buf<SystemMenuItem>()
+  contextItems.push(systemMenuAction(201u32, "Cut"))
+  contextItems.push(systemMenuToggle(202u32, "Word Wrap", false))
+  val requestId = systemContextMenuRequest(state, 120.0f32, 240.0f32, contextItems)
+  if (requestId != 1u32) { return 614i32 }
+  val contextSpecification = state.activeContextMenu.share() ?: return 615i32
+
+  var encodedContext = Bytes()
+  encodeNativeContextMenuSpec(encodedContext, contextSpecification)
+  val decodedContext = decodeNativeContextMenuSpec(encodedContext) ?: return 616i32
+  if (!nativeContextMenuSpecEq(contextSpecification, decodedContext)) { return 617i32 }
+
+  val contextActivation = systemMenuActivateItem(state, 202u32, true) ?: return 618i32
+  if (
+    !contextActivation.fromContextMenu || !contextActivation.checkedAfter ||
+      contextActivation.contextRequestId != requestId
+  ) {
+    return 619i32
+  }
+  if (state.activeContextMenu.share() != null) { return 620i32 }
+
+  systemMenuBarClear(state)
+  if (state.menuBarRegistered) { return 621i32 }
+  if (
+    decodeSystemMenuBarSpec(x"112233") != null || decodeNativeContextMenuSpec(x"112233") != null
+  ) {
+    return 622i32
+  }
+  0i32
+}
+
+private fun testTrayIcon(): I32 {
+  var tray = trayIconStateNew(true)
+  if (trayIconIsShown(tray) || trayIconKeepsAppRunning(tray)) { return 701i32 }
+
+  var statusSubmenu = Buf<SystemMenuItem>()
+  statusSubmenu.push(systemMenuRadio(31u32, "Online", true, 1u32))
+  statusSubmenu.push(systemMenuRadio(32u32, "Away", false, 1u32))
+
+  var menu = Buf<SystemMenuItem>()
+  menu.push(systemMenuAction(1u32, "Show Gallery"))
+  menu.push(systemMenuToggle(2u32, "Notifications", true))
+  menu.push(systemMenuSubmenu(30u32, "Status", statusSubmenu))
+  menu.push(systemMenuSeparator())
+  menu.push(systemMenuAction(9u32, "Disabled", null, false))
+
+  trayIconShow(tray, "bell.svg", "Cuju Gallery", true, Some(menu), true)
+  if (!trayIconIsShown(tray) || !trayIconKeepsAppRunning(tray)) { return 702i32 }
+
+  // Live tooltip, icon & menu updates while shown
+  val initialRevision = tray.revision
+  trayIconSetTooltip(tray, "Cuju Gallery — 3 updates")
+  trayIconSetIcon(tray, "sun.svg", false)
+  if (
+    tray.revision <= initialRevision || tray.specification.tooltip != "Cuju Gallery — 3 updates" ||
+      tray.specification.isTemplate
+  ) {
+    return 703i32
+  }
+
+  // Click & double-click dispatch
+  val firstClick = trayIconDispatchClick(tray, TrayIconClickKind.Click) ?: return 704i32
+  val secondClick = trayIconDispatchClick(tray, TrayIconClickKind.DoubleClick) ?: return 705i32
+  if (
+    firstClick.eventKind != TrayIconEventKind.Activated ||
+      secondClick.eventKind != TrayIconEventKind.DoubleClicked ||
+      tray.activationCount != 2u32 || tray.doubleClickCount != 1u32
+  ) {
+    return 706i32
+  }
+
+  // Menu activation: toggle, nested radio, and disabled refusal
+  if (trayIconDispatchMenuItem(tray, 9u32) != null) { return 707i32 }
+  val firstMenuItem = trayIconDispatchMenuItem(tray, 2u32) ?: return 708i32
+  if (firstMenuItem.eventKind != TrayIconEventKind.MenuItemChosen || firstMenuItem.checkedAfter) {
+    return 709i32
+  }
+  val secondMenuItem = trayIconDispatchMenuItem(tray, 32u32) ?: return 710i32
+  if (!secondMenuItem.checkedAfter) { return 711i32 }
+
+  // Codec roundtrip + malformed rejection
+  var encodedTray = Bytes()
+  encodeTrayIconSpec(encodedTray, tray.specification)
+  val decodedTray = decodeTrayIconSpec(encodedTray) ?: return 712i32
+  if (!trayIconSpecEq(tray.specification, decodedTray)) { return 713i32 }
+  if (decodeTrayIconSpec(x"001122") != null) { return 714i32 }
+
+  // Hide tray icon -> no longer shown or keeping app running, ignores clicks
+  trayIconHide(tray)
+  if (trayIconIsShown(tray) || trayIconKeepsAppRunning(tray)) { return 715i32 }
+  if (trayIconDispatchClick(tray, TrayIconClickKind.Click) != null) { return 716i32 }
+
+  // Service registry integration
+  var registry = desktopServiceRegistryNew(Some(HostPlatform.Linux))
+  val externalDrop = effectEventFilesDropped(0u64, "/tmp/reg.txt")
+  if (!desktopServicesIngestEffectEvent(registry, externalDrop, 10.0f32, 20.0f32)) { return 717i32 }
+  if (!registry.dragDrop.externalFilesPending) { return 718i32 }
+  0i32
+}
+
+export fun desktopServicesSmoke(): I32 {
+  if (desktopSmoke() != 1i32) { return 20i32 }
+  val notificationsResult = testSystemNotifications()
+  if (notificationsResult != 0i32) { return notificationsResult }
+  val menusResult = testSystemMenus()
+  if (menusResult != 0i32) { return menusResult }
+  val trayIconResult = testTrayIcon()
+  if (trayIconResult != 0i32) { return trayIconResult }
+  1i32
+}

@@ -1,0 +1,39 @@
+[package]
+name = "cuju-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Thin native host library for Clever-entry Cuju apps (Linux, Windows, macOS, Android, iOS, and Headless): static-first libcuju_host.a for single-binary builds, plus dynamic libcuju_host.so / .dylib / .dll for hot reload"
+
+[lib]
+name = "cuju_host"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+cuju-host-abi.workspace = true
+cuju-platform.workspace = true
+cuju-runner.workspace = true
+cuju-services.workspace = true
+cuju-testing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cuju-wayland.workspace = true
+cuju-vulkan.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cuju-windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cuju-macos.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+cuju-android.workspace = true
+cuju-vulkan.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+cuju-ios.workspace = true

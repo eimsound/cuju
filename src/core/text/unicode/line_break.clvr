@@ -1,0 +1,174 @@
+package cuju
+
+// Line breaking opportunities (UAX #14).
+
+@derive(Eq, Show)
+enum LineBreakKind {
+  None,
+  Allowed,
+  Mandatory
+}
+
+@derive(Eq)
+data LineBreakOpportunity(val offset: U64, val kind: LineBreakKind)
+
+@noabort
+fun lineBreakDecide(
+  previousEffective: LineBreakClass,
+  previousWasSpace: Bool,
+  previousWasZeroWidthJoiner: Bool,
+  oddRegionalIndicator: Bool,
+  nextClass: LineBreakClass
+): LineBreakKind {
+  // LB4, LB5: hard line breaks
+  if (previousEffective == LineBreakClass.Bk || previousEffective == LineBreakClass.Lf) {
+    return LineBreakKind.Mandatory
+  }
+  if (previousEffective == LineBreakClass.Cr) {
+    if (nextClass == LineBreakClass.Lf) { return LineBreakKind.None } else { return LineBreakKind.Mandatory }
+  }
+  // LB6, LB7: never break before BK/CR/LF/SP/ZW
+  if (
+    nextClass == LineBreakClass.Bk || nextClass == LineBreakClass.Cr ||
+      nextClass == LineBreakClass.Lf ||
+      nextClass == LineBreakClass.Sp || nextClass == LineBreakClass.Zw
+  ) {
+    return LineBreakKind.None
+  }
+  // LB8: ZW SP* /
+  if (previousEffective == LineBreakClass.Zw) { return LineBreakKind.Allowed }
+  // LB8a: ZWJ x
+  if (previousWasZeroWidthJoiner) { return LineBreakKind.None }
+  // LB9: X x (CM | ZWJ) when X not SP/BK/CR/LF/ZW
+  if (!previousWasSpace && (nextClass == LineBreakClass.Cm || nextClass == LineBreakClass.Zwj)) {
+    return LineBreakKind.None
+  }
+  // LB11: x WJ and WJ x
+  if (nextClass == LineBreakClass.Wj || (!previousWasSpace && previousEffective == LineBreakClass.Wj)) {
+    return LineBreakKind.None
+  }
+  // LB12: GL x
+  if (!previousWasSpace && previousEffective == LineBreakClass.Gl) { return LineBreakKind.None }
+  // LB13: x (CL | CP | EX | IS)
+  if (
+    nextClass == LineBreakClass.Cl || nextClass == LineBreakClass.Cp ||
+      nextClass == LineBreakClass.Ex || nextClass == LineBreakClass.Is
+  ) {
+    return LineBreakKind.None
+  }
+  // LB14: OP SP* x
+  if (previousEffective == LineBreakClass.Op) { return LineBreakKind.None }
+  // LB18: SP /
+  if (previousWasSpace) { return LineBreakKind.Allowed }
+  // LB12a: [^SP BA HY] x GL
+  if (
+    nextClass == LineBreakClass.Gl && previousEffective != LineBreakClass.Ba &&
+      previousEffective != LineBreakClass.Hy
+  ) {
+    return LineBreakKind.None
+  }
+  // LB21: x (BA | HY | NS)
+  if (nextClass == LineBreakClass.Ba || nextClass == LineBreakClass.Hy || nextClass == LineBreakClass.Ns) {
+    return LineBreakKind.None
+  }
+  // LB21 / LB20a: BA / and HY / (avoid splitting negative numbers like -5)
+  if (previousEffective == LineBreakClass.Ba) { return LineBreakKind.Allowed }
+  if (previousEffective == LineBreakClass.Hy) {
+    if (nextClass == LineBreakClass.Nu) { return LineBreakKind.None } else { return LineBreakKind.Allowed }
+  }
+  // LB25: NU x NU and IS x NU
+  if ((previousEffective == LineBreakClass.Nu || previousEffective == LineBreakClass.Is) && nextClass == LineBreakClass.Nu) {
+    return LineBreakKind.None
+  }
+  // LB28: (AL | NU) x (AL | NU)
+  if (
+    (previousEffective == LineBreakClass.Al || previousEffective == LineBreakClass.Nu) &&
+      (nextClass == LineBreakClass.Al || nextClass == LineBreakClass.Nu)
+  ) {
+    return LineBreakKind.None
+  }
+  // LB30: (AL | NU) x OP, CP x (AL | NU)
+  if ((previousEffective == LineBreakClass.Al || previousEffective == LineBreakClass.Nu) && nextClass == LineBreakClass.Op) {
+    return LineBreakKind.None
+  }
+  if (previousEffective == LineBreakClass.Cp && (nextClass == LineBreakClass.Al || nextClass == LineBreakClass.Nu)) {
+    return LineBreakKind.None
+  }
+  // LB30a: keep pairs of RI together
+  if (previousEffective == LineBreakClass.Ri && nextClass == LineBreakClass.Ri && oddRegionalIndicator) {
+    return LineBreakKind.None
+  }
+  // LB31: break allowed around ID / remaining pairs
+  if (previousEffective == LineBreakClass.Id || nextClass == LineBreakClass.Id) { return LineBreakKind.Allowed }
+  if (
+    previousEffective == LineBreakClass.Cl || previousEffective == LineBreakClass.Cp ||
+      previousEffective == LineBreakClass.Ex || previousEffective == LineBreakClass.Is
+  ) {
+    return LineBreakKind.Allowed
+  }
+  if (previousEffective == LineBreakClass.Ri || nextClass == LineBreakClass.Ri) { return LineBreakKind.Allowed }
+  LineBreakKind.None
+}
+
+fun lineBreakFindOpportunities(bytes: &Bytes): Buf<LineBreakOpportunity> {
+  var opportunities = Buf<LineBreakOpportunity>()
+  if (bytes.len == 0u64) { return opportunities }
+
+  val first = unicodeDecodeUtf8At(bytes, 0u64)
+  val firstClass = unicodeLineBreakClass(first.codepoint)
+  var previousEffective =
+    if (firstClass == LineBreakClass.Cm || firstClass == LineBreakClass.Zwj) { LineBreakClass.Al } else { firstClass }
+  var previousWasSpace = firstClass == LineBreakClass.Sp
+  var previousWasZeroWidthJoiner = firstClass == LineBreakClass.Zwj
+  var oddRegionalIndicator = firstClass == LineBreakClass.Ri
+  var position = graphemeStepNextClamp(0u64, first.nextPosition, bytes.len)
+
+  while (position < bytes.len) decreases (bytes.len - position) {
+    val decoded = unicodeDecodeUtf8At(bytes, position)
+    val nextClass = unicodeLineBreakClass(decoded.codepoint)
+    val kind = lineBreakDecide(
+      previousEffective,
+      previousWasSpace,
+      previousWasZeroWidthJoiner,
+      oddRegionalIndicator,
+      nextClass
+    )
+    if (kind != LineBreakKind.None) {
+      opportunities.push(LineBreakOpportunity(position, kind))
+    }
+
+    if (nextClass == LineBreakClass.Sp) {
+      previousWasSpace = true
+      previousWasZeroWidthJoiner = false
+      oddRegionalIndicator = false
+      // Preserve OP / ZW through SP* for LB8 & LB14
+      if (previousEffective != LineBreakClass.Op && previousEffective != LineBreakClass.Zw) {
+        previousEffective = LineBreakClass.Sp
+      }
+    } else if (
+      (nextClass == LineBreakClass.Cm || nextClass == LineBreakClass.Zwj) &&
+        !previousWasSpace &&
+        previousEffective != LineBreakClass.Bk && previousEffective != LineBreakClass.Cr &&
+        previousEffective != LineBreakClass.Lf && previousEffective != LineBreakClass.Zw
+    ) {
+      // LB9: CM/ZWJ absorbed into base class
+      previousWasZeroWidthJoiner = nextClass == LineBreakClass.Zwj
+    } else {
+      previousWasSpace = false
+      previousWasZeroWidthJoiner = nextClass == LineBreakClass.Zwj
+      if (nextClass == LineBreakClass.Ri) {
+        oddRegionalIndicator =
+          if (kind != LineBreakKind.None) { true } else { !oddRegionalIndicator }
+      } else {
+        oddRegionalIndicator = false
+      }
+      previousEffective =
+        if (nextClass == LineBreakClass.Cm || nextClass == LineBreakClass.Zwj) { LineBreakClass.Al } else { nextClass }
+    }
+    position = graphemeStepNextClamp(position, decoded.nextPosition, bytes.len)
+  }
+
+  // LB3: Always break at the end of text
+  opportunities.push(LineBreakOpportunity(bytes.len, LineBreakKind.Mandatory))
+  opportunities
+}

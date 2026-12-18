@@ -1,0 +1,100 @@
+package cuju
+
+// Cluster boundaries found around one position agree with segmenting the whole text.
+
+private fun hardClusterTexts(): Buf<Bytes> {
+  var texts = Buf<Bytes>()
+  texts.push(b"plain text")
+  texts.push(b"a\r\n\r\n\rb\n\nc\r")
+  // Combining marks, first at the start of the text
+  texts.push(x"cc8165cc81cc8821cc8120")
+  // ZWJ family, a ZWJ after a letter and one at the end
+  texts.push(x"61f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a66261e2808df09f91a9e2808d")
+  // Skin tones and plain emoji in a row
+  texts.push(x"f09f918df09f8fbdf09f918df09f9880f09f9880efb88f")
+  // Flags: four, then five regional indicators, then pairs broken by a mark and a ZWJ
+  texts.push(x"61f09f87baf09f87b8f09f87baf09f87b862")
+  texts.push(x"f09f87baf09f87b8f09f87baf09f87b8f09f87ba20f09f87ba")
+  texts.push(x"f09f87bacc81f09f87b8f09f87baf09f87b8e2808df09f87baf09f87b8")
+  // Keycaps
+  texts.push(x"31efb88fe283a331efb88fe283a32361")
+  // Hangul jamo, LV and LVT syllables
+  texts.push(x"e18480e18480e185a1e185a1e186a8e186a8e18480eab080e185a1e186a8eab081e186a8e185a1")
+  // Tag sequence
+  texts.push(x"f09f8fb4f3a081a7f3a081a2f3a081bf78f09f8fb4")
+  // Prepended characters
+  texts.push(x"61d88061d8800ad880d880")
+  // Devanagari conjuncts: plain, with nukta, ZWJ, ZWNJ and a vowel sign, and a virama on its own
+  texts.push(x"e0a495e0a58de0a4b7e0a4bee0a495e0a4bce0a58de2808de0a4b7")
+  texts.push(x"e0a495e0a58de2808ce0a4b7e0a58de0a58de0a49561e0a58de0a4b7")
+  // Invalid and truncated UTF-8
+  texts.push(x"ff8080808061cc81")
+  texts.push(x"80cc81e4b861e4b8cc81f09f98")
+  texts.push(x"f09f91a98080e2808df09f91a9c080eda080c3")
+  texts.push(x"f09f87baf09f87f09f87b8f09f87baf09f87")
+  texts
+}
+
+private fun firstAfter(boundaries: &Buf<U64>, position: U64): U64 {
+  var found = boundaries[boundaries.len - 1u64]
+  for (i in 0u64 until boundaries.len) {
+    val candidate = boundaries[boundaries.len - 1u64 - i]
+    if (candidate > position) { found = candidate }
+  }
+  found
+}
+
+private fun lastBefore(boundaries: &Buf<U64>, end: U64): U64 {
+  var found = 0u64
+  for (i in 0u64 until boundaries.len) {
+    if (boundaries[i] < end) { found = boundaries[i] }
+  }
+  found
+}
+
+// Counting from a character in the middle of the text.
+private fun floorsAgreeFrom(text: &Bytes, start: U64): Bool {
+  var tail = Bytes()
+  for (i in start until text.len) {
+    tail.push(text[i])
+  }
+  val boundaries = graphemeFindBoundaries(tail)
+  for (position in start until text.len) {
+    if (isUtf8Boundary(text, position)) {
+      val want = start +% lastBefore(boundaries, position -% start +% 1u64)
+      if (graphemeFloorBoundary(text, start, position) != want) { return false }
+    }
+  }
+  true
+}
+
+internal fun graphemeNavSmoke(): U32 {
+  val texts = hardClusterTexts()
+  for (textIndex in 0u64 until texts.len) {
+    val text = texts[textIndex].share()
+    val boundaries = graphemeFindBoundaries(text)
+    for (position in 0u64 until text.len +% 2u64) {
+      val end = if (position < text.len) { position } else { text.len }
+      if (graphemeNextBoundary(text, position) != firstAfter(boundaries, end)) {
+        return 300u32 +% textIndex.truncU32()
+      }
+      if (graphemePrevBoundary(text, position) != lastBefore(boundaries, end)) {
+        return 400u32 +% textIndex.truncU32()
+      }
+      if (position < text.len && isUtf8Boundary(
+        text,
+        position
+      ) && !floorsAgreeFrom(text, position)) {
+        return 500u32 +% textIndex.truncU32()
+      }
+    }
+  }
+
+  val conjunct = x"e0a495e0a58de0a4b7e0a4be"
+  if (graphemeNextBoundary(conjunct, 0u64) != conjunct.len) { return 600u32 }
+  val zeroWidthNonJoiner = x"e0a495e0a58de2808ce0a4b7"
+  if (graphemeNextBoundary(zeroWidthNonJoiner, 0u64) != 9u64) { return 601u32 }
+  val loneVirama = x"61e0a58de0a4b7"
+  if (graphemeNextBoundary(loneVirama, 0u64) != 4u64) { return 602u32 }
+  1u32
+}

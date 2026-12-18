@@ -1,0 +1,170 @@
+package cuju
+
+import self.core.*
+
+// Design-token registry: versioned, namespaced byte slots retained on `Ui`, so any design
+// system can plug in its own tokens.
+//
+// Slot-kind policy: all design-token payloads and namespace version counters are stored and read
+// strictly under `SlotKind.DesignToken` (which is exempt from the 64-frame `SlotTable` TTL sweep).
+// Slots of other kinds at the same id are ignored rather than coerced.
+
+internal const DESIGN_SYSTEM_SLOT_SEED: U64 = 0x4355_4a55_4453_5953u64
+const DESIGN_ENV_SLOT_ID: U64 = 0x4355_4a55_454e_5631u64
+internal const DESIGN_VER_SLOT_SEED: U64 = 0x4355_4a55_4456_4552u64
+
+fun designSlotId(namespaceTag: &String, slotKey: &String): U64 {
+  val namespaceHash = widgetIdMixTag(DESIGN_SYSTEM_SLOT_SEED, namespaceTag)
+  val id = widgetIdMixTag(namespaceHash, slotKey)
+  if (id == 0u64) { 1u64 } else { id }
+}
+
+internal fun designNamespaceVersionSlotId(namespaceTag: &String): U64 {
+  val id = widgetIdMixTag(DESIGN_VER_SLOT_SEED, namespaceTag)
+  if (id == 0u64) { 1u64 } else { id }
+}
+
+internal fun dsCopyBytes(source: &Bytes): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  output.append(source)
+  output
+}
+
+internal fun dsRemoveSlot(ui: &mut Ui, slotId: U64) {
+  ui.removeSlot(slotId)
+}
+
+internal fun dsNextVersionU32(current: U32): U32 {
+  val nextVersion = current +% 1u32
+  if (nextVersion == 0u32) { 1u32 } else { nextVersion }
+}
+
+private fun dsReadVersion(ui: &Ui, versionSlotId: U64): U32 {
+  var version = 1u32
+  val _ = ui.withSlotBytesOfKind(versionSlotId, SlotKind.DesignToken) { payload ->
+      val valueOption = readI32Le(payload, 0u64)
+    if (valueOption != null) {
+      val raw = valueOption.truncU32()
+      version = if (raw == 0u32) { 1u32 } else { raw }
+    }
+  }
+  version
+}
+
+private fun dsWriteVersion(ui: &mut Ui, versionSlotId: U64, version: U32) {
+  val effectiveVersion = if (version == 0u32) { 1u32 } else { version }
+  var payload = Bytes()
+  writeI32Le(payload, effectiveVersion.truncI32())
+  ui.putSlot(versionSlotId, SlotKind.DesignToken, payload)
+}
+
+impl Ui {
+  fun withDesignSlotBytes(
+    &mut this,
+    slotId: U64,
+    payload: &Bytes,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    withTemporarySlot(slotId, SlotKind.DesignToken, payload, body)
+  }
+
+  /// Pure read of the monotonic version counter for `namespaceTag` (`1` when not yet written).
+  /// Does not mutate `SlotTable` or renew TTL.
+  fun designTokenVersion(&this, namespaceTag: &String): U32 =
+    dsReadVersion(this, designNamespaceVersionSlotId(namespaceTag))
+
+  /// Explicitly renews `SlotTable` TTL for `namespaceTag`'s version slot if present.
+  fun touchDesignTokenVersion(&mut this, namespaceTag: &String): Bool =
+    touchSlotIfPresent(designNamespaceVersionSlotId(namespaceTag))
+
+  fun putDesignTokenBytes(
+    &mut this,
+    namespaceTag: &String,
+    slotKey: &String,
+    payload: &Bytes
+  ) {
+    val slotId = designSlotId(namespaceTag, slotKey)
+    val versionSlot = designNamespaceVersionSlotId(namespaceTag)
+    var samePayload = false
+    val _ = withSlotBytesOfKind(slotId, SlotKind.DesignToken) { existing ->
+        if (existing == payload) { samePayload = true }
+    }
+    if (samePayload) {
+      touchSlot(slotId)
+      val _ = touchSlotIfPresent(versionSlot)
+      return
+    }
+    putSlot(slotId, SlotKind.DesignToken, payload)
+    val currentVersion = dsReadVersion(this, versionSlot)
+    val nextVersion = dsNextVersionU32(currentVersion)
+    dsWriteVersion(this, versionSlot, nextVersion)
+    val payloadHash = widgetIdMixBytes(widgetIdMixU64(slotId, nextVersion.toU64()), payload)
+    advanceEnvironmentEpoch(payloadHash)
+  }
+
+  /// Whether a `SlotKind.DesignToken` slot exists for `(namespaceTag, slotKey)`.
+  fun hasDesignToken(&this, namespaceTag: &String, slotKey: &String): Bool =
+    hasSlotOfKind(designSlotId(namespaceTag, slotKey), SlotKind.DesignToken)
+
+  /// Zero-copy pure-read access to a design-token slot payload. Validates `SlotKind.DesignToken`
+  /// before invoking `reader` and returns `true` if present, `false` otherwise. Does not mutate
+  /// slot state, TTL, `clearColor`, or `envEpoch`.
+  fun withDesignTokenSlotBytes(
+    &this,
+    namespaceTag: &String,
+    slotKey: &String,
+    reader: once(&Bytes) -> Unit
+  ): Bool = withSlotBytesOfKind(designSlotId(namespaceTag, slotKey), SlotKind.DesignToken, reader)
+
+  /// Non-mutating read of a design-token byte slot (does not touch TTL or mutate `clearColor`).
+  fun peekDesignTokenBytes(&this, namespaceTag: &String, slotKey: &String): Bytes? =
+    peekSlotBytesOfKind(designSlotId(namespaceTag, slotKey), SlotKind.DesignToken)
+
+  /// Renews `SlotTable` TTL for `(namespaceTag, slotKey)` (and its namespace version slot if
+  /// present) without copying payload bytes or mutating `clearColor` or `envEpoch`.
+  fun touchDesignToken(&mut this, namespaceTag: &String, slotKey: &String): Bool {
+    val slotId = designSlotId(namespaceTag, slotKey)
+    val versionSlot = designNamespaceVersionSlotId(namespaceTag)
+    val touched = touchSlotIfPresent(slotId)
+    val _ = touchSlotIfPresent(versionSlot)
+    touched
+  }
+
+  /// Pure read returning a copy of the stored design-token bytes, or empty `Bytes()` if absent.
+  /// Does not mutate `SlotTable` or renew TTL; call `touchDesignToken` explicitly when needed.
+  fun getDesignTokenBytes(&this, namespaceTag: &String, slotKey: &String): Bytes =
+    peekDesignTokenBytes(namespaceTag, slotKey) ?: Bytes()
+
+  fun withDesignTokenBytes(
+    &mut this,
+    namespaceTag: &String,
+    slotKey: &String,
+    payload: &Bytes,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val slotId = designSlotId(namespaceTag, slotKey)
+    val versionSlot = designNamespaceVersionSlotId(namespaceTag)
+    val previousVersion = dsReadVersion(this, versionSlot)
+
+    val scopedHash = widgetIdMixBytes(widgetIdMixU64(slotId, previousVersion.toU64()), payload)
+    val rawScopedVersion = scopedHash.truncU32()
+    val scopedVersion = if (rawScopedVersion == 0u32 || rawScopedVersion == previousVersion) {
+      dsNextVersionU32(previousVersion)
+    } else {
+      rawScopedVersion
+    }
+    dsWriteVersion(this, versionSlot, scopedVersion)
+    val savedSlot = saveSlotSnapshot(slotId)
+    putSlot(slotId, SlotKind.DesignToken, payload)
+    withScopedEnvironmentEpoch(scopedHash, body)
+    restoreSlotSnapshot(slotId, savedSlot)
+
+    // Only restore versionSlot if body did not perform a persistent mutation
+    val afterVersion = dsReadVersion(this, versionSlot)
+    if (afterVersion == scopedVersion) {
+      dsWriteVersion(this, versionSlot, previousVersion)
+    } else if (afterVersion == previousVersion) {
+      dsWriteVersion(this, versionSlot, dsNextVersionU32(previousVersion))
+    }
+  }
+}

@@ -1,0 +1,142 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Hover smoke: a resting pointer updates hover when layout moves content under it or away.
+
+private data RestingPointerRun(
+  val runtime: UiRuntime,
+  val spacerHeight: F32,
+  val popupOpen: Bool,
+  val buttonHovered: Bool,
+  val requestsNextFrame: Bool
+)
+
+private fun restingPointerButton(ui: &mut Ui, buttonHovered: &mut Bool) {
+  val nodeId = ui.childId("button")
+  val bounds = ui.allocRect(100.0f32, 40.0f32)
+  val _ = ui.pushArenaNode(
+    nodeId,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+    nodeId,
+    0u64,
+    bounds,
+    NODE_NONE
+  )
+  buttonHovered = ui.isHovered(nodeId)
+}
+
+private fun restingPointerFrame(run: &mut RestingPointerRun, inputBytes: &Bytes) {
+  var runtime = run.runtime.share()
+  val spacerHeight = run.spacerHeight
+  val popupOpen = run.popupOpen
+  var buttonHovered = run.buttonHovered
+  val result = uiSmokeFrame(runtime, inputBytes) {
+    if (spacerHeight > 0.0f32) { val _ = allocRect(100.0f32, spacerHeight) }
+    memo("memo", true, 1u64) { restingPointerButton(this, buttonHovered) }
+    if (popupOpen) {
+      val anchor = Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32)
+      val _ = popup("popup", true, anchor, 100.0f32, 100.0f32) {}
+    }
+  }
+  run = run.copy(
+    runtime = runtime,
+    buttonHovered = buttonHovered,
+    requestsNextFrame = result.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME
+  )
+}
+
+private fun restingPointerEvent(run: &mut RestingPointerRun, event: InputEvent) {
+  var inputBytes = Bytes()
+  encodeInputEvent(inputBytes, event)
+  restingPointerFrame(run, inputBytes)
+}
+
+// Runs requested settle frames; returns false when settling does not stop within 4 frames.
+private fun restingPointerSettle(run: &mut RestingPointerRun): Bool {
+  for (_ in 0u32 until 4u32) {
+    if (!run.requestsNextFrame) { return true }
+    restingPointerFrame(run, Bytes())
+  }
+  false
+}
+
+private fun restingPointerKey(run: &mut RestingPointerRun): Bool {
+  restingPointerEvent(run, InputEvent.KeyDown(KEY_A, 0u32, 0u32))
+  restingPointerSettle(run)
+}
+
+// Places the pointer resting at y = 60, below the initial 40px button.
+private fun restingPointerStart(): RestingPointerRun {
+  var run = RestingPointerRun(
+    uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light),
+    0.0f32,
+    false,
+    false,
+    false
+  )
+  restingPointerFrame(run, Bytes())
+  restingPointerEvent(run, InputEvent.PointerMove(20.0f32, 60.0f32, 0u32))
+  restingPointerFrame(run, Bytes())
+  run
+}
+
+internal fun uiSmokeRestingPointer(): U32 {
+  var run = restingPointerStart()
+  if (run.buttonHovered) { return 4901u32 }
+
+  // Layout moves the button under the resting pointer, then moves it away.
+  run = run.copy(runtime = run.runtime.share(), spacerHeight = 40.0f32)
+  if (!restingPointerKey(run) || !run.buttonHovered) { return 4902u32 }
+  run = run.copy(runtime = run.runtime.share(), spacerHeight = 100.0f32)
+  restingPointerFrame(run, Bytes())
+  if (!restingPointerSettle(run) || run.buttonHovered) { return 4903u32 }
+
+  // A popup opens over the button and later closes.
+  run = run.copy(runtime = run.runtime.share(), spacerHeight = 40.0f32)
+  if (!restingPointerKey(run) || !run.buttonHovered) { return 4904u32 }
+  run = run.copy(runtime = run.runtime.share(), popupOpen = true)
+  if (!restingPointerKey(run) || run.buttonHovered) { return 4905u32 }
+  run = run.copy(runtime = run.runtime.share(), popupOpen = false)
+  if (!restingPointerKey(run) || !run.buttonHovered) { return 4906u32 }
+
+  // PointerLeave and PointerCancel leave the resting pointer over nothing.
+  restingPointerEvent(run, InputEvent.PointerLeave)
+  if (!restingPointerSettle(run) || run.buttonHovered) { return 4907u32 }
+  if (!restingPointerKey(run) || run.buttonHovered) { return 4908u32 }
+  restingPointerEvent(run, InputEvent.PointerMove(20.0f32, 60.0f32, 0u32))
+  if (!run.buttonHovered) { return 4909u32 }
+  restingPointerEvent(run, InputEvent.PointerCancel)
+  if (!restingPointerSettle(run) || run.buttonHovered || !restingPointerKey(run) || run.buttonHovered) {
+    return 4910u32
+  }
+
+  // A fresh window that the pointer never entered does not hover a button at (0, 0).
+  var freshRun = run.copy(
+    runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light),
+    spacerHeight = 0.0f32,
+    buttonHovered = false
+  )
+  restingPointerFrame(freshRun, Bytes())
+  restingPointerFrame(freshRun, Bytes())
+  if (freshRun.buttonHovered) { return 4911u32 }
+
+  // A button that flees the pointer on every frame does not keep the app awake.
+  run = restingPointerStart()
+  var frames = 0u32
+  run = run.copy(runtime = run.runtime.share(), spacerHeight = 40.0f32)
+  restingPointerEvent(run, InputEvent.KeyDown(KEY_A, 0u32, 0u32))
+  while (run.requestsNextFrame && frames < 8u32) decreases (8u32 - frames) {
+    val nextSpacerHeight = if (run.spacerHeight == 40.0f32) { 100.0f32 } else { 40.0f32 }
+    run = run.copy(runtime = run.runtime.share(), spacerHeight = nextSpacerHeight)
+    restingPointerFrame(run, Bytes())
+    frames = frames + 1u32
+  }
+  if (frames > 2u32) { return 4912u32 }
+  1u32
+}

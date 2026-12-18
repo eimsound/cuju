@@ -1,0 +1,314 @@
+package cuju
+
+import self.core.foundation.*
+
+// One-dimensional layouts: horizontal/vertical stacks, flex distribution and wrapping.
+
+private fun linearLayout(
+  horizontal: Bool,
+  originX: F32,
+  originY: F32,
+  containerWidth: F32,
+  containerHeight: F32,
+  itemSizes: &Buf<Size>,
+  gap: F32,
+  align: Align,
+  justify: Justify,
+  outputRectangles: &mut Buf<Rect>
+): Size {
+  outputRectangles.clear()
+  val count = itemSizes.len
+  val mainCapacity = if (horizontal) { containerWidth } else { containerHeight }
+  val crossCapacity = if (horizontal) { containerHeight } else { containerWidth }
+  val clampedGap = f32Max(0.0f32, gap)
+  var used = if (count > 1u64) { clampedGap * (count - 1u64).toF32() } else { 0.0f32 }
+  var maxCross = 0.0f32
+  for (i in 0u64 until count) {
+    val size = itemSizes[i]
+    val itemMainSize = f32Max(0.0f32, if (horizontal) { size.width } else { size.height })
+    val itemCrossSize = f32Max(0.0f32, if (horizontal) { size.height } else { size.width })
+    used = used + itemMainSize
+    maxCross = f32Max(maxCross, itemCrossSize)
+  }
+  val mainSize =
+    if (f32IsFinite(mainCapacity) && mainCapacity > 0.0f32) {
+      f32Max(mainCapacity, used)
+    } else {
+      used
+    }
+  val crossSize =
+    if (f32IsFinite(crossCapacity) && crossCapacity > 0.0f32) {
+      f32Max(crossCapacity, maxCross)
+    } else {
+      maxCross
+    }
+  val leftover = f32Max(0.0f32, mainSize - used)
+  var position = 0.0f32
+  var between = clampedGap
+  when (justify) {
+    Justify.Start -> position = 0.0f32
+    Justify.Center -> position = leftover * 0.5f32
+    Justify.End -> position = leftover
+    Justify.SpaceBetween -> {
+      if (count > 1u64) {
+        between = clampedGap + leftover / (count - 1u64).toF32()
+      }
+    }
+  }
+  for (i in 0u64 until count) {
+    val size = itemSizes[i]
+    val itemMain = f32Max(0.0f32, if (horizontal) { size.width } else { size.height })
+    val itemCrossInitial = f32Max(0.0f32, if (horizontal) { size.height } else { size.width })
+    val itemCross = when (align) {
+      Align.Stretch -> crossSize
+      else -> itemCrossInitial
+    }
+    val crossOffset = alignOffset(align, crossSize, itemCross)
+    if (horizontal) {
+      outputRectangles.push(Rect(originX + position, originY + crossOffset, itemMain, itemCross))
+    } else {
+      outputRectangles.push(Rect(originX + crossOffset, originY + position, itemCross, itemMain))
+    }
+    position = position + itemMain + between
+  }
+  if (horizontal) { Size(mainSize, crossSize) } else { Size(crossSize, mainSize) }
+}
+
+fun hstack(
+  originX: F32,
+  originY: F32,
+  containerWidth: F32,
+  containerHeight: F32,
+  itemSizes: &Buf<Size>,
+  gap: F32,
+  align: Align,
+  justify: Justify,
+  outputRectangles: &mut Buf<Rect>
+): Size = linearLayout(
+  true,
+  originX,
+  originY,
+  containerWidth,
+  containerHeight,
+  itemSizes,
+  gap,
+  align,
+  justify,
+  outputRectangles
+)
+
+fun vstack(
+  originX: F32,
+  originY: F32,
+  containerWidth: F32,
+  containerHeight: F32,
+  itemSizes: &Buf<Size>,
+  gap: F32,
+  align: Align,
+  justify: Justify,
+  outputRectangles: &mut Buf<Rect>
+): Size = linearLayout(
+  false,
+  originX,
+  originY,
+  containerWidth,
+  containerHeight,
+  itemSizes,
+  gap,
+  align,
+  justify,
+  outputRectangles
+)
+
+fun distributeFlex(
+  weights: &Buf<F32>,
+  minimums: &Buf<F32>,
+  maximums: &Buf<F32>,
+  freeSpace: F32,
+  scale: F32,
+  outputShares: &mut Buf<F32>
+) {
+  outputShares.clear()
+  val count = weights.len
+  if (count == 0u64) { return }
+  val safeScale = validScale(scale)
+  val free = roundToDevicePixel(f32Max(0.0f32, freeSpace), safeScale)
+  var minBounds = Buf<F32>.withCapacity(count)
+  var maxBounds = Buf<F32>.withCapacity(count)
+  var frozen = Buf<Bool>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val minBound =
+      if (i < minimums.len) {
+        roundToDevicePixel(f32Max(0.0f32, minimums[i]), safeScale)
+      } else {
+        0.0f32
+      }
+    val maxRaw = if (i < maximums.len) { maximums[i] } else { f32PosInf() }
+    val maxBound =
+      if (f32IsFinite(maxRaw)) {
+        f32Max(minBound, roundToDevicePixel(maxRaw, safeScale))
+      } else {
+        f32PosInf()
+      }
+    minBounds.push(minBound)
+    maxBounds.push(maxBound)
+    outputShares.push(0.0f32)
+    frozen.push(false)
+  }
+  for (iteration in 0u64 until count + 1u64) {
+    var remaining = free
+    var totalWeight = 0.0f32
+    for (i in 0u64 until count) {
+      if (frozen[i]) {
+        remaining = remaining - outputShares[i]
+      } else {
+        totalWeight = totalWeight + f32Max(0.0f32, weights[i])
+      }
+    }
+    if (totalWeight <= 0.0f32) {
+      for (i in 0u64 until count) {
+        if (!frozen[i]) {
+          outputShares[i] = minBounds[i]
+        }
+      }
+      break
+    }
+    var violation = 0.0f32
+    for (i in 0u64 until count) {
+      if (!frozen[i]) {
+        val weight = f32Max(0.0f32, weights[i])
+        val raw = f32Max(0.0f32, remaining) * weight / totalWeight
+        val clamped = clampF32(raw, minBounds[i], maxBounds[i])
+        violation = violation + (clamped - raw)
+        outputShares[i] = raw
+      }
+    }
+    if (violation == 0.0f32) {
+      for (i in 0u64 until count) {
+        if (!frozen[i]) {
+          outputShares[i] = clampF32(outputShares[i], minBounds[i], maxBounds[i])
+        }
+      }
+      break
+    }
+    val freezeMinimum = violation > 0.0f32
+    for (i in 0u64 until count) {
+      if (!frozen[i]) {
+        val raw = outputShares[i]
+        if (freezeMinimum && raw < minBounds[i]) {
+          outputShares[i] = minBounds[i]
+          frozen[i] = true
+        } else if (!freezeMinimum && raw > maxBounds[i]) {
+          outputShares[i] = maxBounds[i]
+          frozen[i] = true
+        }
+      }
+    }
+  }
+  val safeScale64 = safeScale.toF64()
+  var running = 0.0f64
+  var edge = 0.0f64
+  for (i in 0u64 until count) {
+    running = running + outputShares[i].toF64()
+    val units = running * safeScale64
+    val next = f64Floor(units + 0.5f64 + pixelGridTolerance(units.toF32()).toF64())
+    outputShares[i] = ((next - edge) / safeScale64).toF32()
+    edge = next
+  }
+}
+
+fun wrapLayout(
+  originX: F32,
+  originY: F32,
+  maxMainWidth: F32,
+  itemSizes: &Buf<Size>,
+  gap: F32,
+  lineGap: F32,
+  align: Align,
+  justify: Justify,
+  scale: F32,
+  outputRectangles: &mut Buf<Rect>
+): Size {
+  outputRectangles.clear()
+  val count = itemSizes.len
+  if (count == 0u64) { return sizeZero() }
+  val safeScale = validScale(scale)
+  val clampedGap = roundToDevicePixel(f32Max(0.0f32, gap), safeScale)
+  val clampedLineGap = roundToDevicePixel(f32Max(0.0f32, lineGap), safeScale)
+  var lineStarts = Buf<U64>()
+  var lineEnds = Buf<U64>()
+  var lineLengths = Buf<F32>()
+  var lineThicknesses = Buf<F32>()
+  var currentLength = 0.0f32
+  var currentThickness = 0.0f32
+  for (i in 0u64 until count) {
+    val size = itemSizes[i]
+    val width = f32Max(0.0f32, size.width)
+    val height = f32Max(0.0f32, size.height)
+    val startsLine =
+      lineStarts.len == 0u64 ||
+      (currentLength > 0.0f32 &&
+          roundToDevicePixel(currentLength + clampedGap + width, safeScale) > maxMainWidth)
+    if (startsLine) {
+      if (lineStarts.len > 0u64) {
+        lineEnds.push(i)
+        lineLengths.push(currentLength)
+        lineThicknesses.push(currentThickness)
+      }
+      lineStarts.push(i)
+      currentLength = width
+      currentThickness = height
+    } else {
+      currentLength = currentLength + clampedGap + width
+      currentThickness = f32Max(currentThickness, height)
+    }
+  }
+  lineEnds.push(count)
+  lineLengths.push(currentLength)
+  lineThicknesses.push(currentThickness)
+
+  val lineCount = lineStarts.len
+  var longest = 0.0f32
+  var totalCross =
+    if (lineCount > 1u64) { clampedLineGap * (lineCount - 1u64).toF32() } else { 0.0f32 }
+  for (lineIndex in 0u64 until lineCount) {
+    longest = f32Max(longest, lineLengths[lineIndex])
+    totalCross = totalCross + lineThicknesses[lineIndex]
+  }
+  val ownMain = longest
+  val lineAlign = when (align) {
+    Align.Stretch -> Align.Start
+    else -> align
+  }
+
+  var lineY = 0.0f32
+  for (lineIndex in 0u64 until lineCount) {
+    val first = lineStarts[lineIndex]
+    val last = lineEnds[lineIndex]
+    val inLine = last - first
+    val leftover = f32Max(0.0f32, ownMain - lineLengths[lineIndex])
+    var position = 0.0f32
+    var between = clampedGap
+    when (justify) {
+      Justify.Start -> position = 0.0f32
+      Justify.Center -> position = leftover * 0.5f32
+      Justify.End -> position = leftover
+      Justify.SpaceBetween -> {
+        if (inLine > 1u64) {
+          between = clampedGap + leftover / (inLine - 1u64).toF32()
+        }
+      }
+    }
+    val thickness = lineThicknesses[lineIndex]
+    for (i in first until last) {
+      val size = itemSizes[i]
+      val width = f32Max(0.0f32, size.width)
+      val height = f32Max(0.0f32, size.height)
+      val yOffset = lineY + alignOffset(lineAlign, thickness, height)
+      outputRectangles.push(Rect(originX + position, originY + yOffset, width, height))
+      position = position + width + between
+    }
+    lineY = lineY + thickness + clampedLineGap
+  }
+  Size(ownMain, totalCross)
+}

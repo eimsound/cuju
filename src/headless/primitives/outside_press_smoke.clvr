@@ -1,0 +1,633 @@
+package cuju
+
+import self.core.*
+
+// Overlay smoke: an outside press that closes light-dismiss popups reaches nothing else on the
+// page, while preserving anchor clicks, window chrome, right-click context menus, nested popups,
+// memoized popups, moved anchors, lost pointer releases, and fast/naive parity.
+
+@derive(Eq)
+private enum OutsidePopupKind {
+  Overlay,
+  // `Ui.popup` inside a memo.
+  PlainMemo,
+  // An overlay with `lightDismiss = false`.
+  Sticky
+}
+
+private data OutsidePressObserved(
+  val beforePressed: Bool = false,
+  val anchorPressed: Bool = false,
+  val afterPressed: Bool = false,
+  val chromePressed: Bool = false,
+  val secondaryPressed: Bool = false
+)
+
+private fun observedEquals(first: OutsidePressObserved, second: OutsidePressObserved): Bool =
+  first.beforePressed == second.beforePressed && first.anchorPressed == second.anchorPressed &&
+  first.afterPressed == second.afterPressed && first.chromePressed == second.chromePressed &&
+  first.secondaryPressed == second.secondaryPressed
+
+private data OutsidePressRun(
+  val runtime: UiRuntime,
+  val kind: OutsidePopupKind,
+  val isOpen: Bool,
+  val otherOpen: Bool,
+  val observed: OutsidePressObserved
+)
+
+private const OUTSIDE_ANCHOR_BOUNDS: Rect = Rect(200.0f32, 100.0f32, 50.0f32, 20.0f32)
+
+private fun buildOutsidePopup(ui: &mut Ui, kind: OutsidePopupKind, isOpen: &mut Bool) {
+  if (kind == OutsidePopupKind.PlainMemo) {
+    var dismissed = false
+    val requestedOpen = isOpen
+    ui.memo("outside_memo", true, if (isOpen) { 1u64 } else { 0u64 }) {
+      dismissed = popup("outside_popup", requestedOpen, OUTSIDE_ANCHOR_BOUNDS, 100.0f32, 60.0f32) {}
+    }
+    if (dismissed) { isOpen = false }
+  } else {
+    val lightDismiss = kind == OutsidePopupKind.Overlay
+    val overlay = ui.headlessOverlayScope(
+      "outside_popup",
+      isOpen,
+      OUTSIDE_ANCHOR_BOUNDS,
+      100.0f32,
+      60.0f32,
+      lightDismiss = lightDismiss
+    ) {}
+    if (overlay.dismissed) { isOpen = false }
+  }
+}
+
+private fun stepOutsidePressScene(
+  ui: &mut Ui,
+  kind: OutsidePopupKind,
+  otherOpen: Bool,
+  isOpen: &mut Bool,
+  observed: &mut OutsidePressObserved
+) {
+  val beforePressed =
+    ui.headlessClickable("before", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32)).pressed
+  val anchorPressed = ui.headlessClickable("anchor", OUTSIDE_ANCHOR_BOUNDS).pressed
+  buildOutsidePopup(ui, kind, isOpen)
+  val _ = ui.headlessOverlayScope(
+    "other",
+    otherOpen,
+    Rect(400.0f32, 100.0f32, 10.0f32, 10.0f32),
+    50.0f32,
+    50.0f32,
+    lightDismiss = true
+  ) {}
+  val afterPressed =
+    ui.headlessClickable("after", Rect(10.0f32, 50.0f32, 60.0f32, 30.0f32)).pressed
+  ui.beginWindowChrome()
+  val chromePressed =
+    ui.headlessClickable("chrome", Rect(700.0f32, 0.0f32, 60.0f32, 30.0f32)).pressed
+  ui.endWindowChrome()
+  val secondaryPressed =
+    ui.input.pointerDown && ui.input.pointerButton == PointerButton.Secondary
+  observed =
+    OutsidePressObserved(
+      beforePressed,
+      anchorPressed,
+      afterPressed,
+      chromePressed,
+      secondaryPressed
+    )
+}
+
+private fun outsidePressFrame(run: &mut OutsidePressRun, inputBytes: &Bytes) {
+  var runtime = run.runtime.share()
+  val kind = run.kind
+  val otherOpen = run.otherOpen
+  var isOpen = run.isOpen
+  var observed = OutsidePressObserved()
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    inputBytes,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    stepOutsidePressScene(this, kind, otherOpen, isOpen, observed)
+  }
+  run = OutsidePressRun(runtime, kind, isOpen, otherOpen, observed)
+}
+
+private fun outsidePressOpen(kind: OutsidePopupKind): OutsidePressRun {
+  var run = OutsidePressRun(
+    uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light),
+    kind,
+    true,
+    false,
+    OutsidePressObserved()
+  )
+  for (_ in 0u32 until 3u32) {
+    outsidePressFrame(run, Bytes())
+  }
+  run
+}
+
+private fun outsidePressDown(
+  run: &mut OutsidePressRun,
+  pointerX: F32,
+  pointerY: F32,
+  button: PointerButton? = null
+) {
+  var inputBytes = Bytes()
+  val resolvedButton = button ?: PointerButton.Primary
+  encodeInputEvent(
+    inputBytes,
+    InputEvent.PointerDown(pointerX, pointerY, resolvedButton, 1u32, 0u32)
+  )
+  outsidePressFrame(run, inputBytes)
+}
+
+private fun outsidePressUp(run: &mut OutsidePressRun, pointerX: F32, pointerY: F32) {
+  var inputBytes = Bytes()
+  encodeInputEvent(
+    inputBytes,
+    InputEvent.PointerUp(pointerX, pointerY, PointerButton.Primary, 0u32)
+  )
+  outsidePressFrame(run, inputBytes)
+}
+
+// A press on the left closes the popup and reaches nothing else; the next press hits the control.
+private fun verifyClosingPress(kind: OutsidePopupKind, pointerY: F32): Bool {
+  val nothingObserved = OutsidePressObserved()
+  var run = outsidePressOpen(kind)
+  val openNodeCount = run.runtime.prevArena.nodes.len
+  outsidePressDown(run, 40.0f32, pointerY)
+  if (run.isOpen || !observedEquals(
+    run.observed,
+    nothingObserved
+  ) || run.runtime.activeId != 0u64) {
+    return false
+  }
+  outsidePressUp(run, 40.0f32, pointerY)
+  if (!observedEquals(
+    run.observed,
+    nothingObserved
+  ) || run.runtime.prevArena.nodes.len >= openNodeCount) {
+    return false
+  }
+  outsidePressDown(run, 40.0f32, pointerY)
+  observedEquals(
+    run.observed,
+    OutsidePressObserved(
+      beforePressed = pointerY < 40.0f32,
+      afterPressed = pointerY > 40.0f32
+    )
+  )
+}
+
+private fun verifyOutsidePressKind(kind: OutsidePopupKind): U32 {
+  if (!verifyClosingPress(kind, 20.0f32)) { return 1u32 }
+  if (!verifyClosingPress(kind, 60.0f32)) { return 2u32 }
+
+  // Anchor keeps its click and keeps the popup open; window chrome keeps its click and closes popup.
+  var run = outsidePressOpen(kind)
+  outsidePressDown(run, 220.0f32, 110.0f32)
+  if (!run.isOpen || !observedEquals(run.observed, OutsidePressObserved(anchorPressed = true))) {
+    return 3u32
+  }
+  run = outsidePressOpen(kind)
+  outsidePressDown(run, 720.0f32, 10.0f32)
+  if (run.isOpen || !observedEquals(run.observed, OutsidePressObserved(chromePressed = true))) {
+    return 4u32
+  }
+
+  // Inside the popup keeps it open and reaches nothing on the page.
+  run = outsidePressOpen(kind)
+  outsidePressDown(run, 220.0f32, 150.0f32)
+  if (!run.isOpen || !observedEquals(run.observed, OutsidePressObserved())) { return 5u32 }
+
+  // Secondary press closes the popup and passes through to the page.
+  run = outsidePressOpen(kind)
+  outsidePressDown(run, 40.0f32, 20.0f32, PointerButton.Secondary)
+  if (run.isOpen || !run.observed.secondaryPressed) { return 6u32 }
+  0u32
+}
+
+// A non-light-dismiss overlay does not claim `openPopupId` and leaves page clicks alone.
+private fun verifyStickyOverlay(): U32 {
+  var run = outsidePressOpen(OutsidePopupKind.Sticky)
+  if (run.runtime.openPopupId != 0u64) { return 1u32 }
+  outsidePressDown(run, 40.0f32, 20.0f32)
+  if (!run.isOpen || !observedEquals(run.observed, OutsidePressObserved(beforePressed = true))) {
+    return 2u32
+  }
+  0u32
+}
+
+// A popup inside a memo still closes on an outside press even after another popup opened.
+private fun verifyMemoPopupBesideAnother(): Bool {
+  var run = outsidePressOpen(OutsidePopupKind.PlainMemo)
+  run = run.copy(runtime = run.runtime.share(), otherOpen = true)
+  for (_ in 0u32 until 3u32) {
+    outsidePressFrame(run, Bytes())
+  }
+  outsidePressDown(run, 40.0f32, 20.0f32)
+  !run.isOpen
+}
+
+// When a previous release is lost, the next press starts cleanly anew.
+private fun verifyLostRelease(): U32 {
+  var run = outsidePressOpen(OutsidePopupKind.Sticky)
+  outsidePressDown(run, 40.0f32, 20.0f32)
+  outsidePressDown(run, 40.0f32, 60.0f32)
+  if (!observedEquals(run.observed, OutsidePressObserved(afterPressed = true))) { return 1u32 }
+  outsidePressDown(run, 220.0f32, 140.0f32)
+  if (run.runtime.pointerPopups.len == 0u64) { return 2u32 }
+  outsidePressDown(run, 40.0f32, 20.0f32)
+  if (
+    !observedEquals(run.observed, OutsidePressObserved(beforePressed = true)) ||
+      run.runtime.pointerPopups.len > 0u64
+  ) {
+    return 3u32
+  }
+  0u32
+}
+
+// Right-clicking elsewhere repositions a context menu's anchor under the pointer and keeps it open.
+private fun verifySecondaryPressContextMenuMove(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var contextOpen = true
+  var anchor = Rect(120.0f32, 120.0f32, 0.0f32, 0.0f32)
+  var menuBounds = rectZero()
+  for (stepIndex in 0u32 until 4u32) {
+    var inputBytes = Bytes()
+    if (stepIndex == 3u32) {
+      encodeInputEvent(
+        inputBytes,
+        InputEvent.PointerDown(320.0f32, 240.0f32, PointerButton.Secondary, 1u32, 0u32)
+      )
+    }
+    var sceneBytes = Bytes()
+    var paintBytes = Bytes()
+    var commandBytes = Bytes()
+    var a11yBytes = Bytes()
+    val _ = uiStepFast(
+      runtime,
+      inputBytes,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      commandBytes,
+      a11yBytes
+    ) {
+      if (this.input.pointerDown && this.input.pointerButton == PointerButton.Secondary) {
+        anchor = Rect(this.input.pointerX, this.input.pointerY, 0.0f32, 0.0f32)
+        contextOpen = true
+      }
+      val overlay = headlessOverlayScope("context_menu", contextOpen, anchor, 120.0f32, 80.0f32) {}
+      menuBounds = overlay.bounds
+      if (overlay.dismissed) { contextOpen = false }
+    }
+  }
+  if (!contextOpen || menuBounds.x != 320.0f32 || menuBounds.y != 240.0f32) { return 1u32 }
+  0u32
+}
+
+// Nested light-dismiss popups: pressing inside outer (outside inner) dismisses only inner without
+// bleeding through to controls inside outer; pressing outside both dismisses both without bleeding
+// through to page controls.
+private data NestedOutsideState(
+  val outerOpen: Bool,
+  val innerOpen: Bool,
+  val pageBeforePressed: Bool,
+  val outerBeforePressed: Bool,
+  val innerAnchorPressed: Bool
+)
+
+private fun stepNestedOutside(
+  runtime: &mut UiRuntime,
+  inputBytes: &Bytes,
+  outerOpen: &mut Bool,
+  innerOpen: &mut Bool
+): NestedOutsideState {
+  var pageBeforePressed = false
+  var outerBeforePressed = false
+  var innerAnchorPressed = false
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    inputBytes,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    pageBeforePressed =
+      headlessClickable("nested_page_before", Rect(10.0f32, 10.0f32, 60.0f32, 30.0f32)).pressed
+    val outerOverlay = headlessOverlayScope(
+      "nested_outer",
+      outerOpen,
+      Rect(100.0f32, 80.0f32, 20.0f32, 20.0f32),
+      160.0f32,
+      120.0f32
+    ) {
+      outerBeforePressed =
+        headlessClickable("nested_outer_before", Rect(110.0f32, 110.0f32, 50.0f32, 24.0f32)).pressed
+      val innerAnchorBounds = Rect(110.0f32, 150.0f32, 50.0f32, 24.0f32)
+      innerAnchorPressed = headlessClickable("nested_inner_anchor", innerAnchorBounds).pressed
+      val innerOverlay = headlessOverlayScope(
+        "nested_inner",
+        innerOpen,
+        innerAnchorBounds,
+        100.0f32,
+        60.0f32
+      ) {}
+      if (innerOverlay.dismissed) { innerOpen = false }
+    }
+    if (outerOverlay.dismissed) { outerOpen = false }
+  }
+  NestedOutsideState(
+    outerOpen,
+    innerOpen,
+    pageBeforePressed,
+    outerBeforePressed,
+    innerAnchorPressed
+  )
+}
+
+private fun verifyNestedOutsideSuppression(): U32 {
+  // Case 1: Press on `nested_outer_before` closes inner, keeps outer, and does NOT press outer button.
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var outerOpen = true
+  var innerOpen = true
+  for (_ in 0u32 until 3u32) {
+    val _ = stepNestedOutside(runtime, Bytes(), outerOpen, innerOpen)
+  }
+  var pressInOuter = Bytes()
+  encodeInputEvent(
+    pressInOuter,
+    InputEvent.PointerDown(130.0f32, 120.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  val afterOuterPress = stepNestedOutside(runtime, pressInOuter, outerOpen, innerOpen)
+  if (!afterOuterPress.outerOpen || afterOuterPress.innerOpen || afterOuterPress.outerBeforePressed) {
+    return 1u32
+  }
+
+  // Case 2: Press on `nested_inner_anchor` reaches the anchor without closing either popup.
+  var anchorRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var anchorOuterOpen = true
+  var anchorInnerOpen = true
+  for (_ in 0u32 until 3u32) {
+    val _ = stepNestedOutside(anchorRuntime, Bytes(), anchorOuterOpen, anchorInnerOpen)
+  }
+  var pressInnerAnchor = Bytes()
+  encodeInputEvent(
+    pressInnerAnchor,
+    InputEvent.PointerDown(130.0f32, 160.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  val afterAnchorPress =
+    stepNestedOutside(anchorRuntime, pressInnerAnchor, anchorOuterOpen, anchorInnerOpen)
+  if (!afterAnchorPress.outerOpen || !afterAnchorPress.innerOpen || !afterAnchorPress.innerAnchorPressed) {
+    return 2u32
+  }
+
+  // Case 3: Press on `nested_page_before` closes BOTH popups and does NOT press the page button.
+  var pageRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var pageOuterOpen = true
+  var pageInnerOpen = true
+  for (_ in 0u32 until 3u32) {
+    val _ = stepNestedOutside(pageRuntime, Bytes(), pageOuterOpen, pageInnerOpen)
+  }
+  var pressPage = Bytes()
+  encodeInputEvent(
+    pressPage,
+    InputEvent.PointerDown(30.0f32, 20.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  val afterPagePress = stepNestedOutside(pageRuntime, pressPage, pageOuterOpen, pageInnerOpen)
+  if (afterPagePress.outerOpen || afterPagePress.innerOpen || afterPagePress.pageBeforePressed) {
+    return 3u32
+  }
+  0u32
+}
+
+// Moved popup/anchor: anchor inside a centered column, positioned via `prevNodeBounds`.
+private data MovedPopupRun(
+  val runtime: UiRuntime,
+  val isOpen: Bool,
+  val controlPressed: Bool,
+  val anchorPressed: Bool,
+  val popupBounds: Rect
+)
+
+private const MOVED_CONTROL_BOUNDS: Rect = Rect(10.0f32, 40.0f32, 60.0f32, 40.0f32)
+
+private fun movedPopupFrame(run: &mut MovedPopupRun, inputBytes: &Bytes) {
+  var runtime = run.runtime.share()
+  var isOpen = run.isOpen
+  var controlPressed = false
+  var anchorPressed = false
+  var popupBounds = rectZero()
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    inputBytes,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    controlPressed = headlessClickable("moved_control", MOVED_CONTROL_BOUNDS).pressed
+    val _ = allocRect(800.0f32, if (this.input.keyDown) { 100.0f32 } else { 0.0f32 })
+    column(Style(id = "moved_middle", width = 800.0f32, align = Align.Center)) {
+      val provisionalBounds = allocRect(100.0f32, 20.0f32)
+      val anchorClick = headlessClickable("moved_anchor", provisionalBounds)
+      anchorPressed = anchorClick.pressed
+      recordChildMeta(lastArenaIndex(), primitiveSpanEmpty())
+      val anchorBounds = prevNodeBounds(anchorClick.nodeId) ?: provisionalBounds
+      val overlay = headlessOverlayScope("moved_popup", isOpen, anchorBounds, 100.0f32, 60.0f32) {
+        popupBounds = allocRect(100.0f32, 60.0f32)
+      }
+      if (overlay.dismissed) { isOpen = false }
+    }
+  }
+  if (anchorPressed) { isOpen = !isOpen }
+  run = MovedPopupRun(runtime, isOpen, controlPressed, anchorPressed, popupBounds)
+}
+
+private fun movedPopupOpen(): MovedPopupRun {
+  var run = MovedPopupRun(
+    uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light),
+    true,
+    false,
+    false,
+    rectZero()
+  )
+  for (_ in 0u32 until 4u32) {
+    movedPopupFrame(run, Bytes())
+  }
+  run
+}
+
+private fun movedPopupClick(run: &mut MovedPopupRun, pointerX: F32, pointerY: F32) {
+  var downBytes = Bytes()
+  encodeInputEvent(
+    downBytes,
+    InputEvent.PointerDown(pointerX, pointerY, PointerButton.Primary, 1u32, 0u32)
+  )
+  movedPopupFrame(run, downBytes)
+  val pressedDuringDown = run.controlPressed
+  var upBytes = Bytes()
+  encodeInputEvent(upBytes, InputEvent.PointerUp(pointerX, pointerY, PointerButton.Primary, 0u32))
+  movedPopupFrame(run, upBytes)
+  run = run.copy(runtime = run.runtime.share(), controlPressed = pressedDuringDown)
+}
+
+private fun verifyMovedPopup(): U32 {
+  // Placed under the centered anchor at x = 350, y = 20.
+  var run = movedPopupOpen()
+  if (run.popupBounds.x != 350.0f32 || run.popupBounds.y != 20.0f32) { return 1u32 }
+
+  // Outside click closes popup without pressing page control; subsequent click reaches page control.
+  movedPopupClick(run, 40.0f32, 70.0f32)
+  if (run.isOpen || run.controlPressed) { return 2u32 }
+  movedPopupClick(run, 40.0f32, 70.0f32)
+  if (!run.controlPressed) { return 3u32 }
+
+  // Clicking the centered anchor reaches it (toggling closed); clicking the uncentered provisional
+  // position while open is treated as an outside press (closes popup without pressing anchor).
+  run = movedPopupOpen()
+  movedPopupClick(run, 360.0f32, 10.0f32)
+  if (run.isOpen) { return 4u32 }
+  movedPopupClick(run, 360.0f32, 10.0f32)
+  if (!run.isOpen) { return 5u32 }
+  // Settle reopened popup so its centered anchor is recorded in the previous frame.
+  for (_ in 0u32 until 3u32) {
+    movedPopupFrame(run, Bytes())
+  }
+  movedPopupClick(run, 40.0f32, 10.0f32)
+  if (run.isOpen || run.anchorPressed) { return 6u32 }
+
+  // Layout shifts on the same frame as the press: judged by previous-frame popup/anchor bounds.
+  run = movedPopupOpen()
+  var shiftInput = Bytes()
+  encodeInputEvent(shiftInput, InputEvent.KeyDown(KEY_A, 0u32, 0u32))
+  encodeInputEvent(
+    shiftInput,
+    InputEvent.PointerDown(360.0f32, 130.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  movedPopupFrame(run, shiftInput)
+  if (run.isOpen) { return 7u32 }
+  0u32
+}
+
+// `uiStepFast == uiStepNaive` parity across outside-press dismissal for both GpuScene & PaintSink.
+private fun verifyOutsidePressParity(renderMode: U32): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fastOpen = true
+  var naiveOpen = true
+
+  var downOutside = Bytes()
+  encodeInputEvent(
+    downOutside,
+    InputEvent.PointerDown(40.0f32, 20.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  var upOutside = Bytes()
+  encodeInputEvent(upOutside, InputEvent.PointerUp(40.0f32, 20.0f32, PointerButton.Primary, 0u32))
+  val frameInputs = [Bytes(), Bytes(), downOutside.share(), upOutside, downOutside]
+
+  for (stepIndex in 0u64 until frameInputs.len) {
+    val inputBytes = frameInputs[stepIndex].share()
+    var fastObserved = OutsidePressObserved()
+    var naiveObserved = OutsidePressObserved()
+    var fastScene = Bytes()
+    var fastPaint = Bytes()
+    var fastCommands = Bytes()
+    var fastA11y = Bytes()
+    var naiveScene = Bytes()
+    var naivePaint = Bytes()
+    var naiveCommands = Bytes()
+    var naiveA11y = Bytes()
+    {
+      val _ = uiStepFast(
+        fastRuntime,
+        inputBytes,
+        renderMode,
+        fastScene,
+        fastPaint,
+        fastCommands,
+        fastA11y
+      ) {
+        stepOutsidePressScene(this, OutsidePopupKind.PlainMemo, false, fastOpen, fastObserved)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        inputBytes,
+        renderMode,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        stepOutsidePressScene(this, OutsidePopupKind.PlainMemo, false, naiveOpen, naiveObserved)
+      }
+    }
+    if (
+      fastOpen != naiveOpen || !observedEquals(fastObserved, naiveObserved) ||
+        fastRuntime.activeId != naiveRuntime.activeId ||
+        fastRuntime.openPopupId != naiveRuntime.openPopupId ||
+        !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+    ) {
+      return 1u32 +% stepIndex.truncU32()
+    }
+    if (
+      renderMode == RenderMode.GpuScene.discriminant &&
+        !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene)
+    ) {
+      return 10u32 +% stepIndex.truncU32()
+    }
+    if (
+      renderMode == RenderMode.PaintSink.discriminant &&
+        (!psIsBalanced(fastRuntime.prevPaintSink) || !psIsBalanced(naiveRuntime.prevPaintSink))
+    ) {
+      return 20u32 +% stepIndex.truncU32()
+    }
+  }
+  0u32
+}
+
+internal fun hlSmokeOutsidePress(): U32 {
+  val overlayResult = verifyOutsidePressKind(OutsidePopupKind.Overlay)
+  if (overlayResult != 0u32) { return 400u32 + overlayResult }
+  val plainMemoResult = verifyOutsidePressKind(OutsidePopupKind.PlainMemo)
+  if (plainMemoResult != 0u32) { return 410u32 + plainMemoResult }
+  val stickyResult = verifyStickyOverlay()
+  if (stickyResult != 0u32) { return 420u32 + stickyResult }
+  if (!verifyMemoPopupBesideAnother()) { return 430u32 }
+  val lostReleaseResult = verifyLostRelease()
+  if (lostReleaseResult != 0u32) { return 440u32 + lostReleaseResult }
+  val contextMoveResult = verifySecondaryPressContextMenuMove()
+  if (contextMoveResult != 0u32) { return 450u32 + contextMoveResult }
+  val nestedResult = verifyNestedOutsideSuppression()
+  if (nestedResult != 0u32) { return 460u32 + nestedResult }
+  val movedResult = verifyMovedPopup()
+  if (movedResult != 0u32) { return 470u32 + movedResult }
+  val gpuParityResult = verifyOutsidePressParity(RenderMode.GpuScene.discriminant)
+  if (gpuParityResult != 0u32) { return 480u32 + gpuParityResult }
+  val paintSinkParityResult = verifyOutsidePressParity(RenderMode.PaintSink.discriminant)
+  if (paintSinkParityResult != 0u32) { return 510u32 + paintSinkParityResult }
+  1u32
+}

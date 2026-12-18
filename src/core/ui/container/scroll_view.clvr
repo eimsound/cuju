@@ -1,0 +1,306 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.scrollbar.*
+
+// Scroll containers: a plain clipped one and the interactive scroll view.
+
+// One scroll view as the caller asked for it.
+private data ScrollViewSpec(
+  val nodeId: U64,
+  val axes: ScrollAxes,
+  val viewport: Size,
+  val showBars: Bool,
+  val barStyle: ScrollbarStyle
+)
+
+private fun scrollsAlong(specification: &ScrollViewSpec, axis: ScrollBarAxis): Bool =
+  when (specification.axes) {
+    ScrollAxes.Both -> true
+    ScrollAxes.Vertical -> axis == ScrollBarAxis.Vertical
+    ScrollAxes.Horizontal -> axis == ScrollBarAxis.Horizontal
+  }
+
+private fun needsBar(
+  specification: &ScrollViewSpec,
+  state: &ScrollState,
+  axis: ScrollBarAxis
+): Bool =
+  specification.showBars && scrollsAlong(specification, axis) && when (axis) {
+    ScrollBarAxis.Vertical ->
+      state.content.height > state.viewport.height && state.viewport.height > SCROLLBAR_THICKNESS
+    ScrollBarAxis.Horizontal ->
+      state.content.width > state.viewport.width && state.viewport.width > SCROLLBAR_THICKNESS
+  }
+
+private fun scrollViewBar(
+  specification: &ScrollViewSpec,
+  state: &ScrollState,
+  rectangle: Rect,
+  axis: ScrollBarAxis
+): SbBar {
+  val vertical = axis == ScrollBarAxis.Vertical
+  val bothShown = needsBar(specification, state, ScrollBarAxis.Vertical) &&
+    needsBar(specification, state, ScrollBarAxis.Horizontal)
+  SbBar(
+    nodeId = widgetIdMixTag(specification.nodeId, if (vertical) { "__vbar" } else { "__hbar" }),
+    containerRectangle = rectangle,
+    scrollOffset = if (vertical) { state.offset.y } else { state.offset.x },
+    viewportExtent = if (vertical) { state.viewport.height } else { state.viewport.width },
+    contentExtent = if (vertical) { state.content.height } else { state.content.width },
+    axis = axis,
+    style = specification.barStyle,
+    disabled = false,
+    cornerInset = if (bothShown) { SCROLLBAR_THICKNESS } else { 0.0f32 }
+  )
+}
+
+// Bar input along one axis; null when that axis shows no bar.
+private fun stepScrollViewBar(
+  ui: &mut Ui,
+  specification: &ScrollViewSpec,
+  state: &mut ScrollState,
+  rectangle: Rect,
+  axis: ScrollBarAxis
+): SbVisual? {
+  if (!needsBar(specification, state, axis)) { return null }
+  val step = uiScrollBarStep(ui, scrollViewBar(specification, state, rectangle, axis))
+  val before = clampToScrollLimit(state, state.offset)
+  val after = if (axis == ScrollBarAxis.Vertical) {
+    Point(before.x, step.nextOffset)
+  } else {
+    Point(step.nextOffset, before.y)
+  }
+  if (!samePoint(after, before) || step.visual.isDragging) {
+    cancelScrollMotion(ui, specification.nodeId)
+  }
+  state = state.copy(offset = after)
+  Some(step.visual)
+}
+
+// Paints the bar over the content, first stepping it when it was not stepped before the body.
+private fun paintScrollViewBar(
+  ui: &mut Ui,
+  specification: &ScrollViewSpec,
+  state: &mut ScrollState,
+  rectangle: Rect,
+  axis: ScrollBarAxis,
+  stepped: SbVisual?
+) {
+  val visual = stepped ?: stepScrollViewBar(ui, specification, state, rectangle, axis) ?: return
+  if (needsBar(specification, state, axis)) {
+    uiScrollBarPaint(ui, scrollViewBar(specification, state, rectangle, axis), visual)
+  }
+}
+
+private fun scrollableExtent(content: F32, viewport: F32, scrolls: Bool): F32 =
+  if (scrolls) { content } else { viewport }
+
+// Size of what the scroll container that is still open has recorded, padding included.
+private fun measuredContent(ui: &Ui, specification: &ScrollViewSpec): Size {
+  val top = ui.containerStack[ui.containerStack.len - 1u64].share()
+  Size(
+    scrollableExtent(
+      top.contentWidth + edgesHorizontal(top.padding),
+      specification.viewport.width,
+      scrollsAlong(specification, ScrollBarAxis.Horizontal)
+    ),
+    scrollableExtent(
+      top.contentHeight + edgesVertical(top.padding),
+      specification.viewport.height,
+      scrollsAlong(specification, ScrollBarAxis.Vertical)
+    )
+  )
+}
+
+// Distance the content is moved left and up on screen: in RTL it starts at the right edge and moves
+// right. The offset may be past a limit that shrank.
+private fun contentShift(state: &ScrollState, rtl: Bool): Point {
+  val clamped = clampToScrollLimit(state, state.offset)
+  if (rtl) { Point(-clamped.x, clamped.y) } else { clamped }
+}
+
+// Height that the container just opened offers its content.
+private fun setAvailableHeight(ui: &mut Ui, height: F32) {
+  val topIndex = ui.containerStack.len - 1u64
+  val frame = ui.containerStack[topIndex].share()
+  ui.containerStack[topIndex] = frame.copy(
+    availableHeight = height,
+    absoluteData = frame.absoluteData.share(),
+    relativeData = frame.relativeData.share()
+  )
+}
+
+// Bounds the node had in the previous frame, after its container finished arranging it.
+internal fun prevNodeRect(ui: &Ui, nodeId: U64): Rect? {
+  val index = arenaFindByNodeId(ui.previousArena, nodeId)
+  if (index == NODE_NONE || index.toU64() >= ui.previousArena.nodes.len) { return null }
+  Some(rectFromBits(ui.previousArena.nodes[index.toU64()].boundsBits))
+}
+
+impl Ui {
+  fun scrollContainer(
+    &mut this,
+    id: String,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    gap: F32 = 0.0f32,
+    padding: F32 = 0.0f32,
+    scrollOffsetY: F32 = 0.0f32,
+    a11yRole: A11yRole? = null,
+    a11yLabel: String = "",
+    style: Style? = null,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val effectiveRole = a11yRole ?: A11yRole.ScrollView
+    val resolvedStyle = style ?: Style()
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      id,
+      ContainerSpec(
+        kind = ContainerKind.Scroll,
+        gap = gap,
+        padding = Some(edgesUniform(padding)),
+        width = viewportWidth,
+        height = viewportHeight,
+        background = resolvedStyle.bg,
+        border = resolvedStyle.border,
+        borderWidth = resolvedStyle.borderWidth,
+        radius = resolvedStyle.radius,
+        shadowSigma = resolvedStyle.shadowSigma,
+        clip = true,
+        scrollOffsetY = scrollOffsetY,
+        a11yRole = effectiveRole,
+        a11yLabel = a11yLabel
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    body(this)
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+  }
+
+  /// Shows part of a larger content through a viewport, clipped. It scrolls along `axes` with the wheel,
+  /// the keyboard, its scroll bars and `scrollTo` / `scrollBy`; at its limit the wheel and the keys go on
+  /// to the scroll view around it. Returns the vertical offset; `scrollPosition` has both.
+  /// `contentAvailableHeight` is the height available to the content, the viewport's when 0: a viewport that
+  /// follows the size of its content has to pass one that does not.
+  fun scrollView(
+    &mut this,
+    id: String,
+    viewportWidth: F32,
+    viewportHeight: F32,
+    gap: F32 = 0.0f32,
+    padding: F32 = 0.0f32,
+    showScrollbar: Bool = true,
+    style: Style? = null,
+    scrollbar: ScrollbarStyle? = null,
+    axes: ScrollAxes? = null,
+    contentAvailableHeight: F32 = 0.0f32,
+    body: once(&mut Ui).() -> Unit
+  ): F32 {
+    val look = style ?: Style()
+    val nodeId = childId(id)
+    val specification = ScrollViewSpec(
+      nodeId,
+      axes ?: ScrollAxes.Vertical,
+      Size(viewportWidth, viewportHeight),
+      showScrollbar,
+      scrollbar ?: ScrollbarStyle()
+    )
+    val origin = peekNextOriginForWidth(viewportWidth)
+    val viewRectangle =
+      Rect(origin.x, origin.y, f32Max(1.0f32, viewportWidth), f32Max(1.0f32, viewportHeight))
+    val previousRectangle = prevNodeRect(this, nodeId) ?: viewRectangle
+    val hitRectangle = prevVisibleRect(this, nodeId) ?: viewRectangle
+    val saved = savedScrollState(this, nodeId)
+    var state =
+      (saved ?: ScrollState(pointZero(), specification.viewport, specification.viewport)).copy(
+        viewport = specification.viewport
+      )
+    state = state.copy(offset = stepScrollMotion(this, nodeId, state))
+    notePressedScroller(this, nodeId, hitRectangle)
+    val nested = if (this.input.hasScroll) {
+      nestedScrollerAt(this.previousArena, nodeId, this.input.scrollX, this.input.scrollY)
+    } else {
+      NestedScroller.None
+    }
+    if (nested == NestedScroller.None) { takeScrollWheel(this, nodeId, hitRectangle, state) }
+
+    // Step scrollbar interaction before body runs (when previous content overflowed)
+    // so thumb drags, track clicks & arrow buttons update the offset with 0-frame lag
+    // and consume pointer events before children behind the bar see them.
+    val verticalStep =
+      stepScrollViewBar(this, specification, state, previousRectangle, ScrollBarAxis.Vertical)
+    val horizontalStep =
+      stepScrollViewBar(this, specification, state, previousRectangle, ScrollBarAxis.Horizontal)
+
+    val rtl = this.st.isRtl
+    val shift = contentShift(state, rtl)
+    val spanStart = sceneBeginSpan(this.scene)
+    val _ = uiBeginContainer(
+      this,
+      id,
+      ContainerSpec(
+        kind = ContainerKind.Scroll,
+        gap = gap,
+        padding = Some(edgesUniform(padding)),
+        width = viewportWidth,
+        height = viewportHeight,
+        background = look.bg,
+        border = look.border,
+        borderWidth = look.borderWidth,
+        radius = look.radius,
+        shadowSigma = look.shadowSigma,
+        clip = true,
+        scrollOffsetY = shift.y,
+        scrollOffsetX = shift.x,
+        a11yRole = Some(A11yRole.ScrollView)
+      )
+    )
+    val containerArenaIndex = currentArenaParent()
+    if (contentAvailableHeight > 0.0f32) { setAvailableHeight(this, contentAvailableHeight) }
+    body(this)
+    val top = this.containerStack[this.containerStack.len - 1u64].share()
+    val rectangle = Rect(top.originX, top.originY, viewRectangle.width, viewRectangle.height)
+    state = state.copy(content = measuredContent(this, specification))
+    state = state.copy(offset = clampToScrollLimit(state, state.offset))
+    // The content under the pointer had the wheel first.
+    if (nested == NestedScroller.Inline) { takeScrollWheel(this, nodeId, hitRectangle, state) }
+    paintScrollViewBar(
+      this,
+      specification,
+      state,
+      rectangle,
+      ScrollBarAxis.Vertical,
+      verticalStep
+    )
+    paintScrollViewBar(
+      this,
+      specification,
+      state,
+      rectangle,
+      ScrollBarAxis.Horizontal,
+      horizontalStep
+    )
+    { val _ = uiEndContainer(this, true) }
+    val span = sceneEndSpan(this.scene, spanStart)
+    recordChildMeta(containerArenaIndex, span)
+
+    saveScrollState(this, nodeId, state)
+    if (!samePoint(contentShift(state, rtl), shift)) {
+      markChanged()
+      requestAnimationFrame()
+    }
+    takeScrollKey(this, nodeId, state)
+    revealFocus(this, nodeId, state)
+    state.offset.y
+  }
+}

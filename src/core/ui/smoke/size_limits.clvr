@@ -1,0 +1,224 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Size limits and aspect ratio of the flow containers.
+
+private data LimitsSeen(val availableWidth: F32, val column: F32, val ids: Buf<U64>)
+
+private fun limitsFrame(ui: &mut Ui): LimitsSeen {
+  var ids = Buf<U64>()
+  var seenAvailableWidth = 0.0f32
+  var columnWidth = 0.0f32
+  ui.column(Style(id = "root", width = 300.0f32)) {
+    box("grown", Style(minWidth = 60.0f32, maxWidth = 100.0f32, minHeight = 30.0f32)) {
+      ids.push(currentId())
+      seenAvailableWidth = availableWidth()
+      val _ = allocRect(40.0f32, 20.0f32)
+    }
+    box("capped", Style(maxWidth = 100.0f32, maxHeight = 30.0f32)) {
+      ids.push(currentId())
+      val _ = allocRect(140.0f32, 50.0f32)
+    }
+    box("fixed", Style(width = 200.0f32, height = 10.0f32, maxWidth = 100.0f32)) {
+      ids.push(currentId())
+    }
+    box("ratio", Style(aspectRatio = 2.0f32)) { ids.push(currentId()) }
+    row(Style(id = "ratioH", height = 40.0f32, aspectRatio = 2.0f32)) { ids.push(currentId()) }
+    box("ratioMax", Style(aspectRatio = 2.0f32, maxWidth = 100.0f32)) { ids.push(currentId()) }
+    grid(3u32, Style(id = "grid", maxWidth = 90.0f32)) {
+      ids.push(currentId())
+      columnWidth = availableWidth()
+      val _ = allocRect(columnWidth, 10.0f32)
+    }
+  }
+  LimitsSeen(seenAvailableWidth, columnWidth, ids)
+}
+
+internal fun uiSmokeSizeLimits(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var seen = LimitsSeen(0.0f32, 0.0f32, Buf<U64>())
+  val _ = uiSmokeFrame(runtime, Bytes()) { seen = limitsFrame(this) }
+  if (seen.availableWidth != 100.0f32 || seen.column != 30.0f32) { return 1001u32 }
+  var want = Buf<Size>()
+  want.push(Size(60.0f32, 30.0f32))
+  want.push(Size(100.0f32, 30.0f32))
+  want.push(Size(100.0f32, 10.0f32))
+  want.push(Size(300.0f32, 150.0f32))
+  want.push(Size(80.0f32, 40.0f32))
+  want.push(Size(100.0f32, 50.0f32))
+  for (i in 0u64 until want.len) {
+    val rectangle = uiSmokeNodeRect(runtime, seen.ids[i])
+    if (
+      rectangle == null || rectangle.width != want[i].width || rectangle.height != want[i].height
+    ) {
+      return 1002u32 +% i.truncU32()
+    }
+  }
+  val odd = limitsSmokeOddValues()
+  if (odd != 1u32) { return odd }
+  val rtl = limitsSmokeRtl(false)
+  if (rtl != 1u32) { return rtl }
+  val rtlWindow = limitsSmokeRtl(true)
+  if (rtlWindow != 1u32) { return rtlWindow }
+  limitsSmokeParity()
+}
+
+private data OddLimits(val style: Style, val width: F32, val height: F32)
+
+// Limits that disagree or are no numbers, and ratios the limits or the arithmetic cannot keep.
+private fun limitsSmokeOddValues(): U32 {
+  val notANumber = bitsToF32(0x7fc0_0000u32)
+  var cases = Buf<OddLimits>()
+  // A minimum wins over a maximum.
+  cases.push(OddLimits(Style(minWidth = 90.0f32, maxWidth = 50.0f32), 90.0f32, 20.0f32))
+  cases.push(OddLimits(Style(minHeight = 70.0f32, maxHeight = 30.0f32), 40.0f32, 70.0f32))
+  cases.push(
+    OddLimits(
+      Style(minWidth = notANumber, maxWidth = notANumber, minHeight = notANumber),
+      40.0f32,
+      20.0f32
+    )
+  )
+  cases.push(
+    OddLimits(
+      Style(minWidth = -10.0f32, maxWidth = -10.0f32, maxHeight = -10.0f32),
+      40.0f32,
+      20.0f32
+    )
+  )
+  cases.push(OddLimits(Style(aspectRatio = 2.0f32, maxHeight = 50.0f32), 100.0f32, 50.0f32))
+  cases.push(OddLimits(Style(aspectRatio = 2.0f32, minHeight = 200.0f32), 400.0f32, 200.0f32))
+  cases.push(
+    OddLimits(
+      Style(aspectRatio = 2.0f32, maxWidth = 80.0f32, minHeight = 50.0f32),
+      80.0f32,
+      50.0f32
+    )
+  )
+  cases.push(OddLimits(
+    Style(aspectRatio = 2.0f32, width = 200.0f32, maxHeight = 50.0f32),
+    200.0f32,
+    50.0f32
+  ))
+  // A side past the largest number sizes to the content.
+  cases.push(OddLimits(Style(aspectRatio = 1.0e-38f32), 300.0f32, 20.0f32))
+  cases.push(OddLimits(Style(aspectRatio = 1.0e38f32, height = 60.0f32), 40.0f32, 60.0f32))
+  cases.push(OddLimits(Style(aspectRatio = notANumber), 40.0f32, 20.0f32))
+
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var ids = Buf<U64>()
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    for (i in 0u64 until cases.len) {
+      stack(Style(id = "case${i}", width = 300.0f32)) {
+        box("odd", cases[i].style.share()) {
+          ids.push(currentId())
+          val _ = allocRect(40.0f32, 20.0f32)
+        }
+      }
+    }
+  }
+  for (i in 0u64 until cases.len) {
+    val rectangle = uiSmokeNodeRect(runtime, ids[i])
+    if (
+      rectangle == null || rectangle.width != cases[i].width || rectangle.height != cases[i].height
+    ) {
+      return 1010u32 +% i.truncU32()
+    }
+  }
+  1u32
+}
+
+// Right-to-left content starts at the right edge of the width a minimum gives its container, which
+// is on the side of the window that the window itself starts at.
+private fun limitsSmokeRtl(rtlWindow: Bool): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtlWindow)
+  var ids = Buf<U64>()
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    withDirection(true) {
+      wrap(Style(id = "wrap", minWidth = 300.0f32, pad = 10.0f32)) {
+        for (i in 0u32 until 2u32) {
+          box("i${i}", Style(width = 50.0f32, height = 20.0f32)) { ids.push(currentId()) }
+        }
+      }
+      var tracks = Buf<GridTrack>()
+      tracks.push(gridTrackFixed(50.0f32))
+      tracks.push(gridTrackFixed(50.0f32))
+      gridTracks(tracks, Style(id = "grid", minWidth = 300.0f32)) {
+        for (i in 0u32 until 2u32) {
+          box("i${i}", Style(width = 50.0f32, height = 20.0f32)) { ids.push(currentId()) }
+        }
+      }
+      stack(Style(id = "narrow", width = 200.0f32)) {
+        row(Style(id = "row", minWidth = 300.0f32)) {
+          box("i", Style(width = 50.0f32, height = 20.0f32)) { ids.push(currentId()) }
+        }
+      }
+    }
+  }
+  var want = Buf<F32>()
+  want.push(240.0f32)
+  want.push(190.0f32)
+  want.push(250.0f32)
+  want.push(200.0f32)
+  // Wider than the 200 its stack has, the row runs over the stack's left edge.
+  want.push(if (rtlWindow) { 250.0f32 } else { 150.0f32 })
+  val left = if (rtlWindow) { 500.0f32 } else { 0.0f32 }
+  for (i in 0u64 until want.len) {
+    val rectangle = uiSmokeNodeRect(runtime, ids[i])
+    if (rectangle == null || rectangle.x != left + want[i]) { return 1030u32 +% i.truncU32() }
+  }
+  1u32
+}
+
+private fun limitsParityFrame(ui: &mut Ui, maxWidth: F32) {
+  ui.column(Style(width = 300.0f32)) {
+    memo("limited", true, f32ToBits(maxWidth).toU64()) {
+      wrap(Style(id = "wrap", maxWidth = maxWidth)) {
+        for (i in 0u32 until 4u32) {
+          box("i${i}", Style(minWidth = 60.0f32, height = 20.0f32, bg = 0x1020_30ffu32)) {}
+        }
+      }
+    }
+    box("after", Style(aspectRatio = 4.0f32, maxWidth = maxWidth, bg = 0x4050_60ffu32)) {}
+  }
+}
+
+// A retained frame draws what a rebuilt one does, also right after a limit changed.
+private fun limitsSmokeParity(): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var widths = Buf<F32>()
+  widths.push(0.0f32)
+  widths.push(0.0f32)
+  widths.push(130.0f32)
+  widths.push(130.0f32)
+  widths.push(200.0f32)
+  for (i in 0u64 until widths.len) {
+    var fast = Bytes()
+    var naive = Bytes()
+    var paintSinkBytes = Bytes()
+    var platformCommands = Bytes()
+    var a11y = Bytes()
+    val gpu = RenderMode.GpuScene.discriminant
+    val result =
+      uiStepFast(fastRuntime, Bytes(), gpu, fast, paintSinkBytes, platformCommands, a11y) {
+        limitsParityFrame(this, widths[i])
+      }
+    val _ = uiStepNaive(naiveRuntime, Bytes(), gpu, naive, paintSinkBytes, platformCommands, a11y) {
+      limitsParityFrame(this, widths[i])
+    }
+    if (!scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene)) {
+      return 1040u32 +% i.truncU32()
+    }
+    val repeated = i > 0u64 && widths[i] == widths[i - 1u64]
+    if (repeated && result.memoHits == 0u32) { return 1050u32 +% i.truncU32() }
+  }
+  1u32
+}

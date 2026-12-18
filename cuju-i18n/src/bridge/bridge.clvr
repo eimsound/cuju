@@ -1,0 +1,435 @@
+package cuju.i18n
+
+import self.pure.*
+import cuju.core.*
+import cuju.headless.*
+import i18n.*
+
+// =============================================================================
+// Cuju <-> i18n Bridge (ADR-014)
+// Unidirectional dependency: cuju.i18n -> cuju + i18n.
+// Delegates all BCP-47 parsing, fallback chains, direction resolution, and
+// UAX #9 Bidi isolate encoding to `i18n`.
+// =============================================================================
+
+@noabort
+fun effectiveIsRtl(direction: TextDirection, forceLtr: Bool): Bool =
+  effectiveIsRtlBool(isRtl(direction), forceLtr)
+
+fun localeVersionFromTag(tag: &String): U32 {
+  val tagHash = widgetIdMixTag(I18N_LOCALE_VER_SEED, tag)
+  foldLocaleVersionU32(tagHash)
+}
+
+// -----------------------------------------------------------------------------
+// 1. I18nState & I18nContext
+// -----------------------------------------------------------------------------
+
+@derive(Show)
+data I18nState(
+  val locale: Locale,
+  val tag: String,
+  val direction: TextDirection,
+  val forceLtr: Bool,
+  val localeVersion: U32,
+)
+
+data I18nContext(
+  val state: I18nState,
+  val supportedTags: Buf<String>,
+  val defaultIndex: U64,
+)
+
+fun i18nStateEq(left: &I18nState, right: &I18nState): Bool =
+  left.locale == right.locale &&
+  left.tag == right.tag &&
+  left.direction == right.direction &&
+  left.forceLtr == right.forceLtr &&
+  left.localeVersion == right.localeVersion
+
+fun i18nStateFromLocale(locale: &Locale, forceLtr: Bool = false): I18nState {
+  val canonical = locale.toTag()
+  val direction = locale.direction()
+  val version = localeVersionFromTag(canonical)
+  I18nState(
+    locale = Locale(
+      locale.language.share(),
+      locale.script.share(),
+      locale.region.share(),
+      locale.variant.share(),
+    ),
+    tag = canonical,
+    direction = direction,
+    forceLtr = forceLtr,
+    localeVersion = version,
+  )
+}
+
+fun i18nStateDefault(): I18nState {
+  val englishLocale = Locale("en", "", "", "")
+  i18nStateFromLocale(englishLocale, false)
+}
+
+fun i18nStateFromTag(tag: &String, forceLtr: Bool = false): Result<I18nState, LocaleError> {
+  val parsed = parseLocale(tag)
+  when (parsed) {
+    is Ok -> Ok(i18nStateFromLocale(parsed.value, forceLtr))
+    is Err -> Err(parsed.error)
+  }
+}
+
+fun i18nStateFromTagOrDefault(tag: &String, forceLtr: Bool = false): I18nState {
+  val parsed = parseLocale(tag)
+  when (parsed) {
+    is Ok -> i18nStateFromLocale(parsed.value, forceLtr)
+    is Err -> i18nStateDefault().withForceLtr(forceLtr)
+  }
+}
+
+impl I18nState {
+  fun isRtl(&this): Bool = effectiveIsRtl(this.direction, this.forceLtr)
+
+  fun withForceLtr(&this, forceLtr: Bool): I18nState = I18nState(
+    locale = this.locale.share(),
+    tag = this.tag.share(),
+    direction = this.direction,
+    forceLtr = forceLtr,
+    localeVersion = this.localeVersion,
+  )
+
+  fun toSystemEnv(&this, base: &SystemEnv): SystemEnv = SystemEnv(
+    themeMode = base.themeMode,
+    accentColorRgba8 = base.accentColorRgba8,
+    reducedMotion = base.reducedMotion,
+    highContrast = base.highContrast,
+    scale = base.scale,
+    isRtl = effectiveIsRtl(this.direction, this.forceLtr),
+    localeVersion = this.localeVersion,
+    localeTag = this.tag.share(),
+  )
+}
+
+// -----------------------------------------------------------------------------
+// 2. Binary Codec for Hot-Reload Persistence
+// -----------------------------------------------------------------------------
+
+fun encodeI18nState(output: &mut Buf<U8>, state: &I18nState) {
+  writeU32Le(output, I18N_STATE_MAGIC)
+  writeU32Le(output, I18N_STATE_VERSION)
+  writeU8(output, packI18nFlags(state.forceLtr))
+  writeU32Le(output, state.localeVersion)
+  writeBytesPrefixed(output, state.tag.utf8)
+}
+
+fun decodeI18nState(bytes: &Bytes, offset: U64 = 0u64): I18nState? {
+  if (offset > bytes.len || bytes.len -% offset < 17u64) { return null }
+  val magic = readU32Le(bytes, offset) ?: return null
+  if (magic != I18N_STATE_MAGIC) { return null }
+  val version = readU32Le(bytes, offset +% 4u64) ?: return null
+  if (version != I18N_STATE_VERSION) { return null }
+  val flags = readU8(bytes, offset +% 8u64) ?: return null
+  if (!isValidI18nFlags(flags)) { return null }
+  val localeVersion = readU32Le(bytes, offset +% 9u64) ?: return null
+  if (localeVersion == 0u32) { return null }
+  val tagSpan = readBytesPrefixed(bytes, offset +% 13u64) ?: return null
+  if (tagSpan.length == 0u64 || tagSpan.length > I18N_STATE_MAX_TAG_LEN) { return null }
+  if (tagSpan.offset +% tagSpan.length != bytes.len) { return null }
+  val tagBytes = sliceBytes(bytes, tagSpan)
+  if (!isValidUtf8(tagBytes)) { return null }
+  val tagText = String.fromUtf8(tagBytes) ?: return null
+  val parsed = parseLocale(tagText)
+  when (parsed) {
+    is Ok -> {
+      val locale = parsed.value.share()
+      val canonical = locale.toTag()
+      if (canonical != tagText) { return null }
+      val direction = locale.direction()
+      Some(
+        I18nState(
+          locale = locale,
+          tag = canonical,
+          direction = direction,
+          forceLtr = unpackI18nForceLtr(flags),
+          localeVersion = localeVersion,
+        ),
+      )
+    }
+    is Err -> null
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Locale Negotiation (Delegated to clever.i18n)
+// -----------------------------------------------------------------------------
+
+fun negotiateLocaleTag(
+  requestedTag: &String,
+  supportedTags: &Buf<String>,
+  defaultIndex: U64,
+): U64 {
+  if (supportedTags.len == 0u64) { return 0u64 }
+  val safeDefault = safeDefaultIndex(defaultIndex, supportedTags.len)
+  val parsedRequest = parseLocale(requestedTag)
+  when (parsedRequest) {
+    is Err -> safeDefault
+    is Ok -> {
+      var parsedSupported = Buf<Locale>()
+      var originalIndices = Buf<U64>()
+      var mappedDefault = 0u64
+      var foundDefault = false
+      for (i in 0u64 until supportedTags.len) {
+        val tagItem = supportedTags[i].share()
+        val parsedItem = parseLocale(tagItem)
+        when (parsedItem) {
+          is Ok -> {
+            if (i == safeDefault) {
+              mappedDefault = parsedSupported.len
+              foundDefault = true
+            }
+            parsedSupported.push(parsedItem.value.share())
+            originalIndices.push(i)
+          }
+          is Err -> ()
+        }
+      }
+      if (parsedSupported.len == 0u64) { return safeDefault }
+      val resolvedDefaultIndex = if (foundDefault && mappedDefault < parsedSupported.len) {
+        mappedDefault
+      } else {
+        0u64
+      }
+      val matchedPosition = if (resolvedDefaultIndex < parsedSupported.len) {
+        matchLocale(parsedRequest.value, parsedSupported, resolvedDefaultIndex)
+      } else {
+        0u64
+      }
+      if (matchedPosition < originalIndices.len) {
+        originalIndices[matchedPosition]
+      } else {
+        safeDefault
+      }
+    }
+  }
+}
+
+fun i18nContextNew(supportedTags: Buf<String>, defaultIndex: U64): I18nContext {
+  val safeDefault = safeDefaultIndex(defaultIndex, supportedTags.len)
+  val initialState = if (safeDefault < supportedTags.len) {
+    val defaultTag = supportedTags[safeDefault].share()
+    i18nStateFromTagOrDefault(defaultTag, false)
+  } else {
+    i18nStateDefault()
+  }
+  I18nContext(state = initialState, supportedTags = supportedTags, defaultIndex = safeDefault)
+}
+
+fun i18nContextSelect(context: &mut I18nContext, requestedTag: &String): U64 {
+  val selectedIndex = negotiateLocaleTag(requestedTag, context.supportedTags, context.defaultIndex)
+  val nextState = if (selectedIndex < context.supportedTags.len) {
+    val chosenTag = context.supportedTags[selectedIndex].share()
+    i18nStateFromTagOrDefault(chosenTag, context.state.forceLtr)
+  } else {
+    i18nStateDefault().withForceLtr(context.state.forceLtr)
+  }
+  context = I18nContext(
+    state = nextState,
+    supportedTags = context.supportedTags.share(),
+    defaultIndex = context.defaultIndex,
+  )
+  selectedIndex
+}
+
+fun i18nContextSetForceLtr(context: &mut I18nContext, forceLtr: Bool) {
+  context = I18nContext(
+    state = context.state.withForceLtr(forceLtr),
+    supportedTags = context.supportedTags.share(),
+    defaultIndex = context.defaultIndex,
+  )
+}
+
+// -----------------------------------------------------------------------------
+// 4. UiRuntime & Ui Integration
+// -----------------------------------------------------------------------------
+
+fun applyI18nToRuntime(runtime: &mut UiRuntime, state: &I18nState) {
+  val currentEnvironment = uiRuntimeSystemEnv(runtime)
+  val nextEnvironment = state.toSystemEnv(currentEnvironment)
+  uiRuntimeSetSystemEnv(runtime, nextEnvironment)
+}
+
+fun applyLocaleTagToRuntime(
+  runtime: &mut UiRuntime,
+  tag: &String,
+  forceLtr: Bool = false,
+): Result<I18nState, LocaleError> {
+  val stateResult = i18nStateFromTag(tag, forceLtr)
+  when (stateResult) {
+    is Ok -> {
+      val state = stateResult.value.share()
+      applyI18nToRuntime(runtime, state)
+      Ok(state)
+    }
+    is Err -> Err(stateResult.error)
+  }
+}
+
+fun uiLocaleTag(ui: &Ui): String {
+  val environment = ui.systemEnv()
+  environment.localeTag.share()
+}
+
+/// Pure read of the active locale tag; aligns with `Ui.readSystemEnv(&this)`.
+fun uiReadLocaleTag(ui: &Ui): String = uiLocaleTag(ui)
+
+fun uiI18nState(ui: &Ui): I18nState {
+  val environment = ui.systemEnv()
+  val parsed = parseLocale(environment.localeTag)
+  when (parsed) {
+    is Ok -> {
+      val locale = parsed.value.share()
+      val direction = locale.direction()
+      val canonical = locale.toTag()
+      val forceLtr = isRtl(direction) && !environment.isRtl
+      val version = if (environment.localeVersion == 0u32) {
+        localeVersionFromTag(canonical)
+      } else {
+        environment.localeVersion
+      }
+      I18nState(
+        locale = locale,
+        tag = canonical,
+        direction = direction,
+        forceLtr = forceLtr,
+        localeVersion = version,
+      )
+    }
+    is Err -> i18nStateDefault()
+  }
+}
+
+/// Pure read of the active `I18nState`; aligns with `Ui.readSystemEnv(&this)`.
+fun uiReadI18nState(ui: &Ui): I18nState = uiI18nState(ui)
+
+fun uiSetLocaleState(ui: &mut Ui, state: &I18nState) {
+  val currentEnvironment = ui.systemEnv()
+  val nextEnvironment = state.toSystemEnv(currentEnvironment)
+  ui.setSystemEnv(nextEnvironment)
+}
+
+fun uiSetLocale(
+  ui: &mut Ui,
+  tag: &String,
+  forceLtr: Bool = false,
+): Result<I18nState, LocaleError> {
+  val stateResult = i18nStateFromTag(tag, forceLtr)
+  when (stateResult) {
+    is Ok -> {
+      val state = stateResult.value.share()
+      uiSetLocaleState(ui, state)
+      Ok(state)
+    }
+    is Err -> Err(stateResult.error)
+  }
+}
+
+fun uiWithLocaleState(ui: &mut Ui, state: &I18nState, body: once(&mut Ui).() -> Unit) {
+  val currentEnvironment = ui.systemEnv()
+  val nextEnvironment = state.toSystemEnv(currentEnvironment)
+  ui.withSystemEnv(nextEnvironment, body)
+}
+
+fun uiWithLocale(ui: &mut Ui, tag: &String, body: once(&mut Ui).() -> Unit) {
+  val parsed = parseLocale(tag)
+  when (parsed) {
+    is Ok -> {
+      val currentEnvironment = ui.systemEnv()
+      val state = i18nStateFromLocale(parsed.value, false)
+      val nextEnvironment = state.toSystemEnv(currentEnvironment)
+      ui.withSystemEnv(nextEnvironment, body)
+    }
+    is Err -> body(ui)
+  }
+}
+
+fun uiWithForceLtr(ui: &mut Ui, body: once(&mut Ui).() -> Unit) {
+  val forcedEnvironment = ui.systemEnv().copy(isRtl = false)
+  ui.withSystemEnv(forcedEnvironment, body)
+}
+
+impl Ui {
+  fun localeTag(&this): String = uiLocaleTag(this)
+
+  fun readLocaleTag(&this): String = uiReadLocaleTag(this)
+
+  fun i18nState(&this): I18nState = uiI18nState(this)
+
+  fun readI18nState(&this): I18nState = uiReadI18nState(this)
+
+  fun setLocaleState(&mut this, state: &I18nState) {
+    uiSetLocaleState(this, state)
+  }
+
+  fun setLocale(&mut this, tag: &String, forceLtr: Bool = false): Result<I18nState, LocaleError> =
+    uiSetLocale(this, tag, forceLtr)
+
+  fun withLocaleState(&mut this, state: &I18nState, body: once(&mut Ui).() -> Unit) {
+    uiWithLocaleState(this, state, body)
+  }
+
+  fun withLocale(&mut this, tag: &String, body: once(&mut Ui).() -> Unit) {
+    uiWithLocale(this, tag, body)
+  }
+
+  fun withForceLtr(&mut this, body: once(&mut Ui).() -> Unit) {
+    uiWithForceLtr(this, body)
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 5. Bidi-Safe UI Text Helpers (Delegated to clever.i18n)
+// -----------------------------------------------------------------------------
+
+fun bidiIsolateText(text: &String): String = buildString {
+  isolated { add(text) }
+}
+
+fun bidiIsolateDir(text: &String, direction: TextDirection): String = buildString {
+  isolatedDir(direction) { add(text) }
+}
+
+fun bidiIsolateLtr(text: &String): String = bidiIsolateDir(text, TextDirection.Ltr)
+
+fun bidiIsolateRtl(text: &String): String = bidiIsolateDir(text, TextDirection.Rtl)
+
+fun bidiIsolateIfRtl(text: &String, uiIsRtl: Bool): String =
+  if (uiIsRtl) { bidiIsolateLtr(text) } else { text.share() }
+
+// -----------------------------------------------------------------------------
+// 6. Smoke Test
+// -----------------------------------------------------------------------------
+
+// The sections live in smoke.clvr; the entry stays here because it is run by file path.
+export fun bridgeSmoke(): I32 {
+  val versions = bridgeSmokeLocaleVersions()
+  if (versions != 1i32) { return versions }
+  val arabicStateResult = i18nStateFromTag("ar_eg", false)
+  val arabicState = when (arabicStateResult) {
+    is Ok -> arabicStateResult.value.share()
+    is Err -> return 13i32
+  }
+  val direction = bridgeSmokeTagDirection(arabicState)
+  if (direction != 1i32) { return direction }
+  val negotiation = bridgeSmokeNegotiation()
+  if (negotiation != 1i32) { return negotiation }
+  val context = bridgeSmokeContext()
+  if (context != 1i32) { return context }
+  val codec = bridgeSmokeCodec(arabicState)
+  if (codec != 1i32) { return codec }
+  val invalid = bridgeSmokeCodecInvalidState()
+  if (invalid != 1i32) { return invalid }
+  val runtime = bridgeSmokeRuntime(arabicState)
+  if (runtime != 1i32) { return runtime }
+  val scoped = bridgeSmokeScopedLocale()
+  if (scoped != 1i32) { return scoped }
+  bridgeSmokeBidiIsolates()
+}

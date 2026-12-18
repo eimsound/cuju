@@ -1,0 +1,159 @@
+package cuju
+
+import self.core.*
+
+// EffectQueue: task-id allocation and command builders (timers, HTTP, files, storage, windows).
+
+const TASK_ID_INVALID: U64 = 0u64
+const TASK_ID_FIRST: U64 = 1u64
+internal const TASK_ID_MAX: U64 = 0xffff_ffff_ffff_ffffu64
+
+@noabort
+internal fun effectAllocTaskId(previous: U64): U64 =
+  if (previous == TASK_ID_INVALID) {
+    TASK_ID_FIRST
+  } else if (previous < TASK_ID_MAX) {
+    previous +% 1u64
+  } else {
+    TASK_ID_MAX
+  }
+
+data EffectQueue(val nextTaskId: U64, val pending: Buf<EffectCmd>)
+
+fun effectQueueNew(): EffectQueue = EffectQueue(TASK_ID_FIRST, Buf<EffectCmd>())
+
+fun effectQueueLen(queue: &EffectQueue): U32 = queue.pending.len.truncU32()
+
+/// The task id that the next queued command gets.
+internal fun effectQueueNextId(queue: &EffectQueue): U64 =
+  if (queue.nextTaskId == TASK_ID_INVALID) { TASK_ID_FIRST } else { queue.nextTaskId }
+
+internal fun effectQueuePush(queue: &mut EffectQueue, command: EffectCmd): U64 {
+  val assignedId = effectQueueNextId(queue)
+  val nextId = effectAllocTaskId(assignedId)
+  var pending = queue.pending.share()
+  pending.push(command.copy(taskId = assignedId))
+  queue = EffectQueue(nextId, pending)
+  assignedId
+}
+
+fun queueDelay(queue: &mut EffectQueue, delayMilliseconds: U64): U64 =
+  effectQueuePush(
+    queue,
+    effCmdEmpty(EffectCmdKind.Delay, TASK_ID_INVALID).copy(delayMilliseconds = delayMilliseconds)
+  )
+
+fun queueHttpRequest(
+  queue: &mut EffectQueue,
+  method: String,
+  url: String,
+  headers: String,
+  body: &Bytes
+): U64 = effectQueuePush(
+  queue,
+  effCmdEmpty(EffectCmdKind.HttpRequest, TASK_ID_INVALID).copy(
+    method = method,
+    target = url,
+    headers = headers,
+    payload = effCopyBytes(body)
+  )
+)
+
+fun queueHttpGet(queue: &mut EffectQueue, url: String, headers: String = ""): U64 =
+  queueHttpRequest(queue, "GET", url, headers, Bytes())
+
+fun queueHttpPost(
+  queue: &mut EffectQueue,
+  url: String,
+  headers: String,
+  body: &Bytes
+): U64 = queueHttpRequest(queue, "POST", url, headers, body)
+
+fun queueReadFile(queue: &mut EffectQueue, path: String): U64 =
+  effectQueuePush(queue, effCmdEmpty(EffectCmdKind.ReadFile, TASK_ID_INVALID).copy(target = path))
+
+fun queueWriteFile(queue: &mut EffectQueue, path: String, payload: &Bytes): U64 = effectQueuePush(
+  queue,
+  effCmdEmpty(EffectCmdKind.WriteFile, TASK_ID_INVALID).copy(
+    target = path,
+    payload = effCopyBytes(payload)
+  )
+)
+
+fun queueOpenUrl(queue: &mut EffectQueue, url: String): U64 =
+  effectQueuePush(queue, effCmdEmpty(EffectCmdKind.OpenUrl, TASK_ID_INVALID).copy(target = url))
+
+fun queueStorageGet(queue: &mut EffectQueue, key: String): U64 =
+  effectQueuePush(queue, effCmdEmpty(EffectCmdKind.StorageGet, TASK_ID_INVALID).copy(target = key))
+
+fun queueStorageSet(queue: &mut EffectQueue, key: String, value: &Bytes): U64 = effectQueuePush(
+  queue,
+  effCmdEmpty(EffectCmdKind.StorageSet, TASK_ID_INVALID).copy(
+    target = key,
+    payload = effCopyBytes(value)
+  )
+)
+
+fun queueStorageRemove(queue: &mut EffectQueue, key: String): U64 =
+  effectQueuePush(
+    queue,
+    effCmdEmpty(EffectCmdKind.StorageRemove, TASK_ID_INVALID).copy(target = key)
+  )
+
+fun queueCancel(queue: &mut EffectQueue, targetTaskId: U64): U64 = effectQueuePush(
+  queue,
+  effCmdEmpty(EffectCmdKind.CancelTask, TASK_ID_INVALID).copy(targetTaskId = targetTaskId)
+)
+
+fun queueOpenWindow(
+  queue: &mut EffectQueue,
+  windowId: U64,
+  title: String,
+  widthPixels: U32,
+  heightPixels: U32,
+  modal: Bool = false,
+  parentWindowId: U64 = 0u64
+): U64 = effectQueuePush(
+  queue,
+  effCmdEmpty(EffectCmdKind.OpenWindow, TASK_ID_INVALID).copy(
+    windowId = windowId,
+    parentWindowId = parentWindowId,
+    widthPixels = widthPixels,
+    heightPixels = heightPixels,
+    modal = modal,
+    target = title
+  )
+)
+
+fun queueCloseWindow(queue: &mut EffectQueue, windowId: U64): U64 =
+  effectQueuePush(
+    queue,
+    effCmdEmpty(EffectCmdKind.CloseWindow, TASK_ID_INVALID).copy(windowId = windowId)
+  )
+
+/// Drains all pending effects into a binary wire batch and clears the queue.
+/// Preserves monotonic `nextTaskId` across frames.
+fun drainEffects(queue: &mut EffectQueue, outputBytes: &mut Buf<U8>): U32 {
+  val count = queue.pending.len.truncU32()
+  encodeEffectBatch(outputBytes, queue.pending)
+  queue = EffectQueue(queue.nextTaskId, Buf<EffectCmd>())
+  count
+}
+
+/// Drains pending effects as a typed `Buf<EffectCmd>` for deterministic headless mocking.
+fun drainEffectList(queue: &mut EffectQueue): Buf<EffectCmd> {
+  val drained = queue.pending.share()
+  queue = EffectQueue(queue.nextTaskId, Buf<EffectCmd>())
+  drained
+}
+
+law effectAllocTaskId_nonzero(previous: U64): effectAllocTaskId(previous) != TASK_ID_INVALID
+  proof by bv
+
+law effectAllocTaskId_monotonic(previous: U64):
+  previous == TASK_ID_MAX || effectAllocTaskId(previous) > previous
+  proof by bv
+
+law effectAllocTaskId_starts_at_one():
+  effectAllocTaskId(TASK_ID_INVALID) == TASK_ID_FIRST
+  proof by bv

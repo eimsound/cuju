@@ -1,0 +1,382 @@
+package cuju
+
+// Codecs for drawable scene primitives: quads, shadows, underlines and glyph/image sprites.
+
+fun writeQuadCmd(output: &mut Buf<U8>, command: &QuadCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.reserved1)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.backgroundRed)
+  writeU32Le(output, command.backgroundGreen)
+  writeU32Le(output, command.backgroundBlue)
+  writeU32Le(output, command.backgroundAlpha)
+  writeU32Le(output, command.borderColorRed)
+  writeU32Le(output, command.borderColorGreen)
+  writeU32Le(output, command.borderColorBlue)
+  writeU32Le(output, command.borderColorAlpha)
+  writeU32Le(output, command.radiusTopLeft)
+  writeU32Le(output, command.radiusTopRight)
+  writeU32Le(output, command.radiusBottomRight)
+  writeU32Le(output, command.radiusBottomLeft)
+  writeU32Le(output, command.borderWidthLeft)
+  writeU32Le(output, command.borderWidthTop)
+  writeU32Le(output, command.borderWidthRight)
+  writeU32Le(output, command.borderWidthBottom)
+}
+
+fun readQuadCmd(bytes: &Bytes, offset: U64): QuadCmd? {
+  if (offset > bytes.len || QUAD_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + QUAD_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val reserved1 = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val backgroundRed = takeU32(bytes, cursor, end) ?: return null
+  val backgroundGreen = takeU32(bytes, cursor, end) ?: return null
+  val backgroundBlue = takeU32(bytes, cursor, end) ?: return null
+  val backgroundAlpha = takeU32(bytes, cursor, end) ?: return null
+  val borderColorRed = takeU32(bytes, cursor, end) ?: return null
+  val borderColorGreen = takeU32(bytes, cursor, end) ?: return null
+  val borderColorBlue = takeU32(bytes, cursor, end) ?: return null
+  val borderColorAlpha = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopLeft = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomLeft = takeU32(bytes, cursor, end) ?: return null
+  val borderWidthLeft = takeU32(bytes, cursor, end) ?: return null
+  val borderWidthTop = takeU32(bytes, cursor, end) ?: return null
+  val borderWidthRight = takeU32(bytes, cursor, end) ?: return null
+  val borderWidthBottom = takeU32(bytes, cursor, end) ?: return null
+  QuadCmd(
+    order,
+    clip,
+    layer,
+    reserved1,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    backgroundRed,
+    backgroundGreen,
+    backgroundBlue,
+    backgroundAlpha,
+    borderColorRed,
+    borderColorGreen,
+    borderColorBlue,
+    borderColorAlpha,
+    radiusTopLeft,
+    radiusTopRight,
+    radiusBottomRight,
+    radiusBottomLeft,
+    borderWidthLeft,
+    borderWidthTop,
+    borderWidthRight,
+    borderWidthBottom
+  )
+}
+
+fun writeShadowCmd(output: &mut Buf<U8>, command: &ShadowCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.inset)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.radiusTopLeft)
+  writeU32Le(output, command.radiusTopRight)
+  writeU32Le(output, command.radiusBottomRight)
+  writeU32Le(output, command.radiusBottomLeft)
+  writeU32Le(output, command.shadowX)
+  writeU32Le(output, command.shadowY)
+  writeU32Le(output, command.shadowWidth)
+  writeU32Le(output, command.shadowHeight)
+  writeU32Le(output, command.shadowRadiusTopLeft)
+  writeU32Le(output, command.shadowRadiusTopRight)
+  writeU32Le(output, command.shadowRadiusBottomRight)
+  writeU32Le(output, command.shadowRadiusBottomLeft)
+  writeU32Le(output, command.colorRed)
+  writeU32Le(output, command.colorGreen)
+  writeU32Le(output, command.colorBlue)
+  writeU32Le(output, command.colorAlpha)
+  writeU32Le(output, command.sigma)
+  writeU32Le(output, command.reserved0)
+  writeU32Le(output, command.reserved1)
+  writeU32Le(output, command.reserved2)
+}
+
+fun readShadowCmd(bytes: &Bytes, offset: U64): ShadowCmd? {
+  if (offset > bytes.len || SHADOW_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + SHADOW_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val inset = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopLeft = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomLeft = takeU32(bytes, cursor, end) ?: return null
+  val shadowX = takeU32(bytes, cursor, end) ?: return null
+  val shadowY = takeU32(bytes, cursor, end) ?: return null
+  val shadowWidth = takeU32(bytes, cursor, end) ?: return null
+  val shadowHeight = takeU32(bytes, cursor, end) ?: return null
+  val shadowRadiusTopLeft = takeU32(bytes, cursor, end) ?: return null
+  val shadowRadiusTopRight = takeU32(bytes, cursor, end) ?: return null
+  val shadowRadiusBottomRight = takeU32(bytes, cursor, end) ?: return null
+  val shadowRadiusBottomLeft = takeU32(bytes, cursor, end) ?: return null
+  val colorRed = takeU32(bytes, cursor, end) ?: return null
+  val colorGreen = takeU32(bytes, cursor, end) ?: return null
+  val colorBlue = takeU32(bytes, cursor, end) ?: return null
+  val colorAlpha = takeU32(bytes, cursor, end) ?: return null
+  val sigma = takeU32(bytes, cursor, end) ?: return null
+  val reserved0 = takeU32(bytes, cursor, end) ?: return null
+  val reserved1 = takeU32(bytes, cursor, end) ?: return null
+  val reserved2 = takeU32(bytes, cursor, end) ?: return null
+  ShadowCmd(
+    order,
+    clip,
+    layer,
+    inset,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    radiusTopLeft,
+    radiusTopRight,
+    radiusBottomRight,
+    radiusBottomLeft,
+    shadowX,
+    shadowY,
+    shadowWidth,
+    shadowHeight,
+    shadowRadiusTopLeft,
+    shadowRadiusTopRight,
+    shadowRadiusBottomRight,
+    shadowRadiusBottomLeft,
+    colorRed,
+    colorGreen,
+    colorBlue,
+    colorAlpha,
+    sigma,
+    reserved0,
+    reserved1,
+    reserved2
+  )
+}
+
+fun writeUnderlineCmd(output: &mut Buf<U8>, command: &UnderlineCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.wavy)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.colorRed)
+  writeU32Le(output, command.colorGreen)
+  writeU32Le(output, command.colorBlue)
+  writeU32Le(output, command.colorAlpha)
+  writeU32Le(output, command.thickness)
+  writeU32Le(output, command.amplitude)
+  writeU32Le(output, command.wavelength)
+  writeU32Le(output, command.reserved0)
+}
+
+fun readUnderlineCmd(bytes: &Bytes, offset: U64): UnderlineCmd? {
+  if (offset > bytes.len || UNDERLINE_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + UNDERLINE_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val wavy = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val colorRed = takeU32(bytes, cursor, end) ?: return null
+  val colorGreen = takeU32(bytes, cursor, end) ?: return null
+  val colorBlue = takeU32(bytes, cursor, end) ?: return null
+  val colorAlpha = takeU32(bytes, cursor, end) ?: return null
+  val thickness = takeU32(bytes, cursor, end) ?: return null
+  val amplitude = takeU32(bytes, cursor, end) ?: return null
+  val wavelength = takeU32(bytes, cursor, end) ?: return null
+  val reserved0 = takeU32(bytes, cursor, end) ?: return null
+  UnderlineCmd(
+    order,
+    clip,
+    wavy,
+    layer,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    colorRed,
+    colorGreen,
+    colorBlue,
+    colorAlpha,
+    thickness,
+    amplitude,
+    wavelength,
+    reserved0
+  )
+}
+
+fun writeMonoSpriteCmd(output: &mut Buf<U8>, command: &MonoSpriteCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.textureId)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.colorRed)
+  writeU32Le(output, command.colorGreen)
+  writeU32Le(output, command.colorBlue)
+  writeU32Le(output, command.colorAlpha)
+  writeU32Le(output, command.sourceX)
+  writeU32Le(output, command.sourceY)
+  writeU32Le(output, command.sourceWidth)
+  writeU32Le(output, command.sourceHeight)
+}
+
+fun readMonoSpriteCmd(bytes: &Bytes, offset: U64): MonoSpriteCmd? {
+  if (offset > bytes.len || MONO_SPRITE_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + MONO_SPRITE_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val textureId = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val colorRed = takeU32(bytes, cursor, end) ?: return null
+  val colorGreen = takeU32(bytes, cursor, end) ?: return null
+  val colorBlue = takeU32(bytes, cursor, end) ?: return null
+  val colorAlpha = takeU32(bytes, cursor, end) ?: return null
+  val sourceX = takeU32(bytes, cursor, end) ?: return null
+  val sourceY = takeU32(bytes, cursor, end) ?: return null
+  val sourceWidth = takeU32(bytes, cursor, end) ?: return null
+  val sourceHeight = takeU32(bytes, cursor, end) ?: return null
+  MonoSpriteCmd(
+    order,
+    clip,
+    textureId,
+    layer,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    colorRed,
+    colorGreen,
+    colorBlue,
+    colorAlpha,
+    sourceX,
+    sourceY,
+    sourceWidth,
+    sourceHeight
+  )
+}
+
+fun writePolySpriteCmd(output: &mut Buf<U8>, command: &PolySpriteCmd) {
+  writeU32Le(output, command.order)
+  writeU32Le(output, command.clip)
+  writeU32Le(output, command.textureId)
+  writeU32Le(output, command.layer)
+  writeU32Le(output, command.boundsX)
+  writeU32Le(output, command.boundsY)
+  writeU32Le(output, command.boundsWidth)
+  writeU32Le(output, command.boundsHeight)
+  writeU32Le(output, command.sourceX)
+  writeU32Le(output, command.sourceY)
+  writeU32Le(output, command.sourceWidth)
+  writeU32Le(output, command.sourceHeight)
+  writeU32Le(output, command.radiusTopLeft)
+  writeU32Le(output, command.radiusTopRight)
+  writeU32Le(output, command.radiusBottomRight)
+  writeU32Le(output, command.radiusBottomLeft)
+  writeU32Le(output, command.tintRed)
+  writeU32Le(output, command.tintGreen)
+  writeU32Le(output, command.tintBlue)
+  writeU32Le(output, command.tintAlpha)
+  writeU32Le(output, command.nearest)
+  writeU32Le(output, command.reserved0)
+  writeU32Le(output, command.reserved1)
+  writeU32Le(output, command.reserved2)
+}
+
+fun readPolySpriteCmd(bytes: &Bytes, offset: U64): PolySpriteCmd? {
+  if (offset > bytes.len || POLY_SPRITE_CMD_BYTES > bytes.len - offset) { return null }
+  var cursor = offset
+  val end = offset + POLY_SPRITE_CMD_BYTES
+  val order = takeU32(bytes, cursor, end) ?: return null
+  val clip = takeU32(bytes, cursor, end) ?: return null
+  val textureId = takeU32(bytes, cursor, end) ?: return null
+  val layer = takeU32(bytes, cursor, end) ?: return null
+  val boundsX = takeU32(bytes, cursor, end) ?: return null
+  val boundsY = takeU32(bytes, cursor, end) ?: return null
+  val boundsWidth = takeU32(bytes, cursor, end) ?: return null
+  val boundsHeight = takeU32(bytes, cursor, end) ?: return null
+  val sourceX = takeU32(bytes, cursor, end) ?: return null
+  val sourceY = takeU32(bytes, cursor, end) ?: return null
+  val sourceWidth = takeU32(bytes, cursor, end) ?: return null
+  val sourceHeight = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopLeft = takeU32(bytes, cursor, end) ?: return null
+  val radiusTopRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomRight = takeU32(bytes, cursor, end) ?: return null
+  val radiusBottomLeft = takeU32(bytes, cursor, end) ?: return null
+  val tintRed = takeU32(bytes, cursor, end) ?: return null
+  val tintGreen = takeU32(bytes, cursor, end) ?: return null
+  val tintBlue = takeU32(bytes, cursor, end) ?: return null
+  val tintAlpha = takeU32(bytes, cursor, end) ?: return null
+  val nearest = takeU32(bytes, cursor, end) ?: return null
+  val reserved0 = takeU32(bytes, cursor, end) ?: return null
+  val reserved1 = takeU32(bytes, cursor, end) ?: return null
+  val reserved2 = takeU32(bytes, cursor, end) ?: return null
+  PolySpriteCmd(
+    order,
+    clip,
+    textureId,
+    layer,
+    boundsX,
+    boundsY,
+    boundsWidth,
+    boundsHeight,
+    sourceX,
+    sourceY,
+    sourceWidth,
+    sourceHeight,
+    radiusTopLeft,
+    radiusTopRight,
+    radiusBottomRight,
+    radiusBottomLeft,
+    tintRed,
+    tintGreen,
+    tintBlue,
+    tintAlpha,
+    nearest,
+    reserved0,
+    reserved1,
+    reserved2
+  )
+}

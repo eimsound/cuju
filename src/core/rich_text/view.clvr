@@ -1,0 +1,107 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// The `richText` widget.
+
+private const RICH_TEXT_SELECTION_SALT: U64 = 0x7274_5365_6c65_6374u64
+
+impl Ui {
+  /// Renders rich inline text with mixed spans: bold/italic/colored text, inline code pills
+  /// (rounded background + horizontal padding at true ends), clickable focusable hyperlinks,
+  /// and baseline/center/top/bottom aligned inline object slots.
+  /// `selectable` text is selected with the pointer or Ctrl+A and copied with Ctrl+C; an inline
+  /// object copies its `alternativeText`.
+  fun richText(
+    &mut this,
+    id: String,
+    spans: &Buf<RichTextSpan>,
+    maxWidth: F32 = 0.0f32,
+    fontSize: F32 = 14.0f32,
+    textColor: U32 = 0u32,
+    linkColor: U32 = 0u32,
+    lineHeightRatio: F32 = 1.4f32,
+    selectable: Bool = false
+  ): RichTextResult {
+    val nodeId = childId(id)
+    val scale = fontScale()
+    val defaultSize = scaledFontSize(fontSize)
+    val effectiveMaxWidth =
+      if (maxWidth > 0.0f32) { maxWidth } else { f32Max(32.0f32, availableWidth()) }
+    val layout = richTextLayoutCompute(
+      spans,
+      effectiveMaxWidth,
+      fontSize,
+      lineHeightRatio,
+      scale,
+      this.boldAdvances.share(),
+      this.regularAdvances.share()
+    )
+    val baseDirection = rtResolveDir(this.st.isRtl, layout.plainText.utf8)
+    val isRtlLine = baseDirection == BidiDirection.Rtl
+    val boxWidth = rtTextBoxWidth(isRtlLine, effectiveMaxWidth, layout.width)
+    val boxHeight = f32Max(defaultSize, layout.height)
+    val bounds = allocRect(boxWidth, boxHeight)
+    val colors = rtResolveThemeColors(this, textColor, linkColor)
+
+    var selection = rtSelectionNone()
+    if (selectable) {
+      registerFocusable(nodeId, false)
+      val slot = widgetIdMixU64(nodeId, RICH_TEXT_SELECTION_SALT)
+      val before = rtSavedSelection(this, slot)
+      selection = before
+      val box = RtTextBox(bounds, boxWidth, defaultSize, isRtlLine, scale)
+      rtHandleSelection(this, selection, nodeId, spans, layout, box)
+      if (selection != before) { rtSaveSelection(this, slot, selection) }
+    }
+    val shown = rtSelectionSpan(selection, selectable)
+
+    var links = rtLinkStateNew()
+
+    val spanStart = beginSceneSpan()
+    val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
+    val frame = RtPaintFrame(
+      nodeId,
+      bounds,
+      defaultSize,
+      colors,
+      shown.offset,
+      shown.offset +% shown.length,
+      baseDirection,
+      scale
+    )
+    val result = rtPaintLayoutAndInteract(this, frame, spans, layout, links)
+    if (paintOpened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+
+    val propertiesHash =
+      widgetIdMixBytes(nodeId, layout.plainText.utf8) ^ (shown.offset << 16u64) ^ shown.length ^
+      (if (isRtlLine) { 0x5254_4cu64 } else { 0u64 })
+    val appearanceHash = (colors.textPrimary.toU64() << 32u64) ^ colors.linkDefault.toU64()
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Text,
+      NODE_FLAG_VISIBLE |
+        (if (selectable) { NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE } else { 0u32 }),
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      span.quadStart
+    )
+    recordChildMeta(arenaIndex, span)
+    pushA11yNode(
+      nodeId,
+      A11yRole.Label,
+      if (selectable) { A11Y_FLAG_FOCUSABLE } else { 0u32 },
+      bounds,
+      id,
+      layout.plainText.share()
+    )
+    rtEmitLinkArenaAndA11yNodes(this, links)
+    result
+  }
+}

@@ -1,0 +1,117 @@
+package cuju
+
+// Bidi_Class property table (UAX #9).
+
+@derive(Eq, Show)
+enum BidiClass {
+  L,
+  R,
+  Al,
+  En,
+  Es,
+  Et,
+  An,
+  Cs,
+  Nsm,
+  Bn,
+  B,
+  S,
+  Ws,
+  On,
+  Lri,
+  Rli,
+  Fsi,
+  Pdi,
+  Lre,
+  Rle,
+  Lro,
+  Rlo,
+  Pdf
+}
+
+@noabort
+fun unicodeBidiClass(codepoint: U32): BidiClass {
+  // Explicit bidi formatting controls
+  if (codepoint == 0x200eu32) { return BidiClass.L }
+  if (codepoint == 0x200fu32) { return BidiClass.R }
+  if (codepoint == 0x061cu32) { return BidiClass.Al }
+  if (codepoint == 0x202au32) { return BidiClass.Lre }
+  if (codepoint == 0x202bu32) { return BidiClass.Rle }
+  if (codepoint == 0x202cu32) { return BidiClass.Pdf }
+  if (codepoint == 0x202du32) { return BidiClass.Lro }
+  if (codepoint == 0x202eu32) { return BidiClass.Rlo }
+  if (codepoint == 0x2066u32) { return BidiClass.Lri }
+  if (codepoint == 0x2067u32) { return BidiClass.Rli }
+  if (codepoint == 0x2068u32) { return BidiClass.Fsi }
+  if (codepoint == 0x2069u32) { return BidiClass.Pdi }
+
+  // Separators & whitespace
+  if (codepoint == 0x000au32 || codepoint == 0x000du32 || codepoint == 0x0085u32 || codepoint == 0x2029u32) {
+    return BidiClass.B
+  }
+  if (codepoint == 0x0009u32 || codepoint == 0x000bu32 || codepoint == 0x001fu32) { return BidiClass.S }
+  if (
+    codepoint == 0x0020u32 || codepoint == 0x000cu32 ||
+      (codepoint >= 0x2000u32 && codepoint <= 0x200au32) ||
+      codepoint == 0x2028u32 || codepoint == 0x3000u32
+  ) {
+    return BidiClass.Ws
+  }
+  if (
+    codepoint == 0x200bu32 || codepoint == 0x200cu32 || codepoint == 0x200du32 ||
+      codepoint == 0x2060u32 || codepoint == 0xfeffu32 || codepoint == 0x00adu32
+  ) {
+    return BidiClass.Bn
+  }
+
+  // Nonspacing marks
+  if (unicodeIsCombiningMark(codepoint)) { return BidiClass.Nsm }
+
+  // Numbers & numeric punctuation
+  if ((codepoint >= 0x0030u32 && codepoint <= 0x0039u32) || (codepoint >= 0x06f0u32 && codepoint <= 0x06f9u32)) {
+    return BidiClass.En
+  }
+  if (codepoint >= 0x0660u32 && codepoint <= 0x0669u32) { return BidiClass.An }
+  if (codepoint == 0x002bu32 || codepoint == 0x002du32) { return BidiClass.Es }
+  if (
+    codepoint == 0x0023u32 || codepoint == 0x0024u32 || codepoint == 0x0025u32 ||
+      codepoint == 0x00b0u32 || codepoint == 0x20acu32
+  ) {
+    return BidiClass.Et
+  }
+  if (
+    codepoint == 0x002cu32 || codepoint == 0x002eu32 || codepoint == 0x002fu32 ||
+      codepoint == 0x003au32 || codepoint == 0x00a0u32 || codepoint == 0x060cu32
+  ) {
+    return BidiClass.Cs
+  }
+
+  // Hebrew -> R
+  if ((codepoint >= 0x0590u32 && codepoint <= 0x05ffu32) || (codepoint >= 0xfb1du32 && codepoint <= 0xfb4fu32)) {
+    return BidiClass.R
+  }
+  // Arabic -> AL
+  if (
+    (codepoint >= 0x0600u32 && codepoint <= 0x06ffu32) ||
+      (codepoint >= 0x0750u32 && codepoint <= 0x077fu32) ||
+      (codepoint >= 0x08a0u32 && codepoint <= 0x08ffu32) ||
+      (codepoint >= 0xfb50u32 && codepoint <= 0xfdffu32) ||
+      (codepoint >= 0xfe70u32 && codepoint <= 0xfeffu32)
+  ) {
+    return BidiClass.Al
+  }
+
+  // Strong LTR scripts: Latin, Greek, Cyrillic, CJK, Kana, Hangul
+  if (
+    (codepoint >= 0x0041u32 && codepoint <= 0x005au32) ||
+      (codepoint >= 0x0061u32 && codepoint <= 0x007au32) ||
+      (codepoint >= 0x00c0u32 && codepoint <= 0x02afu32) ||
+      (codepoint >= 0x0370u32 && codepoint <= 0x052fu32) ||
+      (codepoint >= 0x0900u32 && codepoint <= 0x1fffu32) ||
+      unicodeIsCjkOrIdeograph(codepoint)
+  ) {
+    return BidiClass.L
+  }
+
+  BidiClass.On
+}

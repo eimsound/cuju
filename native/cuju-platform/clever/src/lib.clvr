@@ -1,0 +1,183 @@
+package cuju.platform
+
+// Exported C/Rust FFI boundary for `cuju-platform`'s pure CleverLang algorithms.
+// All `F32` values cross the ABI as `U32` IEEE-754 bit patterns, and all FFI records are
+// declared locally in this entry file with `U32`-only fields (zero padding) so
+// `clever rust --trap=return` emits unqualified `pub struct ...` definitions directly.
+
+/// Plain U32-only state of a single 2D shelf-packed atlas page (zero-padding C ABI).
+@derive(Eq)
+data AtlasShelfState(
+  val width: U32,
+  val height: U32,
+  val cursorX: U32,
+  val cursorY: U32,
+  val rowHeight: U32
+)
+
+/// Result of attempting to pack a `(w, h)` glyph into an `AtlasShelfState`.
+/// When `ok == 1`, `(x, y)` is the allocated top-left texel coordinate and `next*` is the updated state.
+/// When `ok == 0`, the page is full and the caller should keep the previous state unchanged.
+@derive(Eq)
+data AtlasAllocResult(
+  val ok: U32,
+  val x: U32,
+  val y: U32,
+  val nextCursorX: U32,
+  val nextCursorY: U32,
+  val nextRowHeight: U32
+)
+
+/// Planned dimensions for a newly created atlas page (`ok == 0` when glyph exceeds `maxTextureSize`).
+@derive(Eq)
+data AtlasPageDims(val ok: U32, val pageWidth: U32, val pageHeight: U32)
+
+/// Normalized `[u0, v0, u1, v1]` UV coordinates packed as IEEE-754 `F32` bit patterns.
+@derive(Eq)
+data AtlasUvBits(val u0Bits: U32, val v0Bits: U32, val u1Bits: U32, val v1Bits: U32)
+
+/// Quantized half-pixel font size (`quantizedHalfPixels` in half-pixels, `sizePixelBits` as `F32` bit pattern).
+@derive(Eq)
+data QuantizedFontSize(val quantizedHalfPixels: U32, val sizePixelBits: U32)
+
+/// Plain U32-only mirror of `cuju_platform::DamageRect` (`x`/`y` stored as two's-complement `U32` bits).
+@derive(Eq)
+data DamageRectBits(val xBits: U32, val yBits: U32, val width: U32, val height: U32)
+
+export fun cuju_platform_fnv1a64(bytes: &Slice<U8>): U64 = fnv1a64Impl(bytes)
+
+export fun cuju_platform_asset_id_from_path(path: &Slice<U8>): U32 = assetIdFromPathImpl(path)
+
+export fun cuju_platform_asset_kind_from_path(path: &Slice<U8>): U32 = assetKindFromPathImpl(path)
+
+export fun cuju_platform_validate_asset_path(path: &Slice<U8>): U32 =
+  validateLogicalAssetPathImpl(path)
+
+export fun cuju_platform_normalize_primary_shortcut(
+  abstractModifiers: U32,
+  platformKind: U32
+): U32 = normalizePrimaryShortcutImpl(abstractModifiers, platformKind)
+
+export fun cuju_platform_shortcut_matches(
+  chordKeyCode: U32,
+  abstractModifiers: U32,
+  eventKeyCode: U32,
+  eventModifiers: U32,
+  platformKind: U32
+): U32 =
+  shortcutMatchesImpl(
+    chordKeyCode,
+    abstractModifiers,
+    eventKeyCode,
+    eventModifiers,
+    platformKind
+  )
+
+export fun cuju_platform_atlas_page_init(width: U32, height: U32): AtlasShelfState =
+  atlasPageInitImpl(width, height)
+
+export fun cuju_platform_atlas_page_reset(state: AtlasShelfState): AtlasShelfState =
+  atlasPageResetImpl(state)
+
+export fun cuju_platform_atlas_page_try_alloc(
+  state: AtlasShelfState,
+  width: U32,
+  height: U32
+): AtlasAllocResult = atlasPageTryAllocImpl(state, width, height)
+
+export fun cuju_platform_atlas_plan_page_size(
+  defaultPageSize: U32,
+  maxTextureSize: U32,
+  width: U32,
+  height: U32
+): AtlasPageDims = atlasPlanPageSizeImpl(defaultPageSize, maxTextureSize, width, height)
+
+export fun cuju_platform_atlas_glyph_uv(
+  x: U32,
+  y: U32,
+  width: U32,
+  height: U32,
+  pageWidth: U32,
+  pageHeight: U32
+): AtlasUvBits = atlasGlyphUvImpl(x, y, width, height, pageWidth, pageHeight)
+
+export fun cuju_platform_quantize_size_px(sizePixelBits: U32): QuantizedFontSize =
+  quantizeSizePxImpl(sizePixelBits)
+
+export fun cuju_platform_premultiply_rgba8(source: &Slice<U8>, destination: &mut Slice<U8>): U32 =
+  premultiplyRgba8Impl(source, destination)
+
+export fun cuju_platform_decode_codepoint(rawBits: U32): U32 = decodeCodepointImpl(rawBits)
+
+export fun cuju_platform_compute_baseline_y(
+  originYBits: U32,
+  emHeightBits: U32,
+  sizePixelBits: U32,
+  capHeightBits: U32,
+  ascentBits: U32,
+  scaleBits: U32,
+  translateYBits: U32
+): U32 =
+  computeBaselineYImpl(
+    originYBits,
+    emHeightBits,
+    sizePixelBits,
+    capHeightBits,
+    ascentBits,
+    scaleBits,
+    translateYBits
+  )
+
+export fun cuju_platform_expand_overlapping_damage(
+  damageRectangles: &mut Slice<DamageRectBits>,
+  virtualLeftBits: U32,
+  virtualTopBits: U32,
+  virtualRightBits: U32,
+  virtualBottomBits: U32,
+  resolvedLeftBits: U32,
+  resolvedTopBits: U32,
+  resolvedRightBits: U32,
+  resolvedBottomBits: U32
+): U32 =
+  expandOverlappingDamageImpl(
+    damageRectangles,
+    virtualLeftBits,
+    virtualTopBits,
+    virtualRightBits,
+    virtualBottomBits,
+    resolvedLeftBits,
+    resolvedTopBits,
+    resolvedRightBits,
+    resolvedBottomBits
+  )
+
+test "cuju-platform FFI exports smoke" {
+  val path = b"icons/logo.svg"
+  check(cuju_platform_fnv1a64(path.sub(0u64, path.len)) == fnv1a64Impl(path.sub(0u64, path.len)))
+  check(cuju_platform_asset_id_from_path(path.sub(0u64, path.len)) == 4_158_276_011u32)
+  check(cuju_platform_asset_kind_from_path(path.sub(0u64, path.len)) == ASSET_KIND_SVG)
+  check(cuju_platform_normalize_primary_shortcut(SHORTCUT_PRIMARY, PLATFORM_MACOS) == MOD_META)
+  check(
+    cuju_platform_shortcut_matches(80u32, SHORTCUT_PRIMARY, 80u32, MOD_META, PLATFORM_MACOS) == 1u32
+  )
+  val page = cuju_platform_atlas_page_init(32u32, 32u32)
+  val allocation = cuju_platform_atlas_page_try_alloc(page, 10u32, 12u32)
+  check(allocation.ok == 1u32 && allocation.x == 1u32 && allocation.y == 1u32)
+  val dimensions = cuju_platform_atlas_plan_page_size(1024u32, 2048u32, 10u32, 12u32)
+  check(dimensions == AtlasPageDims(1u32, 1024u32, 1024u32))
+  val uvBounds = cuju_platform_atlas_glyph_uv(0u32, 0u32, 16u32, 16u32, 32u32, 32u32)
+  check(uvBounds.u1Bits == (0.5f32).toBits() && uvBounds.v1Bits == (0.5f32).toBits())
+  val quantized = cuju_platform_quantize_size_px((16.0f32).toBits())
+  check(quantized.quantizedHalfPixels == 32u32 && quantized.sizePixelBits == (16.0f32).toBits())
+  check(cuju_platform_decode_codepoint((65.0f32).toBits()) == 65u32)
+  val baseline = cuju_platform_compute_baseline_y(
+    (10.0f32).toBits(),
+    (20.0f32).toBits(),
+    (14.0f32).toBits(),
+    (10.0f32).toBits(),
+    (14.0f32).toBits(),
+    (1.0f32).toBits(),
+    (0.0f32).toBits()
+  )
+  check(baseline == (25.0f32).toBits())
+}

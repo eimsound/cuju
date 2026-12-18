@@ -1,0 +1,705 @@
+package cuju
+
+import std.*
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Frame queries, focus and change requests, and environment switches on Ui.
+
+@noabort
+internal fun uiMixEnvironmentEpoch(base: U64, mixHash: U64): U64 {
+  val mixedHash = widgetIdMixU64(base, mixHash)
+  if (mixedHash == base) { base +% 1u64 } else { mixedHash }
+}
+
+@noabort
+internal fun uiNextVersionU32(current: U32): U32 {
+  val nextVersion = current +% 1u32
+  if (nextVersion == 0u32) { 1u32 } else { nextVersion }
+}
+
+impl Ui {
+  fun isGpuMode(&this): Bool = this.st.renderMode == RenderMode.GpuScene
+
+  fun isPaintSinkMode(&this): Bool = this.st.renderMode == RenderMode.PaintSink
+
+  /// Whether this render target delegates text editing to native host text fields.
+  fun usesNativeTextFields(&this): Bool = isPaintSinkMode()
+
+  /// Snaps `bounds` to the active render target's device pixel grid (a no-op in PaintSink mode).
+  fun snapRect(&this, bounds: Rect): Rect = uiSnapRect(this, bounds)
+
+  fun isRtl(&this): Bool = this.st.isRtl
+
+  fun themeMode(&this): ThemeMode = this.st.themeMode
+
+  fun accentRgba8(&this): U32 = this.st.accentRgba8
+
+  fun frameId(&this): U64 = this.st.environment.frameId
+
+  fun themeEpoch(&this): U32 = this.st.themeEpoch
+
+  fun envEpoch(&this): U64 = this.st.environmentEpoch
+
+  fun localeVersion(&this): U32 = this.st.localeVersion
+
+  fun pointerX(&this): F32 = this.st.pointerX
+
+  fun pointerY(&this): F32 = this.st.pointerY
+
+  fun pointerPos(&this): Point = Point(this.st.pointerX, this.st.pointerY)
+
+  fun pointerButtons(&this): U32 = this.st.pointerButtons
+
+  fun openPopupId(&this): U64 = this.st.openPopupId
+
+  fun prevOpenPopupId(&this): U64 = this.st.previousOpenPopupId
+
+  /// Clears the currently tracked open popup id (`0`) on `UiState`.
+  fun clearOpenPopup(&mut this) {
+    uiPutOpenPopup(this.st, 0u64)
+  }
+
+  fun hoveredId(&this): U64 = this.st.hoveredId
+
+  fun activeId(&this): U64 = this.st.activeId
+
+  fun focusedId(&this): U64 = this.st.focusedId
+
+  fun prevFocusedId(&this): U64 = this.st.previousFocusedId
+
+  fun windowFocused(&this): Bool = this.st.windowFocused
+
+  fun keyConsumed(&this): Bool = this.st.keyConsumed
+
+  fun pointerConsumed(&this): Bool = this.st.pointerConsumed
+
+  fun scrollConsumed(&this): Bool = this.st.scrollConsumed
+
+  fun currentScale(&this): F32 = validScale(this.scene.scale)
+
+  fun viewportWidth(&this): F32 = this.scene.viewportW
+
+  fun viewportHeight(&this): F32 = this.scene.viewportH
+
+  fun hasPrevNode(&this, nodeId: U64): Bool =
+    arenaFindByNodeId(this.previousArena, nodeId) != NODE_NONE
+
+  fun hasNode(&this, nodeId: U64): Bool = arenaFindByNodeId(this.arena, nodeId) != NODE_NONE
+
+  fun arenaNodeCount(&this): U64 = this.arena.nodes.len
+
+  fun lastArenaIndex(&this): U32 =
+    if (this.arena.nodes.len > 0u64) {
+      (this.arena.nodes.len - 1u64).truncU32()
+    } else {
+      NODE_NONE
+    }
+
+  /// Whether the innermost active container was given an explicit height.
+  fun hasExplicitParentHeight(&this): Bool {
+    if (this.containerStack.len == 0u64) { return false }
+    val topOption = this.containerStack.get(this.containerStack.len - 1u64)
+    topOption != null && topOption.explicitHeight > 0.0f32
+  }
+
+  /// Size recorded for the most recently closed child of the innermost active container, or `null`
+  /// when no container or child size is present.
+  fun lastMeasuredChildSize(&this): Size? {
+    if (this.containerStack.len == 0u64) { return null }
+    val top = this.containerStack[this.containerStack.len - 1u64].share()
+    if (top.childSizes.len == 0u64) { return null }
+    Some(top.childSizes[top.childSizes.len - 1u64])
+  }
+
+  /// Updates the properties and appearance hashes of an already-pushed arena node at `index`.
+  fun setArenaNodeHashes(&mut this, index: U32, propertiesHash: U64, appearanceHash: U64) {
+    val nodePosition = index.toU64()
+    if (index != NODE_NONE && nodePosition < this.arena.nodes.len) {
+      val current = this.arena.nodes[nodePosition]
+      this.arena.nodes[nodePosition] =
+        current.copy(propsHash = propertiesHash, appearanceHash = appearanceHash)
+    }
+  }
+
+  /// Marks the currently active container arena node as interactive and attaches `semanticTag`
+  /// to its `propsHash` (used by hit-testable wrappers such as drag sources and drop targets).
+  fun markCurrentContainerInteractive(&mut this, semanticTag: U64) {
+    val index = currentArenaParent()
+    val nodePosition = index.toU64()
+    if (index != NODE_NONE && nodePosition < this.arena.nodes.len) {
+      val current = this.arena.nodes[nodePosition]
+      this.arena.nodes[nodePosition] =
+        current.copy(flags = current.flags | NODE_FLAG_INTERACTIVE, propsHash = semanticTag)
+    }
+  }
+
+  /// Whether assistive technology targeted `nodeId` with `action` on this frame.
+  fun hasA11yAction(&this, nodeId: U64, action: A11yAction): Bool =
+    this.input.hasA11yAction && this.input.a11yTargetId == nodeId && this.input.a11yAction == action
+
+  /// Returns `Some(1)` for `A11yAction.Increment`, `Some(-1)` for `A11yAction.Decrement`, or
+  /// `null` when neither step action targets `nodeId` this frame.
+  fun a11yStepDirection(&this, nodeId: U64): I32? =
+    if (hasA11yAction(nodeId, A11yAction.Increment)) {
+      Some(1i32)
+    } else if (hasA11yAction(nodeId, A11yAction.Decrement)) {
+      Some(-1i32)
+    } else {
+      null
+    }
+
+  /// Returns the finite numeric payload carried by `A11yAction.SetValue` targeting `nodeId`, or
+  /// `null` when no valid numeric `SetValue` action targets `nodeId` this frame.
+  fun a11yNumericValue(&this, nodeId: U64): F32? {
+    if (!hasA11yAction(nodeId, A11yAction.SetValue)) { return null }
+    val parsed = parseF32In(this.input.a11yValue, 0u64, this.input.a11yValue.len)
+    when (parsed) {
+      is Ok -> if (f32IsFinite(parsed.value)) { Some(parsed.value) } else { null }
+      is Err -> null
+    }
+  }
+
+  fun prevNodeBounds(&this, nodeId: U64): Rect? {
+    val index = arenaFindByNodeId(this.previousArena, nodeId)
+    if (index == NODE_NONE || index.toU64() >= this.previousArena.nodes.len) { return null }
+    Some(rectFromBits(this.previousArena.nodes[index.toU64()].boundsBits))
+  }
+
+  fun nodeBounds(&this, nodeId: U64): Rect? {
+    val index = arenaFindByNodeId(this.arena, nodeId)
+    if (index == NODE_NONE || index.toU64() >= this.arena.nodes.len) { return null }
+    Some(rectFromBits(this.arena.nodes[index.toU64()].boundsBits))
+  }
+
+  fun currentId(&this): U64 = idStackCurrent(this.idStack)
+
+  fun childId(&this, tag: &String): U64 = widgetIdMixTag(idStackCurrent(this.idStack), tag)
+
+  fun isHovered(&this, nodeId: U64): Bool = this.st.hoveredId == nodeId
+
+  fun isActive(&this, nodeId: U64): Bool = this.st.activeId == nodeId
+
+  fun isFocused(&this, nodeId: U64): Bool = this.st.focusedId == nodeId
+
+  fun isFocusVisible(&this, nodeId: U64): Bool =
+    this.st.windowFocused && this.st.focusVisible && this.st.focusedId == nodeId
+
+  fun isAnyFocusVisible(&this): Bool =
+    this.st.windowFocused && this.st.focusVisible && this.st.focusedId != 0u64
+
+  /// Whether a Space or Enter that nothing has used yet presses the focused control. With Ctrl, Alt
+  /// or Meta held it is a command instead.
+  fun activationKeyPressed(&this): Bool =
+    this.input.keyDown && !this.st.keyConsumed &&
+    !hasCommandModifier(this.input.keyDownModifiers) &&
+    (this.input.keyDownCode == KEY_SPACE || this.input.keyDownCode == KEY_ENTER)
+
+  fun lastInputWasKeyboard(&this): Bool = this.st.lastInputWasKeyboard
+
+  fun requestNextFrame(&mut this, delayMilliseconds: U64) {
+    val next = animMinNextFrameDelay(this.st.nextFrameDelayMilliseconds, delayMilliseconds)
+    if (next != this.st.nextFrameDelayMilliseconds) {
+      uiPutFrameDelay(this.st, next)
+    }
+  }
+
+  fun requestAnimationFrame(&mut this) {
+    requestNextFrame(0u64)
+  }
+
+  fun timestampMs(&this): U64 = this.input.timestampMilliseconds
+
+  fun dtMs(&this): U64 = this.st.deltaMilliseconds
+
+  fun dtSec(&this): F32 = this.st.deltaMilliseconds.toF32() / 1000.0f32
+
+  fun reducedMotion(&this): Bool = this.st.reducedMotion
+
+  fun setReducedMotion(&mut this, reducedMotion: Bool) {
+    if (this.st.reducedMotion != reducedMotion) {
+      uiSetState(this, this.st.copy(reducedMotion = reducedMotion, hasChanges = true))
+    }
+  }
+
+  // Reduced-motion setting the host reported, whatever the app set with `setReducedMotion`.
+  fun systemReducedMotion(&this): Bool = this.st.systemReducedMotion
+
+  // Accent colour the host reported, whatever the app uses; 0 when the host has none.
+  fun systemAccentRgba8(&this): U32 = this.st.systemAccentRgba8
+
+  fun scrollBarMode(&this): ScrollBarMode = this.st.scrollBarMode
+
+  fun setScrollBarMode(&mut this, mode: ScrollBarMode) {
+    if (this.st.scrollBarMode != mode) {
+      val disabledConfiguration =
+        RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+      uiSetState(
+        this,
+        this.st.copy(
+          scrollBarMode = mode,
+          environmentEpoch = this.st.environmentEpoch +% 1u64,
+          isBoundary = true,
+          retainedConfiguration = disabledConfiguration,
+          hasChanges = true
+        )
+      )
+    }
+  }
+
+  /// Sets the frame clear color only when it differs from the current color; returns true if changed.
+  fun setClearColorIfChanged(&mut this, rgba8: U32): Bool {
+    if (this.st.clearColorRgba8 == rgba8) { return false }
+    uiSetState(this, this.st.copy(clearColorRgba8 = rgba8, hasChanges = true))
+    true
+  }
+
+  fun setClearColor(&mut this, rgba8: U32) {
+    val _ = setClearColorIfChanged(rgba8)
+  }
+
+  fun clearColor(&this): U32 = this.st.clearColorRgba8
+
+  fun registerFocusable(&mut this, nodeId: U64, disabled: Bool) {
+    if (!disabled && nodeId != 0u64) {
+      this.focusOrder.push(nodeId)
+    }
+  }
+
+  fun setFocus(&mut this, nodeId: U64) {
+    val visible = if (nodeId == 0u64) { false } else { this.st.lastInputWasKeyboard }
+    if (this.st.focusedId != nodeId || this.st.focusVisible != visible) {
+      uiPutFocus(this.st, nodeId, visible)
+    }
+  }
+
+  fun requestFocus(&mut this, nodeId: U64) {
+    if (nodeId != 0u64) {
+      uiPutFocus(this.st, nodeId, this.st.lastInputWasKeyboard)
+    }
+  }
+
+  fun requestFocusVisible(&mut this, nodeId: U64) {
+    if (nodeId != 0u64) {
+      uiSetState(
+        this,
+        this.st.copy(
+          focusedId = nodeId,
+          focusVisible = true,
+          lastInputWasKeyboard = true,
+          hasChanges = true
+        )
+      )
+    }
+  }
+
+  fun markMemoHit(&mut this) {
+    uiCountMemoHit(this.st)
+  }
+
+  fun markPatchHit(&mut this) {
+    uiCountPatchHit(this.st)
+  }
+
+  fun markFullRebuild(&mut this) {
+    uiCountFullRebuild(this.st)
+  }
+
+  /// Disables memo and patch reuse for the remainder of the current frame and marks the frame dirty.
+  fun forceFullRebuildThisFrame(&mut this) {
+    markFullRebuild()
+    val disabledConfiguration =
+      RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+    uiSetState(this, this.st.copy(retainedConfiguration = disabledConfiguration, hasChanges = true))
+  }
+
+  /// Records dismissal of `popupId`, clearing `openPopupId` when it lies within `popupId` and
+  /// optionally clearing `activeId`.
+  fun dismissPopupState(&mut this, popupId: U64, clearActive: Bool) {
+    uiSetState(
+      this,
+      this.st.copy(
+        openPopupId =
+          if (isPopupWithin(this.st.openPopupId, popupId)) {
+      0u64
+    } else {
+      this.st.openPopupId
+    },
+        activeId = if (clearActive) { 0u64 } else { this.st.activeId },
+        popupDismissedThisFrame = true,
+        hasChanges = true
+      )
+    )
+  }
+
+  /// Mixes `mixHash` into `environmentEpoch` and marks the frame as changed so memos invalidate.
+  fun advanceEnvironmentEpoch(&mut this, mixHash: U64) {
+    val nextEpoch = uiMixEnvironmentEpoch(this.st.environmentEpoch, mixHash)
+    uiSetState(this, this.st.copy(environmentEpoch = nextEpoch, hasChanges = true))
+  }
+
+  /// Temporarily mixes `mixHash` into `environmentEpoch` for `body`.
+  ///
+  /// Persistence semantics: on exit, `environmentEpoch` is restored to its pre-scope value iff
+  /// `body` left `environmentEpoch` unchanged at the scoped value; if `body` performed a
+  /// persistent environment update (e.g. `putDesignTokenBytes`, `setSystemEnv`, or `setThemeMode`)
+  /// that advanced `environmentEpoch`, the new epoch is retained so downstream memos invalidate.
+  fun withScopedEnvironmentEpoch(&mut this, mixHash: U64, body: once(&mut Ui).() -> Unit) {
+    val savedEnvironmentEpoch = this.st.environmentEpoch
+    val scopedEnvironmentEpoch = uiMixEnvironmentEpoch(savedEnvironmentEpoch, mixHash)
+    uiSetState(this, this.st.copy(environmentEpoch = scopedEnvironmentEpoch))
+    body(this)
+    if (this.st.environmentEpoch == scopedEnvironmentEpoch) {
+      uiSetState(this, this.st.copy(environmentEpoch = savedEnvironmentEpoch))
+    }
+  }
+
+  /// Applies persistent system-environment fields to `UiState`, updating epochs and forcing a
+  /// boundary rebuild when `changed` is true.
+  fun applySystemEnvironment(
+    &mut this,
+    mode: ThemeMode,
+    accentRgba8: U32,
+    reducedMotion: Bool,
+    scale: F32,
+    localeVersion: U32,
+    isRtl: Bool,
+    environmentHash: U64,
+    changed: Bool
+  ) {
+    val nextClear = if (this.st.clearColorRgba8 == defaultClearColorForMode(this.st.themeMode)) {
+      defaultClearColorForMode(mode)
+    } else {
+      this.st.clearColorRgba8
+    }
+    val nextScaleBits = f32ToBits(validScale(scale))
+    val nextFrameEnvironment = this.st.environment.copy(scaleBits = nextScaleBits)
+    val themeFieldsChanged =
+      this.st.themeMode != mode || this.st.accentRgba8 != accentRgba8 ||
+      this.st.reducedMotion != reducedMotion
+    if (changed) {
+      val nextThemeEpoch =
+        if (themeFieldsChanged) { uiNextVersionU32(this.st.themeEpoch) } else { this.st.themeEpoch }
+      val disabledConfiguration =
+        RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+      uiSetState(
+        this,
+        this.st.copy(
+          themeMode = mode,
+          themeEpoch = nextThemeEpoch,
+          clearColorRgba8 = nextClear,
+          accentRgba8 = accentRgba8,
+          reducedMotion = reducedMotion,
+          environment = nextFrameEnvironment,
+          environmentEpoch = uiMixEnvironmentEpoch(this.st.environmentEpoch, environmentHash),
+          retainedConfiguration = disabledConfiguration,
+          isBoundary = true,
+          localeVersion = localeVersion,
+          isRtl = isRtl,
+          hasChanges = true
+        )
+      )
+    } else {
+      uiSetState(
+        this,
+        this.st.copy(
+          themeMode = mode,
+          clearColorRgba8 = nextClear,
+          accentRgba8 = accentRgba8,
+          reducedMotion = reducedMotion,
+          environment = nextFrameEnvironment,
+          localeVersion = localeVersion,
+          isRtl = isRtl
+        )
+      )
+    }
+  }
+
+  /// Temporarily overrides system-environment fields in `UiState` for `body`, restoring them on
+  /// exit.
+  ///
+  /// Persistence semantics: visual/environment fields (`themeMode`, `themeEpoch`, `accentRgba8`,
+  /// `reducedMotion`, `scale`, `localeVersion`, `isRtl`) are always restored to the enclosing
+  /// scope on exit, while `environmentEpoch` is preserved if `body` performed a persistent epoch
+  /// mutation (such as `putDesignTokenBytes` or `advanceEnvironmentEpoch`) so outer memos do not
+  /// miss the change.
+  fun withScopedSystemEnvironment(
+    &mut this,
+    mode: ThemeMode,
+    accentRgba8: U32,
+    reducedMotion: Bool,
+    scale: F32,
+    localeVersion: U32,
+    isRtl: Bool,
+    environmentHash: U64,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val savedMode = this.st.themeMode
+    val savedThemeEpoch = this.st.themeEpoch
+    val savedAccent = this.st.accentRgba8
+    val savedReduced = this.st.reducedMotion
+    val savedEnvironment = this.st.environment
+    val savedEnvironmentEpoch = this.st.environmentEpoch
+    val savedLocale = this.st.localeVersion
+    val savedRtl = this.st.isRtl
+
+    val scopedEnvironmentEpoch = uiMixEnvironmentEpoch(savedEnvironmentEpoch, environmentHash)
+    val rawThemeEpoch = environmentHash.truncU32()
+    val scopedThemeEpoch = if (rawThemeEpoch == 0u32 || rawThemeEpoch == savedThemeEpoch) {
+      uiNextVersionU32(savedThemeEpoch)
+    } else {
+      rawThemeEpoch
+    }
+
+    uiSetState(
+      this,
+      this.st.copy(
+        themeMode = mode,
+        themeEpoch = scopedThemeEpoch,
+        accentRgba8 = accentRgba8,
+        reducedMotion = reducedMotion,
+        environment = savedEnvironment.copy(scaleBits = f32ToBits(validScale(scale))),
+        environmentEpoch = scopedEnvironmentEpoch,
+        localeVersion = localeVersion,
+        isRtl = isRtl
+      )
+    )
+
+    body(this)
+
+    val restoredEnvironmentEpoch =
+      if (this.st.environmentEpoch == scopedEnvironmentEpoch) {
+        savedEnvironmentEpoch
+      } else {
+        this.st.environmentEpoch
+      }
+    uiSetState(
+      this,
+      this.st.copy(
+        themeMode = savedMode,
+        themeEpoch = savedThemeEpoch,
+        accentRgba8 = savedAccent,
+        reducedMotion = savedReduced,
+        environment = savedEnvironment,
+        environmentEpoch = restoredEnvironmentEpoch,
+        localeVersion = savedLocale,
+        isRtl = savedRtl
+      )
+    )
+  }
+
+  fun markKeyConsumed(&mut this) {
+    uiPutKeyConsumed(this.st)
+  }
+
+  fun markPointerConsumed(&mut this) {
+    uiPutPointerConsumed(this.st)
+  }
+
+  fun markScrollConsumed(&mut this) {
+    uiPutScrollConsumed(this.st)
+  }
+
+  /// Pure read of whether a widget has claimed the platform IME during the current frame.
+  fun isImeActive(&this): Bool = this.st.imeActiveThisFrame
+
+  fun claimIme(&mut this, rectangle: Rect) {
+    uiSetState(this, this.st.copy(imeActiveThisFrame = true, imeRectangleThisFrame = rectangle))
+  }
+
+  /// Something changed that this frame may have shown already, so another frame follows.
+  fun markChanged(&mut this) {
+    uiPutChanged(this.st)
+  }
+
+  fun setClipboard(&mut this, text: String) {
+    uiSetClipboardText(this, text)
+  }
+
+  fun emitPlatformCmd(&mut this, command: &PlatformCmd) {
+    when (command) {
+      is PlatformCmd.SetCursor -> {
+        uiPutCursor(this.st, command.shape)
+        if (command.shape != CursorShape.Default) {
+          uiCountLivePart(this.st)
+        }
+      }
+      else -> {}
+    }
+    val userScale = globalScale()
+    if (userScale == 1.0f32) {
+      encodePlatformCmd(this.platformCommands, command)
+      return
+    }
+    when (command) {
+      is PlatformCmd.SetImeEnabled -> {
+        if (command.enabled != 0u32) {
+          val scaled = PlatformCmd.SetImeEnabled(
+            command.enabled,
+            command.x * userScale,
+            command.y * userScale,
+            command.width * userScale,
+            command.height * userScale
+          )
+          encodePlatformCmd(this.platformCommands, scaled)
+        } else {
+          encodePlatformCmd(this.platformCommands, command)
+        }
+      }
+      is PlatformCmd.OpenPopup -> {
+        val anchor = command.anchor
+        val scaledAnchor = Rect(
+          anchor.x * userScale,
+          anchor.y * userScale,
+          anchor.width * userScale,
+          anchor.height * userScale
+        )
+        val scaled = PlatformCmd.OpenPopup(
+          command.popupId,
+          scaledAnchor,
+          command.width * userScale,
+          command.height * userScale,
+          command.placement
+        )
+        encodePlatformCmd(this.platformCommands, scaled)
+      }
+      else -> encodePlatformCmd(this.platformCommands, command)
+    }
+  }
+
+  fun globalScale(&this): F32 = validUserScale(bitsToF32(this.st.userScaleBits))
+
+  fun effectiveScale(&this): F32 = validScale(bitsToF32(this.st.environment.scaleBits))
+
+  fun setGlobalScale(&mut this, scale: F32) {
+    val nextBits = f32ToBits(validUserScale(scale))
+    if (nextBits != this.st.pendingUserScaleBits) {
+      uiSetState(
+        this,
+        this.st.copy(
+          pendingUserScaleBits = nextBits,
+          hasChanges = true
+        )
+      )
+      if (nextBits != this.st.userScaleBits) {
+        requestNextFrame(0u64)
+      }
+    }
+  }
+
+  fun setThemeMode(&mut this, mode: ThemeMode) {
+    if (this.st.themeMode != mode) {
+      val disabledConfiguration =
+        RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+      val nextClear = if (this.st.clearColorRgba8 == defaultClearColorForMode(this.st.themeMode)) {
+        defaultClearColorForMode(mode)
+      } else {
+        this.st.clearColorRgba8
+      }
+      uiSetState(
+        this,
+        this.st.copy(
+          themeMode = mode,
+          themeEpoch = this.st.themeEpoch +% 1u32,
+          clearColorRgba8 = nextClear,
+          environmentEpoch = this.st.environmentEpoch +% 1u64,
+          isBoundary = true,
+          retainedConfiguration = disabledConfiguration,
+          hasChanges = true
+        )
+      )
+    }
+  }
+
+  fun setRtl(&mut this, rtl: Bool) {
+    if (this.st.isRtl != rtl) {
+      val disabledConfiguration =
+        RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+      uiSetState(
+        this,
+        this.st.copy(
+          isRtl = rtl,
+          environmentEpoch = this.st.environmentEpoch +% 1u64,
+          isBoundary = true,
+          retainedConfiguration = disabledConfiguration,
+          hasChanges = true
+        )
+      )
+    }
+  }
+
+  fun setLocaleVersion(&mut this, version: U32) {
+    if (this.st.localeVersion != version) {
+      val disabledConfiguration =
+        RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+      uiSetState(
+        this,
+        this.st.copy(
+          localeVersion = version,
+          environmentEpoch = this.st.environmentEpoch +% 1u64,
+          isBoundary = true,
+          retainedConfiguration = disabledConfiguration,
+          hasChanges = true
+        )
+      )
+    }
+  }
+
+  fun fontFamily(&this): String = this.fontFamily.share()
+
+  fun monoFontFamily(&this): String = this.monospaceFontFamily.share()
+
+  fun fontScale(&this): F32 = validFontScale(bitsToF32(this.st.fontScaleBits))
+
+  fun scaledFontSize(&this, fontSize: F32): F32 {
+    val base =
+      if (f32IsFinite(fontSize) && fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+    val scale = fontScale()
+    if (scale == 1.0f32) { base } else { base * scale }
+  }
+
+  fun setFontConfig(
+    &mut this,
+    family: String = "",
+    monospaceFamily: String = "",
+    fontScale: F32 = 1.0f32
+  ) {
+    val nextScaleBits = f32ToBits(validFontScale(fontScale))
+    val familyChanged =
+      this.fontFamily.utf8 != family.utf8 || this.monospaceFontFamily.utf8 != monospaceFamily.utf8
+    val scaleChanged = this.st.fontScaleBits != nextScaleBits
+    val needsSynchronization = !this.st.fontConfigurationSynchronized
+    if (!familyChanged && !scaleChanged && !needsSynchronization) { return }
+    if (familyChanged || needsSynchronization) {
+      val familyBytes = family.utf8
+      val monospaceBytes = monospaceFamily.utf8
+      if (familyChanged) {
+        uiSetFontFamily(this, family)
+        uiSetMonoFontFamily(this, monospaceFamily)
+      }
+      emitPlatformCmd(PlatformCmd.SetFontConfig(familyBytes, monospaceBytes))
+    }
+    if (!familyChanged && !scaleChanged) {
+      uiSetState(this, this.st.copy(fontConfigurationSynchronized = true, hasChanges = true))
+      return
+    }
+    val disabledConfiguration =
+      RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+    uiSetState(
+      this,
+      this.st.copy(
+        fontScaleBits = nextScaleBits,
+        fontEpoch = this.st.fontEpoch +% 1u32,
+        fontConfigurationSynchronized = true,
+        environmentEpoch = this.st.environmentEpoch +% 1u64,
+        isBoundary = true,
+        retainedConfiguration = disabledConfiguration,
+        hasChanges = true
+      )
+    )
+    requestNextFrame(0u64)
+  }
+}

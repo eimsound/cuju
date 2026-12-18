@@ -1,0 +1,131 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Section of `controlsSmoke`: the wheel over a virtualized list inside a scroll view.
+
+private enum NlKind {
+  Uniform,
+  Lazy
+}
+
+// The app over several frames. `x` and `y` are the scroll view's offset.
+private data NlRun(
+  val runtime: UiRuntime,
+  val kind: NlKind,
+  val lazy: LazyListState,
+  val listId: U64 = 0u64,
+  val viewId: U64 = 0u64,
+  val x: F32 = 0.0f32,
+  val y: F32 = 0.0f32,
+  val listY: F32 = 0.0f32
+)
+
+// A 200x100 scroll view at y = 100 around a 160x60 list of 20 rows of 20px, 400px of filler and a
+// bar 500px wide.
+private fun nlFrame(run: &mut NlRun, input: &Bytes) {
+  var runtime = run.runtime.share()
+  var lazy = run.lazy.share()
+  val kind = run.kind
+  var listId = 0u64
+  var viewId = 0u64
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  {
+    val _ =
+      uiStepFast(runtime, input, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+        { val _ = allocRect(200.0f32, 100.0f32) }
+        viewId = childId("view")
+        {
+          val _ = scrollView("view", 200.0f32, 100.0f32, axes = Some(ScrollAxes.Both)) {
+            listId = childId("list")
+            when (kind) {
+              NlKind.Uniform -> {
+                {
+                  val _ = virtualList("list", 20u32, 20.0f32, 160.0f32, 60.0f32) {
+                    { val _ = allocRect(140.0f32, 20.0f32) }
+                  }
+                }
+              }
+              NlKind.Lazy -> {
+                {
+                  val _ = lazyList("list", 20u32, 160.0f32, 60.0f32, lazy) {
+                    { val _ = allocRect(140.0f32, 20.0f32) }
+                  }
+                }
+              }
+            }
+            { val _ = allocRect(500.0f32, 400.0f32) }
+          }
+        }
+      }
+  }
+  val viewRecord = slotTableGet(runtime.slotTable, viewId)
+  val listRecord = slotTableGet(runtime.slotTable, listId)
+  run = NlRun(
+    runtime = runtime,
+    kind = kind,
+    lazy = lazy.share(),
+    listId = listId,
+    viewId = viewId,
+    x =
+      if (viewRecord != null) { readF32Bits(viewRecord.payload, 8u64) ?: -1.0f32 } else { -1.0f32 },
+    y =
+      if (viewRecord != null) { readF32Bits(viewRecord.payload, 0u64) ?: -1.0f32 } else { -1.0f32 },
+    listY = when (kind) {
+    NlKind.Uniform ->
+      if (listRecord != null) { readF32Bits(listRecord.payload, 0u64) ?: -1.0f32 } else { -1.0f32 }
+    NlKind.Lazy -> lazy.scrollY
+  }
+  )
+}
+
+private fun nlWheel(run: &mut NlRun, y: F32, dy: F32, modifiers: U32 = 0u32) {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.Scroll(50.0f32, y, 0.0f32, dy, modifiers))
+  nlFrame(run, events)
+  nlFrame(run, Bytes())
+}
+
+private fun nlAt(run: &NlRun, x: F32, y: F32, listY: F32): Bool =
+  (run.x - x).abs() < 0.01f32 && (run.y - y).abs() < 0.01f32 &&
+  (run.listY - listY).abs() < 0.01f32
+
+private fun nlCheck(kind: NlKind): U32 {
+  var run = NlRun(
+    uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light),
+    kind,
+    lazyListStateNew(20.0f32)
+  )
+  nlFrame(run, Bytes())
+  nlFrame(run, Bytes())
+  nlWheel(run, 130.0f32, 50.0f32)
+  if (!nlAt(run, 0.0f32, 0.0f32, 50.0f32)) { return 1u32 }
+  // Shift turns the wheel sideways, which only the view around the list scrolls.
+  nlWheel(run, 130.0f32, 40.0f32, MOD_SHIFT)
+  if (!nlAt(run, 40.0f32, 0.0f32, 50.0f32)) { return 2u32 }
+  nlWheel(run, 130.0f32, bitsToF32(0x7fc0_0000u32))
+  if (!nlAt(run, 40.0f32, 0.0f32, 50.0f32)) { return 3u32 }
+  nlWheel(run, 130.0f32, 1000.0f32)
+  if (!nlAt(run, 40.0f32, 0.0f32, 340.0f32)) { return 4u32 }
+  // At its end the list hands the wheel over.
+  nlWheel(run, 130.0f32, 30.0f32)
+  if (!nlAt(run, 40.0f32, 30.0f32, 340.0f32)) { return 5u32 }
+  // The part of the list above the view is clipped away.
+  nlWheel(run, 85.0f32, -20.0f32)
+  if (!nlAt(run, 40.0f32, 30.0f32, 340.0f32)) { return 6u32 }
+  nlWheel(run, 120.0f32, -20.0f32)
+  if (!nlAt(run, 40.0f32, 30.0f32, 320.0f32)) { return 7u32 }
+  0u32
+}
+
+internal fun ctrlCheckListsInScrollView(): U32 {
+  val uniform = nlCheck(NlKind.Uniform)
+  if (uniform != 0u32) { return 230u32 + uniform }
+  val lazy = nlCheck(NlKind.Lazy)
+  if (lazy != 0u32) { return 240u32 + lazy }
+  0u32
+}

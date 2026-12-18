@@ -1,0 +1,645 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Wrap and grid smoke: LTR/RTL layout, empty containers and non-finite gaps in both presentation modes.
+
+// Ui.wrap & Ui.grid & Ui.gridTracks layout verification (GPU & PaintSink)
+internal fun uiSmokeWrapGridGpu(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var wrapGridRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var wrapFirst = rectZero()
+  var wrapSecond = rectZero()
+  var wrapThird = rectZero()
+  var gridAvailableFirst = 0.0f32
+  var gridAvailableSecond = 0.0f32
+  var gridFirst = rectZero()
+  var gridSecond = rectZero()
+  var gridThird = rectZero()
+  var gridFourth = rectZero()
+  var gridTrackFirst = rectZero()
+  var gridTrackSecond = rectZero()
+  var gridTrackThird = rectZero()
+  var wrapBoxFirstId = 0u64
+  var wrapBoxSecondId = 0u64
+  val _ = uiStepFast(
+    wrapGridRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    // Wrap: max width 200, hGap=8, rowGap=12 -> [90x20, 90x30] on row 0, [90x15] wraps to row 1 (y=42)
+    wrap(Style(id = "smoke_wrap", gap = 8.0f32, rowGap = 12.0f32, width = 200.0f32)) {
+      wrapFirst = allocRect(90.0f32, 20.0f32)
+      val firstArenaIndex = pushArenaNode(
+        childId("w0"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        wrapFirst,
+        NODE_NONE
+      )
+      recordChildMeta(firstArenaIndex, primitiveSpanEmpty())
+      wrapSecond = allocRect(90.0f32, 30.0f32)
+      val secondArenaIndex = pushArenaNode(
+        childId("w1"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        wrapSecond,
+        NODE_NONE
+      )
+      recordChildMeta(secondArenaIndex, primitiveSpanEmpty())
+      wrapThird = allocRect(90.0f32, 15.0f32)
+      val thirdArenaIndex = pushArenaNode(
+        childId("w2"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        wrapThird,
+        NODE_NONE
+      )
+      recordChildMeta(thirdArenaIndex, primitiveSpanEmpty())
+    }
+    // Wrap with defaulted rowGap (inherits gap=10) + auto-sized box wrapping onto line 2
+    wrap(Style(id = "smoke_wrap_default", gap = 10.0f32, width = 180.0f32)) {
+      box("wb0", Style(width = 100.0f32, height = 24.0f32)) {
+        wrapBoxFirstId = currentId()
+      }
+      box("wb1", Style()) {
+        wrapBoxSecondId = currentId()
+        val _ = allocRect(95.0f32, 20.0f32)
+      }
+    }
+    // Uniform 3-column grid: width=320, colGap=10, rowGap=16 -> cols=[100, 100, 100], offsets=[0, 110, 220]
+    grid(3u32, Style(id = "smoke_grid", gap = 10.0f32, rowGap = 16.0f32, width = 320.0f32)) {
+      gridAvailableFirst = availableWidth()
+      gridFirst = allocRect(gridAvailableFirst, 20.0f32)
+      val firstArenaIndex = pushArenaNode(
+        childId("g0"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridFirst,
+        NODE_NONE
+      )
+      recordChildMeta(firstArenaIndex, primitiveSpanEmpty())
+      gridAvailableSecond = availableWidth()
+      gridSecond = allocRect(gridAvailableSecond, 36.0f32)
+      val secondArenaIndex = pushArenaNode(
+        childId("g1"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridSecond,
+        NODE_NONE
+      )
+      recordChildMeta(secondArenaIndex, primitiveSpanEmpty())
+      gridThird = allocRect(availableWidth(), 24.0f32)
+      val thirdArenaIndex = pushArenaNode(
+        childId("g2"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridThird,
+        NODE_NONE
+      )
+      recordChildMeta(thirdArenaIndex, primitiveSpanEmpty())
+      gridFourth = allocRect(availableWidth(), 28.0f32)
+      val fourthArenaIndex = pushArenaNode(
+        childId("g3"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridFourth,
+        NODE_NONE
+      )
+      recordChildMeta(fourthArenaIndex, primitiveSpanEmpty())
+    }
+    // Custom GridTrack columns: [Fixed(60), Star(1), Star(2)] in width=320, gap=10 -> [60, 80, 160]
+    var tracks = Buf<GridTrack>()
+    tracks.push(gridTrackFixed(60.0f32))
+    tracks.push(gridTrackStar(1.0f32, 0.0f32, f32PosInf()))
+    tracks.push(gridTrackStar(2.0f32, 0.0f32, f32PosInf()))
+    gridTracks(tracks, Style(id = "smoke_grid_tracks", gap = 10.0f32, width = 320.0f32)) {
+      gridTrackFirst = allocRect(availableWidth(), 20.0f32)
+      val firstArenaIndex = pushArenaNode(
+        childId("gt0"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridTrackFirst,
+        NODE_NONE
+      )
+      recordChildMeta(firstArenaIndex, primitiveSpanEmpty())
+      gridTrackSecond = allocRect(availableWidth(), 20.0f32)
+      val secondArenaIndex = pushArenaNode(
+        childId("gt1"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridTrackSecond,
+        NODE_NONE
+      )
+      recordChildMeta(secondArenaIndex, primitiveSpanEmpty())
+      gridTrackThird = allocRect(availableWidth(), 20.0f32)
+      val thirdArenaIndex = pushArenaNode(
+        childId("gt2"),
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE,
+        0u64,
+        0u64,
+        gridTrackThird,
+        NODE_NONE
+      )
+      recordChildMeta(thirdArenaIndex, primitiveSpanEmpty())
+    }
+  }
+  if (
+    wrapFirst.x != 0.0f32 || wrapFirst.y != 0.0f32 || wrapSecond.x != 98.0f32 ||
+      wrapSecond.y != 0.0f32 || wrapThird.x != 0.0f32 || wrapThird.y != 42.0f32
+  ) {
+    return 116u32
+  }
+  // Verify auto-sized box wb1 wrapped onto line 2 (x == wb0.x, y == wb0.y + 24 + 10)
+  val wrapBoxFirstIndex = arenaFindByNodeId(wrapGridRuntime.prevArena, wrapBoxFirstId)
+  val wrapBoxSecondIndex = arenaFindByNodeId(wrapGridRuntime.prevArena, wrapBoxSecondId)
+  if (
+    wrapBoxFirstIndex == NODE_NONE || wrapBoxSecondIndex == NODE_NONE ||
+      wrapBoxFirstIndex.toU64() >= wrapGridRuntime.prevArena.nodes.len ||
+      wrapBoxSecondIndex.toU64() >= wrapGridRuntime.prevArena.nodes.len
+  ) {
+    return 117u32
+  }
+  val wrapBoxFirstRectangle =
+    rectFromBits(wrapGridRuntime.prevArena.nodes[wrapBoxFirstIndex.toU64()].boundsBits)
+  val wrapBoxSecondRectangle =
+    rectFromBits(wrapGridRuntime.prevArena.nodes[wrapBoxSecondIndex.toU64()].boundsBits)
+  if (
+    wrapBoxSecondRectangle.x != wrapBoxFirstRectangle.x ||
+      wrapBoxSecondRectangle.y != wrapBoxFirstRectangle.y + 34.0f32
+  ) {
+    return 233u32
+  }
+  if (
+    (gridAvailableFirst - 100.0f32).abs() > 1.0e-3f32 ||
+      (gridAvailableSecond - 100.0f32).abs() > 1.0e-3f32 ||
+      gridFirst.x != 0.0f32 || gridSecond.x != 110.0f32 || gridThird.x != 220.0f32 ||
+      gridFirst.y != gridSecond.y || gridSecond.y != gridThird.y ||
+      gridFourth.x != 0.0f32 || gridFourth.y != gridFirst.y + 36.0f32 + 16.0f32
+  ) {
+    return 118u32
+  }
+  if (
+    (gridTrackFirst.width - 60.0f32).abs() > 1.0e-3f32 ||
+      (gridTrackSecond.width - 80.0f32).abs() > 1.0e-3f32 ||
+      (gridTrackThird.width - 160.0f32).abs() > 1.0e-3f32 ||
+      gridTrackFirst.x != 0.0f32 || gridTrackSecond.x != 70.0f32 || gridTrackThird.x != 160.0f32
+  ) {
+    return 119u32
+  }
+
+  1u32
+}
+
+// Verify wrap & grid in PaintSink mode match exact layout coordinates & stay balanced
+internal fun uiSmokeWrapGridPaintSink(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var paintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var paintWrapThird = rectZero()
+  var paintGridFourth = rectZero()
+  val _ = uiStepFast(
+    paintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    wrap(Style(id = "ps_wrap", gap = 8.0f32, rowGap = 12.0f32, width = 200.0f32)) {
+      { val _ = allocRect(90.0f32, 20.0f32) }
+      { val _ = allocRect(90.0f32, 30.0f32) }
+      paintWrapThird = allocRect(90.0f32, 15.0f32)
+    }
+    grid(2u32, Style(id = "ps_grid", gap = 10.0f32, rowGap = 8.0f32, width = 210.0f32)) {
+      { val _ = allocRect(availableWidth(), 20.0f32) }
+      { val _ = allocRect(availableWidth(), 30.0f32) }
+      { val _ = allocRect(availableWidth(), 18.0f32) }
+      paintGridFourth = allocRect(availableWidth(), 18.0f32)
+    }
+  }
+  if (
+    !psIsBalanced(paintSinkRuntime.prevPaintSink) || paintWrapThird.x != 0.0f32 ||
+      paintWrapThird.y != 42.0f32 || paintGridFourth.x != 110.0f32 ||
+      (paintGridFourth.width - 100.0f32).abs() > 1.0e-3f32
+  ) {
+    return 120u32
+  }
+
+  1u32
+}
+
+// An arena leaf of the given size in the current container; returns its id.
+private fun uiSmokeLeaf(ui: &mut Ui, tag: &String, width: F32, height: F32): U64 {
+  val rectangle = ui.allocRect(width, height)
+  val id = ui.childId(tag)
+  val index =
+    ui.pushArenaNode(id, NodeKind.Box, NODE_FLAG_VISIBLE, 0u64, 0u64, rectangle, NODE_NONE)
+  ui.recordChildMeta(index, primitiveSpanEmpty())
+  id
+}
+
+private fun uiSmokeFixedTracks(first: F32, second: F32): Buf<GridTrack> {
+  var tracks = Buf<GridTrack>()
+  tracks.push(gridTrackFixed(first))
+  tracks.push(gridTrackFixed(second))
+  tracks
+}
+
+// Node ids of one `uiSmokeBuildRtlWrapGrid` frame: two or three cells per container.
+private data RtlWrapGridIds(
+  val wrapFirst: U64 = 0u64,
+  val wrapSecond: U64 = 0u64,
+  val wrapThird: U64 = 0u64,
+  val automaticGrid: U64 = 0u64,
+  val automaticFirst: U64 = 0u64,
+  val automaticSecond: U64 = 0u64,
+  val overflowFirst: U64 = 0u64,
+  val overflowSecond: U64 = 0u64,
+  val startLeaf: U64 = 0u64,
+  val startBox: U64 = 0u64,
+  val endLeaf: U64 = 0u64,
+  val endBox: U64 = 0u64
+)
+
+private fun uiSmokeBuildRtlWrapGrid(ui: &mut Ui, ids: &mut RtlWrapGridIds) {
+  // RTL wrap: width=200, gap=8, rowGap=12 -> row 0 [90x20 @110, 90x30 @12], row 1 [90x15 @110, y=42]
+  ui.wrap(Style(id = "rtl_wrap", gap = 8.0f32, rowGap = 12.0f32, width = 200.0f32)) {
+    box("rw0", Style(width = 90.0f32, height = 20.0f32)) {
+      ids = ids.copy(wrapFirst = currentId())
+    }
+    box("rw1", Style(width = 90.0f32, height = 30.0f32)) {
+      ids = ids.copy(wrapSecond = currentId())
+    }
+    box("rw2", Style(width = 90.0f32, height = 15.0f32)) {
+      ids = ids.copy(wrapThird = currentId())
+    }
+  }
+  // RTL auto-width gridTracks inside wider 800px parent: [Fixed(60), Fixed(80)], gap=10 -> gridSpanW=150
+  val automaticTracks = uiSmokeFixedTracks(60.0f32, 80.0f32)
+  ui.gridTracks(automaticTracks, Style(id = "rtl_auto_grid", gap = 10.0f32)) {
+    ids = ids.copy(automaticGrid = currentId())
+    ids = ids.copy(automaticFirst = uiSmokeLeaf(this, "rga0", 60.0f32, 20.0f32))
+    box("rga1", Style(width = 80.0f32, height = 20.0f32)) {
+      ids = ids.copy(automaticSecond = currentId())
+    }
+  }
+  // RTL overflowing fixed tracks: [Fixed(80), Fixed(80)], gap=10 in width=100 -> past the left edge
+  val overflowTracks = uiSmokeFixedTracks(80.0f32, 80.0f32)
+  ui.gridTracks(overflowTracks, Style(id = "rtl_ov_grid", gap = 10.0f32, width = 100.0f32)) {
+    ids = ids.copy(overflowFirst = uiSmokeLeaf(this, "rgo0", 80.0f32, 20.0f32))
+    ids = ids.copy(overflowSecond = uiSmokeLeaf(this, "rgo1", 80.0f32, 20.0f32))
+  }
+  // RTL narrow-child within-cell alignment: Justify.Start (RTL start = right edge of cell)
+  ui.grid(
+    2u32,
+    Style(id = "rtl_align_start", gap = 10.0f32, width = 210.0f32, justify = Justify.Start)
+  ) {
+    ids = ids.copy(startLeaf = uiSmokeLeaf(this, "rgs_leaf", 40.0f32, 20.0f32))
+    box("rgs_box", Style(width = 40.0f32, height = 20.0f32)) {
+      ids = ids.copy(startBox = currentId())
+    }
+  }
+  // RTL narrow-child within-cell alignment: Justify.End (RTL end = left edge of cell)
+  ui.grid(
+    2u32,
+    Style(id = "rtl_align_end", gap = 10.0f32, width = 210.0f32, justify = Justify.End)
+  ) {
+    ids = ids.copy(endLeaf = uiSmokeLeaf(this, "rge_leaf", 40.0f32, 20.0f32))
+    box("rge_box", Style(width = 40.0f32, height = 20.0f32)) {
+      ids = ids.copy(endBox = currentId())
+    }
+  }
+}
+
+// RTL wrap, RTL grid/gridTracks (auto-width fixed tracks, overflowing fixed tracks,
+// narrow-child RTL start/end within-cell alignment in GPU & PaintSink modes)
+internal fun uiSmokeWrapGridRtlGpu(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var ids = RtlWrapGridIds()
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    withDirection(true) { uiSmokeBuildRtlWrapGrid(this, ids) }
+  }
+  val wrapFirst = uiSmokeNodeRect(runtime, ids.wrapFirst)
+  val wrapSecond = uiSmokeNodeRect(runtime, ids.wrapSecond)
+  val wrapThird = uiSmokeNodeRect(runtime, ids.wrapThird)
+  if (wrapFirst == null || wrapSecond == null || wrapThird == null) { return 121u32 }
+  if (
+    wrapFirst.x != 110.0f32 || wrapFirst.y != 0.0f32 || wrapSecond.x != 12.0f32 ||
+      wrapSecond.y != 0.0f32 || wrapThird.x != 110.0f32 || wrapThird.y != 42.0f32
+  ) {
+    return 234u32
+  }
+  val automaticGrid = uiSmokeNodeRect(runtime, ids.automaticGrid)
+  val automaticFirst = uiSmokeNodeRect(runtime, ids.automaticFirst)
+  val automaticSecond = uiSmokeNodeRect(runtime, ids.automaticSecond)
+  if (automaticGrid == null || automaticFirst == null || automaticSecond == null) { return 122u32 }
+  if (
+    automaticGrid.width != 150.0f32 || automaticFirst.x != automaticGrid.x + 90.0f32 ||
+      automaticSecond.x != automaticGrid.x ||
+      automaticFirst.x + automaticFirst.width > automaticGrid.x + automaticGrid.width ||
+      automaticSecond.x < automaticGrid.x
+  ) {
+    return 235u32
+  }
+  val overflowFirst = uiSmokeNodeRect(runtime, ids.overflowFirst)
+  val overflowSecond = uiSmokeNodeRect(runtime, ids.overflowSecond)
+  if (overflowFirst == null || overflowSecond == null) { return 123u32 }
+  if (overflowFirst.x != 20.0f32 || overflowSecond.x != -70.0f32) {
+    return 236u32
+  }
+  val startLeaf = uiSmokeNodeRect(runtime, ids.startLeaf)
+  val startBox = uiSmokeNodeRect(runtime, ids.startBox)
+  val endLeaf = uiSmokeNodeRect(runtime, ids.endLeaf)
+  val endBox = uiSmokeNodeRect(runtime, ids.endBox)
+  if (startLeaf == null || startBox == null || endLeaf == null || endBox == null) { return 124u32 }
+  if (
+    startLeaf.x != 170.0f32 || startBox.x != 60.0f32 || endLeaf.x != 110.0f32 ||
+      endBox.x != 0.0f32
+  ) {
+    return 237u32
+  }
+
+  1u32
+}
+
+// PaintSink RTL grid & gridTracks checks (auto-width, overflowing, narrow-child RTL start)
+internal fun uiSmokeWrapGridRtlPaintSink(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var rtlPaintSinkRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var paintSinkAutomaticFirst = rectZero()
+  var paintSinkAutomaticSecond = rectZero()
+  var paintSinkOverflowFirst = rectZero()
+  var paintSinkOverflowSecond = rectZero()
+  var paintSinkNarrowFirst = rectZero()
+  var paintSinkNarrowSecond = rectZero()
+  val _ = uiStepFast(
+    rtlPaintSinkRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    withDirection(true) {
+      var automaticTracks = Buf<GridTrack>()
+      automaticTracks.push(gridTrackFixed(60.0f32))
+      automaticTracks.push(gridTrackFixed(80.0f32))
+      gridTracks(automaticTracks, Style(id = "ps_rtl_auto", gap = 10.0f32)) {
+        paintSinkAutomaticFirst = allocRect(20.0f32, 20.0f32)
+        paintSinkAutomaticSecond = allocRect(80.0f32, 20.0f32)
+      }
+      var overflowTracks = Buf<GridTrack>()
+      overflowTracks.push(gridTrackFixed(80.0f32))
+      overflowTracks.push(gridTrackFixed(80.0f32))
+      gridTracks(overflowTracks, Style(id = "ps_rtl_ov", gap = 10.0f32, width = 100.0f32)) {
+        paintSinkOverflowFirst = allocRect(80.0f32, 20.0f32)
+        paintSinkOverflowSecond = allocRect(80.0f32, 20.0f32)
+      }
+      grid(2u32, Style(id = "ps_rtl_narrow", gap = 10.0f32, width = 210.0f32)) {
+        paintSinkNarrowFirst = allocRect(40.0f32, 20.0f32)
+        paintSinkNarrowSecond = allocRect(40.0f32, 20.0f32)
+      }
+    }
+  }
+  if (
+    !psIsBalanced(rtlPaintSinkRuntime.prevPaintSink) || paintSinkAutomaticFirst.x != 780.0f32 ||
+      paintSinkAutomaticSecond.x != 650.0f32 || paintSinkOverflowFirst.x != 20.0f32 ||
+      paintSinkOverflowSecond.x != -70.0f32 || paintSinkNarrowFirst.x != 170.0f32 ||
+      paintSinkNarrowSecond.x != 60.0f32
+  ) {
+    return 125u32
+  }
+
+  1u32
+}
+
+// Empty wrap, empty grid, grid(0u32, ...), empty gridTracks
+internal fun uiSmokeWrapGridEmpty(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var emptyRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var emptyWrapId = 0u64
+  var emptyGridId = 0u64
+  var emptyTracksId = 0u64
+  var zeroColumnAvailable = 0.0f32
+  var zeroColumnChild = rectZero()
+  var emptyTracksAvailable = 0.0f32
+  var emptyTracksChild = rectZero()
+  val _ = uiStepFast(
+    emptyRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    wrap(Style(id = "empty_wrap", gap = 8.0f32, pad = 4.0f32)) { emptyWrapId = currentId() }
+    grid(3u32, Style(id = "empty_grid", gap = 10.0f32, pad = 5.0f32)) { emptyGridId = currentId() }
+    grid(0u32, Style(id = "zero_col_grid", gap = 10.0f32, width = 200.0f32)) {
+      zeroColumnAvailable = availableWidth()
+      zeroColumnChild = allocRect(zeroColumnAvailable, 20.0f32)
+    }
+    var noTracks = Buf<GridTrack>()
+    gridTracks(noTracks, Style(id = "empty_tracks_none", pad = 3.0f32)) {
+      emptyTracksId = currentId()
+    }
+    gridTracks(noTracks, Style(id = "empty_tracks_one", width = 180.0f32)) {
+      emptyTracksAvailable = availableWidth()
+      emptyTracksChild = allocRect(emptyTracksAvailable, 16.0f32)
+    }
+  }
+  val emptyWrapIndex = arenaFindByNodeId(emptyRuntime.prevArena, emptyWrapId)
+  val emptyGridIndex = arenaFindByNodeId(emptyRuntime.prevArena, emptyGridId)
+  val emptyTracksIndex = arenaFindByNodeId(emptyRuntime.prevArena, emptyTracksId)
+  if (
+    emptyWrapIndex == NODE_NONE || emptyGridIndex == NODE_NONE || emptyTracksIndex == NODE_NONE ||
+      emptyWrapIndex.toU64() >= emptyRuntime.prevArena.nodes.len ||
+      emptyGridIndex.toU64() >= emptyRuntime.prevArena.nodes.len ||
+      emptyTracksIndex.toU64() >= emptyRuntime.prevArena.nodes.len
+  ) {
+    return 126u32
+  }
+  val emptyWrapRectangle =
+    rectFromBits(emptyRuntime.prevArena.nodes[emptyWrapIndex.toU64()].boundsBits)
+  val emptyGridRectangle =
+    rectFromBits(emptyRuntime.prevArena.nodes[emptyGridIndex.toU64()].boundsBits)
+  val emptyTracksRectangle =
+    rectFromBits(emptyRuntime.prevArena.nodes[emptyTracksIndex.toU64()].boundsBits)
+  if (
+    emptyWrapRectangle.width != 8.0f32 || emptyWrapRectangle.height != 8.0f32 ||
+      emptyGridRectangle.width != 10.0f32 || emptyGridRectangle.height != 10.0f32 ||
+      emptyTracksRectangle.width != 6.0f32 || emptyTracksRectangle.height != 6.0f32 ||
+      (zeroColumnAvailable - 200.0f32).abs() > 1.0e-3f32 ||
+      (zeroColumnChild.width - 200.0f32).abs() > 1.0e-3f32 ||
+      (emptyTracksAvailable - 180.0f32).abs() > 1.0e-3f32 ||
+      (emptyTracksChild.width - 180.0f32).abs() > 1.0e-3f32
+  ) {
+    return 238u32
+  }
+
+  1u32
+}
+
+// The same unusable value for every gap and size.
+private fun uiSmokeBadStyle(id: String, bad: F32): Style =
+  Style(id = id, gap = bad, rowGap = bad, width = bad, height = bad)
+
+private fun uiSmokeNegativeStyle(id: String): Style =
+  Style(id = id, gap = -10.0f32, rowGap = -5.0f32, width = -100.0f32, height = -50.0f32)
+
+private data SanWrap(val id: U64, val firstItem: Rect, val secondItem: Rect)
+
+// Two items 20 and 25 high.
+private fun uiSmokeSanWrap(ui: &mut Ui, style: Style, firstWidth: F32, secondWidth: F32): SanWrap {
+  var output = SanWrap(0u64, rectZero(), rectZero())
+  ui.wrap(style) {
+    val id = currentId()
+    val firstItem = allocRect(firstWidth, 20.0f32)
+    output = SanWrap(id, firstItem, allocRect(secondWidth, 25.0f32))
+  }
+  output
+}
+
+private data SanGrid(val id: U64, val firstCell: Rect, val secondCell: Rect, val thirdCell: Rect)
+
+private fun uiSmokeSanFixedGrid(ui: &mut Ui, style: Style): SanGrid {
+  var output = SanGrid(0u64, rectZero(), rectZero(), rectZero())
+  ui.gridTracks(uiSmokeFixedTracks(80.0f32, 80.0f32), style) {
+    val id = currentId()
+    val firstCell = allocRect(80.0f32, 20.0f32)
+    val secondCell = allocRect(80.0f32, 30.0f32)
+    output = SanGrid(id, firstCell, secondCell, allocRect(80.0f32, 15.0f32))
+  }
+  output
+}
+
+private data SanStarGrid(val id: U64, val firstAvailableWidth: F32, val secondCell: Rect)
+
+private fun uiSmokeSanStarGrid(ui: &mut Ui, style: Style): SanStarGrid {
+  var tracks = Buf<GridTrack>()
+  tracks.push(gridTrackStar(1.0f32, 0.0f32, f32PosInf()))
+  tracks.push(gridTrackStar(1.0f32, 0.0f32, f32PosInf()))
+  var output = SanStarGrid(0u64, 0.0f32, rectZero())
+  ui.gridTracks(tracks, style) {
+    val id = currentId()
+    val firstAvailableWidth = availableWidth()
+    val _ = allocRect(firstAvailableWidth, 20.0f32)
+    output = SanStarGrid(id, firstAvailableWidth, allocRect(availableWidth(), 20.0f32))
+  }
+  output
+}
+
+// Two star cells share the 800px window, whatever the style asked for.
+private fun uiSmokeStarGridOk(grid: &SanStarGrid, bounds: Rect): Bool =
+  f32IsFinite(bounds.width) && f32IsFinite(bounds.height) &&
+  !((grid.firstAvailableWidth - 400.0f32).abs() > 1.0e-3f32) && grid.secondCell.x == 400.0f32 &&
+  bounds.width == 800.0f32 && bounds.height == 20.0f32
+
+// Negative / NaN / +Inf gaps, rowGap, width, and height sanitization in wrap & gridTracks
+internal fun uiSmokeWrapGridSanitize(): U32 {
+  val notANumber = bitsToF32(0x7fc0_0000u32)
+  val positiveInfinity = f32PosInf()
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var negativeWrap = SanWrap(0u64, rectZero(), rectZero())
+  var negativeGrid = SanGrid(0u64, rectZero(), rectZero(), rectZero())
+  var notANumberWrap = SanWrap(0u64, rectZero(), rectZero())
+  var notANumberGrid = SanStarGrid(0u64, 0.0f32, rectZero())
+  var infinityWrap = SanWrap(0u64, rectZero(), rectZero())
+  var infinityGrid = SanStarGrid(0u64, 0.0f32, rectZero())
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    negativeWrap = uiSmokeSanWrap(this, uiSmokeNegativeStyle("neg_wrap"), 100.0f32, 100.0f32)
+    negativeGrid = uiSmokeSanFixedGrid(this, uiSmokeNegativeStyle("neg_grid"))
+    notANumberWrap =
+      uiSmokeSanWrap(this, uiSmokeBadStyle("nan_wrap", notANumber), 100.0f32, 100.0f32)
+    notANumberGrid = uiSmokeSanStarGrid(this, uiSmokeBadStyle("nan_grid", notANumber))
+    infinityWrap =
+      uiSmokeSanWrap(this, uiSmokeBadStyle("inf_wrap", positiveInfinity), 500.0f32, 400.0f32)
+    infinityGrid = uiSmokeSanStarGrid(this, uiSmokeBadStyle("inf_grid", positiveInfinity))
+  }
+  val negativeWrapRectangle = uiSmokeNodeRect(runtime, negativeWrap.id)
+  val negativeGridRectangle = uiSmokeNodeRect(runtime, negativeGrid.id)
+  val notANumberWrapRectangle = uiSmokeNodeRect(runtime, notANumberWrap.id)
+  val notANumberGridRectangle = uiSmokeNodeRect(runtime, notANumberGrid.id)
+  val infinityWrapRectangle = uiSmokeNodeRect(runtime, infinityWrap.id)
+  val infinityGridRectangle = uiSmokeNodeRect(runtime, infinityGrid.id)
+  if (
+    negativeWrapRectangle == null || negativeGridRectangle == null ||
+      notANumberWrapRectangle == null || notANumberGridRectangle == null ||
+      infinityWrapRectangle == null || infinityGridRectangle == null
+  ) {
+    return 127u32
+  }
+  if (
+    negativeWrap.firstItem.x != 0.0f32 || negativeWrap.secondItem.x != 100.0f32 ||
+      negativeWrapRectangle.width != 200.0f32 || negativeWrapRectangle.height != 25.0f32 ||
+      negativeGrid.firstCell.x != 0.0f32 || negativeGrid.secondCell.x != 80.0f32 ||
+      negativeGrid.thirdCell.x != 0.0f32 ||
+      negativeGrid.thirdCell.y != negativeGrid.firstCell.y + 30.0f32 ||
+      negativeGridRectangle.width != 160.0f32 || negativeGridRectangle.height != 45.0f32
+  ) {
+    return 128u32
+  }
+  if (
+    !f32IsFinite(notANumberWrapRectangle.width) || !f32IsFinite(notANumberWrapRectangle.height) ||
+      notANumberWrap.firstItem.x != 0.0f32 || notANumberWrap.secondItem.x != 100.0f32 ||
+      notANumberWrapRectangle.width != 200.0f32 || notANumberWrapRectangle.height != 25.0f32 ||
+      !uiSmokeStarGridOk(notANumberGrid, notANumberGridRectangle)
+  ) {
+    return 129u32
+  }
+  if (
+    !f32IsFinite(infinityWrapRectangle.width) || !f32IsFinite(infinityWrapRectangle.height) ||
+      infinityWrap.firstItem.x != 0.0f32 || infinityWrap.secondItem.x != 0.0f32 ||
+      infinityWrap.secondItem.y != infinityWrap.firstItem.y + 20.0f32 ||
+      infinityWrapRectangle.width != 500.0f32 || infinityWrapRectangle.height != 45.0f32 ||
+      !uiSmokeStarGridOk(infinityGrid, infinityGridRectangle)
+  ) {
+    return 130u32
+  }
+
+  1u32
+}

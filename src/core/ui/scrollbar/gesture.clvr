@@ -1,0 +1,271 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Pointer gestures on the bar: thumb dragging, held arrow repeat and track paging.
+
+// This frame's pointer as seen by one bar, in the coordinates the bar had on screen.
+internal data SbPointer(
+  val x: F32,
+  val y: F32,
+  val thumbRectangle: Rect,
+  val overBar: Bool,
+  val overArrow: I32,
+  val overThumb: Bool,
+  val activeInContainer: Bool,
+  val pressed: Bool,
+  val released: Bool,
+  val canceled: Bool
+)
+
+internal fun sbReadPointer(ui: &Ui, bar: &SbBar, metrics: &SbMetrics): SbPointer {
+  // Resolve previous-frame screen-space bar rect if available (accounts for Pass 2 shifts)
+  val previousIndex = arenaFindByNodeId(ui.previousArena, bar.nodeId)
+  val inPreviousArena =
+    previousIndex != NODE_NONE && previousIndex.toU64() < ui.previousArena.nodes.len
+  val barRectangle = if (inPreviousArena) {
+    rectFromBits(ui.previousArena.nodes[previousIndex.toU64()].boundsBits)
+  } else {
+    metrics.barRectangle
+  }
+  val hitDeltaX = barRectangle.x - metrics.barRectangle.x
+  val hitDeltaY = barRectangle.y - metrics.barRectangle.y
+  val thumb = metrics.thumbHitRectangle
+  val thumbRectangle = Rect(thumb.x + hitDeltaX, thumb.y + hitDeltaY, thumb.width, thumb.height)
+  val box = bar.containerRectangle
+  val containerRectangle = Rect(box.x + hitDeltaX, box.y + hitDeltaY, box.width, box.height)
+
+  val pointerX = ui.st.pointerX
+  val pointerY = ui.st.pointerY
+  val noBlockingOverlay = ui.st.openPopupId == 0u64 || ui.st.overlayDepth > 0u32
+  val barHit = if (inPreviousArena) {
+    ui.st.hoveredId == bar.nodeId
+  } else {
+    val pointerEvent = ui.input.pointerMoved || ui.input.pointerDown || ui.input.pointerUp
+    pointerEvent && noBlockingOverlay && rectContains(barRectangle, pointerX, pointerY)
+  }
+  val pointerUsable =
+    !bar.disabled && !ui.input.pointerLeave && !ui.input.pointerCancel && ui.st.windowFocused
+  val overBar = pointerUsable && barHit
+  val overArrow = if (overBar) {
+    sbHitArrow(
+      barRectangle,
+      pointerX,
+      pointerY,
+      sbIsVertical(bar),
+      ui.st.isRtl,
+      metrics.arrowLength
+    )
+  } else {
+    0i32
+  }
+  val primary = ui.input.pointerButton == PointerButton.Primary
+  val released = ui.input.pointerUp && primary
+  SbPointer(
+    x = pointerX,
+    y = pointerY,
+    thumbRectangle = thumbRectangle,
+    overBar = overBar,
+    overArrow = overArrow,
+    overThumb = overBar && rectContains(thumbRectangle, pointerX, pointerY),
+    activeInContainer = pointerUsable && noBlockingOverlay &&
+      (ui.input.pointerMoved || ui.input.pointerDown ||
+          (ui.input.hasScroll && !ui.st.scrollConsumed)) &&
+      rectContains(containerRectangle, pointerX, pointerY),
+    pressed = ui.input.pointerDown && !ui.st.pointerConsumed && primary,
+    released = released,
+    canceled = bar.disabled || ui.input.pointerCancel || !ui.st.windowFocused ||
+      (!released && (ui.st.pointerButtons & 1u32) == 0u32)
+  )
+}
+
+// Ongoing thumb drag; returns whether the drag ended, which counts as activity.
+private fun sbContinueDrag(
+  ui: &mut Ui,
+  bar: &SbBar,
+  metrics: &SbMetrics,
+  pointer: &SbPointer,
+  state: &mut SbState,
+  offset: &mut F32
+): Bool {
+  if (pointer.canceled) {
+    state = state.copy(isDragging = false)
+    return true
+  }
+  if (metrics.travel > 0.0f32 && metrics.maxOffset > 0.0f32) {
+    val vertical = sbIsVertical(bar)
+    var moved = (if (vertical) { pointer.y } else { pointer.x }) - state.dragStartPointer
+    if (!vertical && ui.st.isRtl) { moved = -moved }
+    offset = clampF32(
+      state.dragStartOffset + (moved * metrics.maxOffset / metrics.travel),
+      0.0f32,
+      metrics.maxOffset
+    )
+  }
+  if (pointer.released) {
+    state = state.copy(isDragging = false)
+  }
+  if ((offset - metrics.clampedOffset).abs() > 1.0e-5f32) {
+    ui.markChanged()
+  }
+  if (ui.input.pointerMoved || pointer.released) {
+    ui.markPointerConsumed()
+  }
+  pointer.released
+}
+
+private fun sbClampedStep(offset: F32, delta: F32, metrics: &SbMetrics): F32 =
+  clampF32(offset + delta, 0.0f32, metrics.maxOffset)
+
+// Held arrow auto-repeat (500ms initial delay, 50ms interval); returns whether it counts as activity.
+private fun sbContinueRepeat(
+  ui: &mut Ui,
+  metrics: &SbMetrics,
+  pointer: &SbPointer,
+  state: &mut SbState,
+  offset: &mut F32
+): Bool {
+  if (pointer.canceled || pointer.released) {
+    state = state.copy(
+      repeatDirection = 0i32,
+      pressedArrow = 0i32,
+      repeatPhase = 0u32,
+      repeatAnchorMilliseconds = 0u64
+    )
+    if (pointer.released) { ui.markPointerConsumed() }
+    return true
+  }
+  if (ui.input.pointerMoved) { ui.markPointerConsumed() }
+  if (pointer.overArrow != state.repeatDirection) {
+    if (state.pressedArrow != 0i32) {
+      state = state.copy(pressedArrow = 0i32)
+      ui.markChanged()
+    }
+    return false
+  }
+  val now = ui.timestampMs()
+  if (state.pressedArrow == 0i32) {
+    state = state.copy(
+      pressedArrow = state.repeatDirection,
+      repeatPhase = 1u32,
+      repeatAnchorMilliseconds = now
+    )
+    ui.markChanged()
+    if (now > 0u64) { ui.requestNextFrame(SCROLLBAR_REPEAT_DELAY_MS) }
+    return false
+  }
+  if (now == 0u64) { return false }
+  if (state.repeatAnchorMilliseconds == 0u64) {
+    state = state.copy(repeatAnchorMilliseconds = now)
+  }
+  val waitMilliseconds = if (state.repeatPhase == 1u32) {
+    SCROLLBAR_REPEAT_DELAY_MS
+  } else {
+    SCROLLBAR_REPEAT_INTERVAL_MS
+  }
+  if (animElapsedMs(now, state.repeatAnchorMilliseconds) < waitMilliseconds) {
+    ui.requestNextFrame(animDelayRemainingMs(now, state.repeatAnchorMilliseconds, waitMilliseconds))
+    return false
+  }
+  offset = sbClampedStep(offset, state.repeatDirection.toF32() * SCROLLBAR_LINE_STEP, metrics)
+  state = state.copy(repeatPhase = 2u32, repeatAnchorMilliseconds = now)
+  ui.markChanged()
+  ui.requestNextFrame(SCROLLBAR_REPEAT_INTERVAL_MS)
+  true
+}
+
+private fun sbPressArrow(
+  ui: &mut Ui,
+  metrics: &SbMetrics,
+  pointer: &SbPointer,
+  state: &mut SbState,
+  offset: &mut F32
+) {
+  offset = sbClampedStep(offset, pointer.overArrow.toF32() * SCROLLBAR_LINE_STEP, metrics)
+  if (!pointer.released) {
+    val now = ui.timestampMs()
+    state = state.copy(
+      repeatDirection = pointer.overArrow,
+      pressedArrow = pointer.overArrow,
+      repeatPhase = 1u32,
+      repeatAnchorMilliseconds = now
+    )
+    if (now > 0u64) { ui.requestNextFrame(SCROLLBAR_REPEAT_DELAY_MS) }
+  }
+  ui.markChanged()
+}
+
+// Signed page step for a press on the track beside the thumb; 0 on the thumb itself.
+private fun sbPageDelta(bar: &SbBar, rtl: Bool, pointer: &SbPointer): F32 {
+  val page = bar.viewportExtent * SCROLLBAR_PAGE_FRACTION
+  val thumb = pointer.thumbRectangle
+  val before = if (sbIsVertical(bar)) {
+    pointer.y < thumb.y
+  } else if (rtl) {
+    pointer.x > thumb.x + thumb.width
+  } else {
+    pointer.x < thumb.x
+  }
+  val after = if (sbIsVertical(bar)) {
+    pointer.y >= thumb.y + thumb.height
+  } else if (rtl) {
+    pointer.x < thumb.x
+  } else {
+    pointer.x >= thumb.x + thumb.width
+  }
+  if (before) { -page } else if (after) { page } else { 0.0f32 }
+}
+
+// New press on the bar: arrow button, thumb drag or track page.
+private fun sbBeginPress(
+  ui: &mut Ui,
+  bar: &SbBar,
+  metrics: &SbMetrics,
+  pointer: &SbPointer,
+  state: &mut SbState,
+  offset: &mut F32
+) {
+  ui.markPointerConsumed()
+  if (pointer.overArrow != 0i32) {
+    sbPressArrow(ui, metrics, pointer, state, offset)
+  } else if (rectContains(pointer.thumbRectangle, pointer.x, pointer.y)) {
+    if (!pointer.released) {
+      state = state.copy(
+        isDragging = true,
+        dragStartPointer = if (sbIsVertical(bar)) { pointer.y } else { pointer.x },
+        dragStartOffset = metrics.clampedOffset
+      )
+    }
+    ui.markChanged()
+  } else {
+    val delta = sbPageDelta(bar, ui.st.isRtl, pointer)
+    if (delta != 0.0f32) {
+      offset = sbClampedStep(offset, delta, metrics)
+      ui.markChanged()
+    }
+  }
+}
+
+// Advances the gesture in progress or starts a new one; returns whether the user acted on the bar.
+internal fun sbStepGesture(
+  ui: &mut Ui,
+  bar: &SbBar,
+  metrics: &SbMetrics,
+  pointer: &SbPointer,
+  state: &mut SbState,
+  offset: &mut F32
+): Bool {
+  if (state.isDragging) {
+    sbContinueDrag(ui, bar, metrics, pointer, state, offset)
+  } else if (state.repeatDirection != 0i32) {
+    sbContinueRepeat(ui, metrics, pointer, state, offset)
+  } else if (!bar.disabled && pointer.pressed && pointer.overBar) {
+    sbBeginPress(ui, bar, metrics, pointer, state, offset)
+    true
+  } else {
+    false
+  }
+}

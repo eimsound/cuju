@@ -1,0 +1,47 @@
+package cuju
+
+import self.core.protocol.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+
+// Nodes with a context menu, as told to assistive technology.
+
+/// Declares a context menu on every area that asked for one and on the controls in it.
+internal fun declareContextMenus(ui: &Ui, a11y: &mut A11yTree) {
+  if (ui.contextAreas.len == 0u64) { return }
+  val owners = nodesWithMenu(ui)
+  for (i in 0u64 until a11y.nodes.len) {
+    val node = a11y.nodes[i].share()
+    if (owners.contains(node.nodeId)) {
+      a11y.nodes[i] = node.share().copy(flags = node.flags | A11Y_FLAG_CONTEXT_MENU)
+    }
+  }
+}
+
+private fun nodesWithMenu(ui: &Ui): Set<U64> {
+  var areas = Set<U64>()
+  for (i in 0u64 until ui.contextAreas.len) {
+    val _ = areas.add(ui.contextAreas[i])
+  }
+  var owners = Set<U64>()
+  var inArea = Buf<Bool>.withCapacity(ui.arena.nodes.len)
+  for (i in 0u64 until ui.arena.nodes.len) {
+    val node = ui.arena.nodes[i]
+    val isArea = areas.contains(node.nodeId)
+    val inside = isArea ||
+      (node.kind != NodeKind.Popup && (inArea.get(node.parent.toU64()) ?: false))
+    inArea.push(inside)
+    if (isArea || (inside && (node.flags & NODE_FLAG_FOCUSABLE) != 0u32)) {
+      val _ = owners.add(node.nodeId)
+    }
+  }
+  owners
+}
+
+impl Ui {
+  /// Tells assistive technology that the node `nodeId` and the controls in it have a context menu. Call it
+  /// every frame.
+  fun markContextArea(&mut this, nodeId: U64) {
+    this.contextAreas.push(nodeId)
+  }
+}

@@ -1,0 +1,337 @@
+package cuju
+
+import self.core.foundation.*
+
+// Building, linking and traversing the node arena.
+
+fun arenaNew(): UiArena = UiArena(Buf<UiNode>(), NODE_NONE, Buf<U64>())
+
+fun arenaReset(arena: &mut UiArena) {
+  arena.nodes.clear()
+  idIndexClear(arena.indexTable)
+  arena = UiArena(arena.nodes.share(), NODE_NONE, arena.indexTable.share())
+}
+
+fun arenaLen(arena: &UiArena): U32 =
+  if (arena.nodes.len < ARENA_MAX_NODES.toU64()) {
+    arena.nodes.len.truncU32()
+  } else {
+    ARENA_MAX_NODES
+  }
+
+fun arenaEnsureIndex(arena: &mut UiArena) {
+  if (idIndexLen(arena.indexTable) == 0u64 && arena.nodes.len > 0u64) {
+    for (i in 0u64 until arena.nodes.len) {
+      val nodeId = arena.nodes[i].nodeId
+      if (idIndexGet(arena.indexTable, nodeId) == NODE_NONE) {
+        idIndexSet(arena.indexTable, nodeId, i.truncU32())
+      }
+    }
+  }
+}
+
+fun arenaPushNodeBits(
+  arena: &mut UiArena,
+  parent: U32,
+  nodeId: U64,
+  kind: NodeKind,
+  flags: U32,
+  propertiesHash: U64,
+  appearanceHash: U64,
+  boundsBits: RectBits,
+  paintSpanIndex: U32
+): U32 {
+  val currentLength = arena.nodes.len
+  if (currentLength >= ARENA_MAX_NODES.toU64()) { return NODE_NONE }
+  val index = currentLength.truncU32()
+  val normalizedParent = arenaNormalizeParent(parent, index)
+  val depth = if (normalizedParent == NODE_NONE) {
+    0u32
+  } else {
+    arena.nodes[normalizedParent.toU64()].depth +% 1u32
+  }
+  val node = UiNode(
+    nodeId = nodeId,
+    parent = normalizedParent,
+    firstChild = NODE_NONE,
+    lastChild = NODE_NONE,
+    nextSibling = NODE_NONE,
+    depth = depth,
+    kind = kind,
+    flags = flags,
+    propsHash = propertiesHash,
+    appearanceHash = appearanceHash,
+    boundsBits = boundsBits,
+    paintSpanIdx = paintSpanIndex
+  )
+  arenaEnsureIndex(arena)
+  arena.nodes.push(node)
+  if (idIndexGet(arena.indexTable, nodeId) == NODE_NONE) {
+    idIndexSet(arena.indexTable, nodeId, index)
+  }
+  if (normalizedParent != NODE_NONE) {
+    val parentIndex = normalizedParent.toU64()
+    val parentNode = arena.nodes[parentIndex]
+    if (parentNode.firstChild == NODE_NONE) {
+      arena.nodes[parentIndex] = parentNode.copy(firstChild = index, lastChild = index)
+    } else {
+      val previousLast = parentNode.lastChild
+      if (previousLast.toU64() < currentLength) {
+        val lastNode = arena.nodes[previousLast.toU64()]
+        arena.nodes[previousLast.toU64()] = lastNode.copy(nextSibling = index)
+      }
+      arena.nodes[parentIndex] = parentNode.copy(lastChild = index)
+    }
+  } else if (arena.root == NODE_NONE) {
+    arena = UiArena(arena.nodes.share(), index, arena.indexTable.share())
+  }
+  index
+}
+
+fun arenaPushNode(
+  arena: &mut UiArena,
+  parent: U32,
+  nodeId: U64,
+  kind: NodeKind,
+  flags: U32,
+  propertiesHash: U64,
+  appearanceHash: U64,
+  bounds: Rect,
+  paintSpanIndex: U32
+): U32 = arenaPushNodeBits(
+  arena,
+  parent,
+  nodeId,
+  kind,
+  flags,
+  propertiesHash,
+  appearanceHash,
+  rectToBits(bounds),
+  paintSpanIndex
+)
+
+fun arenaSetBounds(arena: &mut UiArena, nodeIndex: U32, bounds: Rect): Bool {
+  val index = nodeIndex.toU64()
+  if (index >= arena.nodes.len) { return false }
+  val current = arena.nodes[index]
+  arena.nodes[index] = current.copy(boundsBits = rectToBits(bounds))
+  true
+}
+
+fun arenaSetPaintSpan(arena: &mut UiArena, nodeIndex: U32, spanIndex: U32): Bool {
+  val index = nodeIndex.toU64()
+  if (index >= arena.nodes.len) { return false }
+  val current = arena.nodes[index]
+  arena.nodes[index] = current.copy(paintSpanIdx = spanIndex)
+  true
+}
+
+fun arenaSetTransformBits(
+  arena: &mut UiArena,
+  nodeIndex: U32,
+  scaleBits: U32,
+  translateXBits: U32,
+  translateYBits: U32
+): Bool {
+  val index = nodeIndex.toU64()
+  if (index >= arena.nodes.len) { return false }
+  val current = arena.nodes[index]
+  arena.nodes[index] = current.copy(
+    flags = current.flags | NODE_FLAG_TRANSFORM,
+    transformScaleBits = scaleBits,
+    transformTranslateXBits = translateXBits,
+    transformTranslateYBits = translateYBits
+  )
+  true
+}
+
+fun arenaSetTransform(
+  arena: &mut UiArena,
+  nodeIndex: U32,
+  scale: F32,
+  translateX: F32,
+  translateY: F32
+): Bool = arenaSetTransformBits(
+  arena,
+  nodeIndex,
+  f32ToBits(scale),
+  f32ToBits(translateX),
+  f32ToBits(translateY)
+)
+
+/// Re-links direct children of `parentIndex` in the exact order given by `orderedChildren`
+/// (back-to-front paint order; later children win hit-testing). Any valid direct children
+/// not present in `orderedChildren` are preserved at the end in their existing relative order.
+fun arenaReorderChildren(
+  arena: &mut UiArena,
+  parentIndex: U32,
+  orderedChildren: &Buf<U32>
+): Bool {
+  val total = arena.nodes.len
+  val parentPosition = parentIndex.toU64()
+  if (parentPosition >= total) { return false }
+  var existing = Buf<U32>()
+  var visited = Buf<Bool>.withCapacity(total)
+  for (i in 0u64 until total) {
+    visited.push(false)
+  }
+  var current = arena.nodes[parentPosition].firstChild
+  for (step in 0u64 until total) {
+    if (current == NODE_NONE || current.toU64() >= total) { break }
+    val currentPosition = current.toU64()
+    if (visited[currentPosition]) { break }
+    visited[currentPosition] = true
+    if (arena.nodes[currentPosition].parent == parentIndex) {
+      existing.push(current)
+    }
+    current = arena.nodes[currentPosition].nextSibling
+  }
+  if (existing.len <= 1u64) { return true }
+
+  var used = Buf<Bool>.withCapacity(total)
+  for (i in 0u64 until total) {
+    used.push(false)
+  }
+  var finalOrder = Buf<U32>.withCapacity(existing.len)
+  for (i in 0u64 until orderedChildren.len) {
+    val child = orderedChildren[i]
+    val childPosition = child.toU64()
+    if (
+      child != NODE_NONE && childPosition < total && !used[childPosition] &&
+        arena.nodes[childPosition].parent == parentIndex
+    ) {
+      used[childPosition] = true
+      finalOrder.push(child)
+    }
+  }
+  for (i in 0u64 until existing.len) {
+    val child = existing[i]
+    val childPosition = child.toU64()
+    if (childPosition < total && !used[childPosition]) {
+      used[childPosition] = true
+      finalOrder.push(child)
+    }
+  }
+  if (finalOrder.len == 0u64) { return true }
+
+  val first = finalOrder[0u64]
+  val last = finalOrder[finalOrder.len - 1u64]
+  arena.nodes[parentPosition] =
+    arena.nodes[parentPosition].copy(firstChild = first, lastChild = last)
+  for (i in 0u64 until finalOrder.len) {
+    val childPosition = finalOrder[i].toU64()
+    val nextChild = if (i + 1u64 < finalOrder.len) { finalOrder[i + 1u64] } else { NODE_NONE }
+    arena.nodes[childPosition] = arena.nodes[childPosition].copy(nextSibling = nextChild)
+  }
+  true
+}
+
+fun arenaFindByNodeId(arena: &UiArena, nodeId: U64): U32 {
+  if (idIndexLen(arena.indexTable) > 0u64) {
+    val index = idIndexGet(arena.indexTable, nodeId)
+    if (
+      index != NODE_NONE && index.toU64() < arena.nodes.len &&
+        arena.nodes[index.toU64()].nodeId == nodeId
+    ) {
+      return index
+    }
+    return NODE_NONE
+  }
+  for (i in 0u64 until arena.nodes.len) {
+    if (arena.nodes[i].nodeId == nodeId) {
+      return i.truncU32()
+    }
+  }
+  NODE_NONE
+}
+
+fun arenaChildCount(arena: &UiArena, nodeIndex: U32): U32 {
+  val total = arena.nodes.len
+  if (nodeIndex.toU64() >= total) { return 0u32 }
+  var visited = Buf<Bool>.withCapacity(total)
+  for (i in 0u64 until total) {
+    visited.push(false)
+  }
+  var current = arena.nodes[nodeIndex.toU64()].firstChild
+  var count = 0u32
+  for (step in 0u64 until total) {
+    if (current == NODE_NONE || current.toU64() >= total) {
+      break
+    }
+    val currentPosition = current.toU64()
+    if (visited[currentPosition]) {
+      break
+    }
+    visited[currentPosition] = true
+    count = count +% 1u32
+    current = arena.nodes[currentPosition].nextSibling
+  }
+  count
+}
+
+fun arenaCollectPreorder(arena: &UiArena, root: U32, output: &mut Buf<U32>) {
+  output.clear()
+  val total = arena.nodes.len
+  if (total == 0u64 || root == NODE_NONE || root.toU64() >= total) { return }
+  var visited = Buf<Bool>.withCapacity(total)
+  for (i in 0u64 until total) {
+    visited.push(false)
+  }
+  var stack = Buf<U32>()
+  var children = Buf<U32>()
+  visited[root.toU64()] = true
+  stack.push(root)
+  var remaining = total
+  while (stack.len > 0u64 && remaining > 0u64) decreases (remaining) {
+    val current = stack[stack.len - 1u64]
+    stack.truncate(stack.len - 1u64)
+    val currentPosition = current.toU64()
+    if (currentPosition < total) {
+      output.push(current)
+      children.clear()
+      var child = arena.nodes[currentPosition].firstChild
+      for (step in 0u64 until total) {
+        if (child == NODE_NONE || child.toU64() >= total) {
+          break
+        }
+        val childPosition = child.toU64()
+        if (!visited[childPosition]) {
+          visited[childPosition] = true
+          children.push(child)
+        }
+        val next = arena.nodes[childPosition].nextSibling
+        if (next == child) {
+          break
+        }
+        child = next
+      }
+      var k = children.len
+      while (k > 0u64) decreases (k) {
+        k = k - 1u64
+        stack.push(children[k])
+      }
+    }
+    remaining = remaining - 1u64
+  }
+}
+
+law arenaPushRoot_index_safe(parent: U32):
+  arenaNormalizeParent(parent, 0u32) == NODE_NONE && arenaIndexValid(0u32, 1u32) &&
+  arenaParentValid(NODE_NONE, 0u32)
+  proof by bv
+
+law arenaPushChild_links_safe(parent: U32, count: U32):
+  (count >= ARENA_MAX_NODES || parent >= count) ||
+  (
+    arenaNormalizeParent(parent, count) == parent && arenaParentValid(parent, count) &&
+      arenaChildLinkValid(count, parent, count +% 1u32)
+  )
+  proof by bv
+
+law arenaPushTwoChildren_links_safe(parent: U32, previousLast: U32, count: U32):
+  (count >= ARENA_MAX_NODES || parent >= previousLast || previousLast >= count) ||
+  (
+    arenaParentValid(parent, count) && arenaChildLinkValid(count, previousLast, count +% 1u32) &&
+      arenaIndexValid(previousLast, count) && arenaIndexValid(count, count +% 1u32)
+  )
+  proof by bv

@@ -1,0 +1,188 @@
+package cuju.i18n
+
+// =============================================================================
+// Pure Verified Helpers for `cuju.i18n` (ADR-014)
+// Zero external dependencies so every `@noabort` invariant and formal `law`
+// proves in seconds via Clever's kernel & Lean without pulling in GUI or CLDR
+// transitive modules.
+// =============================================================================
+
+internal const I18N_STATE_MAGIC: U32 = 0x4349_3138u32
+internal const I18N_STATE_VERSION: U32 = 1u32
+internal const I18N_STATE_MAX_TAG_LEN: U64 = 256u64
+internal const I18N_STATE_FLAG_FORCE_LTR: U8 = 1u8
+internal const I18N_LOCALE_VER_SEED: U64 = 0x4355_4a55_4931_384eu64
+
+@derive(Eq, Show)
+enum NumberSepStyle: U8 {
+  CommaDot = 0,
+  DotComma = 1,
+  SpaceComma = 2,
+  ApostropheDot = 3,
+}
+
+// -----------------------------------------------------------------------------
+// 1. Locale Version, RTL Escape-Hatch & Wire Flag Primitives
+// -----------------------------------------------------------------------------
+
+@noabort
+internal fun foldLocaleVersionU32(hash64: U64): U32 {
+  val folded = (hash64 ^ (hash64 >> 32u64)).truncU32()
+  if (folded == 0u32) { 1u32 } else { folded }
+}
+
+@noabort
+fun nextLocaleVersion(currentVersion: U32): U32 {
+  val nextVersion = currentVersion +% 1u32
+  if (nextVersion == 0u32) { 1u32 } else { nextVersion }
+}
+
+@noabort
+internal fun effectiveIsRtlBool(directionIsRtl: Bool, forceLtr: Bool): Bool =
+  if (forceLtr) { false } else { directionIsRtl }
+
+@noabort
+internal fun packI18nFlags(forceLtr: Bool): U8 =
+  if (forceLtr) { I18N_STATE_FLAG_FORCE_LTR } else { 0u8 }
+
+@noabort
+internal fun unpackI18nForceLtr(flags: U8): Bool = (flags & I18N_STATE_FLAG_FORCE_LTR) != 0u8
+
+@noabort
+internal fun isValidI18nFlags(flags: U8): Bool = (flags & 0xFEu8) == 0u8
+
+@noabort
+internal fun safeDefaultIndex(defaultIndex: U64, length: U64): U64 =
+  if (length == 0u64 || defaultIndex >= length) { 0u64 } else { defaultIndex }
+
+// -----------------------------------------------------------------------------
+// 2. Number Separator Style Primitives
+// -----------------------------------------------------------------------------
+
+@noabort
+internal fun numberSepStyleCode(style: NumberSepStyle): U8 = when (style) {
+  NumberSepStyle.CommaDot -> 0u8
+  NumberSepStyle.DotComma -> 1u8
+  NumberSepStyle.SpaceComma -> 2u8
+  NumberSepStyle.ApostropheDot -> 3u8
+}
+
+@noabort
+internal fun numberSepStyleFromCode(code: U8): NumberSepStyle =
+  if (code == 1u8) {
+    NumberSepStyle.DotComma
+  } else if (code == 2u8) {
+    NumberSepStyle.SpaceComma
+  } else if (code == 3u8) {
+    NumberSepStyle.ApostropheDot
+  } else {
+    NumberSepStyle.CommaDot
+  }
+
+@noabort
+internal fun numberSepGroupByte(style: NumberSepStyle): U8 = when (style) {
+  NumberSepStyle.CommaDot -> 44u8
+  NumberSepStyle.DotComma -> 46u8
+  NumberSepStyle.SpaceComma -> 32u8
+  NumberSepStyle.ApostropheDot -> 39u8
+}
+
+@noabort
+internal fun numberSepDecimalByte(style: NumberSepStyle): U8 = when (style) {
+  NumberSepStyle.CommaDot -> 46u8
+  NumberSepStyle.DotComma -> 44u8
+  NumberSepStyle.SpaceComma -> 44u8
+  NumberSepStyle.ApostropheDot -> 46u8
+}
+
+@noabort
+internal fun effectiveUseCustomSep(useCustom: Bool, hasDecimal: Bool): Bool =
+  useCustom && hasDecimal
+
+// -----------------------------------------------------------------------------
+// 3. Formal Laws (Fast Kernel + Lean Proofs)
+// -----------------------------------------------------------------------------
+
+law foldLocaleVersionU32_nonzero(hash64: U64):
+  foldLocaleVersionU32(hash64) != 0u32
+  proof by bv
+
+law nextLocaleVersion_nonzero_and_distinct(version: U32):
+  nextLocaleVersion(version) != 0u32 && nextLocaleVersion(version) != version
+  proof by bv
+
+law effectiveIsRtlBool_spec(directionIsRtl: Bool, forceLtr: Bool):
+  effectiveIsRtlBool(directionIsRtl, forceLtr) == (directionIsRtl && !forceLtr)
+  proof by bv
+
+law packI18nFlags_roundtrip(forceLtr: Bool):
+  isValidI18nFlags(packI18nFlags(forceLtr)) &&
+  unpackI18nForceLtr(packI18nFlags(forceLtr)) == forceLtr
+  proof by bv
+
+law safeDefaultIndex_in_bounds(defaultIndex: U64, length: U64):
+  (length == 0u64 && safeDefaultIndex(defaultIndex, length) == 0u64) ||
+  (length > 0u64 && safeDefaultIndex(defaultIndex, length) < length)
+  proof by bv
+
+law numberSepBytes_always_distinct(style: NumberSepStyle):
+  numberSepGroupByte(style) != numberSepDecimalByte(style)
+  proof by
+    cases style
+    simp
+    simp
+    simp
+    simp
+
+law numberSepBytes_ascii_printable(style: NumberSepStyle):
+  numberSepGroupByte(style) >= 32u8 &&
+  numberSepGroupByte(style) <= 126u8 &&
+  numberSepDecimalByte(style) >= 32u8 &&
+  numberSepDecimalByte(style) <= 126u8
+  proof by
+    cases style
+    simp
+    simp
+    simp
+    simp
+
+law numberSepStyleCode_roundtrip(style: NumberSepStyle):
+  numberSepStyleFromCode(numberSepStyleCode(style)) == style
+  proof by
+    cases style
+    simp
+    simp
+    simp
+    simp
+
+law effectiveUseCustomSep_requires_both(useCustom: Bool, hasDecimal: Bool):
+  effectiveUseCustomSep(useCustom, hasDecimal) == (useCustom && hasDecimal)
+  proof by bv
+
+export fun pureSmoke(): I32 {
+  if (foldLocaleVersionU32(0u64) != 1u32) { return 10i32 }
+  if (nextLocaleVersion(0xFFFF_FFFFu32) != 1u32) { return 11i32 }
+  if (effectiveIsRtlBool(true, true) || !effectiveIsRtlBool(true, false)) { return 12i32 }
+  if (!unpackI18nForceLtr(packI18nFlags(true)) || unpackI18nForceLtr(packI18nFlags(false))) {
+    return 13i32
+  }
+  if (safeDefaultIndex(5u64, 3u64) != 0u64 || safeDefaultIndex(2u64, 3u64) != 2u64) {
+    return 14i32
+  }
+  if (numberSepStyleFromCode(numberSepStyleCode(NumberSepStyle.SpaceComma)) != NumberSepStyle.SpaceComma) {
+    return 15i32
+  }
+  if (
+    numberSepStyleFromCode(numberSepStyleCode(NumberSepStyle.ApostropheDot)) !=
+      NumberSepStyle.ApostropheDot
+  ) {
+    return 16i32
+  }
+  if (
+    numberSepGroupByte(NumberSepStyle.ApostropheDot) != 39u8 ||
+      numberSepDecimalByte(NumberSepStyle.ApostropheDot) != 46u8
+  ) {
+    return 17i32
+  }
+  1i32
+}

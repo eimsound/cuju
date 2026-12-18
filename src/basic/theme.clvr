@@ -1,0 +1,271 @@
+package cuju
+
+import self.core.*
+
+data ThemePalette(
+  val windowBackground: U32,
+  val surface: U32,
+  val surfaceSecondary: U32,
+  val card: U32,
+  val cardSecondary: U32,
+  val accent: U32,
+  val accentHover: U32,
+  val accentPressed: U32,
+  val accentDisabled: U32,
+  val textOnAccent: U32,
+  val textPrimary: U32,
+  val textSecondary: U32,
+  val textMuted: U32,
+  val textDisabled: U32,
+  val border: U32,
+  val borderStrong: U32,
+  val divider: U32,
+  val controlNormal: U32,
+  val controlHover: U32,
+  val controlPressed: U32,
+  val controlDisabled: U32,
+  val danger: U32,
+  val dangerBackground: U32,
+  val warning: U32,
+  val warningBackground: U32,
+  val success: U32,
+  val successBackground: U32,
+  val focusRingOuter: U32,
+  val focusRingInner: U32,
+  val isDark: Bool,
+  val isHighContrast: Bool,
+  val fontSizeCaption: F32,
+  val fontSizeBody: F32,
+  val fontSizeSubtitle: F32,
+  val fontSizeTitle: F32,
+  val fontSizeDisplay: F32,
+  val radiusControl: F32,
+  val radiusCard: F32,
+  val radiusOverlay: F32,
+  val borderWidth: F32
+)
+
+fun lightTheme(): ThemePalette = ThemePalette(
+  windowBackground = 0xf3f3_f3ffu32,
+  surface = 0xeeee_eeffu32,
+  surfaceSecondary = 0xf9f9_f9ffu32,
+  card = 0xffff_ffb3u32,
+  cardSecondary = 0xf6f6_f680u32,
+  accent = 0x0067_c0ffu32,
+  accentHover = 0x0067_c0e6u32,
+  accentPressed = 0x0067_c0ccu32,
+  accentDisabled = 0x0000_0037u32,
+  textOnAccent = 0xffff_ffffu32,
+  textPrimary = 0x0000_00e4u32,
+  textSecondary = 0x0000_009eu32,
+  textMuted = 0x0000_0072u32,
+  textDisabled = 0x0000_005cu32,
+  border = 0x0000_000fu32,
+  borderStrong = 0x0000_0072u32,
+  divider = 0x0000_000fu32,
+  controlNormal = 0xffff_ffb3u32,
+  controlHover = 0xf9f9_f980u32,
+  controlPressed = 0xf9f9_f94du32,
+  controlDisabled = 0xf9f9_f94du32,
+  danger = 0xc42b_1cffu32,
+  dangerBackground = 0xfde7_e9ffu32,
+  warning = 0x9d5d_00ffu32,
+  warningBackground = 0xfff4_ceffu32,
+  success = 0x0f7b_0fffu32,
+  successBackground = 0xdff6_ddffu32,
+  focusRingOuter = 0x0000_00e4u32,
+  focusRingInner = 0xffff_ffb3u32,
+  isDark = false,
+  isHighContrast = false,
+  fontSizeCaption = 12.0f32,
+  fontSizeBody = 14.0f32,
+  fontSizeSubtitle = 20.0f32,
+  fontSizeTitle = 28.0f32,
+  fontSizeDisplay = 68.0f32,
+  radiusControl = 4.0f32,
+  radiusCard = 8.0f32,
+  radiusOverlay = 8.0f32,
+  borderWidth = 1.0f32
+)
+
+fun darkTheme(): ThemePalette = ThemePalette(
+  windowBackground = 0x2020_20ffu32,
+  surface = 0x1c1c_1cffu32,
+  surfaceSecondary = 0x2828_28ffu32,
+  card = 0xffff_ff0du32,
+  cardSecondary = 0xffff_ff08u32,
+  accent = 0x4cc2_ffffu32,
+  accentHover = 0x4cc2_ffe6u32,
+  accentPressed = 0x4cc2_ffccu32,
+  accentDisabled = 0xffff_ff28u32,
+  textOnAccent = 0x0000_00ffu32,
+  textPrimary = 0xffff_ffffu32,
+  textSecondary = 0xffff_ffc5u32,
+  textMuted = 0xffff_ff87u32,
+  textDisabled = 0xffff_ff5du32,
+  border = 0xffff_ff12u32,
+  borderStrong = 0xffff_ff8bu32,
+  divider = 0xffff_ff15u32,
+  controlNormal = 0xffff_ff0fu32,
+  controlHover = 0xffff_ff15u32,
+  controlPressed = 0xffff_ff08u32,
+  controlDisabled = 0xffff_ff0bu32,
+  danger = 0xff99_a4ffu32,
+  dangerBackground = 0x4427_26ffu32,
+  warning = 0xfce1_00ffu32,
+  warningBackground = 0x4335_19ffu32,
+  success = 0x6ccb_5fffu32,
+  successBackground = 0x393d_1bffu32,
+  focusRingOuter = 0xffff_ffffu32,
+  focusRingInner = 0x0000_00b3u32,
+  isDark = true,
+  isHighContrast = false,
+  fontSizeCaption = 12.0f32,
+  fontSizeBody = 14.0f32,
+  fontSizeSubtitle = 20.0f32,
+  fontSizeTitle = 28.0f32,
+  fontSizeDisplay = 68.0f32,
+  radiusControl = 4.0f32,
+  radiusCard = 8.0f32,
+  radiusOverlay = 8.0f32,
+  borderWidth = 1.0f32
+)
+
+fun highContrastTheme(): ThemePalette = ThemePalette(
+  windowBackground = 0x2020_20ffu32,
+  surface = 0x2020_20ffu32,
+  surfaceSecondary = 0x2020_20ffu32,
+  card = 0x2020_20ffu32,
+  cardSecondary = 0x2020_20ffu32,
+  accent = 0x8ee3_f0ffu32,
+  accentHover = 0x263b_50ffu32,
+  accentPressed = 0x263b_50ffu32,
+  accentDisabled = 0x2020_20ffu32,
+  textOnAccent = 0x263b_50ffu32,
+  textPrimary = 0xffff_ffffu32,
+  textSecondary = 0xffff_ffffu32,
+  textMuted = 0x75e9_fcffu32,
+  textDisabled = 0xa6a6_a6ffu32,
+  border = 0xffff_ffffu32,
+  borderStrong = 0xffff_ffffu32,
+  divider = 0xffff_ffffu32,
+  controlNormal = 0x2020_20ffu32,
+  controlHover = 0x8ee3_f0ffu32,
+  controlPressed = 0x8ee3_f0ffu32,
+  controlDisabled = 0x2020_20ffu32,
+  danger = 0xffff_99ffu32,
+  dangerBackground = 0x2020_20ffu32,
+  warning = 0xfce1_00ffu32,
+  warningBackground = 0x2020_20ffu32,
+  success = 0x6ccb_5fffu32,
+  successBackground = 0x2020_20ffu32,
+  focusRingOuter = 0xffff_ffffu32,
+  focusRingInner = 0x2020_20ffu32,
+  isDark = true,
+  isHighContrast = true,
+  fontSizeCaption = 12.0f32,
+  fontSizeBody = 14.0f32,
+  fontSizeSubtitle = 20.0f32,
+  fontSizeTitle = 28.0f32,
+  fontSizeDisplay = 68.0f32,
+  radiusControl = 4.0f32,
+  radiusCard = 8.0f32,
+  radiusOverlay = 8.0f32,
+  borderWidth = 2.0f32
+)
+
+fun themeForAppearance(dark: Bool, highContrast: Bool): ThemePalette =
+  if (highContrast) { highContrastTheme() } else if (dark) { darkTheme() } else { lightTheme() }
+
+@noabort
+fun resolveAccentRgba8(baseAccent: U32, isHighContrast: Bool, accentRgba8: U32): U32 =
+  if (isHighContrast || rgbaA(accentRgba8) == 0u8) { baseAccent } else { accentRgba8 }
+
+fun themeWithAccent(palette: ThemePalette, accentRgba8: U32): ThemePalette {
+  if (palette.isHighContrast || rgbaA(accentRgba8) == 0u8) { return palette }
+  val effectiveAccent = resolveAccentRgba8(palette.accent, palette.isHighContrast, accentRgba8)
+  val hover = rgbaWithAlpha(effectiveAccent, 0xe6u8)
+  val pressed = rgbaWithAlpha(effectiveAccent, 0xccu8)
+  palette.copy(accent = effectiveAccent, accentHover = hover, accentPressed = pressed)
+}
+
+fun themeForMode(mode: ThemeMode, accentRgba8: U32): ThemePalette {
+  val base = when (mode) {
+    ThemeMode.HighContrast -> highContrastTheme()
+    ThemeMode.Dark -> darkTheme()
+    ThemeMode.Light -> lightTheme()
+  }
+  themeWithAccent(base, accentRgba8)
+}
+
+impl Ui {
+  fun theme(&this): ThemePalette = themeForMode(themeMode(), accentRgba8())
+}
+
+law resolveAccentRgba8_high_contrast_unchanged(base: U32, accent: U32):
+  resolveAccentRgba8(base, true, accent) == base
+  proof by bv
+
+law resolveAccentRgba8_transparent_unchanged(base: U32, highContrast: Bool, r: U8, g: U8, b: U8):
+  resolveAccentRgba8(base, highContrast, packRgba8(r, g, b, 0u8)) == base
+  proof by bv
+
+law resolveAccentRgba8_visible_applies(base: U32, r: U8, g: U8, b: U8, a: U8):
+  a == 0u8 || resolveAccentRgba8(base, false, packRgba8(r, g, b, a)) == packRgba8(r, g, b, a)
+  proof by bv
+
+fun basicThemeSmoke(): U32 {
+  val light = themeForAppearance(false, false)
+  val dark = themeForAppearance(true, false)
+  val highContrast = themeForAppearance(true, true)
+  if (light.isDark || !dark.isDark || !highContrast.isHighContrast) { return 10u32 }
+  if (
+    light.windowBackground != 0xf3f3_f3ffu32 || dark.windowBackground != 0x2020_20ffu32 ||
+      highContrast.accent != 0x8ee3_f0ffu32
+  ) {
+    return 11u32
+  }
+  val custom = themeWithAccent(light, 0xaa22_44ffu32)
+  if (
+    custom.accent != 0xaa22_44ffu32 || custom.accentHover != 0xaa22_44e6u32 ||
+      custom.accentPressed != 0xaa22_44ccu32
+  ) {
+    return 12u32
+  }
+  val highContrastCustom = themeForMode(ThemeMode.HighContrast, 0xaa22_44ffu32)
+  if (highContrastCustom.accent != highContrast.accent || !highContrastCustom.isHighContrast) {
+    return 13u32
+  }
+
+  var runtime = uiRuntimeNew(640u32, 480u32, 1.0f32, ThemeMode.Light)
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var lightBackground = 0u32
+  var darkBackground = 0u32
+  var highContrastAccent = 0u32
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    lightBackground = theme().windowBackground
+    withTheme(ThemeMode.Dark) {
+      darkBackground = theme().windowBackground
+    }
+    setThemeMode(ThemeMode.HighContrast)
+    highContrastAccent = theme().accent
+  }
+  if (
+    lightBackground != light.windowBackground || darkBackground != dark.windowBackground ||
+      highContrastAccent != highContrast.accent
+  ) {
+    return 20u32
+  }
+  1u32
+}

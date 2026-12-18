@@ -1,0 +1,326 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Right-to-left layout: every container starts at the right edge of the space it was given.
+
+// Rects of the leaves of one page, in build order.
+private fun rtlPage(ui: &mut Ui, leaves: &mut Buf<Rect>) {
+  ui.column(Style(id = "page", pad = 20.0f32, gap = 10.0f32, width = 400.0f32)) {
+    leaves.push(allocRect(50.0f32, 20.0f32))
+    row(Style(id = "tools", gap = 10.0f32)) {
+      leaves.push(allocRect(50.0f32, 20.0f32))
+      box("fixed", Style(width = 60.0f32, pad = 5.0f32)) {
+        leaves.push(allocRect(30.0f32, 20.0f32))
+      }
+      column(Style(id = "fitted", pad = 4.0f32)) {
+        leaves.push(allocRect(40.0f32, 10.0f32))
+        leaves.push(allocRect(20.0f32, 10.0f32))
+      }
+      stack(Style(id = "layers")) {
+        leaves.push(allocRect(40.0f32, 20.0f32))
+        leaves.push(allocRect(30.0f32, 20.0f32))
+      }
+    }
+    memo("memo", true, 1u64) { leaves.push(allocRect(50.0f32, 20.0f32)) }
+    grid(2u32, Style(id = "cells", gap = 10.0f32, width = 210.0f32)) {
+      leaves.push(allocRect(40.0f32, 20.0f32))
+      leaves.push(allocRect(40.0f32, 20.0f32))
+    }
+    wrap(Style(id = "tags", gap = 10.0f32, width = 100.0f32)) {
+      leaves.push(allocRect(40.0f32, 20.0f32))
+      leaves.push(allocRect(40.0f32, 20.0f32))
+      leaves.push(allocRect(40.0f32, 20.0f32))
+    }
+  }
+}
+
+// Left edges of the leaves of `rtlPage`, which fills x 400..800 of the window.
+private fun rtlPageLefts(): Buf<F32> {
+  var lefts = Buf<F32>()
+  // The page's own leaf, then those of the row: the row's, the box's, the column's, the stack's.
+  lefts.push(730.0f32)
+  lefts.push(730.0f32)
+  lefts.push(685.0f32)
+  lefts.push(606.0f32)
+  lefts.push(626.0f32)
+  lefts.push(552.0f32)
+  lefts.push(562.0f32)
+  // The memo's, the grid's and the wrap's.
+  lefts.push(730.0f32)
+  lefts.push(740.0f32)
+  lefts.push(630.0f32)
+  lefts.push(740.0f32)
+  lefts.push(690.0f32)
+  lefts.push(740.0f32)
+  lefts
+}
+
+private fun rtlPageIsMirrored(mode: RenderMode): Bool {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, true)
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var leaves = Buf<Rect>()
+  val _ = uiStepFast(
+    runtime,
+    Bytes(),
+    mode.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes
+  ) {
+    rtlPage(this, leaves)
+  }
+  val lefts = rtlPageLefts()
+  if (leaves.len != lefts.len) { return false }
+  for (i in 0u64 until lefts.len) {
+    if (leaves[i].x != lefts[i]) { return false }
+  }
+  true
+}
+
+// A box as wide as its content keeps its background, its accessibility bounds and its children on
+// the start edge, beside its siblings.
+private fun rtlFittedBoxes(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, true)
+  var first = 0u64
+  var second = 0u64
+  var leaf = rectZero()
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    row(Style(id = "boxes", gap = 10.0f32)) {
+      box("first", Style(bg = 0xff00_00ffu32, pad = 5.0f32)) {
+        first = currentId()
+        val _ = allocRect(40.0f32, 20.0f32)
+      }
+      box("second", Style(bg = 0x00ff_00ffu32, pad = 5.0f32, clip = true)) {
+        second = currentId()
+        leaf = allocRect(20.0f32, 20.0f32)
+      }
+    }
+  }
+  val firstRectangle = uiSmokeNodeRect(runtime, first) ?: return 2u32
+  val secondRectangle = uiSmokeNodeRect(runtime, second) ?: return 3u32
+  if (firstRectangle.x != 750.0f32 || firstRectangle.width != 50.0f32) { return 4u32 }
+  if (secondRectangle.x != 710.0f32 || secondRectangle.width != 30.0f32) { return 5u32 }
+  if (leaf.x != 715.0f32) { return 6u32 }
+  val quads = runtime.prevScene.quads.share()
+  if (quads.len < 2u64) { return 7u32 }
+  val fill = quads[quads.len - 1u64]
+  if (bitsToF32(fill.boundsX) != 710.0f32 || bitsToF32(fill.boundsWidth) != 30.0f32) {
+    return 8u32
+  }
+  1u32
+}
+
+// Children that are not aligned to the start, and those of a subtree that runs the other way.
+private fun rtlAlignment(): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, true)
+  var ended = 0u64
+  var ltr = rectZero()
+  val _ = uiSmokeFrame(runtime, Bytes()) {
+    column(Style(id = "ends", width = 300.0f32, align = Align.End)) {
+      box("e", Style(width = 40.0f32, height = 20.0f32)) { ended = currentId() }
+    }
+    withDirection(false) {
+      column(Style(id = "ltr", width = 300.0f32)) { ltr = allocRect(40.0f32, 20.0f32) }
+    }
+  }
+  val endedRectangle = uiSmokeNodeRect(runtime, ended) ?: return 2u32
+  if (endedRectangle.x != 500.0f32) { return 3u32 }
+  if (ltr.x != 500.0f32) { return 4u32 }
+  1u32
+}
+
+// What a subtree that runs the other way than its parent needs from a frame: no other frame once it
+// has kept its size, and balanced paint scopes.
+private fun mixedFrame(
+  runtime: &mut UiRuntime,
+  mode: RenderMode,
+  kept: Bool,
+  page: (&mut Ui).() -> Unit
+): Bool {
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  val result = uiStepFast(
+    runtime,
+    Bytes(),
+    mode.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    platformCommands,
+    a11yBytes,
+    page
+  )
+  (!kept || result.header.nextFrameDelayMs == CUJU_NO_NEXT_FRAME) &&
+    psIsBalanced(runtime.prevPaintSink)
+}
+
+private fun nodeIsAt(runtime: &UiRuntime, nodeId: U64, x: F32, width: F32): Bool {
+  val rectangle = uiSmokeNodeRect(runtime, nodeId) ?: return false
+  rectangle.x == x && rectangle.width == width
+}
+
+// Left edge of something `width` wide that starts `lead` after the start edge of the window.
+private fun leadX(rtl: Bool, lead: F32, width: F32): F32 =
+  if (rtl) { 800.0f32 - lead - width } else { lead }
+
+// A subtree that runs the other way than its parent sits among its siblings like any other.
+private fun rtlMixedDirections(rtl: Bool, mode: RenderMode): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtl)
+  var fitted = 0u64
+  var inner = 0u64
+  var leaf = rectZero()
+  var after = rectZero()
+  for (frame in 0u32 until 4u32) {
+    val leafWidth = if (frame < 2u32) { 40.0f32 } else { 60.0f32 }
+    val kept = frame % 2u32 == 1u32
+    val framePassed = mixedFrame(runtime, mode, kept) {
+      row(Style(id = "mixed", gap = 10.0f32)) {
+        withDirection(!rtl) {
+          box("fitted", Style(pad = 5.0f32, bg = 0xff00_00ffu32)) {
+            fitted = currentId()
+            box("inner", Style(width = leafWidth, height = 20.0f32, bg = 0x00ff_00ffu32)) {
+              inner = currentId()
+              leaf = allocRect(10.0f32, 10.0f32)
+            }
+          }
+        }
+        after = allocRect(30.0f32, 20.0f32)
+      }
+    }
+    if (!framePassed) { return 2u32 }
+    val boxWidth = leafWidth + 10.0f32
+    val innerX = leadX(rtl, 5.0f32, leafWidth)
+    if (!nodeIsAt(runtime, fitted, leadX(rtl, 0.0f32, boxWidth), boxWidth)) { return 3u32 }
+    if (!nodeIsAt(runtime, inner, innerX, leafWidth)) { return 4u32 }
+    if (after.x != leadX(rtl, boxWidth + 10.0f32, 30.0f32)) { return 5u32 }
+    if (kept && leaf.x != (if (rtl) { innerX } else { innerX + leafWidth - 10.0f32 })) {
+      return 6u32
+    }
+    if (mode == RenderMode.GpuScene) {
+      val quads = runtime.prevScene.quads.share()
+      val fill = quads[quads.len - 2u64]
+      val innerFill = quads[quads.len - 1u64]
+      if (bitsToF32(fill.boundsX) != leadX(rtl, 0.0f32, boxWidth)) { return 7u32 }
+      if (bitsToF32(innerFill.boundsX) != innerX) { return 8u32 }
+    }
+  }
+  1u32
+}
+
+// Siblings without an id share one. Each still gets its own place, also two levels deep.
+private fun rtlSharedIds(rtl: Bool, mode: RenderMode): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtl)
+  var leaves = Buf<Rect>()
+  for (frame in 0u32 until 3u32) {
+    leaves = Buf<Rect>()
+    val framePassed = mixedFrame(runtime, mode, frame > 0u32) {
+      withDirection(!rtl) {
+        row { leaves.push(allocRect(40.0f32, 20.0f32)) }
+        row { leaves.push(allocRect(90.0f32, 20.0f32)) }
+        column {
+          withDirection(rtl) {
+            row { leaves.push(allocRect(30.0f32, 20.0f32)) }
+            row { leaves.push(allocRect(70.0f32, 20.0f32)) }
+          }
+        }
+      }
+    }
+    if (!framePassed) { return 2u32 }
+  }
+  if (leaves[0u64].x != leadX(rtl, 0.0f32, 40.0f32)) { return 3u32 }
+  if (leaves[1u64].x != leadX(rtl, 0.0f32, 90.0f32)) { return 4u32 }
+  // The column is as wide as the wider row, which ends where the narrower one does.
+  if (leaves[2u64].x != leadX(rtl, 40.0f32, 30.0f32)) { return 5u32 }
+  if (leaves[3u64].x != leadX(rtl, 0.0f32, 70.0f32)) { return 6u32 }
+  1u32
+}
+
+// A panel that resizes a child of the other direction does not repaint for it.
+private fun rtlResizedChild(mode: RenderMode): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var item = 0u64
+  for (frame in 0u32 until 3u32) {
+    val framePassed = mixedFrame(runtime, mode, frame > 0u32) {
+      relativePanel(Style(id = "panel")) {
+        withDirection(true) {
+          relativeItem(
+            "item",
+            RelativePlacement(alignStartWithPanel = true, alignEndWithPanel = true)
+          ) {
+            item = currentId()
+            val _ = allocRect(40.0f32, 20.0f32)
+          }
+        }
+        relativeItem("wide", RelativePlacement(below = "item")) {
+          val _ = allocRect(200.0f32, 20.0f32)
+        }
+      }
+    }
+    if (!framePassed) { return 2u32 }
+    if (!nodeIsAt(runtime, item, 0.0f32, 200.0f32)) { return 3u32 }
+  }
+  1u32
+}
+
+// A memo in a subtree of the other direction is in place when built and when replayed.
+private fun rtlMemo(mode: RenderMode): U32 {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var leaf = 0u64
+  var built = 0u32
+  for (frame in 0u32 until 4u32) {
+    val framePassed = mixedFrame(runtime, mode, frame > 0u32) {
+      withDirection(true) {
+        column(Style(id = "page", width = 300.0f32)) {
+          withDirection(false) {
+            row(Style(id = "row")) {
+              memo("memo", true, 1u64) {
+                built = built +% 1u32
+                box("leaf", Style(width = 40.0f32, height = 20.0f32)) { leaf = currentId() }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!framePassed) { return 2u32 }
+    if (!nodeIsAt(runtime, leaf, 260.0f32, 40.0f32)) { return 3u32 +% frame }
+  }
+  if (built > 2u32) { return 7u32 }
+  1u32
+}
+
+private fun rtlMixedIn(mode: RenderMode): U32 {
+  if (rtlMixedDirections(true, mode) != 1u32) { return 244u32 }
+  if (rtlMixedDirections(false, mode) != 1u32) { return 245u32 }
+  if (rtlSharedIds(true, mode) != 1u32) { return 246u32 }
+  if (rtlSharedIds(false, mode) != 1u32) { return 247u32 }
+  if (rtlResizedChild(mode) != 1u32) { return 248u32 }
+  if (rtlMemo(mode) != 1u32) { return 249u32 }
+  1u32
+}
+
+internal fun uiSmokeRtlLayout(): U32 {
+  if (!rtlPageIsMirrored(RenderMode.GpuScene)) { return 240u32 }
+  if (!rtlPageIsMirrored(RenderMode.PaintSink)) { return 241u32 }
+  if (rtlFittedBoxes() != 1u32) { return 242u32 }
+  if (rtlAlignment() != 1u32) { return 243u32 }
+  val gpu = rtlMixedIn(RenderMode.GpuScene)
+  if (gpu != 1u32) { return gpu }
+  rtlMixedIn(RenderMode.PaintSink)
+}

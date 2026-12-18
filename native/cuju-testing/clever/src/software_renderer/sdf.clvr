@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `rounded_rect_sdf`, `rounded_rect_sdf_impl`, `quarter_ellipse_sdf`, `pick_corner_radius` and
+// `clip_coverage`. That WGSL file is derived from Fuju's `shaders/wgsl/Fuju.wgsl`
+// (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks") and is
+// under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). The translated portions are
+// modified (translated from WGSL to Clever and adapted to a CPU renderer by the Cuju
+// contributors) and remain under Apache-2.0. Other code in this file is offered under the MIT
+// License. See `NOTICE` and section 1.1 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Rounded-rect signed distance fields, quarter-ellipse border SDF, and pixel coverage spans.
+
+const ANTIALIAS_THRESHOLD: F32 = 0.5f32
+
+data PixelSpan(val valid: Bool, val startX: U32, val startY: U32, val endX: U32, val endY: U32)
+
+@noabort
+internal fun hasRadii(
+  topLeft: F32,
+  topRight: F32,
+  bottomRight: F32,
+  bottomLeft: F32
+): Bool =
+  topLeft != 0.0f32 || topRight != 0.0f32 || bottomRight != 0.0f32 || bottomLeft != 0.0f32
+
+@noabort
+internal fun pickCornerRadius(
+  centerX: F32,
+  centerY: F32,
+  topLeft: F32,
+  topRight: F32,
+  bottomRight: F32,
+  bottomLeft: F32
+): F32 =
+  if (centerX < 0.0f32) {
+    if (centerY < 0.0f32) { topLeft } else { bottomLeft }
+  } else if (centerY < 0.0f32) {
+    topRight
+  } else {
+    bottomRight
+  }
+
+@noabort
+internal fun roundedRectSdfImpl(x: F32, y: F32, radius: F32): F32 {
+  if (radius == 0.0f32) {
+    return f32Max(x, y)
+  }
+  val outsideX = f32Max(x, 0.0f32)
+  val outsideY = f32Max(y, 0.0f32)
+  val outside = (outsideX * outsideX + outsideY * outsideY).sqrt()
+  val inside = f32Min(f32Max(x, y), 0.0f32)
+  outside + inside - radius
+}
+
+@noabort
+internal fun roundedRectSdf(
+  pointX: F32,
+  pointY: F32,
+  boundsX: F32,
+  boundsY: F32,
+  boundsWidth: F32,
+  boundsHeight: F32,
+  topLeft: F32,
+  topRight: F32,
+  bottomRight: F32,
+  bottomLeft: F32
+): F32 {
+  val halfWidth = boundsWidth * 0.5f32
+  val halfHeight = boundsHeight * 0.5f32
+  val centerX = pointX - (boundsX + halfWidth)
+  val centerY = pointY - (boundsY + halfHeight)
+  val radius = pickCornerRadius(centerX, centerY, topLeft, topRight, bottomRight, bottomLeft)
+  val cornerX = centerX.abs() - halfWidth
+  val cornerY = centerY.abs() - halfHeight
+  roundedRectSdfImpl(cornerX + radius, cornerY + radius, radius)
+}
+
+@noabort
+internal fun clipCoverage(pointX: F32, pointY: F32, clip: ClipData): F32 =
+  saturateF32(
+    ANTIALIAS_THRESHOLD -
+      roundedRectSdf(
+        pointX,
+        pointY,
+        clip.boundsX,
+        clip.boundsY,
+        clip.boundsWidth,
+        clip.boundsHeight,
+        clip.topLeftRadius,
+        clip.topRightRadius,
+        clip.bottomRightRadius,
+        clip.bottomLeftRadius
+      )
+  )
+
+@noabort
+internal fun quarterEllipseSdf(x: F32, y: F32, radiusX: F32, radiusY: F32): F32 {
+  val normalizedX = x / radiusX
+  val normalizedY = y / radiusY
+  val unit = (normalizedX * normalizedX + normalizedY * normalizedY).sqrt() - 1.0f32
+  unit * (radiusX + radiusY) * -0.5f32
+}
+
+@noabort
+internal fun coverSpan(
+  pass: PassInfo,
+  minX: F32,
+  minY: F32,
+  maxX: F32,
+  maxY: F32,
+  clipBoundsX: F32,
+  clipBoundsY: F32,
+  clipBoundsWidth: F32,
+  clipBoundsHeight: F32
+): PixelSpan {
+  if (!f32IsFinite(minX) ||
+      !f32IsFinite(minY) ||
+      !f32IsFinite(maxX) ||
+      !f32IsFinite(maxY) ||
+      !allFinite4(clipBoundsX, clipBoundsY, clipBoundsWidth, clipBoundsHeight) ||
+      clipBoundsWidth <= 0.0f32 ||
+      clipBoundsHeight <= 0.0f32) {
+    return PixelSpan(false, 0u32, 0u32, 0u32, 0u32)
+  }
+  val maxClipX = clipBoundsX + clipBoundsWidth
+  val maxClipY = clipBoundsY + clipBoundsHeight
+  if (!f32IsFinite(maxClipX) || !f32IsFinite(maxClipY)) {
+    return PixelSpan(false, 0u32, 0u32, 0u32, 0u32)
+  }
+  val left = f32Max(minX, clipBoundsX)
+  val top = f32Max(minY, clipBoundsY)
+  val right = f32Min(maxX, maxClipX)
+  val bottom = f32Min(maxY, maxClipY)
+  if (right <= left || bottom <= top) {
+    return PixelSpan(false, 0u32, 0u32, 0u32, 0u32)
+  }
+
+  val passWidth = pass.width.toF32()
+  val passHeight = pass.height.toF32()
+  val rawStartX = f32ToI32Sat(f32Clamp(f32Ceil(left - pass.originX - 0.5f32), 0.0f32, passWidth))
+  val rawStartY = f32ToI32Sat(f32Clamp(f32Ceil(top - pass.originY - 0.5f32), 0.0f32, passHeight))
+  val rawEndX = f32ToI32Sat(f32Clamp(f32Ceil(right - pass.originX - 0.5f32), 0.0f32, passWidth))
+  val rawEndY = f32ToI32Sat(f32Clamp(f32Ceil(bottom - pass.originY - 0.5f32), 0.0f32, passHeight))
+
+  val scissor = pass.scissor
+  val startX = maxI32(rawStartX, scissor.x)
+  val startY = maxI32(rawStartY, scissor.y)
+  val endX = minI32(rawEndX, scissor.x +% scissor.width)
+  val endY = minI32(rawEndY, scissor.y +% scissor.height)
+  if (endX > startX && endY > startY && startX >= 0i32 && startY >= 0i32) {
+    PixelSpan(true, startX.truncU32(), startY.truncU32(), endX.truncU32(), endY.truncU32())
+  } else {
+    PixelSpan(false, 0u32, 0u32, 0u32, 0u32)
+  }
+}
+
+test "roundedRectSdf center, edge, and rounded corner" {
+  // 20x10 rect at (0,0) with radius 4
+  val centerDistance = roundedRectSdf(
+    10.0f32,
+    5.0f32,
+    0.0f32,
+    0.0f32,
+    20.0f32,
+    10.0f32,
+    4.0f32,
+    4.0f32,
+    4.0f32,
+    4.0f32
+  )
+  check(centerDistance == -5.0f32)
+  // Top-left corner (0,0) is distance sqrt(4^2+4^2) - 4 = 4*(sqrt(2)-1) ~ 1.65685 outside
+  val cornerDistance =
+    roundedRectSdf(0.0f32, 0.0f32, 0.0f32, 0.0f32, 20.0f32, 10.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32)
+  check((cornerDistance - 1.6568542f32).abs() < 1e-5f32)
+  // Sharp rect edge
+  val edgeDistance =
+    roundedRectSdf(0.0f32, 5.0f32, 0.0f32, 0.0f32, 20.0f32, 10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  check(edgeDistance == 0.0f32)
+}

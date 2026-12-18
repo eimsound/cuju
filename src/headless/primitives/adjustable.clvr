@@ -1,0 +1,431 @@
+package cuju
+
+import self.core.*
+
+// Adjustable values: clamping, stepping, snapping and keyboard nudges for sliders and steppers.
+
+@noabort
+fun adjustableClampI32(value: I32, minValue: I32, maxValue: I32): I32 =
+  if (maxValue <= minValue) {
+    minValue
+  } else if (value < minValue) {
+    minValue
+  } else if (value > maxValue) {
+    maxValue
+  } else {
+    value
+  }
+
+@noabort
+private fun adjustableStepRaw(
+  value: I32,
+  minValue: I32,
+  maxValue: I32,
+  step: I32,
+  deltaSteps: I32
+): I32 {
+  val currentValue = adjustableClampI32(value, minValue, maxValue)
+  if (deltaSteps == 0i32 || maxValue <= minValue) { return currentValue }
+  val stepI64 = if (step > 0i32) { step.toI64() } else { 1i64 }
+  val productI64 = stepI64 *% deltaSteps.toI64()
+  val nextI64 = currentValue.toI64() +% productI64
+  val minI64 = minValue.toI64()
+  val maxI64 = maxValue.toI64()
+  if (nextI64 <= minI64) {
+    minValue
+  } else if (nextI64 >= maxI64) {
+    maxValue
+  } else {
+    nextI64.truncI32()
+  }
+}
+
+@noabort
+fun adjustableStep(
+  value: I32,
+  minValue: I32,
+  maxValue: I32,
+  step: I32,
+  deltaSteps: I32
+): I32 =
+  adjustableClampI32(
+    adjustableStepRaw(value, minValue, maxValue, step, deltaSteps),
+    minValue,
+    maxValue
+  )
+
+@noabort
+private fun adjustableSnapRaw(value: I32, minValue: I32, maxValue: I32, step: I32): I32 {
+  if (maxValue <= minValue) { return minValue }
+  val clamped = adjustableClampI32(value, minValue, maxValue)
+  if (step <= 0i32) { return clamped }
+  val stepU64 = step.truncU32().toU64()
+  if (stepU64 == 0u64) { return clamped }
+  val minI64 = minValue.toI64()
+  val maxI64 = maxValue.toI64()
+  val deltaU64 = (clamped.toI64() -% minI64).truncU64()
+  val halfStepU64 = stepU64 >> 1u64
+  val stepsU64 = (deltaU64 +% halfStepU64) / stepU64
+  val snappedI64 = minI64 +% (stepsU64 *% stepU64).truncI64()
+  if (snappedI64 <= minI64) {
+    minValue
+  } else if (snappedI64 >= maxI64) {
+    maxValue
+  } else {
+    snappedI64.truncI32()
+  }
+}
+
+@noabort
+fun adjustableSnapStep(value: I32, minValue: I32, maxValue: I32, step: I32): I32 =
+  if (maxValue <= minValue) {
+    minValue
+  } else {
+    adjustableClampI32(adjustableSnapRaw(value, minValue, maxValue, step), minValue, maxValue)
+  }
+
+@noabort
+fun adjustableHandleKey(
+  value: I32,
+  minValue: I32,
+  maxValue: I32,
+  step: I32,
+  pageStep: I32,
+  keyCode: U32,
+  isRtl: Bool = false
+): I32 {
+  if (maxValue <= minValue) { return minValue }
+  val effectivePageStep =
+    if (pageStep > 0i32) { pageStep } else { if (step > 0i32) { step } else { 1i32 } }
+  if (keyCode == KEY_HOME) {
+    minValue
+  } else if (keyCode == KEY_END) {
+    maxValue
+  } else if (keyCode == KEY_PAGE_UP) {
+    adjustableStep(value, minValue, maxValue, effectivePageStep, 1i32)
+  } else if (keyCode == KEY_PAGE_DOWN) {
+    adjustableStep(value, minValue, maxValue, effectivePageStep, -1i32)
+  } else if (keyCode == KEY_ARROW_UP) {
+    adjustableStep(value, minValue, maxValue, step, 1i32)
+  } else if (keyCode == KEY_ARROW_DOWN) {
+    adjustableStep(value, minValue, maxValue, step, -1i32)
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    adjustableStep(value, minValue, maxValue, step, if (isRtl) { -1i32 } else { 1i32 })
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    adjustableStep(value, minValue, maxValue, step, if (isRtl) { 1i32 } else { -1i32 })
+  } else {
+    adjustableClampI32(value, minValue, maxValue)
+  }
+}
+
+// On a reversed track the arrows along it trade places, so that they still move the thumb their way.
+@noabort
+private fun adjustableTrackKey(keyCode: U32, vertical: Bool, reversed: Bool): U32 {
+  val towardsMinimum = if (vertical) { KEY_ARROW_DOWN } else { KEY_ARROW_LEFT }
+  val towardsMaximum = if (vertical) { KEY_ARROW_UP } else { KEY_ARROW_RIGHT }
+  if (!reversed) {
+    keyCode
+  } else if (keyCode == towardsMinimum) {
+    towardsMaximum
+  } else if (keyCode == towardsMaximum) {
+    towardsMinimum
+  } else {
+    keyCode
+  }
+}
+
+// Fraction of the range under the pointer, from 0 at the end of the track that holds the minimum.
+private fun adjustableTrackRatio(
+  bounds: Rect,
+  pointerX: F32,
+  pointerY: F32,
+  vertical: Bool,
+  minAtFarEnd: Bool
+): F32 {
+  val length = f32Max(1.0f32, if (vertical) { bounds.height } else { bounds.width })
+  val offset = if (vertical) { pointerY - bounds.y } else { pointerX - bounds.x }
+  val ratio = clampF32(offset / length, 0.0f32, 1.0f32)
+  if (minAtFarEnd) { 1.0f32 - ratio } else { ratio }
+}
+
+@noabort
+fun adjustableToNormPermille(value: I32, minValue: I32, maxValue: I32): U32 {
+  if (maxValue <= minValue) { return 0u32 }
+  val clamped = adjustableClampI32(value, minValue, maxValue)
+  val spanU64 = (maxValue.toI64() -% minValue.toI64()).truncU64()
+  if (spanU64 == 0u64) { return 0u32 }
+  val offsetU64 = (clamped.toI64() -% minValue.toI64()).truncU64()
+  val scaled = (offsetU64 *% 10_000u64 +% (spanU64 >> 1u64)) / spanU64
+  if (scaled >= 10_000u64) { 10_000u32 } else { scaled.truncU32() }
+}
+
+@noabort
+fun adjustableFromNormPermille(normalizedPermille: U32, minValue: I32, maxValue: I32): I32 {
+  if (maxValue <= minValue) { return minValue }
+  val clampedPermille = minU32(normalizedPermille, 10_000u32).toU64()
+  val spanU64 = (maxValue.toI64() -% minValue.toI64()).truncU64()
+  val offsetU64 = (spanU64 *% clampedPermille +% 5_000u64) / 10_000u64
+  val resultI64 = minValue.toI64() +% offsetU64.truncI64()
+  val minI64 = minValue.toI64()
+  val maxI64 = maxValue.toI64()
+  if (resultI64 <= minI64) {
+    minValue
+  } else if (resultI64 >= maxI64) {
+    maxValue
+  } else {
+    resultI64.truncI32()
+  }
+}
+
+fun adjustableStepF32(
+  value: F32,
+  minValue: F32,
+  maxValue: F32,
+  step: F32,
+  deltaSteps: I32
+): F32 {
+  if (!(minValue < maxValue)) { return minValue }
+  val safeValue = if (value == value) { value } else { minValue }
+  val currentValue = clampF32(safeValue, minValue, maxValue)
+  if (deltaSteps == 0i32) { return currentValue }
+  val effectiveStep = if (step > 0.0f32) { step } else { (maxValue - minValue) * 0.01f32 }
+  clampF32(currentValue + effectiveStep * deltaSteps.toF32(), minValue, maxValue)
+}
+
+fun adjustableHandleKeyF32(
+  value: F32,
+  minValue: F32,
+  maxValue: F32,
+  step: F32,
+  pageStep: F32,
+  keyCode: U32,
+  isRtl: Bool = false
+): F32 {
+  if (!(minValue < maxValue)) { return minValue }
+  val safeValue = if (value == value) { value } else { minValue }
+  val effectivePageStep = if (pageStep > 0.0f32) {
+    pageStep
+  } else if (step > 0.0f32) {
+    step * 10.0f32
+  } else {
+    (maxValue - minValue) * 0.1f32
+  }
+  if (keyCode == KEY_HOME) {
+    minValue
+  } else if (keyCode == KEY_END) {
+    maxValue
+  } else if (keyCode == KEY_PAGE_UP) {
+    adjustableStepF32(safeValue, minValue, maxValue, effectivePageStep, 1i32)
+  } else if (keyCode == KEY_PAGE_DOWN) {
+    adjustableStepF32(safeValue, minValue, maxValue, effectivePageStep, -1i32)
+  } else if (keyCode == KEY_ARROW_UP) {
+    adjustableStepF32(safeValue, minValue, maxValue, step, 1i32)
+  } else if (keyCode == KEY_ARROW_DOWN) {
+    adjustableStepF32(safeValue, minValue, maxValue, step, -1i32)
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    adjustableStepF32(safeValue, minValue, maxValue, step, if (isRtl) { -1i32 } else { 1i32 })
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    adjustableStepF32(safeValue, minValue, maxValue, step, if (isRtl) { 1i32 } else { -1i32 })
+  } else {
+    clampF32(safeValue, minValue, maxValue)
+  }
+}
+
+law adjustableClampI32_bounds(value: I32, minValue: I32, maxValue: I32):
+  minValue > maxValue ||
+  (adjustableClampI32(value, minValue, maxValue) >= minValue &&
+      adjustableClampI32(value, minValue, maxValue) <= maxValue)
+  proof by
+    simp
+    bv
+
+law adjustableClampI32_idempotent(value: I32, minValue: I32, maxValue: I32):
+  adjustableClampI32(adjustableClampI32(value, minValue, maxValue), minValue, maxValue) ==
+  adjustableClampI32(value, minValue, maxValue)
+  proof by
+    simp
+    bv
+
+law adjustableClampI32_monotonic(first: I32, second: I32, minValue: I32, maxValue: I32):
+  first > second ||
+  adjustableClampI32(first, minValue, maxValue) <= adjustableClampI32(second, minValue, maxValue)
+  proof by
+    simp
+    bv
+
+law adjustableStep_bounds(value: I32, minValue: I32, maxValue: I32, step: I32, delta: I32):
+  minValue > maxValue ||
+  (adjustableStep(value, minValue, maxValue, step, delta) >= minValue &&
+      adjustableStep(value, minValue, maxValue, step, delta) <= maxValue)
+  proof by simp
+
+law adjustableSnapStep_bounds(value: I32, minValue: I32, maxValue: I32, step: I32):
+  {
+    val result = adjustableSnapStep(value, minValue, maxValue, step)
+    minValue > maxValue || (result >= minValue && result <= maxValue)
+  }
+  proof by simp
+
+law adjustableHandleKey_bounds(
+  value: I32,
+  minValue: I32,
+  maxValue: I32,
+  step: I32,
+  pageStep: I32,
+  keyCode: U32,
+  isRtl: Bool
+):
+  {
+    val result = adjustableHandleKey(value, minValue, maxValue, step, pageStep, keyCode, isRtl)
+    minValue > maxValue || (result >= minValue && result <= maxValue)
+  }
+  proof by simp
+
+law adjustableToNormPermille_bounds(value: I32, minValue: I32, maxValue: I32):
+  adjustableToNormPermille(value, minValue, maxValue) <= 10_000u32
+  proof by simp
+
+// Nearest whole number in `minValue..maxValue`. Limits come first: most finite F32 values do not fit an I32.
+private fun adjustableRoundIn(value: F32, minValue: I32, maxValue: I32): I32 =
+  if (value >= maxValue.toF32()) {
+    maxValue
+  } else if (value <= minValue.toF32()) {
+    minValue
+  } else {
+    f32Round(value).truncI32()
+  }
+
+data HeadlessAdjustableOut(
+  val nodeId: U64,
+  val state: InteractionState,
+  val value: I32,
+  val normalizedPermille: U32,
+  val changed: Bool,
+  val dragging: Bool
+)
+
+impl Ui {
+  /// The minimum sits at the left (right in RTL), or at the bottom when `vertical`; `reversed` swaps
+  /// the ends.
+  fun headlessAdjustable(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    value: I32,
+    minValue: I32,
+    maxValue: I32,
+    step: I32 = 1i32,
+    pageStep: I32 = 10i32,
+    disabled: Bool = false,
+    a11yLabel: String = "",
+    vertical: Bool = false,
+    reversed: Bool = false
+  ): HeadlessAdjustableOut {
+    val nodeId = childId(id)
+    val dragSlot = hlSlotKey(nodeId, 0x1003u64)
+    registerFocusable(nodeId, disabled)
+    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
+    val hovered = !disabled && (isHovered(nodeId) || pointerInBounds)
+    val focused = !disabled && isFocused(nodeId)
+    val wasDragging = rememberBoolById(dragSlot, false)
+    val pointerDown =
+      this.input.pointerDown && !this.st.pointerConsumed &&
+      this.input.pointerButton == PointerButton.Primary
+    val pointerUp = this.input.pointerUp && this.input.pointerButton == PointerButton.Primary
+    val dragging = if (disabled || pointerUp || this.input.pointerCancel) {
+      false
+    } else if (hovered && pointerDown) {
+      requestFocus(nodeId)
+      markPointerConsumed()
+      true
+    } else {
+      wasDragging
+    }
+    saveBoolById(dragSlot, dragging)
+
+    var nextValue = adjustableClampI32(value, minValue, maxValue)
+    if (dragging && bounds.width > 0.0f32 && bounds.height > 0.0f32) {
+      val minAtFarEnd = (vertical || this.st.isRtl) != reversed
+      val ratio = adjustableTrackRatio(
+        bounds,
+        this.st.pointerX,
+        this.st.pointerY,
+        vertical,
+        minAtFarEnd
+      )
+      val permille = f32Max(0.0f32, f32Round(ratio * 10000.0f32)).truncU32()
+      nextValue = adjustableFromNormPermille(permille, minValue, maxValue)
+    }
+
+    if (focused && this.input.keyDown && !this.st.keyConsumed) {
+      val keyValue = adjustableHandleKey(
+        nextValue,
+        minValue,
+        maxValue,
+        step,
+        pageStep,
+        adjustableTrackKey(this.input.keyDownCode, vertical, reversed),
+        this.st.isRtl
+      )
+      if (keyValue != nextValue) {
+        nextValue = keyValue
+        markKeyConsumed()
+      }
+    }
+
+    if (!disabled) {
+      val stepDirection = hlA11yStep(this, nodeId)
+      if (stepDirection != 0i32) {
+        nextValue = adjustableStep(nextValue, minValue, maxValue, step, stepDirection)
+      }
+      val target = hlA11yNumber(this, nodeId)
+      if (target != null) {
+        nextValue =
+          adjustableSnapStep(
+            adjustableRoundIn(target, minValue, maxValue),
+            minValue,
+            maxValue,
+            step
+          )
+      }
+    }
+
+    val changed = nextValue != value
+    if (changed) { markChanged() }
+    val normalizedPermille = adjustableToNormPermille(nextValue, minValue, maxValue)
+    val interactionState = resolveInteractionState(hovered, dragging, focused, disabled)
+
+    var nodeFlags = NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE
+    if (disabled) { nodeFlags = nodeFlags | NODE_FLAG_DISABLED }
+    val _ = pushArenaNode(
+      nodeId,
+      NodeKind.Custom,
+      nodeFlags,
+      nodeId,
+      normalizedPermille.toU64(),
+      bounds,
+      NODE_NONE
+    )
+    var a11yFlags = A11Y_FLAG_FOCUSABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    var valueBuffer = Bytes()
+    appendI32(valueBuffer, nextValue)
+    pushA11yNode(
+      nodeId,
+      A11yRole.Slider,
+      a11yFlags,
+      bounds,
+      a11yLabel,
+      String.fromUtf8(valueBuffer) ?: ""
+    )
+
+    HeadlessAdjustableOut(
+      nodeId,
+      interactionState,
+      nextValue,
+      normalizedPermille,
+      changed,
+      dragging
+    )
+  }
+}

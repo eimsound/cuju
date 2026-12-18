@@ -1,0 +1,138 @@
+package cuju
+
+import self.core.foundation.*
+
+// UiArena node records, flags and index-safety rules.
+
+const ARENA_MAX_NODES: U32 = 0x00ff_ffffu32
+
+@derive(Eq, Show)
+enum NodeKind: U32 {
+  Container = 0,
+  Box = 1,
+  Text = 2,
+  Button = 3,
+  Input = 4,
+  Scroll = 5,
+  Image = 6,
+  Path = 7,
+  Popup = 8,
+  Custom = 9
+}
+
+const NODE_FLAG_VISIBLE: U32 = 1u32
+
+const NODE_FLAG_INTERACTIVE: U32 = 2u32
+
+const NODE_FLAG_CLIP: U32 = 4u32
+
+const NODE_FLAG_FOCUSABLE: U32 = 8u32
+
+const NODE_FLAG_DISABLED: U32 = 16u32
+
+const NODE_FLAG_MEMOIZED: U32 = 32u32
+
+const NODE_FLAG_OVERLAY: U32 = 128u32
+
+const NODE_FLAG_TRANSFORM: U32 = 256u32
+
+/// A custom node that uses the wheel itself, so scroll views around it leave the wheel to it.
+const NODE_FLAG_SCROLLABLE: U32 = 512u32
+
+/// A popup that a press outside it closes.
+const NODE_FLAG_LIGHT_DISMISS: U32 = 1024u32
+
+/// While a node with this flag is there, only it and what opens over it take input. Push it between
+/// `beginOverlay` and `endOverlay`, and its content after it. It belongs on the surface of the dialog, not
+/// on a scrim over the whole window: the window's own buttons stay usable only where the modal and what
+/// follows it leave them free, so push the scrim before the modal.
+const NODE_FLAG_MODAL: U32 = 2048u32
+
+// The top bits of the flags of an overlay node hold the layer it is painted in: how many overlays are
+// open around it, up to 3.
+const NODE_OVERLAY_LAYER_SHIFT: U32 = 30u32
+
+const NODE_OVERLAY_LAYER_MAX: U32 = 3u32
+
+/// A container that gets its place when it closes.
+const NODE_FLAG_SETTLES: U32 = 4096u32
+
+data RectBits(val xBits: U32, val yBits: U32, val wBits: U32, val hBits: U32)
+
+fun rectBitsZero(): RectBits = RectBits(0u32, 0u32, 0u32, 0u32)
+
+@noabort
+fun rectBitsEq(first: RectBits, second: RectBits): Bool =
+  first.xBits == second.xBits && first.yBits == second.yBits && first.wBits == second.wBits &&
+  first.hBits == second.hBits
+
+fun rectToBits(rectangle: Rect): RectBits =
+  RectBits(
+    f32ToBits(rectangle.x),
+    f32ToBits(rectangle.y),
+    f32ToBits(rectangle.width),
+    f32ToBits(rectangle.height)
+  )
+
+fun rectFromBits(bits: RectBits): Rect =
+  Rect(bitsToF32(bits.xBits), bitsToF32(bits.yBits), bitsToF32(bits.wBits), bitsToF32(bits.hBits))
+
+data UiNode(
+  val nodeId: U64,
+  val parent: U32,
+  val firstChild: U32,
+  val lastChild: U32,
+  val nextSibling: U32,
+  val depth: U32,
+  val kind: NodeKind,
+  val flags: U32,
+  val propsHash: U64,
+  val appearanceHash: U64,
+  val boundsBits: RectBits,
+  val paintSpanIdx: U32,
+  val transformScaleBits: U32 = 0x3f80_0000u32,
+  val transformTranslateXBits: U32 = 0u32,
+  val transformTranslateYBits: U32 = 0u32
+)
+
+fun uiNodeBounds(node: &UiNode): Rect = rectFromBits(node.boundsBits)
+
+data UiArena(val nodes: Buf<UiNode>, val root: U32, val indexTable: Buf<U64> = Buf<U64>())
+
+@noabort
+fun arenaIndexValid(index: U32, count: U32): Bool = index < count
+
+@noabort
+fun arenaParentValid(parent: U32, index: U32): Bool = parent == NODE_NONE || parent < index
+
+@noabort
+fun arenaChildLinkValid(child: U32, index: U32, count: U32): Bool =
+  child == NODE_NONE || (child > index && child < count)
+
+fun arenaNormalizeParent(parent: U32, count: U32): U32
+  requires count < ARENA_MAX_NODES
+  ensures result == NODE_NONE || result < count
+    proof by bv
+{
+  if (parent < count) { parent } else { NODE_NONE }
+}
+
+fun arenaStepBudget(remaining: U64): U64
+  requires remaining > 0u64
+  ensures result < remaining
+    proof by bv
+{
+  remaining - 1u64
+}
+
+law arenaNormalizeParent_safe(parent: U32, count: U32):
+  count >= ARENA_MAX_NODES || arenaParentValid(arenaNormalizeParent(parent, count), count)
+  proof by bv
+
+law arenaChildLink_no_self_loop(index: U32, count: U32):
+  index == NODE_NONE || !arenaChildLinkValid(index, index, count)
+  proof by bv
+
+law arenaStepBudget_strict_decrease(remaining: U64):
+  remaining == 0u64 || arenaStepBudget(remaining) < remaining
+  proof by bv

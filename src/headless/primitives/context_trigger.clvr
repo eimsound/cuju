@@ -1,0 +1,148 @@
+package cuju
+
+import self.core.*
+
+// Context-menu request: the secondary button over a node, or Shift+F10, the Menu key or assistive technology
+// on the focused element inside it.
+
+// Where a keyboard request opens, from the focused element's leading top corner.
+private const CONTEXT_INSET_X: F32 = 16.0f32
+
+private const CONTEXT_INSET_Y: F32 = 32.0f32
+
+private const CONTEXT_AREA_SLOT: U64 = 0x100bu64
+
+/// Last frame's index of `nodeId`, or `NODE_NONE`.
+private fun hlPrevNode(ui: &Ui, nodeId: U64): U32 =
+  if (nodeId == 0u64) { NODE_NONE } else { arenaFindByNodeId(ui.previousArena, nodeId) }
+
+/// Whether the node `areaId` asked for context menus this frame or the last one.
+private fun hlIsContextArea(ui: &Ui, areaId: U64): Bool {
+  val lastSeenFrame = ui.slotLastSeenFrame(hlSlotKey(areaId, CONTEXT_AREA_SLOT)) ?: return false
+  lastSeenFrame +% 1u64 >= ui.frameId()
+}
+
+/// Whether `nodeIndex` is in the node `areaId`, not counting what a popup opened there contains. With `innermost`,
+/// also whether no other context area is in between.
+private fun hlLiesWithin(ui: &Ui, nodeIndex: U32, areaId: U64, innermost: Bool): Bool {
+  var currentIndex = nodeIndex
+  for (_ in 0u64 until ui.previousArena.nodes.len) {
+    val node = ui.previousArena.nodes.get(currentIndex.toU64()) ?: return false
+    if (node.nodeId == areaId) { return true }
+    if (node.kind == NodeKind.Popup) { return false }
+    if (innermost && hlIsContextArea(ui, node.nodeId)) { return false }
+    currentIndex = node.parent
+  }
+  false
+}
+
+/// Whether the pointer is over the visible part of `nodeIndex` and no popup covers it.
+private fun hlPointerOver(ui: &Ui, nodeIndex: U32): Bool {
+  if (ui.input.pointerLeave || ui.input.pointerCancel) { return false }
+  val pointerX = ui.st.pointerX
+  val pointerY = ui.st.pointerY
+  val node = ui.previousArena.nodes.get(nodeIndex.toU64()) ?: return false
+  if (!rectContains(uiNodeBounds(node), pointerX, pointerY)) { return false }
+  if ((node.flags & NODE_FLAG_OVERLAY) == 0u32) {
+    val top =
+      ui.previousArena.nodes.get(arenaHitTestInteractive(
+        ui.previousArena,
+        pointerX,
+        pointerY
+      ).toU64())
+    if (top != null && (top.flags & NODE_FLAG_OVERLAY) != 0u32) { return false }
+  }
+  var currentIndex = node.parent
+  for (_ in 0u64 until ui.previousArena.nodes.len) {
+    val ancestor = ui.previousArena.nodes.get(currentIndex.toU64()) ?: return true
+    if (
+      (ancestor.flags & NODE_FLAG_CLIP) != 0u32 &&
+        !rectContains(uiNodeBounds(ancestor), pointerX, pointerY)
+    ) {
+      return false
+    }
+    currentIndex = ancestor.parent
+  }
+  true
+}
+
+@noabort
+private fun hlIsContextKey(keyCode: U32, modifiers: U32): Bool =
+  !hasCommandModifier(modifiers) &&
+  (keyCode == KEY_CONTEXT_MENU || (keyCode == KEY_F10 && (modifiers & MOD_SHIFT) != 0u32))
+
+/// Whether a right click belongs to a context area inside the area `areaId` at `nodeIndex`.
+private fun hlInnerAreaUnderPointer(ui: &Ui, nodeIndex: U32, areaId: U64): Bool {
+  for (i in nodeIndex.toU64() +% 1u64 until ui.previousArena.nodes.len) {
+    val innerId = ui.previousArena.nodes[i].nodeId
+    val inner = i.truncU32()
+    if (
+      innerId != areaId && hlIsContextArea(ui, innerId) && hlLiesWithin(ui, inner, areaId, false) &&
+        hlPointerOver(ui, inner)
+    ) {
+      return true
+    }
+  }
+  false
+}
+
+/// Node of last frame whose context menu a key asks for, or `NODE_NONE`.
+private fun hlKeyOrigin(ui: &Ui): U32 =
+  if (
+    ui.input.keyDown && !ui.st.keyConsumed &&
+      hlIsContextKey(ui.input.keyDownCode, ui.input.keyDownModifiers)
+  ) {
+    hlPrevNode(ui, ui.st.focusedId)
+  } else {
+    NODE_NONE
+  }
+
+/// Node of last frame whose context menu assistive technology asks for, or `NODE_NONE`.
+private fun hlAssistiveOrigin(ui: &Ui): U32 =
+  if (ui.input.hasA11yAction && ui.input.a11yAction == A11yAction.ShowContextMenu) {
+    hlPrevNode(ui, ui.input.a11yTargetId)
+  } else {
+    NODE_NONE
+  }
+
+private fun hlContextPoint(ui: &Ui, origin: U32): Point? {
+  val node = ui.previousArena.nodes.get(origin.toU64()) ?: return null
+  val bounds = uiNodeBounds(node)
+  val inset = f32Min(CONTEXT_INSET_X, bounds.width * 0.5f32)
+  val x = if (ui.st.isRtl) { bounds.x + bounds.width - inset } else { bounds.x + inset }
+  Some(Point(x, bounds.y + f32Min(CONTEXT_INSET_Y, bounds.height)))
+}
+
+impl Ui {
+  /// Where to open the context menu of the node `nodeId` (laid out last frame) this frame, or null when none
+  /// was asked for: the pointer for a right click, else the focused element in it. Call it every frame: of
+  /// nested nodes only the innermost answers, whichever calls first.
+  fun headlessContextTrigger(&mut this, nodeId: U64): Point? {
+    val _ = rememberBoolById(hlSlotKey(nodeId, CONTEXT_AREA_SLOT), true)
+    markContextArea(nodeId)
+    val nodeIndex = hlPrevNode(this, nodeId)
+    val node = this.previousArena.nodes.get(nodeIndex.toU64()) ?: return null
+    if (
+      this.input.pointerDown && this.input.pointerButton == PointerButton.Secondary &&
+        !this.st.pointerConsumed && hlPointerOver(this, nodeIndex) &&
+        !hlInnerAreaUnderPointer(this, nodeIndex, nodeId)
+    ) {
+      markPointerConsumed()
+      if ((node.flags & NODE_FLAG_FOCUSABLE) != 0u32 && (node.flags & NODE_FLAG_DISABLED) == 0u32) {
+        setFocus(nodeId)
+      }
+      return Some(Point(this.st.pointerX, this.st.pointerY))
+    }
+    val focused = hlKeyOrigin(this)
+    if (hlLiesWithin(this, focused, nodeId, true)) {
+      markKeyConsumed()
+      return hlContextPoint(this, focused)
+    }
+    val asked = hlAssistiveOrigin(this)
+    if (hlLiesWithin(this, asked, nodeId, true)) {
+      consumeA11yAction()
+      return hlContextPoint(this, asked)
+    }
+    null
+  }
+}

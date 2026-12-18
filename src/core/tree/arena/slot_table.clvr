@@ -1,0 +1,229 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+
+// Persistent per-widget state slots and their hot-reload codec.
+
+@derive(Eq, Show)
+enum SlotKind: U32 {
+  I32 = 1,
+  Bool = 2,
+  F32 = 3,
+  Bytes = 4,
+  Scroll = 5,
+  TextEdit = 6,
+  Popup = 7,
+  Anim = 8,
+  Image = 9,
+  DesignToken = 10
+}
+
+const SLOT_TABLE_MAGIC: U32 = 0x534c_4f54u32
+
+const SLOT_TABLE_VERSION: U32 = 1u32
+
+data SlotRecord(val slotId: U64, val kindTag: SlotKind, val lastSeenFrame: U64, val payload: Bytes)
+
+data SlotTable(val entries: Buf<SlotRecord>, val indexTable: Buf<U64> = Buf<U64>())
+
+fun slotTableNew(): SlotTable = SlotTable(Buf<SlotRecord>(), Buf<U64>())
+
+fun slotTableLen(table: &SlotTable): U64 = table.entries.len
+
+fun slotTableEnsureIndex(table: &mut SlotTable) {
+  if (idIndexLen(table.indexTable) == 0u64 && table.entries.len > 0u64) {
+    for (i in 0u64 until table.entries.len) {
+      val id = table.entries[i].slotId
+      if (idIndexGet(table.indexTable, id) == NODE_NONE) {
+        idIndexSet(table.indexTable, id, i.truncU32())
+      }
+    }
+  }
+}
+
+private fun slotTableFindPos(table: &SlotTable, slotId: U64): U64 {
+  val indexLength = idIndexLen(table.indexTable)
+  if (indexLength > 0u64) {
+    val found = idIndexGet(table.indexTable, slotId)
+    if (found != NODE_NONE) {
+      val position = found.toU64()
+      if (position < table.entries.len && table.entries[position].slotId == slotId) {
+        return position
+      }
+    }
+    if (indexLength == table.entries.len) {
+      return table.entries.len
+    }
+  }
+  for (i in 0u64 until table.entries.len) {
+    if (table.entries[i].slotId == slotId) {
+      return i
+    }
+  }
+  table.entries.len
+}
+
+fun slotTableGet(table: &SlotTable, slotId: U64): SlotRecord? {
+  val position = slotTableFindPos(table, slotId)
+  if (position < table.entries.len) {
+    return Some(table.entries[position].share())
+  }
+  null
+}
+
+fun slotTableTouch(table: &mut SlotTable, slotId: U64, frameId: U64): Bool {
+  val position = slotTableFindPos(table, slotId)
+  if (position < table.entries.len) {
+    val record = table.entries[position].share()
+    table.entries[position] =
+      SlotRecord(record.slotId, record.kindTag, frameId, record.payload.share())
+    return true
+  }
+  false
+}
+
+fun slotTablePut(
+  table: &mut SlotTable,
+  slotId: U64,
+  kindTag: SlotKind,
+  frameId: U64,
+  payload: &Bytes
+) {
+  slotTableEnsureIndex(table)
+  var copyBytes = Bytes.withCapacity(payload.len)
+  copyBytes.append(payload)
+  val position = slotTableFindPos(table, slotId)
+  if (position < table.entries.len) {
+    table.entries[position] = SlotRecord(slotId, kindTag, frameId, copyBytes)
+    return
+  }
+  val index = table.entries.len.truncU32()
+  table.entries.push(SlotRecord(slotId, kindTag, frameId, copyBytes))
+  idIndexSet(table.indexTable, slotId, index)
+}
+
+fun slotTableRemove(table: &mut SlotTable, slotId: U64): Bool {
+  slotTableEnsureIndex(table)
+  val position = slotTableFindPos(table, slotId)
+  if (position >= table.entries.len) { return false }
+  val lastIndex = table.entries.len - 1u64
+  if (position != lastIndex) {
+    val moved = table.entries[lastIndex].share()
+    val movedId = moved.slotId
+    table.entries[position] = moved
+    idIndexSet(table.indexTable, movedId, position.truncU32())
+  }
+  table.entries.truncate(lastIndex)
+  idIndexRemove(table.indexTable, slotId)
+  true
+}
+
+private fun slotKindExemptFromSweep(kindTag: SlotKind): Bool =
+  kindTag == SlotKind.Image || kindTag == SlotKind.DesignToken
+
+// Image and DesignToken slots outlive their last use: image slots track host bitmaps until released,
+// and design-token slots persist across read-only `&Ui` frames without silent theme eviction.
+fun slotTableSweep(table: &mut SlotTable, minKeepFrame: U64): U32 {
+  var anyRemoved = false
+  for (i in 0u64 until table.entries.len) {
+    if (
+      table.entries[i].lastSeenFrame < minKeepFrame &&
+        !slotKindExemptFromSweep(table.entries[i].kindTag)
+    ) {
+      anyRemoved = true
+      break
+    }
+  }
+  if (!anyRemoved) { return 0u32 }
+  var kept = Buf<SlotRecord>()
+  var keptIndex = Buf<U64>()
+  var removed = 0u32
+  for (i in 0u64 until table.entries.len) {
+    if (
+      table.entries[i].lastSeenFrame >= minKeepFrame ||
+        slotKindExemptFromSweep(table.entries[i].kindTag)
+    ) {
+      val record = table.entries[i].share()
+      val recordId = record.slotId
+      val index = kept.len.truncU32()
+      kept.push(record)
+      idIndexSet(keptIndex, recordId, index)
+    } else {
+      removed = removed +% 1u32
+    }
+  }
+  table = SlotTable(kept, keptIndex)
+  removed
+}
+
+/// `table` without its images: the bitmaps they name exist only in the host that decoded them.
+fun slotTableWithoutImages(table: &SlotTable): SlotTable {
+  var kept = Buf<SlotRecord>()
+  var keptIndex = Buf<U64>()
+  for (i in 0u64 until table.entries.len) {
+    if (table.entries[i].kindTag != SlotKind.Image) {
+      val record = table.entries[i].share()
+      val recordId = record.slotId
+      val index = kept.len.truncU32()
+      kept.push(record)
+      idIndexSet(keptIndex, recordId, index)
+    }
+  }
+  SlotTable(kept, keptIndex)
+}
+
+fun encodeSlotTable(output: &mut Buf<U8>, table: &SlotTable) {
+  writeU32Le(output, SLOT_TABLE_MAGIC)
+  writeU32Le(output, SLOT_TABLE_VERSION)
+  writeU32Le(output, table.entries.len.truncU32())
+  // Emit in deterministic ascending `slotId` order (matches historical sorted-table encoding).
+  var order = Buf<U32>.withCapacity(table.entries.len)
+  for (i in 0u64 until table.entries.len) {
+    order.push(i.truncU32())
+  }
+  for (i in 1u64 until order.len) {
+    val current = order[i]
+    val currentId = table.entries[current.toU64()].slotId
+    var j = i
+    while (j > 0u64 && table.entries[order[j - 1u64].toU64()].slotId > currentId) decreases (j) {
+      order[j] = order[j - 1u64]
+      j = j - 1u64
+    }
+    if (j != i) { order[j] = current }
+  }
+  for (i in 0u64 until order.len) {
+    val position = order[i].toU64()
+    if (position < table.entries.len) {
+      val entry = table.entries[position].share()
+      writeU64Le(output, entry.slotId)
+      writeU32Le(output, entry.kindTag.discriminant)
+      writeU64Le(output, entry.lastSeenFrame)
+      writeBytesPrefixed(output, entry.payload)
+    }
+  }
+}
+
+fun decodeSlotTable(bytes: &Bytes, offset: U64): SlotTable? {
+  if (offset > bytes.len || 12u64 > bytes.len - offset) { return null }
+  val magic = readU32Le(bytes, offset) ?: return null
+  val version = readU32Le(bytes, offset + 4u64) ?: return null
+  val countU32 = readU32Le(bytes, offset + 8u64) ?: return null
+  if (magic != SLOT_TABLE_MAGIC || version != SLOT_TABLE_VERSION) { return null }
+  val count = countU32.toU64()
+  var cursor = offset + 12u64
+  if (count > (bytes.len - cursor) / 24u64) { return null }
+  var table = slotTableNew()
+  for (i in 0u64 until count) {
+    if (cursor > bytes.len || 24u64 > bytes.len - cursor) { return null }
+    val slotId = readU64Le(bytes, cursor) ?: return null
+    val kindRaw = readU32Le(bytes, cursor + 8u64) ?: return null
+    val kindTag = SlotKind.fromDiscriminant(kindRaw) ?: return null
+    val lastSeen = readU64Le(bytes, cursor + 12u64) ?: return null
+    val span = readBytesPrefixed(bytes, cursor + 20u64) ?: return null
+    val payload = sliceBytes(bytes, span)
+    cursor = span.offset + span.length
+    slotTablePut(table, slotId, kindTag, lastSeen, payload)
+  }
+  Some(table)
+}

@@ -1,0 +1,42 @@
+package cuju.gallery
+
+import cuju.core.*
+
+// Trap-free binary readers for the gallery model and state envelope.
+
+fun gallerySliceToBytes(slice: &Slice<U8>): Bytes {
+  var output = Bytes.withCapacity(slice.len)
+  output.append(slice)
+  output
+}
+
+internal fun gTakeU32(bytes: &Bytes, cursor: &mut U64): U32? {
+  if (cursor > bytes.len || 4u64 > bytes.len - cursor) { return null }
+  val value = readU32Le(bytes, cursor) ?: return null
+  cursor = cursor + 4u64
+  value
+}
+
+internal fun gTakeI32(bytes: &Bytes, cursor: &mut U64): I32? {
+  val bits = gTakeU32(bytes, cursor) ?: return null
+  bitsToI32(bits)
+}
+
+internal fun gTakeF32(bytes: &Bytes, cursor: &mut U64): F32? {
+  val bits = gTakeU32(bytes, cursor) ?: return null
+  bitsToF32(bits)
+}
+
+internal fun gTakeBytes(bytes: &Bytes, cursor: &mut U64): Bytes? {
+  val encodedLength = gTakeU32(bytes, cursor) ?: return null
+  val length = encodedLength.toU64()
+  if (cursor > bytes.len || length > bytes.len - cursor) { return null }
+  val output = bytes.sub(cursor, length).toBuf()
+  cursor = cursor + length
+  output
+}
+
+internal fun gTakeString(bytes: &Bytes, cursor: &mut U64): String? {
+  val rawBytes = gTakeBytes(bytes, cursor) ?: return null
+  String.fromUtf8(rawBytes)
+}

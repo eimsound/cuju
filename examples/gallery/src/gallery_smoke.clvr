@@ -1,0 +1,349 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.basic.*
+
+// Gallery self-test entry: `clever run examples/gallery/src/gallery_smoke.clvr gallerySmoke`.
+// Kept out of `main.clvr` (the app ABI entry) so release and hot-reload builds never compile it.
+
+private fun galleryModelEq(first: &GalleryModel, second: &GalleryModel): Bool =
+  first.activePage == second.activePage && first.counter == second.counter &&
+  first.clickCount == second.clickCount && first.toggleOn == second.toggleOn &&
+  first.twoStateChecked == second.twoStateChecked &&
+  first.threeStateCheck == second.threeStateCheck &&
+  f32ToBits(first.sliderValue) == f32ToBits(second.sliderValue) &&
+  first.themeOverride == second.themeOverride && first.rtlPreview == second.rtlPreview &&
+  first.localeVersion == second.localeVersion && first.menuOpen == second.menuOpen &&
+  first.textValue.utf8 == second.textValue.utf8
+
+private fun findNodeCenter(arena: &UiArena, focusOrder: &Buf<U64>, index: U64): Point? {
+  if (index >= focusOrder.len) { return null }
+  val nodeId = focusOrder[index]
+  val arenaIndex = arenaFindByNodeId(arena, nodeId)
+  if (arenaIndex == NODE_NONE || arenaIndex.toU64() >= arena.nodes.len) { return null }
+  val bounds = rectFromBits(arena.nodes[arenaIndex.toU64()].boundsBits)
+  Point(bounds.x + bounds.width * 0.5f32, bounds.y + bounds.height * 0.5f32)
+}
+
+private data GallerySmokeRun(val runtime: UiRuntime, val model: GalleryModel)
+
+private fun gallerySmokeRunNew(darkMode: U32): GallerySmokeRun =
+  GallerySmokeRun(
+    uiRuntimeNew(
+      800u32,
+      600u32,
+      1.0f32,
+      if (darkMode != 0u32) { ThemeMode.Dark } else { ThemeMode.Light }
+    ),
+    galleryModelDefault(darkMode)
+  )
+
+private fun gallerySmokeStepFast(run: &mut GallerySmokeRun, input: &Bytes): UiFrameResult {
+  var runtime = run.runtime.share()
+  var model = run.model.share()
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  val mode = RenderMode.GpuScene.discriminant
+  val result =
+    uiStepFast(runtime, input, mode, outputScene, outputPaint, outputCommands, outputA11y) {
+      galleryRoot(model, false)
+    }
+  run = GallerySmokeRun(runtime, model)
+  result
+}
+
+private fun gallerySmokeStepNaive(run: &mut GallerySmokeRun, input: &Bytes): UiFrameResult {
+  var runtime = run.runtime.share()
+  var model = run.model.share()
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  val mode = RenderMode.GpuScene.discriminant
+  val result =
+    uiStepNaive(runtime, input, mode, outputScene, outputPaint, outputCommands, outputA11y) {
+      galleryRoot(model, false)
+    }
+  run = GallerySmokeRun(runtime, model)
+  result
+}
+
+private fun gallerySmokeOpenPage(run: &mut GallerySmokeRun, page: GalleryPage) {
+  val model = run.model.share()
+  run = GallerySmokeRun(run.runtime.share(), model.copy(activePage = page))
+}
+
+private fun gallerySmokeFramesEq(fast: &GallerySmokeRun, naive: &GallerySmokeRun): Bool =
+  arenasLayoutEq(fast.runtime.prevArena, naive.runtime.prevArena) &&
+  scenesPrimitivesEq(fast.runtime.prevScene, naive.runtime.prevScene)
+
+// Overview mounts and then idles on memo hits, with stepFast == stepNaive
+private fun galleryCheckMountAndIdle(
+  fast: &mut GallerySmokeRun,
+  naive: &mut GallerySmokeRun
+): U32 {
+  val firstFastFrame = gallerySmokeStepFast(fast, Bytes())
+  val _ = gallerySmokeStepNaive(naive, Bytes())
+  if (
+    !firstFastFrame.isBoundary || firstFastFrame.header.quadCount == 0u32 ||
+      firstFastFrame.a11yOperations == 0u32
+  ) {
+    return 10u32
+  }
+  if (!gallerySmokeFramesEq(fast, naive) || !galleryModelEq(fast.model, naive.model)) {
+    return 11u32
+  }
+
+  val secondFastFrame = gallerySmokeStepFast(fast, Bytes())
+  val secondNaiveFrame = gallerySmokeStepNaive(naive, Bytes())
+  if (
+    secondFastFrame.isBoundary || secondFastFrame.memoHits == 0u32 ||
+      secondNaiveFrame.memoHits != 0u32
+  ) {
+    return 20u32
+  }
+  if (!gallerySmokeFramesEq(fast, naive)) { return 21u32 }
+  0u32
+}
+
+// Clicking "+" (focusOrder: 0..3 titlebar, 4..8 nav, 9="-", 10="+") takes the counter to 1
+private fun galleryCheckIncrementClick(
+  fast: &mut GallerySmokeRun,
+  naive: &mut GallerySmokeRun
+): U32 {
+  val incrementPoint = findNodeCenter(fast.runtime.prevArena, fast.runtime.prevFocusOrder, 10u64)
+  if (incrementPoint == null) { return 30u32 }
+  var click = Bytes()
+  encodeInputEvent(click, InputEvent.PointerMove(incrementPoint.x, incrementPoint.y, 0u32))
+  encodeInputEvent(
+    click,
+    InputEvent.PointerDown(incrementPoint.x, incrementPoint.y, PointerButton.Primary, 1u32, 0u32)
+  )
+  encodeInputEvent(
+    click,
+    InputEvent.PointerUp(incrementPoint.x, incrementPoint.y, PointerButton.Primary, 0u32)
+  )
+  { val _ = gallerySmokeStepFast(fast, click) }
+  { val _ = gallerySmokeStepNaive(naive, click) }
+  if (
+    fast.model.counter != 1i32 || fast.model.clickCount != 1u32 ||
+      !galleryModelEq(fast.model, naive.model)
+  ) {
+    return 31u32
+  }
+  if (!gallerySmokeFramesEq(fast, naive)) { return 32u32 }
+  0u32
+}
+
+// All remaining pages (Controls, Text/IME, Vector/SVG, Virtual List) in GPU mode
+private fun galleryCheckPages(fast: &mut GallerySmokeRun, naive: &mut GallerySmokeRun): U32 {
+  var testPages = Buf<GalleryPage>()
+  testPages.push(GalleryPage.Controls)
+  testPages.push(GalleryPage.Text)
+  testPages.push(GalleryPage.Vector)
+  testPages.push(GalleryPage.List)
+  for (i in 0u64 until testPages.len) {
+    val page = testPages[i]
+    gallerySmokeOpenPage(fast, page)
+    gallerySmokeOpenPage(naive, page)
+    val fastFrame = gallerySmokeStepFast(fast, Bytes())
+    val _ = gallerySmokeStepNaive(naive, Bytes())
+    if (!gallerySmokeFramesEq(fast, naive)) { return 40u32 +% page.discriminant }
+    if (page == GalleryPage.Vector && fastFrame.header.pathFillCount < 3u32) { return 48u32 }
+  }
+  0u32
+}
+
+// scenePushSvgPathFill & scenePushSvgPathStroke called directly
+private fun galleryCheckSvgPaths(): U32 {
+  var svgScene = sceneNewPhysical(320u32, 240u32, 1.0f32)
+  val starPathData = svgStarPath()
+  val wavePathData = svgWavePath()
+  val fillIndex = scenePushSvgPathFill(
+    svgScene,
+    starPathData,
+    10.0f32,
+    10.0f32,
+    2.0f32,
+    rgba8ToF32x4(0x0067_c0ffu32),
+    false
+  )
+  val strokeIndex = scenePushSvgPathStroke(
+    svgScene,
+    wavePathData,
+    80.0f32,
+    10.0f32,
+    2.0f32,
+    rgba8ToF32x4(0x0f7b_0fffu32),
+    2.0f32,
+    LineCap.Round,
+    LineJoin.Round,
+    4.0f32
+  )
+  if (fillIndex == NODE_NONE || strokeIndex == NODE_NONE || svgScene.pathFills.len != 2u64) {
+    return 50u32
+  }
+  0u32
+}
+
+private data GallerySmokePaintFrame(val result: UiFrameResult, val paintLength: U64)
+
+private fun gallerySmokeStepPaintSink(run: &mut GallerySmokeRun): GallerySmokePaintFrame {
+  var runtime = run.runtime.share()
+  var model = run.model.share()
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  var outputCommands = Bytes()
+  var outputA11y = Bytes()
+  val mode = RenderMode.PaintSink.discriminant
+  val result =
+    uiStepFast(runtime, Bytes(), mode, outputScene, outputPaint, outputCommands, outputA11y) {
+      galleryRoot(model, true)
+    }
+  run = GallerySmokeRun(runtime, model)
+  GallerySmokePaintFrame(result, outputPaint.len)
+}
+
+// PaintSink mode across Overview (RetainNode on idle), Text (PlaceTextField) and Vector (DefinePath)
+private fun galleryCheckPaintSink(): U32 {
+  var run = gallerySmokeRunNew(1u32)
+  val firstPaintFrame = gallerySmokeStepPaintSink(run)
+  if (
+    !firstPaintFrame.result.isBoundary || !psIsBalanced(run.runtime.prevPaintSink) ||
+      firstPaintFrame.paintLength == 0u64
+  ) {
+    return 60u32
+  }
+  val secondPaintFrame = gallerySmokeStepPaintSink(run).result
+  if (
+    secondPaintFrame.isBoundary || !psIsBalanced(run.runtime.prevPaintSink) ||
+      secondPaintFrame.memoHits == 0u32
+  ) {
+    return 61u32
+  }
+  gallerySmokeOpenPage(run, GalleryPage.Text)
+  { val _ = gallerySmokeStepPaintSink(run) }
+  if (!psIsBalanced(run.runtime.prevPaintSink)) { return 62u32 }
+  gallerySmokeOpenPage(run, GalleryPage.Vector)
+  { val _ = gallerySmokeStepPaintSink(run) }
+  if (!psIsBalanced(run.runtime.prevPaintSink)) { return 63u32 }
+  0u32
+}
+
+// State serialization roundtrip (both SNAPSHOT and FULL), then damaged copies of the FULL bytes
+private fun galleryCheckStateRoundtrip(run: &GallerySmokeRun): U32 {
+  var probeRun = GallerySmokeRun(run.runtime.share(), run.model.share())
+  var appearanceInput = Bytes()
+  encodeInputEvent(appearanceInput, InputEvent.Appearance(0u32, 0u32, 1u32, 0x1122_33ffu32))
+  { val _ = gallerySmokeStepFast(probeRun, appearanceInput) }
+
+  var systemRuntime = probeRun.runtime.share()
+  val imageSlot = 0x696du64
+  systemRuntime.putSlot(imageSlot, SlotKind.Image, b"image")
+  val snapshotSource = GalleryState(probeRun.model.share(), systemRuntime)
+  var snapshotBuffer = Bytes()
+  writeGallerySnapshot(snapshotSource, snapshotBuffer)
+  val decodedSnapshot = readGalleryStateBytes(snapshotBuffer) ?: return 70u32
+  if (!galleryModelEq(decodedSnapshot.model, probeRun.model)) { return 71u32 }
+  if (decodedSnapshot.runtime.hasSlotOfKind(imageSlot, SlotKind.Image)) { return 78u32 }
+  if (
+    decodedSnapshot.runtime.systemAccentRgba8 != 0x1122_33ffu32 ||
+      !decodedSnapshot.runtime.systemReducedMotion
+  ) {
+    return 77u32
+  }
+
+  var fullBuffer = Bytes()
+  writeGalleryFull(snapshotSource, fullBuffer)
+  val decodedFull = readGalleryStateBytes(fullBuffer) ?: return 72u32
+  if (
+    !galleryModelEq(decodedFull.model, probeRun.model) ||
+      !arenasLayoutEq(decodedFull.runtime.prevArena, probeRun.runtime.prevArena) ||
+      !scenesPrimitivesEq(decodedFull.runtime.prevScene, probeRun.runtime.prevScene) ||
+      sceneClipShapeWords(decodedFull.runtime.prevScene) !=
+      sceneClipShapeWords(probeRun.runtime.prevScene)
+  ) {
+    return 73u32
+  }
+  if (
+    decodedFull.runtime.systemAccentRgba8 != 0x1122_33ffu32 ||
+      !decodedFull.runtime.systemReducedMotion
+  ) {
+    return 77u32
+  }
+  if (!decodedFull.runtime.hasSlotOfKind(imageSlot, SlotKind.Image)) { return 79u32 }
+  // Regression (Finding 3): tile hashes survive full state roundtrip and avoid prevScene fallback.
+  if (
+    decodedFull.runtime.prevTileCols != probeRun.runtime.prevTileCols ||
+      decodedFull.runtime.prevTileRows != probeRun.runtime.prevTileRows ||
+      decodedFull.runtime.prevTileCols <= 0i32 || decodedFull.runtime.prevTileRows <= 0i32 ||
+      decodedFull.runtime.prevTileHashes.len != probeRun.runtime.prevTileHashes.len ||
+      decodedFull.runtime.prevTileHashes.len == 0u64
+  ) {
+    return 80u32
+  }
+  for (i in 0u64 until decodedFull.runtime.prevTileHashes.len) {
+    if (decodedFull.runtime.prevTileHashes[i] != probeRun.runtime.prevTileHashes[i]) {
+      return 81u32
+    }
+  }
+  galleryCheckCorruptedState(fullBuffer)
+}
+
+// Offset of the serialized `prevScene` header, or `fullBuffer.len` when there is none
+private fun gallerySmokeSceneOffset(fullBuffer: &Bytes): U64 {
+  if (fullBuffer.len >= SCENE_HEADER_BYTES) {
+    val limit = fullBuffer.len - SCENE_HEADER_BYTES + 1u64
+    for (i in 0u64 until limit) {
+      if (
+        readU32Le(fullBuffer, i) == Some(CUJU_SCENE_MAGIC) &&
+          readU32Le(fullBuffer, i + 4u64) == Some(CUJU_SCENE_VERSION)
+      ) {
+        return i
+      }
+    }
+  }
+  fullBuffer.len
+}
+
+// Damaged STATE_KIND_FULL bytes must decode to null without a trap
+private fun galleryCheckCorruptedState(fullBuffer: &Bytes): U32 {
+  // prevScene.quadCount = 0xFFFF_FFFF
+  val sceneHeaderOffset = gallerySmokeSceneOffset(fullBuffer)
+  if (sceneHeaderOffset >= fullBuffer.len) { return 74u32 }
+  var badQuadFull = Bytes.withCapacity(fullBuffer.len)
+  badQuadFull.append(fullBuffer.sub(0u64, sceneHeaderOffset + 12u64))
+  writeU32Le(badQuadFull, 0xffff_ffffu32)
+  badQuadFull.append(
+    fullBuffer.sub(sceneHeaderOffset + 16u64, fullBuffer.len - (sceneHeaderOffset + 16u64))
+  )
+  if (readGalleryStateBytes(badQuadFull) != null) { return 75u32 }
+
+  // Trailing garbage byte
+  var trailingFull = Bytes.withCapacity(fullBuffer.len + 1u64)
+  trailingFull.append(fullBuffer)
+  writeU8(trailingFull, 0u8)
+  if (readGalleryStateBytes(trailingFull) != null) { return 76u32 }
+  0u32
+}
+
+export fun gallerySmoke(): U32 {
+  var fast = gallerySmokeRunNew(0u32)
+  var naive = gallerySmokeRunNew(0u32)
+  val mounted = galleryCheckMountAndIdle(fast, naive)
+  if (mounted != 0u32) { return mounted }
+  val clicked = galleryCheckIncrementClick(fast, naive)
+  if (clicked != 0u32) { return clicked }
+  val pages = galleryCheckPages(fast, naive)
+  if (pages != 0u32) { return pages }
+  val svg = galleryCheckSvgPaths()
+  if (svg != 0u32) { return svg }
+  val paintSink = galleryCheckPaintSink()
+  if (paintSink != 0u32) { return paintSink }
+  val state = galleryCheckStateRoundtrip(fast)
+  if (state != 0u32) { return state }
+
+  1u32
+}

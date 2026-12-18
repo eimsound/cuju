@@ -1,0 +1,457 @@
+package cuju.testing.clever
+
+// Pure `@noabort` IEEE-754 float math, exact integer conversions, elementary functions,
+// and bounds-guarded zero-copy slice accessors for the CPU software renderer.
+
+const I32_MIN_I64: I64 = -2147483648i64
+const I32_MAX_I64: I64 = 2147483647i64
+const I32_MAX_PLUS1_I64: I64 = 2147483648i64
+const U32_MAX_U64: U64 = 4294967295u64
+const I32_MAX_U32: U32 = 2147483647u32
+
+const F32_SQRT_2: F32 = 1.4142135623730951f32
+const F32_TAU: F32 = 6.283185307179586f32
+
+const F64_LN2: F64 = 0.69314718055994530942f64
+const F64_INV_LN2: F64 = 1.44269504088896340736f64
+const F64_PI_2_HI: F64 = 1.57079632673412561417f64
+const F64_PI_2_LO: F64 = 6.07710050650619224932e-11f64
+const F64_INV_PI_2: F64 = 0.63661977236758134308f64
+const F64_PI_2: F64 = 1.57079632679489661923f64
+const F64_PI_4: F64 = 0.78539816339744830962f64
+const F64_TAN_PI_8: F64 = 0.41421356237309504880f64
+
+// ---- Integer helpers -----------------------------------------------------------------------
+
+@noabort
+internal fun minU32(left: U32, right: U32): U32 = if (left < right) { left } else { right }
+
+@noabort
+internal fun maxU32(left: U32, right: U32): U32 = if (left > right) { left } else { right }
+
+@noabort
+internal fun minI32(left: I32, right: I32): I32 = if (left < right) { left } else { right }
+
+@noabort
+internal fun maxI32(left: I32, right: I32): I32 = if (left > right) { left } else { right }
+
+@noabort
+internal fun clampI32(value: I32, lower: I32, upper: I32): I32 =
+  minI32(maxI32(value, lower), upper)
+
+@noabort
+internal fun minI64(left: I64, right: I64): I64 = if (left < right) { left } else { right }
+
+@noabort
+internal fun maxI64(left: I64, right: I64): I64 = if (left > right) { left } else { right }
+
+@noabort
+internal fun clampI64(value: I64, lower: I64, upper: I64): I64 =
+  minI64(maxI64(value, lower), upper)
+
+@noabort
+internal fun minU64(left: U64, right: U64): U64 = if (left < right) { left } else { right }
+
+@noabort
+internal fun maxU64(left: U64, right: U64): U64 = if (left > right) { left } else { right }
+
+@noabort
+internal fun satAddU32(left: U32, right: U32): U32 {
+  val sum = left.toU64() +% right.toU64()
+  if (sum > U32_MAX_U64) { 0xFFFF_FFFFu32 } else { sum.truncU32() }
+}
+
+@noabort
+internal fun satSubU32(left: U32, right: U32): U32 =
+  if (left > right) { left -% right } else { 0u32 }
+
+@noabort
+internal fun satMulU32(left: U32, right: U32): U32 {
+  val product = left.toU64() *% right.toU64()
+  if (product > U32_MAX_U64) { 0xFFFF_FFFFu32 } else { product.truncU32() }
+}
+
+@noabort
+internal fun satAddU64(left: U64, right: U64): U64 {
+  val sum = left +% right
+  if (sum < left) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { sum }
+}
+
+@noabort
+internal fun satSubU64(left: U64, right: U64): U64 =
+  if (left > right) { left -% right } else { 0u64 }
+
+@noabort
+internal fun satMulU64(left: U64, right: U64): U64 {
+  if (left == 0u64 || right == 0u64) { return 0u64 }
+  val maxLeft = 0xFFFF_FFFF_FFFF_FFFFu64 / right
+  if (left > maxLeft) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { left *% right }
+}
+
+/// Arithmetic right shift by 8 bits (floor division by 256) on `I64`.
+@noabort
+internal fun sar8I64(value: I64): I64 =
+  if (value >= 0i64) {
+    (value.truncU64() >> 8u64).truncI64()
+  } else {
+    val magnitude = 0u64 -% value.truncU64()
+    val quotient = (magnitude +% 255u64) >> 8u64
+    0i64 -% quotient.truncI64()
+  }
+
+// ---- Bounds-guarded zero-copy slice helpers ------------------------------------------------
+
+@noabort
+internal fun sliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+internal fun setU8(slice: &mut Slice<U8>, index: U64, value: U8) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+internal fun sliceU32(slice: &Slice<U32>, index: U64): U32 =
+  if (index < slice.len) { slice[index] } else { 0u32 }
+
+@noabort
+internal fun setU32(slice: &mut Slice<U32>, index: U64, value: U32) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+internal fun sliceI32(slice: &Slice<U32>, index: U64): I32 = sliceU32(slice, index).truncI32()
+
+@noabort
+internal fun sliceF32(slice: &Slice<U32>, index: U64): F32 = F32.fromBits(sliceU32(slice, index))
+
+@noabort
+internal fun sliceU32Mut(slice: &mut Slice<U32>, index: U64): U32 =
+  if (index < slice.len) { slice[index] } else { 0u32 }
+
+@noabort
+internal fun sliceI32Mut(slice: &mut Slice<U32>, index: U64): I32 =
+  sliceU32Mut(slice, index).truncI32()
+
+@noabort
+internal fun sliceF32Mut(slice: &mut Slice<U32>, index: U64): F32 =
+  F32.fromBits(sliceU32Mut(slice, index))
+
+// ---- IEEE-754 F32/F64 helpers --------------------------------------------------------------
+
+@noabort
+internal fun f32IsFinite(value: F32): Bool = (value.toBits() & 0x7f80_0000u32) != 0x7f80_0000u32
+
+@noabort
+internal fun f32Min(left: F32, right: F32): F32 {
+  if (left != left) { return right }
+  if (right != right) { return left }
+  if (left < right) { left } else { right }
+}
+
+@noabort
+internal fun f32Max(left: F32, right: F32): F32 {
+  if (left != left) { return right }
+  if (right != right) { return left }
+  if (left > right) { left } else { right }
+}
+
+@noabort
+internal fun f32Clamp(value: F32, lower: F32, upper: F32): F32 {
+  val clampedLower = if (value < lower) { lower } else { value }
+  if (clampedLower > upper) { upper } else { clampedLower }
+}
+
+@noabort
+internal fun saturateF32(value: F32): F32 =
+  if (value <= 0.0f32 || value != value) {
+    0.0f32
+  } else if (value >= 1.0f32) {
+    1.0f32
+  } else {
+    value
+  }
+
+/// Exact IEEE-754 binary32 truncation toward zero.
+@noabort
+internal fun f32Trunc(value: F32): F32 {
+  val bits = value.toBits()
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent >= 150u32) { return value }
+  if (exponent < 127u32) { return F32.fromBits(bits & 0x8000_0000u32) }
+  val fractionBits = 150u32 -% exponent
+  if (fractionBits < 32u32) {
+    val mask = (1u32 << fractionBits) -% 1u32
+    F32.fromBits(bits & (~mask))
+  } else {
+    value
+  }
+}
+
+/// Exact IEEE-754 binary32 floor.
+@noabort
+internal fun f32Floor(value: F32): F32 {
+  val truncated = f32Trunc(value)
+  if (value < 0.0f32 && truncated != value) { truncated - 1.0f32 } else { truncated }
+}
+
+/// Exact IEEE-754 binary32 ceil.
+@noabort
+internal fun f32Ceil(value: F32): F32 {
+  val truncated = f32Trunc(value)
+  if (value > 0.0f32 && truncated != value) { truncated + 1.0f32 } else { truncated }
+}
+
+/// Exact IEEE-754 binary32 round-half-away-from-zero (matches Rust `f32::round`).
+@noabort
+internal fun f32Round(value: F32): F32 {
+  val bits = value.toBits()
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent >= 150u32) { return value }
+  val signBits = bits & 0x8000_0000u32
+  if (exponent < 126u32) { return F32.fromBits(signBits) }
+  if (exponent == 126u32) { return F32.fromBits(signBits | 0x3F80_0000u32) }
+  val fractionBits = 150u32 -% exponent
+  val halfShift = fractionBits -% 1u32
+  if (fractionBits < 32u32 && halfShift < 32u32) {
+    val half = 1u32 << halfShift
+    val mask = (1u32 << fractionBits) -% 1u32
+    F32.fromBits((bits +% half) & (~mask))
+  } else {
+    value
+  }
+}
+
+/// Converts a finite non-negative `F32` (`< 2^31`) to `U32` by truncation toward zero.
+@noabort
+internal fun f32NonNegToU32(value: F32): U32 {
+  val bits = value.toBits()
+  if ((bits & 0x8000_0000u32) != 0u32) { return 0u32 }
+  val exponent = (bits >> 23u32) & 0xFFu32
+  if (exponent < 127u32) { return 0u32 }
+  if (exponent >= 159u32) { return 0xFFFF_FFFFu32 }
+  val mantissa = (0x0080_0000u32 | (bits & 0x007F_FFFFu32)).toU64()
+  if (exponent <= 150u32) {
+    val shift = (150u32 -% exponent).toU64()
+    if (shift < 64u64) { (mantissa >> shift).truncU32() } else { 0u32 }
+  } else {
+    val shift = (exponent -% 150u32).toU64()
+    if (shift < 64u64) {
+      val shifted = mantissa << shift
+      if (shifted > U32_MAX_U64) { 0xFFFF_FFFFu32 } else { shifted.truncU32() }
+    } else {
+      0xFFFF_FFFFu32
+    }
+  }
+}
+
+/// Converts any `F32` to `I64` by truncation toward zero, saturating to `[I32_MIN, I32_MAX_PLUS1]`.
+/// NaN maps to `0i64` (matching Rust `as i32`/`as i64`).
+@noabort
+internal fun f32TruncToI64Sat(value: F32): I64 {
+  val bits = value.toBits()
+  val sign = (bits >> 31u32) & 1u32
+  val exponent = (bits >> 23u32) & 0xFFu32
+  val fraction = bits & 0x007F_FFFFu32
+  if (exponent == 0xFFu32) {
+    if (fraction != 0u32) { return 0i64 }
+    return if (sign != 0u32) { I32_MIN_I64 } else { I32_MAX_PLUS1_I64 }
+  }
+  if (exponent < 127u32) { return 0i64 }
+  if (exponent >= 158u32) {
+    return if (sign != 0u32) { I32_MIN_I64 } else { I32_MAX_PLUS1_I64 }
+  }
+  val mantissa = (0x0080_0000u32 | fraction).toU64()
+  val magnitude = if (exponent <= 150u32) {
+    val shift = (150u32 -% exponent).toU64()
+    if (shift < 64u64) { mantissa >> shift } else { 0u64 }
+  } else {
+    val shift = (exponent -% 150u32).toU64()
+    if (shift < 64u64) { mantissa << shift } else { 0u64 }
+  }
+  if (sign == 0u32) { magnitude.truncI64() } else { 0i64 -% magnitude.truncI64() }
+}
+
+/// Exact `value.trunc() as i32` saturated to `[I32_MIN, I32_MAX]` (NaN -> 0).
+@noabort
+internal fun f32ToI32Sat(value: F32): I32 =
+  clampI64(f32TruncToI64Sat(value), I32_MIN_I64, I32_MAX_I64).truncI32()
+
+/// Converts a finite `F32` (magnitude `< 2^50`) to `I64` by truncation toward zero.
+@noabort
+internal fun f32ToI64Wide(value: F32): I64 {
+  val bits = value.toBits()
+  val sign = (bits >> 31u32) & 1u32
+  val exponent = (bits >> 23u32) & 0xFFu32
+  val fraction = bits & 0x007F_FFFFu32
+  if (exponent == 0xFFu32 || exponent < 127u32) { return 0i64 }
+  if (exponent >= 189u32) {
+    return if (sign != 0u32) { -4_000_000_000_000_000i64 } else { 4_000_000_000_000_000i64 }
+  }
+  val mantissa = (0x0080_0000u32 | fraction).toU64()
+  val magnitude = if (exponent <= 150u32) {
+    val shift = (150u32 -% exponent).toU64()
+    if (shift < 64u64) { mantissa >> shift } else { 0u64 }
+  } else {
+    val shift = (exponent -% 150u32).toU64()
+    if (shift < 64u64) { mantissa << shift } else { 0u64 }
+  }
+  if (sign == 0u32) { magnitude.truncI64() } else { 0i64 -% magnitude.truncI64() }
+}
+
+/// Converts a finite `F64` (magnitude `< 2^52`) to `I64` by truncation toward zero.
+@noabort
+internal fun f64ToI64Small(value: F64): I64 {
+  val bits = value.toBits()
+  val sign = (bits >> 63u64) & 1u64
+  val exponent = (bits >> 52u64) & 0x7FFu64
+  val fraction = bits & 0x000F_FFFF_FFFF_FFFFu64
+  if (exponent < 1023u64 || exponent >= 1075u64) { return 0i64 }
+  val mantissa = 0x0010_0000_0000_0000u64 | fraction
+  val shift = 1075u64 -% exponent
+  val magnitude = if (shift < 64u64) { mantissa >> shift } else { 0u64 }
+  if (sign == 0u64) { magnitude.truncI64() } else { 0i64 -% magnitude.truncI64() }
+}
+
+@noabort
+internal fun f64RoundToI64Small(value: F64): I64 =
+  if (value >= 0.0f64) { f64ToI64Small(value + 0.5f64) } else { f64ToI64Small(value - 0.5f64) }
+
+/// Exact `exp(x)` for `x <= 0.0f32` computed in F64 (< 0.5 ULP error in F32).
+@noabort
+internal fun f32ExpNeg(x: F32): F32 {
+  if (x != x) { return x }
+  if (x >= 0.0f32) { return 1.0f32 }
+  if (x < -104.0f32) { return 0.0f32 }
+  val valueF64 = x.toF64()
+  val integerPower = f64RoundToI64Small(valueF64 * F64_INV_LN2)
+  val powerF64 = integerPower.toF64()
+  val reduced = valueF64 - powerF64 * F64_LN2
+  // Degree-7 Taylor polynomial on [-0.35, 0.35]: max error ~5e-9.
+  val polynomial = 1.0f64 +
+    reduced * (1.0f64 +
+        reduced * (0.5f64 +
+            reduced * (0.16666666666666666f64 +
+                reduced * (0.041666666666666664f64 +
+                    reduced * (0.008333333333333333f64 +
+                        reduced * (0.001388888888888889f64 +
+                            reduced * 0.0001984126984126984f64))))))
+  val exponentBits = (integerPower +% 1023i64).truncU64()
+  if (exponentBits >= 2047u64) { return 0.0f32 }
+  val scale = F64.fromBits(exponentBits << 52u64)
+  (polynomial * scale).toF32()
+}
+
+/// Exact `(sin(x), cos(x))` computed in F64 via Cody-Waite reduction (< 1 ULP in F32).
+@noabort
+internal fun f32SinCos(x: F32): (F32, F32) {
+  if (!f32IsFinite(x)) { return (0.0f32, 1.0f32) }
+  val angleF64 = x.toF64()
+  if (angleF64.abs() >= 1.0e15f64) { return (0.0f32, 1.0f32) }
+  val quadrantCount = f64RoundToI64Small(angleF64 * F64_INV_PI_2)
+  val quadrantF64 = quadrantCount.toF64()
+  val reduced = (angleF64 - quadrantF64 * F64_PI_2_HI) - quadrantF64 * F64_PI_2_LO
+  val reducedSquared = reduced * reduced
+  // Degree-11 sin and degree-10 cos on [-pi/4, pi/4]: max error ~1e-10.
+  val sineValue = reduced * (1.0f64 +
+      reducedSquared * (-0.16666666666666666f64 +
+          reducedSquared * (0.008333333333333333f64 +
+              reducedSquared * (-0.0001984126984126984f64 +
+                  reducedSquared * (0.0000027557319223985893f64 -
+                      reducedSquared * 0.00000002505210838544172f64)))))
+  val cosineValue = 1.0f64 +
+    reducedSquared * (-0.5f64 +
+        reducedSquared * (0.041666666666666664f64 +
+            reducedSquared * (-0.001388888888888889f64 +
+                reducedSquared * (0.0000248015873015873f64 -
+                    reducedSquared * 0.00000027557319223985893f64))))
+  val quadrant = quadrantCount.truncU64() & 3u64
+  if (quadrant == 0u64) {
+    (sineValue.toF32(), cosineValue.toF32())
+  } else if (quadrant == 1u64) {
+    (cosineValue.toF32(), (-sineValue).toF32())
+  } else if (quadrant == 2u64) {
+    ((-sineValue).toF32(), (-cosineValue).toF32())
+  } else {
+    ((-cosineValue).toF32(), sineValue.toF32())
+  }
+}
+
+@noabort
+internal fun f32Cos(x: F32): F32 {
+  val (_, cosineValue) = f32SinCos(x)
+  cosineValue
+}
+
+/// Exact `atan(t)` for `t in [0.0, 1.0]` computed in F64 (max error ~2e-8).
+@noabort
+internal fun f64AtanUnit(t: F64): F64 {
+  val folded = t > F64_TAN_PI_8
+  val reduced = if (folded) { (t - 1.0f64) / (t + 1.0f64) } else { t }
+  val reducedSquared = reduced * reduced
+  // Degree-15 odd Taylor polynomial on [-0.4143, 0.4143]: max error ~2e-8.
+  val polynomial = reduced * (1.0f64 +
+      reducedSquared * (-0.3333333333333333f64 +
+          reducedSquared * (0.2f64 +
+              reducedSquared * (-0.14285714285714285f64 +
+                  reducedSquared * (0.1111111111111111f64 +
+                      reducedSquared * (-0.09090909090909091f64 +
+                          reducedSquared * (0.07692307692307693f64 -
+                              reducedSquared * 0.06666666666666667f64)))))))
+  if (folded) { F64_PI_4 + polynomial } else { polynomial }
+}
+
+/// Exact `acos(x)` for `x in [0.0, 1.0]` computed in F64 (< 1 ULP in F32).
+@noabort
+internal fun f32AcosUnit(x: F32): F32 {
+  val cosine = f32Clamp(x, 0.0f32, 1.0f32).toF64()
+  if (cosine >= 1.0f64) { return 0.0f32 }
+  if (cosine <= 0.0f64) { return F64_PI_2.toF32() }
+  val sineSquared = 1.0f64 - cosine * cosine
+  val sine = if (sineSquared > 0.0f64) { sineSquared.sqrt() } else { 0.0f64 }
+  val angle = if (sine <= cosine) {
+    f64AtanUnit(sine / cosine)
+  } else {
+    F64_PI_2 - f64AtanUnit(cosine / sine)
+  }
+  angle.toF32()
+}
+
+test "math elementary functions match reference precision" {
+  // f32ExpNeg
+  check(f32ExpNeg(0.0f32) == 1.0f32)
+  check((f32ExpNeg(-1.0f32) - 0.36787944f32).abs() < 1e-6f32)
+  check((f32ExpNeg(-2.5f32) - 0.082084998f32).abs() < 1e-6f32)
+  check(f32ExpNeg(-110.0f32) == 0.0f32)
+
+  // f32SinCos
+  val (sine0, cosine0) = f32SinCos(0.0f32)
+  check(sine0.abs() < 1e-6f32 && (cosine0 - 1.0f32).abs() < 1e-6f32)
+  val (sine1, cosine1) = f32SinCos(1.5707963f32)
+  check((sine1 - 1.0f32).abs() < 1e-6f32 && cosine1.abs() < 1e-6f32)
+  val (sine2, cosine2) = f32SinCos(-1.0f32)
+  check((sine2 + 0.84147096f32).abs() < 1e-6f32 && (cosine2 - 0.5403023f32).abs() < 1e-6f32)
+
+  // f32AcosUnit
+  check(f32AcosUnit(1.0f32).abs() < 1e-6f32)
+  check((f32AcosUnit(0.0f32) - 1.5707964f32).abs() < 1e-6f32)
+  check((f32AcosUnit(0.5f32) - 1.0471976f32).abs() < 1e-6f32)
+  check((f32AcosUnit(0.8660254f32) - 0.5235988f32).abs() < 1e-5f32)
+
+  // sar8I64
+  check(sar8I64(0i64) == 0i64)
+  check(sar8I64(255i64) == 0i64)
+  check(sar8I64(256i64) == 1i64)
+  check(sar8I64(-1i64) == -1i64)
+  check(sar8I64(-256i64) == -1i64)
+  check(sar8I64(-257i64) == -2i64)
+
+  // f32Floor / f32Ceil / f32Round
+  check(f32Floor(2.7f32) == 2.0f32 && f32Floor(-2.1f32) == -3.0f32)
+  check(f32Ceil(2.1f32) == 3.0f32 && f32Ceil(-2.7f32) == -2.0f32)
+  check(f32Round(2.5f32) == 3.0f32 && f32Round(-2.5f32) == -3.0f32)
+}

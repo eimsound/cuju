@@ -1,0 +1,369 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Containers that run the other way than their parent are moved when they close. Whatever moves must
+// be drawn whole, and replaying it must equal a rebuild.
+
+private enum MixedScene {
+  // Content that is laid out to the right of the window before it moves.
+  BesideLabel,
+  // Content that grows out of the window to the left before it moves.
+  Growing,
+  // Containers that move inside one that moves.
+  Nested,
+  // Content that moves without changing.
+  Pushed,
+  // Clipped content that changes its width in a panel.
+  InAbsolute,
+  InRelative,
+  // What a scroll view clips away in a container that moves, and what is outside the window after one.
+  ClippedAway,
+  // Content that is outside the window until its container turns.
+  Turned,
+  // Clipped content that the window cuts until it moves without changing.
+  Uncovered
+}
+
+// How wide the content that grows is.
+private fun mixedWidth(phase: U32): F32 =
+  when (phase) {
+    0u32 -> 30.0f32
+    1u32 -> 160.0f32
+    else -> 70.0f32
+  }
+
+private fun mixedScene(ui: &mut Ui, scene: MixedScene, rtl: Bool, step: MixedStep) {
+  val width = step.width
+  when (scene) {
+    MixedScene.BesideLabel -> ui.row {
+      uiSmokeLeaf(this, "name", width, 20.0f32, MIXED_COLOR)
+      withDirection(!rtl) {
+        row { uiSmokeLeaf(this, "reply", 24.0f32, 20.0f32, MIXED_COLOR) }
+      }
+    }
+    MixedScene.Growing -> ui.column(Style(pad = 12.0f32)) {
+      withDirection(!rtl) {
+        row {
+          uiSmokeLeaf(this, "message", width, 20.0f32, MIXED_COLOR)
+          uiSmokeLeaf(this, "reply", 24.0f32, 20.0f32, MIXED_COLOR)
+        }
+      }
+    }
+    MixedScene.Nested -> ui.row {
+      uiSmokeLeaf(this, "name", 90.0f32, 20.0f32, MIXED_COLOR)
+      withDirection(!rtl) {
+        row {
+          uiSmokeLeaf(this, "message", width, 20.0f32, MIXED_COLOR)
+          withDirection(rtl) {
+            row {
+              uiSmokeLeaf(this, "cut", width, 20.0f32, MIXED_COLOR, clipWidth = width * 0.5f32)
+              withDirection(!rtl) {
+                row(Style(id = "inner")) {
+                  memo("memo", true, f32ToBits(width).toU64()) {
+                    uiSmokeLeaf(this, "in", width, 20.0f32, MIXED_COLOR)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    MixedScene.Pushed -> ui.column(Style(pad = 12.0f32)) {
+      withDirection(!rtl) {
+        row {
+          uiSmokeLeaf(this, "message", 40.0f32, 20.0f32, MIXED_COLOR)
+          val _ = allocRect(width, 20.0f32)
+        }
+      }
+    }
+    MixedScene.InAbsolute -> ui.absolute(Style(id = "panel", width = 400.0f32)) {
+      withDirection(!rtl) {
+        absoluteItem("item", absoluteAt(0.0f32, 0.0f32)) {
+          box("clipped", Style(width = width, height = 60.0f32, clip = true)) {
+            uiSmokeLeaf(this, "in", 300.0f32, 20.0f32, MIXED_COLOR)
+          }
+        }
+      }
+    }
+    MixedScene.InRelative -> ui.relativePanel(Style(id = "panel", width = 400.0f32)) {
+      withDirection(!rtl) {
+        relativeItem("item", RelativePlacement(alignStartWithPanel = true)) {
+          val _ = scrollView("clipped", width, 60.0f32) {
+            uiSmokeLeaf(this, "in", width, 20.0f32, MIXED_COLOR)
+          }
+        }
+      }
+    }
+    MixedScene.ClippedAway -> ui.column {
+      withDirection(!rtl) {
+        row {
+          val _ = scrollView(
+            "scroll",
+            width,
+            40.0f32,
+            showScrollbar = false,
+            axes = ScrollAxes.Horizontal
+          ) {
+            row(Style(id = "wide", width = 700.0f32)) {
+              uiSmokeLeaf(this, "shown", 300.0f32, 20.0f32, MIXED_COLOR)
+              uiSmokeLeaf(this, "away", 300.0f32, 20.0f32, MIXED_COLOR)
+            }
+          }
+        }
+      }
+      row(Style(id = "after")) {
+        val _ = allocRect(800.0f32, 20.0f32)
+        uiSmokeLeaf(this, "outside", 50.0f32, 20.0f32, MIXED_COLOR)
+      }
+    }
+    MixedScene.Turned -> ui.column {
+      val turned = step.phase == 1u32
+      withDirection(if (turned) { !rtl } else { rtl }) {
+        row {
+          if (!turned) { val _ = allocRect(820.0f32, 20.0f32) }
+          uiSmokeLeaf(this, "leaf", 40.0f32, 20.0f32, MIXED_COLOR)
+          if (turned) { val _ = allocRect(20.0f32, 20.0f32) }
+        }
+      }
+    }
+    MixedScene.Uncovered -> ui.column {
+      withDirection(!rtl) {
+        row {
+          uiSmokeLeaf(this, "leaf", 100.0f32, 20.0f32, MIXED_COLOR, clipWidth = 100.0f32)
+          val _ = allocRect(if (step.phase == 1u32) { 200.0f32 } else { 760.0f32 }, 20.0f32)
+        }
+      }
+    }
+  }
+}
+
+// What one page is in the frame: a scene, or the generated tree `seed`.
+private data MixedPage(
+  val scene: MixedScene?,
+  val seed: U32,
+  val rtl: Bool,
+  val scrolls: Bool,
+  val memoized: Bool
+)
+
+private fun mixedContent(ui: &mut Ui, page: MixedPage, step: MixedStep) {
+  val scene = page.scene
+  if (scene != null) {
+    mixedScene(ui, scene, page.rtl, step)
+  } else if (page.scrolls) {
+    val _ =
+      ui.scrollView("scroll", 500.0f32, 400.0f32, axes = ScrollAxes.Both) {
+        mixedTree(this, page.seed, page.rtl, step, 2u32)
+      }
+  } else {
+    mixedTree(ui, page.seed, page.rtl, step, 2u32)
+  }
+}
+
+private fun mixedBuild(ui: &mut Ui, page: MixedPage, step: MixedStep) {
+  if (page.memoized) {
+    ui.memo("page", true, step.phase.toU64()) { mixedContent(this, page, step) }
+  } else {
+    mixedContent(ui, page, step)
+  }
+}
+
+// Whether both runtimes drew the same and put it in the same places for input and for assistive
+// technology.
+private fun mixedSame(first: &UiRuntime, second: &UiRuntime): Bool {
+  if (
+    !scenesPrimitivesEq(first.prevScene, second.prevScene) ||
+      !arenasLayoutEq(first.prevArena, second.prevArena) ||
+      first.prevA11y.nodes.len != second.prevA11y.nodes.len
+  ) {
+    return false
+  }
+  for (i in 0u64 until first.prevA11y.nodes.len) {
+    if (!a11yNodeEq(first.prevA11y.nodes[i], second.prevA11y.nodes[i])) { return false }
+  }
+  true
+}
+
+private fun mixedNear(firstBits: U32, secondBits: U32): Bool =
+  (bitsToF32(firstBits) - bitsToF32(secondBits)).abs() <= 1.5f32
+
+// Whether two frames drew the same, up to what rounding makes of other places on the way.
+private fun mixedDrawnAlike(first: &GpuScene, second: &GpuScene): Bool {
+  if (first.quads.len != second.quads.len || first.clips.len != second.clips.len) { return false }
+  for (i in 0u64 until first.quads.len) {
+    val firstQuad = first.quads[i]
+    val secondQuad = second.quads[i]
+    if (
+      firstQuad.clip != secondQuad.clip || !mixedNear(firstQuad.boundsX, secondQuad.boundsX) ||
+        !mixedNear(firstQuad.boundsY, secondQuad.boundsY) ||
+        !mixedNear(firstQuad.boundsWidth, secondQuad.boundsWidth) ||
+        !mixedNear(firstQuad.boundsHeight, secondQuad.boundsHeight)
+    ) {
+      return false
+    }
+  }
+  for (i in 0u64 until first.clips.len) {
+    val firstClip = first.clips[i]
+    val secondClip = second.clips[i]
+    if (
+      !mixedNear(firstClip.boundsX, secondClip.boundsX) ||
+        !mixedNear(firstClip.boundsY, secondClip.boundsY) ||
+        !mixedNear(firstClip.boundsWidth, secondClip.boundsWidth) ||
+        !mixedNear(firstClip.boundsHeight, secondClip.boundsHeight)
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+// A generated page is in a window that changes its size, too.
+private fun mixedInput(page: MixedPage, frame: U32, scale: F32): Bytes {
+  var events = Bytes()
+  if (page.scene == null && page.seed % 3u32 == 1u32 && frame == 3u32) {
+    encodeInputEvent(events, InputEvent.Resize(640u32, 480u32, f32ToBits(scale)))
+  }
+  events
+}
+
+// `quads` is how many a scene has, the window's own included; none is outside its clip. Every third
+// frame the page changes.
+private fun mixedRun(page: MixedPage, scale: F32, quads: U64): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, scale, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, scale, ThemeMode.Light)
+  uiRuntimeSetRtl(fastRuntime, page.rtl)
+  uiRuntimeSetRtl(naiveRuntime, page.rtl)
+  var fastScene = Bytes()
+  var naiveScene = Bytes()
+  var paint = Bytes()
+  var platformCommands = Bytes()
+  var a11y = Bytes()
+  var changedScene = fastRuntime.prevScene.share()
+  val mode = RenderMode.GpuScene.discriminant
+  for (frame in 0u32 until 9u32) {
+    val step = MixedStep(mixedWidth(frame / 3u32), frame / 3u32)
+    val input = mixedInput(page, frame, scale)
+    val result = uiStepFast(fastRuntime, input, mode, fastScene, paint, platformCommands, a11y) {
+      mixedBuild(this, page, step)
+    }
+    val _ = uiStepNaive(naiveRuntime, input, mode, naiveScene, paint, platformCommands, a11y) {
+      mixedBuild(this, page, step)
+    }
+    val changed = frame % 3u32 == 0u32
+    if (changed) { changedScene = fastRuntime.prevScene.share() }
+    if (changed && result.fullRebuilds == 0u32) { return 10u32 +% frame }
+    val kept = frame % 3u32 == 2u32
+    if (kept && result.header.nextFrameDelayMs != CUJU_NO_NEXT_FRAME) { return 20u32 +% frame }
+    if (!mixedSame(fastRuntime, naiveRuntime)) { return 30u32 +% frame }
+    if (page.scene != null && kept && result.memoHits == 0u32) { return 40u32 +% frame }
+    if (quads > 0u64 && fastRuntime.prevScene.quads.len != quads) { return 50u32 +% frame }
+    if (!mixedDrawnAlike(fastRuntime.prevScene, changedScene)) { return 60u32 +% frame }
+    if (fastRuntime.prevScene.unplaced.len > 0u64) { return 70u32 +% frame }
+  }
+  1u32
+}
+
+private fun mixedSceneRun(scene: MixedScene, rtl: Bool, quads: U64): U32 {
+  for (memoized in 0u32 until 2u32) {
+    val page = MixedPage(Some(scene), 0u32, rtl, false, memoized == 1u32)
+    val result = mixedRun(page, 1.0f32, quads)
+    if (result != 1u32) { return memoized *% 1000u32 +% result }
+  }
+  1u32
+}
+
+private fun mixedScenes(rtl: Bool): U32 {
+  val beside = mixedSceneRun(MixedScene.BesideLabel, rtl, 3u64)
+  if (beside != 1u32) { return 2000u32 +% beside }
+  val growing = mixedSceneRun(MixedScene.Growing, rtl, 3u64)
+  if (growing != 1u32) { return 2100u32 +% growing }
+  val nested = mixedSceneRun(MixedScene.Nested, rtl, 5u64)
+  if (nested != 1u32) { return 2200u32 +% nested }
+  val pushed = mixedSceneRun(MixedScene.Pushed, rtl, 2u64)
+  if (pushed != 1u32) { return 2300u32 +% pushed }
+  val absolute = mixedSceneRun(MixedScene.InAbsolute, rtl, 2u64)
+  if (absolute != 1u32) { return 2400u32 +% absolute }
+  val relative = mixedSceneRun(MixedScene.InRelative, rtl, 2u64)
+  if (relative != 1u32) { return 2500u32 +% relative }
+  val clippedAway = mixedSceneRun(MixedScene.ClippedAway, rtl, 2u64)
+  if (clippedAway != 1u32) { return 2600u32 +% clippedAway }
+  val turned = mixedSceneRun(MixedScene.Turned, rtl, 0u64)
+  if (turned != 1u32) { return 2700u32 +% turned }
+  val uncovered = mixedSceneRun(MixedScene.Uncovered, rtl, 2u64)
+  if (uncovered != 1u32) { return 2800u32 +% uncovered }
+  1u32
+}
+
+// Left edge that a leaf is laid out at in a panel's child that runs the other way.
+private fun mixedPanelLeaf(ui: &mut Ui, relative: Bool, width: F32, leaf: &mut U64): F32 {
+  var x = 0.0f32
+  if (relative) {
+    ui.relativePanel(Style(id = "panel", width = 400.0f32)) {
+      withDirection(true) {
+        relativeItem("item", RelativePlacement(alignStartWithPanel = true)) {
+          leaf = childId("leaf")
+          x = peekNextOriginForWidth(width).x
+          uiSmokeLeaf(this, "leaf", width, 20.0f32, MIXED_COLOR)
+        }
+      }
+    }
+  } else {
+    ui.absolute(Style(id = "panel", width = 400.0f32)) {
+      withDirection(true) {
+        absoluteItem("item", absoluteAt(0.0f32, 10.0f32)) {
+          leaf = childId("leaf")
+          x = peekNextOriginForWidth(width).x
+          uiSmokeLeaf(this, "leaf", width, 20.0f32, MIXED_COLOR)
+        }
+      }
+    }
+  }
+  x
+}
+
+// Content reads the pointer where it was laid out: once no more frames are asked for, that is where
+// it is drawn.
+private fun mixedPanelSettles(relative: Bool): Bool {
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  for (phase in 0u32 until 3u32) {
+    var leaf = 0u64
+    var x = 0.0f32
+    var idle = false
+    for (i in 0u32 until 4u32) {
+      if (!idle) {
+        val result = uiSmokeFrame(runtime, Bytes()) {
+          x = mixedPanelLeaf(this, relative, mixedWidth(phase), leaf)
+        }
+        idle = result.header.nextFrameDelayMs == CUJU_NO_NEXT_FRAME
+      }
+    }
+    val drawn = uiSmokeNodeRect(runtime, leaf) ?: return false
+    if (!idle || drawn.x != x) { return false }
+  }
+  true
+}
+
+internal fun uiSmokeMixedDirections(): U32 {
+  val ltr = mixedScenes(false)
+  if (ltr != 1u32) { return ltr }
+  val rtl = mixedScenes(true)
+  if (rtl != 1u32) { return rtl +% 4000u32 }
+  if (!mixedPanelSettles(true)) { return 9000u32 }
+  if (!mixedPanelSettles(false)) { return 9001u32 }
+  for (seed in 0u32 until 24u32) {
+    val page = MixedPage(null, seed, seed % 2u32 == 0u32, seed % 3u32 == 0u32, seed % 4u32 < 2u32)
+    val result = mixedRun(page, if (seed % 5u32 == 0u32) { 1.25f32 } else { 1.0f32 }, 0u64)
+    if (result != 1u32) { return 10000u32 +% seed *% 100u32 +% result }
+  }
+  1u32
+}

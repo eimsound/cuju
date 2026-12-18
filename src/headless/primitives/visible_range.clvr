@@ -1,0 +1,73 @@
+package cuju
+
+import self.core.*
+
+// Uniform-height virtualization: the visible index range of a scrolled list.
+
+@derive(Eq)
+data VisibleRange(val startIndex: U32, val endIndex: U32)
+
+@noabort
+fun clampVisibleRange(rawStart: U32, rawEnd: U32, itemCount: U32): VisibleRange {
+  val startIndex = minU32(rawStart, itemCount)
+  val clampedEnd = minU32(rawEnd, itemCount)
+  val endIndex = if (clampedEnd < startIndex) { startIndex } else { clampedEnd }
+  VisibleRange(startIndex, endIndex)
+}
+
+@noabort
+fun virtualListVisibleRange(
+  itemCount: U32,
+  itemHeightPixels: U32,
+  scrollY: U32,
+  viewportHeight: U32,
+  overscan: U32
+): VisibleRange {
+  if (itemCount == 0u32 || itemHeightPixels == 0u32) {
+    return VisibleRange(0u32, 0u32)
+  }
+  val firstVisible = scrollY / itemHeightPixels
+  val rawStart = if (firstVisible > overscan) { firstVisible -% overscan } else { 0u32 }
+  val heightU64 = itemHeightPixels.toU64()
+  val visibleCount = (viewportHeight.toU64() +% heightU64 -% 1u64) / heightU64 +% 1u64
+  val rawEndU64 = firstVisible.toU64() +% visibleCount +% overscan.toU64()
+  val rawEnd = if (rawEndU64 < itemCount.toU64()) { rawEndU64.truncU32() } else { itemCount }
+  clampVisibleRange(rawStart, rawEnd, itemCount)
+}
+
+law clampVisibleRange_bounds(rawStart: U32, rawEnd: U32, itemCount: U32):
+  clampVisibleRange(rawStart, rawEnd, itemCount).startIndex <=
+  clampVisibleRange(rawStart, rawEnd, itemCount).endIndex &&
+  clampVisibleRange(rawStart, rawEnd, itemCount).endIndex <= itemCount
+  proof by simp
+
+law virtualListVisibleRange_bounds(
+  itemCount: U32,
+  itemHeightPixels: U32,
+  scrollY: U32,
+  viewportHeight: U32,
+  overscan: U32
+):
+  virtualListVisibleRange(
+    itemCount,
+    itemHeightPixels,
+    scrollY,
+    viewportHeight,
+    overscan
+  ).startIndex <=
+  virtualListVisibleRange(
+    itemCount,
+    itemHeightPixels,
+    scrollY,
+    viewportHeight,
+    overscan
+  ).endIndex &&
+  virtualListVisibleRange(
+    itemCount,
+    itemHeightPixels,
+    scrollY,
+    viewportHeight,
+    overscan
+  ).endIndex <=
+  itemCount
+  proof by simp

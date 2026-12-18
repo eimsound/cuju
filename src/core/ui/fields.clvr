@@ -1,0 +1,137 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+
+// Writing single fields of a borrowed `Ui`. Rebuilding the record would share every other buffer,
+// and a write to a shared buffer copies it whole. Code that runs for every painted primitive passes
+// the field itself as `&mut`; the setters below store a copy that was changed on the side.
+
+// Stores `value` in a field borrowed from a record, leaving the other fields alone.
+internal fun <T> uiPut(field: &mut T, value: T) {
+  field = value
+}
+
+// Takes a field out, leaving `empty` until the caller puts it back; the result is then the only
+// owner of its buffers. For calls that change two fields of the same record: the checker accepts
+// only one of them as `&mut`.
+internal fun <T: Share> uiTake(field: &mut T, empty: T): T {
+  val value = field.share()
+  field = empty
+  value
+}
+
+internal fun uiSetState(ui: &mut Ui, state: UiState) {
+  uiPut(ui.st, state)
+}
+
+// Numbers and flags of the state, written in place. clever 0.2.3 counts `uiSetState` with a copy as a
+// change of every field, and lists those again for each call path, so what almost everything calls goes
+// through these instead.
+internal fun uiPutChanged(state: &mut UiState) {
+  state = state.copy(hasChanges = true)
+}
+
+internal fun uiPutFrameDelay(state: &mut UiState, delayMilliseconds: U64) {
+  state = state.copy(nextFrameDelayMilliseconds = delayMilliseconds)
+}
+
+internal fun uiPutFocus(state: &mut UiState, nodeId: U64, visible: Bool) {
+  state = state.copy(focusedId = nodeId, focusVisible = visible, hasChanges = true)
+}
+
+internal fun uiPutPointer(state: &mut UiState, position: Point) {
+  state = state.copy(pointerX = position.x, pointerY = position.y)
+}
+
+internal fun uiPutOpenPopup(state: &mut UiState, popupId: U64) {
+  state = state.copy(openPopupId = popupId)
+}
+
+internal fun uiCountMemoHit(state: &mut UiState) {
+  state = state.copy(memoHits = state.memoHits +% 1u32)
+}
+
+internal fun uiCountPatchHit(state: &mut UiState) {
+  state = state.copy(patchHits = state.patchHits +% 1u32)
+}
+
+internal fun uiCountFullRebuild(state: &mut UiState) {
+  state = state.copy(fullRebuilds = state.fullRebuilds +% 1u32)
+}
+
+internal fun uiCountLivePart(state: &mut UiState) {
+  state = state.copy(liveParts = state.liveParts +% 1u32)
+}
+
+internal fun uiPutKeyConsumed(state: &mut UiState) {
+  state = state.copy(keyConsumed = true, hasChanges = true)
+}
+
+internal fun uiPutPointerConsumed(state: &mut UiState) {
+  state = state.copy(pointerConsumed = true, hasChanges = true)
+}
+
+internal fun uiPutScrollConsumed(state: &mut UiState) {
+  state = state.copy(scrollConsumed = true, hasChanges = true)
+}
+
+internal fun uiPutCursor(state: &mut UiState, shape: CursorShape) {
+  state = state.copy(cursorSetThisFrame = true, cursorShapeThisFrame = shape)
+}
+
+internal fun uiSetIdStack(ui: &mut Ui, idStack: IdStack) {
+  uiPut(ui.idStack, idStack)
+}
+
+internal fun uiSetArena(ui: &mut Ui, arena: UiArena) {
+  uiPut(ui.arena, arena)
+}
+
+internal fun uiSetA11y(ui: &mut Ui, a11y: A11yTree) {
+  uiPut(ui.a11y, a11y)
+}
+
+internal fun uiSetClipboardText(ui: &mut Ui, text: String) {
+  uiPut(ui.clipboardText, text)
+}
+
+internal fun uiSetFontFamily(ui: &mut Ui, family: String) {
+  uiPut(ui.fontFamily, family)
+}
+
+internal fun uiSetMonoFontFamily(ui: &mut Ui, monospaceFamily: String) {
+  uiPut(ui.monospaceFontFamily, monospaceFamily)
+}
+
+internal fun uiTakeTarget(ui: &mut Ui): PresentationTarget {
+  val scene = uiTake(ui.scene, sceneEmpty())
+  val paintSink = uiTake(ui.paintSink, paintSinkNew())
+  val paintSinkBytes = uiTake(ui.paintSinkBytes, Bytes())
+  PresentationTarget(ui.st.renderMode, scene, paintSink, paintSinkBytes)
+}
+
+internal fun uiRestoreTarget(ui: &mut Ui, target: PresentationTarget) {
+  var mutableTarget = target
+  uiPut(ui.scene, uiTake(mutableTarget.scene, sceneEmpty()))
+  uiPut(ui.paintSink, uiTake(mutableTarget.paintSink, paintSinkNew()))
+  uiPut(ui.paintSinkBytes, uiTake(mutableTarget.paintSinkBytes, Bytes()))
+}
+
+internal fun uiSupportsSpanShift(ui: &Ui): Bool = targetSupportsSpanShift(ui.st.renderMode)
+
+internal fun uiSnapRect(ui: &Ui, rectangle: Rect): Rect =
+  targetSnapRect(ui.st.renderMode, ui.scene.scale, rectangle)
+
+internal fun uiRoundToPixel(ui: &Ui, value: F32): F32 =
+  targetRoundToPixel(ui.st.renderMode, ui.scene.scale, value)
+
+internal fun uiEffectiveSnapScale(ui: &Ui): F32 =
+  targetEffectiveSnapScale(ui.st.renderMode, ui.scene.scale)
+
+internal fun uiCapturePaintOffset(ui: &Ui): U64 = ui.paintSinkBytes.len

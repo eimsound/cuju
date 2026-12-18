@@ -1,0 +1,175 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Several selectable blocks: word selection, one selection at a time, and the text cursor.
+
+// Two `richText` blocks, each in a memo, over a `streamingText` one.
+private data RichBlocks(
+  val runtime: UiRuntime,
+  val document: StreamingTextDoc,
+  val rectangles: Buf<Rect>,
+  val commands: Bytes,
+  val memoHits: U32
+)
+
+private fun richBlocksNew(): RichBlocks {
+  var document = streamingTextNew()
+  streamingTextAppend(document, "streamed words")
+  RichBlocks(
+    uiRuntimeNew(600u32, 200u32, 1.0f32, ThemeMode.Light),
+    document,
+    Buf<Rect>(),
+    Bytes(),
+    0u32
+  )
+}
+
+private fun richBlockSpans(first: String): Buf<RichTextSpan> {
+  var spans = Buf<RichTextSpan>()
+  spans.push(richSpan(first))
+  spans.push(richSpan(" second third "))
+  spans.push(richHyperlinkSpan("link", "link"))
+  spans
+}
+
+private fun richBlocksFrame(run: &mut RichBlocks, input: &Bytes) {
+  var runtime = run.runtime.share()
+  var document = run.document.share()
+  var rectangles = run.rectangles.share()
+  var sceneBytes = Bytes()
+  var paintSinkBytes = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val result = uiStepFast(
+    runtime,
+    input,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintSinkBytes,
+    commands,
+    a11y
+  ) {
+    for (block in 0u32 until 2u32) {
+      memo("m${block}", true, 1u64) {
+        val placed = richText("t", richBlockSpans("first"), 400.0f32, selectable = true)
+        if (rectangles.len <= block.toU64()) { rectangles.push(placed.bounds) }
+      }
+    }
+    val placed = streamingText("s", document, 400.0f32)
+    if (rectangles.len <= 2u64) { rectangles.push(placed.bounds) }
+  }
+  run = RichBlocks(runtime, document, rectangles, commands, result.memoHits)
+}
+
+private fun richBlocksSend(run: &mut RichBlocks, event: InputEvent) {
+  var input = Bytes()
+  encodeInputEvent(input, event)
+  richBlocksFrame(run, input)
+}
+
+private fun richBlocksPress(run: &mut RichBlocks, x: F32, y: F32, clicks: U32) {
+  richBlocksSend(run, InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, 0u32))
+}
+
+private fun richBlocksRelease(run: &mut RichBlocks, x: F32, y: F32) {
+  richBlocksSend(run, InputEvent.PointerUp(x, y, PointerButton.Primary, 0u32))
+}
+
+private fun richBlocksCopied(run: &mut RichBlocks): String {
+  richBlocksSend(run, InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32))
+  richCopiedText(run.commands)
+}
+
+private fun richBlocksMidY(run: &RichBlocks, block: U64): F32 {
+  val bounds = run.rectangles[block]
+  bounds.y + bounds.height * 0.5f32
+}
+
+// Highlights painted: quads beyond the window's own.
+private fun richBlocksHighlights(run: &RichBlocks): U64 =
+  run.runtime.prevScene.quads.len -% 1u64
+
+private fun richBlocksTextCursor(run: &mut RichBlocks, x: F32, y: F32): Bool {
+  richBlocksSend(run, InputEvent.PointerMove(x, y, 0u32))
+  var want = Bytes()
+  encodePlatformCmd(want, PlatformCmd.SetCursor(CursorShape.Text))
+  run.commands == want
+}
+
+// Double and triple clicks, and dragging on from a double click.
+private fun richSmokeWords(block: U64, first: String, whole: String): U32 {
+  var run = richBlocksNew()
+  richBlocksFrame(run, Bytes())
+  val x = run.rectangles[block].x
+  val y = richBlocksMidY(run, block)
+  richBlocksPress(run, x + 6.0f32, y, 2u32)
+  richBlocksRelease(run, x + 6.0f32, y)
+  if (richBlocksCopied(run) != first) { return 20u32 }
+  richBlocksPress(run, x + 6.0f32, y, 2u32)
+  richBlocksSend(run, InputEvent.PointerMove(x + 70.0f32, y, 0u32))
+  richBlocksRelease(run, x + 70.0f32, y)
+  if (block == 0u64 && richBlocksCopied(run) != "first second") { return 21u32 }
+  richBlocksSend(run, InputEvent.PointerMove(x + 2.0f32, y, 0u32))
+  richBlocksPress(run, x + 70.0f32, y, 2u32)
+  richBlocksSend(run, InputEvent.PointerMove(x + 2.0f32, y, 0u32))
+  richBlocksRelease(run, x + 2.0f32, y)
+  if (block == 0u64 && richBlocksCopied(run) != "first second") { return 22u32 }
+  richBlocksPress(run, x + 6.0f32, y, 3u32)
+  richBlocksRelease(run, x + 6.0f32, y)
+  if (richBlocksCopied(run) != whole) { return 23u32 }
+  1u32
+}
+
+// Selecting in a block, or pressing beside them all, takes the selection of the others away.
+private fun richSmokeOneSelection(): U32 {
+  var run = richBlocksNew()
+  richBlocksFrame(run, Bytes())
+  if (richBlocksHighlights(run) != 0u64) { return 30u32 }
+  val x = run.rectangles[0u64].x + 6.0f32
+  var order = Buf<U64>()
+  for (i in 0u64 until 5u64) {
+    order.push(if (i < 3u64) { i } else { 4u64 - i })
+  }
+  for (i in 0u64 until order.len) {
+    val y = richBlocksMidY(run, order[i])
+    richBlocksPress(run, x, y, 2u32)
+    richBlocksRelease(run, x, y)
+    richBlocksFrame(run, Bytes())
+    if (richBlocksHighlights(run) != 1u64) { return 31u32 +% i.truncU32() }
+  }
+  val streamedY = richBlocksMidY(run, 2u64)
+  richBlocksPress(run, x, streamedY, 2u32)
+  richBlocksRelease(run, x, streamedY)
+  if (!run.document.hasSelection) { return 36u32 }
+  richBlocksSend(run, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  if (run.document.hasSelection) { return 37u32 }
+  richBlocksPress(run, x, 190.0f32, 1u32)
+  richBlocksRelease(run, x, 190.0f32)
+  if (richBlocksHighlights(run) != 0u64 || run.document.hasSelection) { return 38u32 }
+  // The blocks are retained again once nothing points at them.
+  richBlocksFrame(run, Bytes())
+  if (run.memoHits != 2u32) { return 39u32 }
+  1u32
+}
+
+internal fun richSmokeBlocks(): U32 {
+  val words = richSmokeWords(0u64, "first", "first second third link")
+  if (words != 1u32) { return words }
+  val streamed = richSmokeWords(2u64, "streamed", "streamed words")
+  if (streamed != 1u32) { return streamed }
+  val one = richSmokeOneSelection()
+  if (one != 1u32) { return one }
+
+  var run = richBlocksNew()
+  richBlocksFrame(run, Bytes())
+  val bounds = run.rectangles[0u64]
+  val y = richBlocksMidY(run, 0u64)
+  if (!richBlocksTextCursor(run, bounds.x + 6.0f32, y)) { return 40u32 }
+  if (richBlocksTextCursor(run, bounds.x + bounds.width - 4.0f32, y)) { return 41u32 }
+  if (richBlocksTextCursor(run, bounds.x + 6.0f32, 190.0f32)) { return 42u32 }
+  1u32
+}

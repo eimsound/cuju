@@ -1,0 +1,307 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Selectable paragraphs and custom participants inside a SelectionArea.
+
+// Bytes of a participant covered by the area's selection; nothing while it is excluded.
+private fun selVisibleRange(
+  state: &SelectionAreaState,
+  participantIndex: U32,
+  textLength: U64,
+  excluded: Bool
+): ByteSpan =
+  if (excluded) { ByteSpan(0u64, 0u64) } else { selParticipantRange(
+    state,
+    participantIndex,
+    textLength
+  ) }
+
+// Frame-1 click fallback when previousParticipants was empty
+private fun selParagraphFirstClick(
+  ui: &mut Ui,
+  state: &mut SelectionAreaState,
+  participantIndex: U32
+) {
+  if (state.areaNodeId != 0u64) {
+    ui.setFocus(state.areaNodeId)
+  }
+  val record = state.participants[participantIndex.toU64()].share()
+  val hitOffset = selHitTestParticipantOffset(record, ui.input.pointerX, ui.input.pointerY)
+  val granularity = selClickGranularity(ui.input.pointerClickCount, false)
+  selBeginSelection(
+    state,
+    participantIndex,
+    selClickRange(record.text.utf8, hitOffset, granularity),
+    granularity,
+    !ui.input.pointerUp,
+    state.areaNodeId != 0u64 && ui.isFocused(state.areaNodeId)
+  )
+  ui.markPointerConsumed()
+  ui.markChanged()
+}
+
+// Wrapped paragraph geometry: `boxWidth` is the width rows are right-aligned in.
+private data SelParagraphBox(
+  val bounds: Rect,
+  val boxWidth: F32,
+  val fontSize: F32,
+  val lineHeight: F32,
+  val baseDirection: BidiDirection
+)
+
+// Paint each row's selection highlight and text.
+private fun selPaintRows(
+  ui: &mut Ui,
+  box: SelParagraphBox,
+  bytes: &Bytes,
+  rows: &Buf<ByteSpan>,
+  selection: ByteSpan,
+  colors: &RtThemeColors,
+  face: &TextFace
+) {
+  val bounds = box.bounds
+  val fontSize = box.fontSize
+  val lineHeight = box.lineHeight
+  val isRtlLine = box.baseDirection == BidiDirection.Rtl
+  val selectionLow = selection.offset
+  val selectionHigh = selection.offset +% selection.length
+  for (rowIndex in 0u64 until rows.len) {
+    val span = rows[rowIndex]
+    val rowStart = span.offset
+    val rowEnd = span.offset +% span.length
+    val rowY = bounds.y + rowIndex.toF32() * lineHeight
+    val rowWidth = textDocMeasureSliceWidth(bytes, rowStart, rowEnd, fontSize, face.share())
+    val rowX =
+      if (isRtlLine) { bounds.x + f32Max(0.0f32, box.boxWidth - rowWidth) } else { bounds.x }
+
+    if (selectionHigh > selectionLow && selectionHigh > rowStart && selectionLow < rowEnd) {
+      val low = if (selectionLow > rowStart) { selectionLow } else { rowStart }
+      val high = if (selectionHigh < rowEnd) { selectionHigh } else { rowEnd }
+      val widthLow = textDocMeasureSliceWidth(bytes, rowStart, low, fontSize, face.share())
+      val widthHigh = textDocMeasureSliceWidth(bytes, rowStart, high, fontSize, face.share())
+      val startX = if (isRtlLine) { (rowX + rowWidth) - widthHigh } else { rowX + widthLow }
+      val _ = ui.paintQuad(
+        Rect(
+          startX,
+          rowY + 1.0f32,
+          f32Max(2.0f32, widthHigh - widthLow),
+          f32Max(1.0f32, lineHeight - 2.0f32)
+        ),
+        colors.selectionBackground,
+        0u32,
+        0.0f32,
+        2.0f32
+      )
+    }
+    if (span.length > 0u64) {
+      val segmentText = String.fromUtf8(sliceBytes(bytes, span)) ?: ""
+      val textY = rowY + (lineHeight - fontSize) * 0.5f32
+      rtPaintBidiText(
+        ui,
+        rowX,
+        textY,
+        segmentText,
+        fontSize,
+        colors.textPrimary,
+        face.bold,
+        box.baseDirection
+      )
+    }
+  }
+}
+
+impl Ui {
+  /// Registers and renders a selectable text paragraph inside a `SelectionArea`.
+  /// Optional `copyText` overrides what is copied when the whole paragraph is selected.
+  fun selectableParagraph(
+    &mut this,
+    state: &mut SelectionAreaState,
+    id: String,
+    text: String,
+    maxWidth: F32 = 0.0f32,
+    fontSize: F32 = 14.0f32,
+    textColor: U32 = 0u32,
+    bold: Bool = false,
+    lineHeightRatio: F32 = 1.4f32,
+    copyText: String = ""
+  ): Rect {
+    val nodeId = childId(id)
+    val resolvedFontSize = scaledFontSize(fontSize)
+    val ratio = if (lineHeightRatio >= 1.0f32) { lineHeightRatio } else { 1.4f32 }
+    val lineHeight = f32Max(resolvedFontSize, resolvedFontSize * ratio)
+    val effectiveMaxWidth =
+      if (maxWidth > 0.0f32) { maxWidth } else { f32Max(32.0f32, availableWidth()) }
+    val excluded = state.excludeDepth > 0u32
+
+    val bytes = text.utf8
+    val baseDirection = rtResolveDir(this.st.isRtl, bytes)
+    val isRtlLine = baseDirection == BidiDirection.Rtl
+    val face = textFace(bold)
+    val rows = selWrapParagraphLines(bytes, effectiveMaxWidth, resolvedFontSize, face.share())
+    val maxLineWidth = selWidestRow(bytes, rows, resolvedFontSize, face.share())
+    val boxWidth = rtTextBoxWidth(isRtlLine, effectiveMaxWidth, maxLineWidth)
+    val boxHeight = f32Max(lineHeight, rows.len.toF32() * lineHeight)
+    val bounds = allocRect(boxWidth, boxHeight)
+
+    val participantIndex = state.participants.len.truncU32()
+    selAddParticipant(
+      state,
+      SelectionParticipantRecord(
+        id = id.share(),
+        text = text.share(),
+        copyText = copyText.share(),
+        bounds = bounds,
+        fontSize = resolvedFontSize,
+        lineHeight = lineHeight,
+        maxWidth = effectiveMaxWidth,
+        excluded = excluded,
+        atomic = false,
+        isRtl = isRtlLine,
+        face = face.share()
+      )
+    )
+
+    // Frame-1 click fallback when previousParticipants was empty
+    if (
+      !excluded && state.previousParticipants.len == 0u64 && this.input.pointerDown &&
+        !this.st.pointerConsumed && this.input.pointerButton == PointerButton.Primary &&
+        rectContains(bounds, this.input.pointerX, this.input.pointerY)
+    ) {
+      selParagraphFirstClick(this, state, participantIndex)
+    }
+
+    if (!excluded && !this.st.pointerConsumed && rectContains(
+      bounds,
+      this.st.pointerX,
+      this.st.pointerY
+    )) {
+      emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
+    }
+
+    val colors = rtResolveThemeColors(this, textColor, 0u32)
+    val selectionSpan = selVisibleRange(state, participantIndex, bytes.len, excluded)
+
+    val spanStart = beginSceneSpan()
+    val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
+
+    val box = SelParagraphBox(bounds, boxWidth, resolvedFontSize, lineHeight, baseDirection)
+    selPaintRows(this, box, bytes, rows, selectionSpan, colors, face)
+
+    if (paintOpened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    val propertiesHash =
+      widgetIdMixBytes(nodeId, bytes) ^ (selectionSpan.offset << 16u64) ^
+      (selectionSpan.offset +% selectionSpan.length) ^
+      (if (isRtlLine) { 0x5254_4cu64 } else { 0u64 })
+    val appearanceHash = (colors.textPrimary.toU64() << 32u64) ^ colors.selectionBackground.toU64()
+    val participantFlags =
+      NODE_FLAG_VISIBLE | (if (!excluded) { NODE_FLAG_INTERACTIVE } else { 0u32 })
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Text,
+      participantFlags,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      span.quadStart
+    )
+    recordChildMeta(arenaIndex, span)
+    pushA11yNode(nodeId, A11yRole.Label, 0u32, bounds, id, text)
+    bounds
+  }
+
+  /// Registers a non-text selection participant (e.g., color swatch, badge, markdown list block)
+  /// that highlights as a unit and copies `copyText` atomically.
+  fun selectableParticipant(
+    &mut this,
+    state: &mut SelectionAreaState,
+    id: String,
+    width: F32,
+    height: F32,
+    copyText: String,
+    label: String = "",
+    backgroundColor: U32 = 0u32,
+    borderColor: U32 = 0u32,
+    radius: F32 = 4.0f32
+  ): Rect {
+    val nodeId = childId(id)
+    val bounds = allocRect(f32Max(1.0f32, width), f32Max(1.0f32, height))
+    val excluded = state.excludeDepth > 0u32
+    val participantIndex = state.participants.len.truncU32()
+    val sentinelText = if (label.len > 0u64) { label.share() } else { copyText.share() }
+    selAddParticipant(
+      state,
+      SelectionParticipantRecord(
+        id = id.share(),
+        text = sentinelText.share(),
+        copyText = copyText.share(),
+        bounds = bounds,
+        fontSize = DEFAULT_FONT_SIZE,
+        lineHeight = bounds.height,
+        maxWidth = bounds.width,
+        excluded = excluded,
+        atomic = true,
+        isRtl = this.st.isRtl
+      )
+    )
+
+    val colors = rtResolveThemeColors(this, 0u32, 0u32)
+    val selectionSpan = selVisibleRange(state, participantIndex, sentinelText.utf8.len, excluded)
+    val selected = selectionSpan.length > 0u64
+
+    val spanStart = beginSceneSpan()
+    val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
+    val background =
+      if (backgroundColor != 0u32) { backgroundColor } else { colors.objectBackground }
+    val border = if (borderColor != 0u32) { borderColor } else { colors.objectBorder }
+    val _ =
+      paintQuad(
+        bounds,
+        background,
+        border,
+        if (border != 0u32) { 1.0f32 } else { 0.0f32 },
+        f32Max(0.0f32, radius)
+      )
+    if (selected) {
+      val _ = paintQuad(bounds, colors.selectionBackground, 0u32, 0.0f32, f32Max(0.0f32, radius))
+    }
+    if (label.len > 0u64) {
+      val fontSize =
+        f32Min(scaledFontSize(DEFAULT_FONT_SIZE), f32Max(8.0f32, bounds.height - 4.0f32))
+      val measured = uiMeasureTextAtSize(this, label, fontSize)
+      val labelX = bounds.x + f32Max(0.0f32, (bounds.width - measured.width) * 0.5f32)
+      val labelY = bounds.y + f32Max(0.0f32, (bounds.height - fontSize) * 0.5f32)
+      uiPaintTextAtSize(this, labelX, labelY, label, fontSize, colors.textPrimary, false)
+    }
+    if (paintOpened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+
+    val participantFlags =
+      NODE_FLAG_VISIBLE | (if (!excluded) { NODE_FLAG_INTERACTIVE } else { 0u32 })
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Box,
+      participantFlags,
+      widgetIdMixBytes(nodeId, copyText.utf8) ^ (if (selected) { 1u64 } else { 0u64 }),
+      (background.toU64() << 32u64) ^ border.toU64(),
+      bounds,
+      span.quadStart
+    )
+    recordChildMeta(arenaIndex, span)
+    pushA11yNode(
+      nodeId,
+      A11yRole.Generic,
+      if (selected) { A11Y_FLAG_SELECTED } else { 0u32 },
+      bounds,
+      id,
+      copyText
+    )
+    bounds
+  }
+}

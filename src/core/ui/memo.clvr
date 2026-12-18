@@ -1,0 +1,405 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Subtree memoization: deciding between replay and rebuild, and recording what a rebuild produced.
+
+internal fun uiFindU64Index(buffer: &Buf<U64>, target: U64): U32 {
+  for (i in 0u64 until buffer.len) {
+    if (buffer[i] == target) { return i.truncU32() }
+  }
+  NODE_NONE
+}
+
+internal fun uiSnapEnsureIndex(snapshots: &Buf<UiMemoSnap>, indexTable: &mut Buf<U64>) {
+  if (idIndexLen(indexTable) == 0u64 && snapshots.len > 0u64) {
+    for (i in 0u64 until snapshots.len) {
+      val id = snapshots[i].nodeId
+      if (idIndexGet(indexTable, id) == NODE_NONE) {
+        idIndexSet(indexTable, id, i.truncU32())
+      }
+    }
+  }
+}
+
+internal fun uiSnapFindIndexed(
+  snapshots: &Buf<UiMemoSnap>,
+  indexTable: &Buf<U64>,
+  nodeId: U64
+): U32 {
+  val indexLength = idIndexLen(indexTable)
+  if (indexLength > 0u64) {
+    val found = idIndexGet(indexTable, nodeId)
+    if (found != NODE_NONE) {
+      val position = found.toU64()
+      if (position < snapshots.len && snapshots[position].nodeId == nodeId) {
+        return found
+      }
+    }
+    if (indexLength == snapshots.len) {
+      return NODE_NONE
+    }
+  }
+  for (i in 0u64 until snapshots.len) {
+    if (snapshots[i].nodeId == nodeId) { return i.truncU32() }
+  }
+  NODE_NONE
+}
+
+internal fun uiSnapPutIndexed(
+  snapshots: &mut Buf<UiMemoSnap>,
+  indexTable: &mut Buf<U64>,
+  snapshot: UiMemoSnap
+) {
+  uiSnapEnsureIndex(snapshots, indexTable)
+  val index = uiSnapFindIndexed(snapshots, indexTable, snapshot.nodeId)
+  if (index != NODE_NONE && index.toU64() < snapshots.len) {
+    snapshots[index.toU64()] = snapshot
+  } else {
+    val position = snapshots.len.truncU32()
+    val nodeId = snapshot.nodeId
+    snapshots.push(snapshot)
+    idIndexSet(indexTable, nodeId, position)
+  }
+}
+
+internal fun uiPutMemoSnap(ui: &mut Ui, snapshot: UiMemoSnap) {
+  var indexTable = uiTake(ui.memoSnapshotsIndex, Buf<U64>())
+  uiSnapPutIndexed(ui.memoSnapshots, indexTable, snapshot)
+  uiPut(ui.memoSnapshotsIndex, indexTable)
+}
+
+internal fun uiSweepDeadSnapsIndexed(snapshots: &mut Buf<UiMemoSnap>, indexTable: &mut Buf<U64>) {
+  var anyDead = false
+  for (i in 0u64 until snapshots.len) {
+    if (!snapshots[i].alive) {
+      anyDead = true
+      break
+    }
+  }
+  if (!anyDead) {
+    uiSnapEnsureIndex(snapshots, indexTable)
+    return
+  }
+  var kept = Buf<UiMemoSnap>()
+  var keptIndex = Buf<U64>()
+  for (i in 0u64 until snapshots.len) {
+    if (snapshots[i].alive) {
+      val snapshot = snapshots[i].share()
+      val position = kept.len.truncU32()
+      val nodeId = snapshot.nodeId
+      kept.push(snapshot)
+      idIndexSet(keptIndex, nodeId, position)
+    }
+  }
+  snapshots = kept
+  indexTable = keptIndex
+}
+
+private fun uiCollectUniqueU64Slice(source: &Buf<U64>, start: U64): Buf<U64> {
+  var output = Buf<U64>()
+  for (i in start until source.len) {
+    val value = source[i]
+    if (uiFindU64Index(output, value) == NODE_NONE) {
+      output.push(value)
+    }
+  }
+  output
+}
+
+private fun uiCopyU64Slice(source: &Buf<U64>, start: U64, end: U64): Buf<U64> {
+  val clampedEnd = if (end < source.len) { end } else { source.len }
+  if (start >= clampedEnd) { return Buf<U64>() }
+  val count = clampedEnd - start
+  var output = Buf<U64>.withCapacity(count)
+  for (i in start until clampedEnd) {
+    output.push(source[i])
+  }
+  output
+}
+
+private fun uiSubtreeHasInteraction(ui: &Ui, previous: &UiMemoSnap): Bool {
+  val end = minU32(previous.arenaEnd, ui.previousArena.nodes.len.truncU32())
+  val keyScrolls = keyMayScroll(ui)
+  for (i in previous.arenaStart.toU64() until end.toU64()) {
+    val node = ui.previousArena.nodes[i]
+    if (keyScrolls && node.kind == NodeKind.Scroll) { return true }
+    val nodeId = node.nodeId
+    if (
+      nodeId == ui.st.hoveredId || nodeId == ui.st.previousHoveredId || nodeId == ui.st.activeId ||
+        nodeId == ui.st.previousActiveId || nodeId == ui.st.focusedId ||
+        nodeId == ui.st.previousFocusedId || nodeId == previous.focusId ||
+        nodeId == ui.st.openPopupId || nodeId == ui.st.previousOpenPopupId ||
+        nodeId == ui.st.wheelLayer ||
+        (ui.input.hasA11yAction && nodeId == ui.input.a11yTargetId) ||
+        (ui.input.hasNativeTextEvent && nodeId == ui.input.nativeTextFieldId)
+    ) {
+      return true
+    }
+    if (ui.input.hasScroll) {
+      val isScrollTarget =
+        node.kind == NodeKind.Scroll || (node.flags & NODE_FLAG_CLIP) != 0u32 ||
+        i == previous.arenaStart.toU64()
+      if (isScrollTarget) {
+        val bounds = rectFromBits(node.boundsBits)
+        if (rectContains(bounds, ui.input.scrollX, ui.input.scrollY)) {
+          return true
+        }
+      }
+    }
+    if (
+      ui.input.pointerDown || ui.st.closingPress ||
+        (ui.input.pointerMoved && node.kind == NodeKind.Scroll)
+    ) {
+      val bounds = rectFromBits(node.boundsBits)
+      if (rectContains(bounds, ui.st.pointerX, ui.st.pointerY)) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// How far arena and accessibility output have been written.
+internal data MemoCursor(val arena: U32, val a11y: U32)
+
+internal fun uiMemoCursor(ui: &Ui): MemoCursor =
+  MemoCursor(ui.arena.nodes.len.truncU32(), ui.a11y.nodes.len.truncU32())
+
+// Where a memo subtree goes and what it depends on this frame.
+private data MemoSite(
+  val nodeId: U64,
+  val propertiesHash: U64,
+  val origin: Point,
+  val available: Size
+)
+
+internal fun uiInsideViewbox(ui: &Ui): Bool {
+  for (i in 0u64 until ui.containerStack.len) {
+    if (ui.containerStack[i].kind == ContainerKind.Viewbox) { return true }
+  }
+  false
+}
+
+// Mixes the id, kind and payload of every slot in `slotIds`; a missing slot mixes only its id.
+internal fun uiMemoSlotDigest(ui: &Ui, slotIds: &Buf<U64>): U64 {
+  var hash = 0x4d45_4d4f_534c_4f54u64
+  for (i in 0u64 until slotIds.len) {
+    val id = slotIds[i]
+    hash = widgetIdMixU64(hash, id)
+    val recordOption = slotTableGet(ui.slotTable, id)
+    if (recordOption != null) {
+      val record = recordOption
+      hash =
+        widgetIdMixBytes(widgetIdMixU64(hash, record.kindTag.discriminant.toU64()), record.payload)
+    }
+  }
+  hash
+}
+
+private fun memoSnapMatches(ui: &Ui, previous: &UiMemoSnap, site: &MemoSite): Bool =
+  !uiInsideViewbox(ui) && previous.envEpoch == ui.st.environmentEpoch &&
+  previous.propsHash == site.propertiesHash && previous.themeMode == ui.st.themeMode &&
+  previous.isRtl == ui.st.isRtl && previous.inputMark == uiInputMark(ui) &&
+  previous.localeVersion == ui.st.localeVersion && previous.scrollBarMode == ui.st.scrollBarMode &&
+  !previous.alwaysRebuild && previous.availWBits == f32ToBits(site.available.width) &&
+  previous.availHBits == f32ToBits(site.available.height) &&
+  previous.originXBits == f32ToBits(site.origin.x) &&
+  previous.originYBits == f32ToBits(site.origin.y) && !uiSubtreeHasInteraction(ui, previous) &&
+  uiMemoSlotDigest(ui, previous.slotIds) == previous.slotDigest
+
+private fun tryReplayMemo(ui: &mut Ui, site: &MemoSite): Bool {
+  val snapshotIndex =
+    uiSnapFindIndexed(ui.previousMemoSnapshots, ui.previousMemoSnapshotsIndex, site.nodeId)
+  if (snapshotIndex == NODE_NONE || snapshotIndex.toU64() >= ui.previousMemoSnapshots.len) {
+    return false
+  }
+  val previous = ui.previousMemoSnapshots[snapshotIndex.toU64()].share()
+  memoSnapMatches(ui, previous, site) && uiReplayMemo(ui, previous, site.origin)
+}
+
+// A memo subtree being rebuilt: its nodes and the output positions its content starts at.
+private data MemoBuild(
+  val arenaIndex: U32,
+  val start: MemoCursor,
+  val focusStart: U64,
+  val spanStart: PrimitiveSpan,
+  val slotStart: U64,
+  val paintOpened: Bool,
+  val outerFrameDelayMilliseconds: U64,
+  val outerLiveParts: U32,
+  val focusId: U64
+)
+
+// Opens the memo's own container and starts capturing slots and frame requests.
+private fun beginMemoBuild(ui: &mut Ui, site: &MemoSite, id: &String): MemoBuild {
+  val start = uiMemoCursor(ui)
+  val focusStart = ui.focusOrder.len
+  val spanStart = sceneBeginSpan(ui.scene)
+  val slotStart = ui.memoSlotIds.len
+  ui.memoSlotFrameStarts.push(slotStart)
+
+  val initialBounds = Rect(site.origin.x, site.origin.y, site.available.width, 0.0f32)
+  val bounds = uiSnapRect(ui, initialBounds)
+  val arenaIndex = ui.pushArenaNode(
+    site.nodeId,
+    NodeKind.Container,
+    NODE_FLAG_VISIBLE | NODE_FLAG_MEMOIZED,
+    site.propertiesHash,
+    0u64,
+    bounds,
+    NODE_NONE
+  )
+  ui.pushA11yNode(site.nodeId, A11yRole.Group, 0u32, bounds, "", "")
+  ui.a11yParentStack.push(site.nodeId)
+  val paintOpened = ui.beginPaintNode(site.nodeId, bounds, id.utf8)
+  ui.containerStack.push(
+    uiColumnFrame(
+      arenaIndex,
+      site.nodeId,
+      Point(bounds.x, bounds.y),
+      site.available,
+      Size(0.0f32, 0.0f32),
+      ui.st.isRtl,
+      spanStart,
+      paintOpened
+    )
+  )
+
+  val outerFrameDelayMilliseconds = ui.st.nextFrameDelayMilliseconds
+  uiPutFrameDelay(ui.st, CUJU_NO_NEXT_FRAME)
+  MemoBuild(
+    arenaIndex,
+    start,
+    focusStart,
+    spanStart,
+    slotStart,
+    paintOpened,
+    outerFrameDelayMilliseconds,
+    ui.st.liveParts,
+    ui.st.focusedId
+  )
+}
+
+// Restores the outer frame request; returns whether the body asked for a frame of its own.
+private fun mergeMemoFrameDelay(ui: &mut Ui, outerFrameDelayMilliseconds: U64): Bool {
+  val bodyDelayMilliseconds = ui.st.nextFrameDelayMilliseconds
+  val mergedMilliseconds =
+    animMinNextFrameDelay(outerFrameDelayMilliseconds, bodyDelayMilliseconds)
+  if (mergedMilliseconds != ui.st.nextFrameDelayMilliseconds) {
+    uiPutFrameDelay(ui.st, mergedMilliseconds)
+  }
+  bodyDelayMilliseconds != CUJU_NO_NEXT_FRAME
+}
+
+// Unique slots the body touched since `slotStart`.
+private fun takeMemoSlots(ui: &mut Ui, slotStart: U64): Buf<U64> {
+  val captured = uiCollectUniqueU64Slice(ui.memoSlotIds, slotStart)
+  if (ui.memoSlotFrameStarts.len > 0u64) {
+    ui.memoSlotFrameStarts.truncate(ui.memoSlotFrameStarts.len - 1u64)
+  }
+  if (ui.memoSlotFrameStarts.len == 0u64) {
+    ui.memoSlotIds.clear()
+  }
+  captured
+}
+
+// Closes the memo's container with its measured size and returns the final bounds.
+private fun closeMemoContainer(ui: &mut Ui, frame: &ContainerFrame, build: &MemoBuild): Rect {
+  val finalRectangle =
+    ui.closedContainerBounds(frame, Size(frame.contentWidth, frame.contentHeight))
+  val bounds = uiSnapRect(ui, finalRectangle)
+  val _ = arenaSetBounds(ui.arena, build.arenaIndex, bounds)
+  uiSetA11yBounds(ui, frame.nodeId, bounds)
+  if (build.paintOpened) {
+    ui.endPaintNode()
+  }
+  if (ui.a11yParentStack.len > 1u64) {
+    ui.a11yParentStack.truncate(ui.a11yParentStack.len - 1u64)
+  }
+  bounds
+}
+
+private fun endMemoBuild(ui: &mut Ui, site: &MemoSite, build: &MemoBuild) {
+  val askedForFrame = mergeMemoFrameDelay(ui, build.outerFrameDelayMilliseconds)
+  // A press shows in this frame only, and not all of the body saw where the focus moved.
+  val isLive =
+    ui.st.liveParts != build.outerLiveParts || ui.inputReach == InputReach.Chrome ||
+    ui.st.focusedId != build.focusId || ui.input.pointerDown
+  val topIndex = ui.containerStack.len - 1u64
+  val frame = ui.containerStack[topIndex].share()
+  ui.containerStack.truncate(topIndex)
+  val slotIds = takeMemoSlots(ui, build.slotStart)
+  val slotDigest = uiMemoSlotDigest(ui, slotIds)
+  val bounds = closeMemoContainer(ui, frame, build)
+
+  val span = sceneEndSpan(ui.scene, build.spanStart)
+  val end = uiMemoCursor(ui)
+  val focusIds = uiCopyU64Slice(ui.focusOrder, build.focusStart, ui.focusOrder.len)
+  val _ = ui.allocRect(bounds.width, bounds.height)
+  ui.recordChildMeta(build.start.arena, span)
+  uiPutMemoSnap(
+    ui,
+    UiMemoSnap(
+      nodeId = site.nodeId,
+      propsHash = site.propertiesHash,
+      envEpoch = ui.st.environmentEpoch,
+      themeMode = ui.st.themeMode,
+      isRtl = ui.st.isRtl,
+      localeVersion = ui.st.localeVersion,
+      scrollBarMode = ui.st.scrollBarMode,
+      alwaysRebuild = askedForFrame || isLive,
+      availWBits = f32ToBits(site.available.width),
+      availHBits = f32ToBits(site.available.height),
+      originXBits = f32ToBits(site.origin.x),
+      originYBits = f32ToBits(site.origin.y),
+      widthBits = f32ToBits(bounds.width),
+      heightBits = f32ToBits(bounds.height),
+      sceneSpan = span,
+      arenaStart = build.start.arena,
+      arenaEnd = end.arena,
+      a11yStart = build.start.a11y,
+      a11yEnd = end.a11y,
+      focusIds = focusIds,
+      slotIds = slotIds,
+      slotDigest = slotDigest,
+      alive = true,
+      inputMark = uiInputMark(ui),
+      focusId = build.focusId
+    )
+  )
+}
+
+impl Ui {
+  fun memo(
+    &mut this,
+    id: String,
+    propertiesEqual: Bool,
+    propertiesHash: U64,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val nodeId = uiPushTag(this, id)
+    val site = MemoSite(
+      nodeId,
+      uiClippedHash(this, propertiesHash),
+      peekNextOrigin(),
+      Size(availableWidth(), availableHeight())
+    )
+    if (this.st.retainedConfiguration.useMemo && propertiesEqual && tryReplayMemo(this, site)) {
+      uiPopId(this)
+      markMemoHit()
+      return
+    }
+    val build = beginMemoBuild(this, site, id)
+    body(this)
+    endMemoBuild(this, site, build)
+    uiPopId(this)
+    markFullRebuild()
+  }
+}

@@ -1,0 +1,465 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.ui.*
+
+// Wrapping styled spans into placed lines.
+
+internal fun rtSpanFontSize(
+  span: &RichTextSpan,
+  defaultSize: F32,
+  fontScale: F32 = 1.0f32
+): F32 {
+  if (span.fontSize > 0.0f32) {
+    val scale = validFontScale(fontScale)
+    if (scale == 1.0f32) { span.fontSize } else { span.fontSize * scale }
+  } else if (defaultSize > 0.0f32) {
+    defaultSize
+  } else {
+    DEFAULT_FONT_SIZE
+  }
+}
+
+// Wrap width, scaled default font size, line-height ratio, and font scale with fallbacks applied;
+// `boldAdvances` and `regularAdvances` measure the proportional spans.
+internal data RichLayoutStyle(
+  val maxWidth: F32,
+  val fontSize: F32,
+  val lineHeightRatio: F32,
+  val fontScale: F32 = 1.0f32,
+  val boldAdvances: Buf<U32> = Buf<U32>(),
+  val regularAdvances: Buf<U32> = Buf<U32>()
+)
+
+internal fun rtLayoutStyle(
+  maxWidth: F32,
+  fontSize: F32,
+  lineHeightRatio: F32,
+  fontScale: F32 = 1.0f32,
+  boldAdvances: Buf<U32> = Buf<U32>(),
+  regularAdvances: Buf<U32> = Buf<U32>()
+): RichLayoutStyle {
+  val scale = validFontScale(fontScale)
+  val baseSize =
+    if (f32IsFinite(fontSize) && fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val effectiveSize = if (scale == 1.0f32) { baseSize } else { baseSize * scale }
+  RichLayoutStyle(
+    maxWidth = if (maxWidth > 1.0f32) { maxWidth } else { 1_000_000.0f32 },
+    fontSize = effectiveSize,
+    lineHeightRatio = if (lineHeightRatio >= 1.0f32) { lineHeightRatio } else { 1.4f32 },
+    fontScale = scale,
+    boldAdvances = boldAdvances,
+    regularAdvances = regularAdvances
+  )
+}
+
+// Layout under construction; `plain` is the text that byte offsets in `pieces` refer to.
+internal data RichLayoutOutput(
+  val lines: Buf<RichLayoutLine>,
+  val pieces: Buf<RichPlacedPiece>,
+  val plain: Bytes
+)
+
+// Pen position on the line being filled and the first piece of that line.
+internal data RichLineCursor(val x: F32, val lineY: F32, val firstPiece: U32, val lineIndex: U32)
+
+// Close the line that starts at `cursor`: settle its height and baseline, then place its pieces
+// vertically. Returns the top of the next line.
+private fun rtFinalizeLine(
+  spans: &Buf<RichTextSpan>,
+  style: &RichLayoutStyle,
+  cursor: RichLineCursor,
+  output: &mut RichLayoutOutput
+): F32 {
+  val totalPieces = output.pieces.len.truncU32()
+  val count =
+    if (totalPieces >= cursor.firstPiece) { totalPieces -% cursor.firstPiece } else { 0u32 }
+  val minLineHeight = f32Max(style.fontSize, style.fontSize * style.lineHeightRatio)
+  var maxAscent = style.fontSize * 0.8f32
+  var maxDescent = f32Max(style.fontSize * 0.25f32, minLineHeight - maxAscent)
+  var lineWidth = 0.0f32
+
+  // Pass 1: determine ascent/descent including Baseline & Center objects
+  var k = 0u32
+  while (k < count) decreases (count -% k) {
+    val pieceIndex = (cursor.firstPiece +% k).toU64()
+    if (pieceIndex < output.pieces.len) {
+      val piece = output.pieces[pieceIndex].share()
+      val rightEdge = piece.x + piece.width
+      if (rightEdge > lineWidth) { lineWidth = rightEdge }
+      if (piece.kind == RichTextSpanKind.InlineObject && piece.spanIndex.toU64() < spans.len) {
+        val span = spans[piece.spanIndex.toU64()].share()
+        val effectiveAlign = span.objectAlign ?: InlineObjectAlign.Baseline
+        when (effectiveAlign) {
+          InlineObjectAlign.Baseline -> {
+            val ascent = piece.height + span.baselineOffset
+            val descent = f32Max(0.0f32, 0.0f32 - span.baselineOffset)
+            if (ascent > maxAscent) { maxAscent = ascent }
+            if (descent > maxDescent) { maxDescent = descent }
+          }
+          InlineObjectAlign.Center -> {
+            val halfHeight = piece.height * 0.5f32
+            val middleAboveBaseline = style.fontSize * 0.35f32
+            if (halfHeight + middleAboveBaseline > maxAscent) { maxAscent = halfHeight + middleAboveBaseline }
+            if (halfHeight - middleAboveBaseline > maxDescent) { maxDescent = halfHeight - middleAboveBaseline }
+          }
+          InlineObjectAlign.Top -> {
+            if (piece.height > maxAscent + maxDescent) {
+              maxDescent = piece.height - maxAscent
+            }
+          }
+          InlineObjectAlign.Bottom -> {
+            if (piece.height > maxAscent + maxDescent) {
+              maxAscent = piece.height - maxDescent
+            }
+          }
+        }
+      } else {
+        val ascent = piece.ascent
+        val descent = f32Max(piece.height - ascent, piece.height * 0.22f32)
+        if (ascent > maxAscent) { maxAscent = ascent }
+        if (descent > maxDescent) { maxDescent = descent }
+      }
+    }
+    k = k +% 1u32
+  }
+
+  val lineHeight = f32Max(minLineHeight, maxAscent + maxDescent)
+  val baseline = cursor.lineY + maxAscent
+
+  // Pass 2: assign exact vertical Y to every piece on this line
+  var i = 0u32
+  while (i < count) decreases (count -% i) {
+    val pieceIndex = (cursor.firstPiece +% i).toU64()
+    if (pieceIndex < output.pieces.len) {
+      val piece = output.pieces[pieceIndex].share()
+      val pieceY =
+        if (piece.kind == RichTextSpanKind.InlineObject && piece.spanIndex.toU64() < spans.len) {
+          val span = spans[piece.spanIndex.toU64()].share()
+          val effectiveAlign = span.objectAlign ?: InlineObjectAlign.Baseline
+          when (effectiveAlign) {
+            InlineObjectAlign.Baseline -> baseline - piece.height - span.baselineOffset
+            InlineObjectAlign.Center -> cursor.lineY + (lineHeight - piece.height) * 0.5f32
+            InlineObjectAlign.Top -> cursor.lineY
+            InlineObjectAlign.Bottom -> (cursor.lineY + lineHeight) - piece.height
+          }
+        } else {
+          baseline - piece.ascent
+        }
+      output.pieces[pieceIndex] = piece.copy(y = pieceY)
+    }
+    i = i +% 1u32
+  }
+
+  output.lines.push(RichLayoutLine(
+    cursor.lineY,
+    lineHeight,
+    baseline,
+    lineWidth,
+    cursor.firstPiece,
+    count
+  ))
+  cursor.lineY + lineHeight
+}
+
+// Finalize the current line and move the cursor to the start of the next one.
+private fun rtBreakLine(
+  spans: &Buf<RichTextSpan>,
+  style: &RichLayoutStyle,
+  cursor: &mut RichLineCursor,
+  output: &mut RichLayoutOutput
+) {
+  val nextY = rtFinalizeLine(spans, style, cursor, output)
+  cursor = RichLineCursor(0.0f32, nextY, output.pieces.len.truncU32(), output.lines.len.truncU32())
+}
+
+private fun rtPlaceInlineObject(
+  spans: &Buf<RichTextSpan>,
+  spanIndex: U64,
+  style: &RichLayoutStyle,
+  cursor: &mut RichLineCursor,
+  output: &mut RichLayoutOutput
+) {
+  val span = spans[spanIndex].share()
+  val objectWidth = f32Max(1.0f32, span.objectWidth)
+  val objectHeight = f32Max(1.0f32, span.objectHeight)
+  if (cursor.x > 0.0f32 && cursor.x + objectWidth > style.maxWidth) {
+    rtBreakLine(spans, style, cursor, output)
+  }
+  val byteStart = output.plain.len
+  val alternativeBytes = span.alternativeText.utf8
+  if (alternativeBytes.len > 0u64) {
+    output.plain.append(alternativeBytes)
+  } else {
+    // Fallback single space placeholder if alternativeText empty
+    output.plain.push(0xefu8)
+    output.plain.push(0xbfu8)
+    output.plain.push(0xbcu8)
+  }
+  val byteEnd = output.plain.len
+  output.pieces.push(
+    RichPlacedPiece(
+      spanIndex = spanIndex.truncU32(),
+      lineIndex = cursor.lineIndex,
+      kind = RichTextSpanKind.InlineObject,
+      x = cursor.x,
+      y = cursor.lineY,
+      width = objectWidth,
+      height = objectHeight,
+      ascent = objectHeight,
+      text = span.text.share(),
+      byteStart = byteStart,
+      byteEnd = byteEnd,
+      hasLeftPadding = false,
+      hasRightPadding = false,
+      spanByteStart = 0u64
+    )
+  )
+  cursor = cursor.copy(x = cursor.x + objectWidth)
+}
+
+// Text still to be placed from one span: `position .. segmentEnd` holds no newline. The left
+// padding applies to the first chunk of the span only.
+private data RichTextChunk(
+  val position: U64,
+  val segmentEnd: U64,
+  val fontSize: F32,
+  val leftPadding: F32,
+  val paddingX: F32
+)
+
+// End of the part that goes on the current line, and whether text was left over.
+private data RichChunkFit(val end: U64, val overflowed: Bool)
+
+// Fit as many words/chars as fit on the current line. `end == position` means that nothing fits
+// and the line has to be broken first; this never happens on an empty line.
+private fun rtFitChunk(
+  bytes: &Bytes,
+  chunk: RichTextChunk,
+  face: &TextFace,
+  lineX: F32,
+  maxWidth: F32
+): RichChunkFit {
+  val startPosition = chunk.position
+  val segmentEnd = chunk.segmentEnd
+  var scan = startPosition
+  var accumulatedWidth = chunk.leftPadding
+  var lastBreak = startPosition
+  var hasBreak = false
+  var overflowed = false
+
+  while (scan < segmentEnd) decreases (segmentEnd -% scan) {
+    val decoded = unicodeDecodeUtf8At(bytes, scan)
+    val nextPosition =
+      if (decoded.nextPosition > scan && decoded.nextPosition <= segmentEnd) {
+        decoded.nextPosition
+      } else {
+        scan +% 1u64
+      }
+    val characterWidth = textFaceAdvancePx(decoded.codepoint, chunk.fontSize, face)
+    val isEndOfSpan = nextPosition == bytes.len
+    val trailingPadding =
+      if (isEndOfSpan && chunk.paddingX > 0.0f32) { chunk.paddingX } else { 0.0f32 }
+    if (lineX + accumulatedWidth + characterWidth + trailingPadding > maxWidth) {
+      if (scan == startPosition && !(lineX > 0.0f32)) {
+        // Single char wider than line on fresh line -> force take it to ensure progress
+        scan = nextPosition
+      }
+      overflowed = true
+      break
+    }
+    accumulatedWidth = accumulatedWidth + characterWidth
+    if (decoded.codepoint == 32u32 || decoded.codepoint == 9u32) {
+      lastBreak = nextPosition
+      hasBreak = true
+    }
+    scan = nextPosition
+  }
+
+  if (overflowed && hasBreak && lastBreak > startPosition) {
+    RichChunkFit(lastBreak, overflowed)
+  } else if (overflowed) {
+    val whole = graphemeFloorBoundary(bytes, startPosition, scan)
+    RichChunkFit(if (whole > startPosition || lineX > 0.0f32) { whole } else { scan }, overflowed)
+  } else {
+    RichChunkFit(scan, overflowed)
+  }
+}
+
+private fun rtPlaceTextChunk(
+  span: &RichTextSpan,
+  spanIndex: U64,
+  chunk: RichTextChunk,
+  face: &TextFace,
+  takeEnd: U64,
+  cursor: &mut RichLineCursor,
+  output: &mut RichLayoutOutput
+) {
+  val bytes = span.text.utf8
+  val fontSize = chunk.fontSize
+  val isLastOfSpan = takeEnd == bytes.len
+  val rightPadding = if (isLastOfSpan && chunk.paddingX > 0.0f32) { chunk.paddingX } else { 0.0f32 }
+  val chunkWidth =
+    chunk.leftPadding +
+    textDocMeasureSliceWidth(bytes, chunk.position, takeEnd, fontSize, face.share()) + rightPadding
+  val chunkBytes = sliceBytes(bytes, ByteSpan(chunk.position, takeEnd -% chunk.position))
+  val byteStart = output.plain.len
+  if (chunkBytes.len > 0u64) {
+    output.plain.append(chunkBytes)
+  }
+  val byteEnd = output.plain.len
+  val chunkText = String.fromUtf8(chunkBytes) ?: ""
+  output.pieces.push(
+    RichPlacedPiece(
+      spanIndex = spanIndex.truncU32(),
+      lineIndex = cursor.lineIndex,
+      kind = span.kind,
+      x = cursor.x,
+      y = cursor.lineY,
+      width = chunkWidth,
+      height = fontSize * 1.15f32,
+      ascent = fontSize * 0.85f32,
+      text = chunkText,
+      byteStart = byteStart,
+      byteEnd = byteEnd,
+      hasLeftPadding = chunk.leftPadding > 0.0f32,
+      hasRightPadding = rightPadding > 0.0f32,
+      spanByteStart = chunk.position
+    )
+  )
+  cursor = cursor.copy(x = cursor.x + chunkWidth)
+}
+
+// Split a text span into runs at '\n' and soft-wrap at space/word boundaries
+private fun rtLayoutTextSpan(
+  spans: &Buf<RichTextSpan>,
+  spanIndex: U64,
+  startByte: U64,
+  style: &RichLayoutStyle,
+  cursor: &mut RichLineCursor,
+  output: &mut RichLayoutOutput
+) {
+  val span = spans[spanIndex].share()
+  val fontSize = rtSpanFontSize(span, style.fontSize, style.fontScale)
+  val face = TextFace(span.bold, style.boldAdvances.share(), style.regularAdvances.share())
+  val paddingX = f32Max(0.0f32, span.paddingX)
+  val rawBytes = span.text.utf8
+  var position = startByte
+  var isFirstChunkOfSpan = position == 0u64
+
+  while (position < rawBytes.len) decreases (
+    (rawBytes.len -% position) *% 2u64 +% (if (cursor.x > 0.0f32) { 1u64 } else { 0u64 })
+  ) {
+    if (rawBytes[position] == 10u8) {
+      output.plain.push(10u8)
+      rtBreakLine(spans, style, cursor, output)
+      position = position +% 1u64
+      isFirstChunkOfSpan = false
+    } else {
+      // Find end of current hard line segment (up to '\n' or rawBytes.len)
+      var segmentEnd = position
+      while (segmentEnd < rawBytes.len && rawBytes[segmentEnd] != 10u8) decreases (rawBytes.len -% segmentEnd) {
+        segmentEnd = segmentEnd +% 1u64
+      }
+      val leftPadding = if (isFirstChunkOfSpan && paddingX > 0.0f32) { paddingX } else { 0.0f32 }
+      val chunk = RichTextChunk(position, segmentEnd, fontSize, leftPadding, paddingX)
+      val fit = rtFitChunk(rawBytes, chunk, face, cursor.x, style.maxWidth)
+      if (fit.end == position) {
+        rtBreakLine(spans, style, cursor, output)
+      } else {
+        rtPlaceTextChunk(span, spanIndex, chunk, face, fit.end, cursor, output)
+        position = fit.end
+        isFirstChunkOfSpan = false
+        if (fit.overflowed && position < segmentEnd) {
+          rtBreakLine(spans, style, cursor, output)
+        }
+      }
+    }
+  }
+}
+
+// Append the spans from `startSpanIndex` on, beginning a line at `lineY` whose first piece will be
+// `firstPiece`.
+internal fun rtLayoutAppendSpansFrom(
+  spans: &Buf<RichTextSpan>,
+  startSpanIndex: U64,
+  startByteInFirstSpan: U64,
+  style: &RichLayoutStyle,
+  lineY: F32,
+  firstPiece: U32,
+  output: &mut RichLayoutOutput
+) {
+  var cursor = RichLineCursor(0.0f32, lineY, firstPiece, output.lines.len.truncU32())
+  var spanIndex = startSpanIndex
+  while (spanIndex < spans.len) decreases (spans.len -% spanIndex) {
+    if (spans[spanIndex].kind == RichTextSpanKind.InlineObject) {
+      rtPlaceInlineObject(spans, spanIndex, style, cursor, output)
+    } else {
+      val startByte =
+        if (spanIndex == startSpanIndex && startByteInFirstSpan <= spans[spanIndex].text.utf8.len) {
+          startByteInFirstSpan
+        } else {
+          0u64
+        }
+      rtLayoutTextSpan(spans, spanIndex, startByte, style, cursor, output)
+    }
+    spanIndex = spanIndex +% 1u64
+  }
+
+  // Finalize last line (always at least 1 line if pieces exist or lines empty)
+  if (output.pieces.len.truncU32() > cursor.firstPiece || output.lines.len == 0u64) {
+    rtBreakLine(spans, style, cursor, output)
+  }
+}
+
+internal fun rtLayoutComputeWithStyle(
+  spans: &Buf<RichTextSpan>,
+  style: &RichLayoutStyle
+): RichTextLayout {
+  var output = RichLayoutOutput(Buf<RichLayoutLine>(), Buf<RichPlacedPiece>(), Bytes())
+  rtLayoutAppendSpansFrom(spans, 0u64, 0u64, style, 0.0f32, 0u32, output)
+  var maxWidth = 0.0f32
+  var totalHeight = 0.0f32
+  for (i in 0u64 until output.lines.len) {
+    val line = output.lines[i]
+    if (line.width > maxWidth) { maxWidth = line.width }
+    val bottom = line.y + line.height
+    if (bottom > totalHeight) { totalHeight = bottom }
+  }
+  val plain = String.fromUtf8(output.plain.share()) ?: ""
+  RichTextLayout(
+    output.lines.share(),
+    output.pieces.share(),
+    maxWidth,
+    totalHeight,
+    plain,
+    style.boldAdvances.share(),
+    style.regularAdvances.share()
+  )
+}
+
+/// Computes complete wrapped rich-text layout with inline code pill padding,
+/// hyperlink spans, and inline object alignment.
+fun richTextLayoutCompute(
+  spans: &Buf<RichTextSpan>,
+  maxWidth: F32,
+  defaultFontSize: F32 = 14.0f32,
+  lineHeightRatio: F32 = 1.4f32,
+  fontScale: F32 = 1.0f32,
+  boldAdvances: Buf<U32> = Buf<U32>(),
+  regularAdvances: Buf<U32> = Buf<U32>()
+): RichTextLayout =
+  rtLayoutComputeWithStyle(
+    spans,
+    rtLayoutStyle(
+      maxWidth,
+      defaultFontSize,
+      lineHeightRatio,
+      fontScale,
+      boldAdvances,
+      regularAdvances
+    )
+  )

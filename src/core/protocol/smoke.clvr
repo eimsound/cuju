@@ -1,0 +1,520 @@
+package cuju
+
+import self.core.foundation.*
+
+// Encode/decode smoke test over every protocol message family.
+
+private fun isWindowAction3Edge5(command: &PlatformCmd): Bool = when (command) {
+  is PlatformCmd.WindowAction -> command.action == 3u32 && command.resizeEdge == 5u8
+  else -> false
+}
+
+private fun isSetFontConfigInterJetBrains(command: &PlatformCmd): Bool = when (command) {
+  is PlatformCmd.SetFontConfig ->
+    command.family == b"Inter" && command.monospaceFamily == b"JetBrains Mono"
+  else -> false
+}
+
+// One sample record per scene command, with small numbered field values.
+private fun sampleClipCmd(): ClipCmd =
+  ClipCmd(1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32)
+
+private fun sampleQuadCmd(): QuadCmd =
+  QuadCmd(
+    1u32,
+    2u32,
+    3u32,
+    0u32,
+    10u32,
+    20u32,
+    30u32,
+    40u32,
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    12u32,
+    13u32,
+    14u32,
+    15u32,
+    16u32
+  )
+
+private fun sampleShadowCmd(): ShadowCmd =
+  ShadowCmd(
+    1u32,
+    2u32,
+    3u32,
+    1u32,
+    10u32,
+    20u32,
+    30u32,
+    40u32,
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    12u32,
+    13u32,
+    14u32,
+    15u32,
+    16u32,
+    17u32,
+    0u32,
+    0u32,
+    0u32
+  )
+
+private fun sampleUnderlineCmd(): UnderlineCmd =
+  UnderlineCmd(
+    1u32,
+    2u32,
+    1u32,
+    3u32,
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    0u32
+  )
+
+private fun sampleMonoSpriteCmd(): MonoSpriteCmd =
+  MonoSpriteCmd(
+    1u32,
+    2u32,
+    99u32,
+    3u32,
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    12u32
+  )
+
+private fun samplePolySpriteCmd(): PolySpriteCmd =
+  PolySpriteCmd(
+    1u32,
+    2u32,
+    77u32,
+    3u32,
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    12u32,
+    13u32,
+    14u32,
+    15u32,
+    16u32,
+    1u32,
+    0u32,
+    0u32,
+    0u32
+  )
+
+private fun sampleLayerCmd(): LayerCmd =
+  LayerCmd(
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    12u32,
+    13u32,
+    14u32,
+    15u32,
+    16u32,
+    17u32,
+    18u32,
+    19u32,
+    0u32
+  )
+
+private fun samplePathFillCmd(): PathFillCmd =
+  PathFillCmd(
+    1u32,
+    2u32,
+    3u32,
+    4u32,
+    5u32,
+    6u32,
+    7u32,
+    8u32,
+    9u32,
+    10u32,
+    11u32,
+    12u32,
+    2u32,
+    3u32
+  )
+
+// Frame header round trip.
+private fun frameHeaderSmoke(): U32 {
+  val frameHeader = frameHeaderEmpty(7u64, RenderMode.GpuScene.discriminant, 0x2020_20ffu32)
+  var headerBuffer = Bytes()
+  writeFrameHeader(headerBuffer, frameHeader)
+  if (
+    headerBuffer.len != FRAME_HEADER_BYTES ||
+      readFrameHeader(headerBuffer, 0u64) != Some(frameHeader)
+  ) {
+    return 10u32
+  }
+  1u32
+}
+
+// One record of every scene command, read back at its documented offset.
+private fun sceneStreamSmoke(): U32 {
+  var clips = Buf<ClipCmd>()
+  clips.push(sampleClipCmd())
+  var quads = Buf<QuadCmd>()
+  quads.push(sampleQuadCmd())
+  var shadows = Buf<ShadowCmd>()
+  shadows.push(sampleShadowCmd())
+  var underlines = Buf<UnderlineCmd>()
+  underlines.push(sampleUnderlineCmd())
+  var monochromeSprites = Buf<MonoSpriteCmd>()
+  monochromeSprites.push(sampleMonoSpriteCmd())
+  var polychromeSprites = Buf<PolySpriteCmd>()
+  polychromeSprites.push(samplePolySpriteCmd())
+  var layers = Buf<LayerCmd>()
+  layers.push(sampleLayerCmd())
+  var pathFills = Buf<PathFillCmd>()
+  pathFills.push(samplePathFillCmd())
+  var vertices = Buf<PathVertexCmd>()
+  vertices.push(PathVertexCmd(1u32, 2u32, 3u32, 4u32))
+  var damageRectangles = Buf<DamageRectCmd>()
+  damageRectangles.push(DamageRectCmd(i32ToBits(-5i32), i32ToBits(10i32), 64u32, 32u32))
+
+  var sceneBuffer = Bytes()
+  val sceneHeader = writeSceneStream(
+    sceneBuffer,
+    clips,
+    quads,
+    shadows,
+    underlines,
+    monochromeSprites,
+    polychromeSprites,
+    layers,
+    pathFills,
+    vertices,
+    damageRectangles
+  )
+  if (sceneBuffer.len != sceneExpectedByteLen(sceneHeader) || sceneBuffer.len != 712u64) {
+    return 20u32
+  }
+  val readHeader = readSceneHeader(sceneBuffer, 0u64) ?: return 21u32
+  if (
+    readHeader != sceneHeader || readHeader.magic != CUJU_SCENE_MAGIC ||
+      readHeader.version != CUJU_SCENE_VERSION
+  ) {
+    return 22u32
+  }
+  if (readClipCmd(sceneBuffer, 64u64) != Some(clips[0u64])) { return 23u32 }
+  if (readQuadCmd(sceneBuffer, 112u64) != Some(quads[0u64])) { return 24u32 }
+  if (readShadowCmd(sceneBuffer, 208u64) != Some(shadows[0u64])) { return 25u32 }
+  if (readUnderlineCmd(sceneBuffer, 320u64) != Some(underlines[0u64])) { return 26u32 }
+  if (readMonoSpriteCmd(sceneBuffer, 384u64) != Some(monochromeSprites[0u64])) { return 27u32 }
+  if (readPolySpriteCmd(sceneBuffer, 448u64) != Some(polychromeSprites[0u64])) { return 28u32 }
+  if (readLayerCmd(sceneBuffer, 544u64) != Some(layers[0u64])) { return 29u32 }
+  if (readPathFillCmd(sceneBuffer, 624u64) != Some(pathFills[0u64])) { return 30u32 }
+  if (readPathVertexCmd(sceneBuffer, 680u64) != Some(vertices[0u64])) { return 31u32 }
+  if (readDamageRectCmd(sceneBuffer, 696u64) != Some(damageRectangles[0u64])) { return 32u32 }
+
+  // The same drawing without damage rectangles draws equal; a changed primitive or a stream that
+  // disagrees with its header does not.
+  var undamagedBuffer = Bytes()
+  val _ = writeSceneStream(
+    undamagedBuffer,
+    clips,
+    quads,
+    shadows,
+    underlines,
+    monochromeSprites,
+    polychromeSprites,
+    layers,
+    pathFills,
+    vertices,
+    Buf<DamageRectCmd>()
+  )
+  if (
+    !sceneStreamsDrawEqual(sceneBuffer, undamagedBuffer) ||
+      !sceneStreamsDrawEqual(undamagedBuffer, sceneBuffer) ||
+      sceneBuffer == undamagedBuffer
+  ) {
+    return 33u32
+  }
+  // Flip one bit of the first quad, the first record after the clip.
+  val quadByte = SCENE_HEADER_BYTES +% CLIP_CMD_BYTES
+  var changedBuffer = undamagedBuffer.share()
+  changedBuffer[quadByte] = changedBuffer[quadByte] ^ 1u8
+  if (sceneStreamsDrawEqual(undamagedBuffer, changedBuffer)) { return 34u32 }
+  var truncatedBuffer = sceneBuffer.share()
+  { val _ = truncatedBuffer.pop() }
+  if (
+    sceneStreamsDrawEqual(sceneBuffer, truncatedBuffer) ||
+      sceneStreamsDrawEqual(truncatedBuffer, sceneBuffer) || sceneStreamsDrawEqual(Bytes(), Bytes())
+  ) {
+    return 35u32
+  }
+  1u32
+}
+
+// Every input event decodes and consumes the whole buffer.
+private fun inputEventSmoke(): U32 {
+  var inputBuffer = Bytes()
+  encodeInputEvent(inputBuffer, InputEvent.PointerMove(12.5f32, 34.25f32, 3u32))
+  encodeInputEvent(
+    inputBuffer,
+    InputEvent.PointerDown(1.0f32, 2.0f32, PointerButton.Primary, 2u32, 0u32)
+  )
+  encodeInputEvent(inputBuffer, InputEvent.PointerUp(1.0f32, 2.0f32, PointerButton.Primary, 0u32))
+  encodeInputEvent(inputBuffer, InputEvent.PointerLeave)
+  encodeInputEvent(inputBuffer, InputEvent.PointerCancel)
+  encodeInputEvent(inputBuffer, InputEvent.Scroll(5.0f32, 6.0f32, -1.5f32, 2.5f32, 4u32))
+  encodeInputEvent(inputBuffer, InputEvent.KeyDown(65u32, 1u32, 0u32))
+  encodeInputEvent(inputBuffer, InputEvent.KeyUp(65u32, 1u32))
+  encodeInputEvent(inputBuffer, InputEvent.TextInput(b"hello"))
+  encodeInputEvent(inputBuffer, InputEvent.ImePreedit(1u32, 3u32, b"ni"))
+  encodeInputEvent(inputBuffer, InputEvent.Resize(1280u32, 720u32, f32ToBits(1.25f32)))
+  encodeInputEvent(inputBuffer, InputEvent.Focus(1u32))
+  encodeInputEvent(inputBuffer, InputEvent.Appearance(1u32, 0u32, 1u32, 0x4cc2_ffffu32))
+  encodeInputEvent(inputBuffer, InputEvent.ClipboardData(b"clip"))
+  encodeInputEvent(
+    inputBuffer,
+    InputEvent.NativeTextFieldEvent(42u64, NativeTextEventKind.Selection, 0u32, 3u32, b"abc")
+  )
+  encodeInputEvent(inputBuffer, InputEvent.Tick(999_999u64))
+  encodeInputEvent(inputBuffer, InputEvent.A11yAction(100u64, A11yAction.Click, b"val"))
+  encodeInputEvent(inputBuffer, InputEvent.CloseRequested)
+  encodeInputEvent(inputBuffer, InputEvent.FileDialogResult(9u32, 1u32, b"/tmp/a"))
+  encodeInputEvent(inputBuffer, InputEvent.ImageDecoded(11u32, 12u32, 64u32, 64u32, 1u32))
+  encodeInputEvent(inputBuffer, InputEvent.FontMetrics(500u32, 1000u32, 510u32, 1010u32, 1245u32))
+  var boldAdvances = Buf<U32>()
+  boldAdvances.push(260u32)
+  boldAdvances.push(591u32)
+  encodeInputEvent(inputBuffer, InputEvent.BoldAdvances(boldAdvances))
+  var regularAdvances = Buf<U32>()
+  regularAdvances.push(260u32)
+  regularAdvances.push(550u32)
+  encodeInputEvent(inputBuffer, InputEvent.RegularAdvances(regularAdvances))
+
+  var offset = 0u64
+  var inputCount = 0u32
+  while (offset < inputBuffer.len) decreases (inputBuffer.len - offset) {
+    val decoded = decodeInputEvent(inputBuffer, offset) ?: return 40u32
+    offset = decoded.nextOffset
+    inputCount = inputCount + 1u32
+  }
+  if (inputCount != 23u32 || offset != inputBuffer.len) { return 41u32 }
+  1u32
+}
+
+// Every paint op decodes and consumes the whole buffer.
+private fun paintOpSmoke(): U32 {
+  var paintBuffer = Bytes()
+  var advances = Buf<F32>()
+  advances.push(8.5f32)
+  advances.push(9.25f32)
+  val bounds = Rect(1.0f32, 2.0f32, 100.0f32, 50.0f32)
+  val color = ColorF32(1.0f32, 0.5f32, 0.25f32, 1.0f32)
+  val radii = cornerRadiiUniform(4.0f32)
+  encodePaintOp(paintBuffer, PaintOp.Reset)
+  encodePaintOp(paintBuffer, PaintOp.FrameClear(0x2020_20ffu32, f32ToBits(1.0f32), 800u32, 600u32))
+  encodePaintOp(paintBuffer, PaintOp.BeginNode(1u64, 0.0f32, 0.0f32, 100.0f32, 50.0f32, b"btn"))
+  encodePaintOp(paintBuffer, PaintOp.EndNode)
+  encodePaintOp(paintBuffer, PaintOp.RetainNode(2u64, 10.0f32, 20.0f32))
+  encodePaintOp(paintBuffer, PaintOp.DropNode(3u64))
+  encodePaintOp(paintBuffer, PaintOp.FillQuad(bounds, color, color, edgesUniform(1.0f32), radii))
+  encodePaintOp(
+    paintBuffer,
+    PaintOp.DrawShadow(bounds, radii, 0.0f32, 2.0f32, 4.0f32, 0.0f32, color, 0u32)
+  )
+  encodePaintOp(paintBuffer, PaintOp.DrawUnderline(bounds, color, 1.5f32, 1u32))
+  encodePaintOp(paintBuffer, PaintOp.PushClip(bounds, radii))
+  encodePaintOp(paintBuffer, PaintOp.PopClip)
+  encodePaintOp(paintBuffer, PaintOp.PushLayer(0.8f32, bounds, radii, 8.0f32))
+  encodePaintOp(paintBuffer, PaintOp.PopLayer)
+  encodePaintOp(paintBuffer, PaintOp.PushTransform(1.5f32, 10.0f32, 20.0f32, 50.0f32, 25.0f32))
+  encodePaintOp(paintBuffer, PaintOp.PopTransform)
+  encodePaintOp(
+    paintBuffer,
+    PaintOp.DrawGlyphSpan(4.0f32, 16.0f32, 1u32, 14.0f32, 0xffff_ffffu32, 0u32, b"hi", advances)
+  )
+  encodePaintOp(paintBuffer, PaintOp.DefinePath(7u32, 1u32, bounds, b"M0 0L10 10Z"))
+  encodePaintOp(paintBuffer, PaintOp.DrawPath(7u32, bounds, 1u32, 2.0f32, 0x00ff_00ffu32))
+  encodePaintOp(paintBuffer, PaintOp.DrawImage(5u32, bounds, bounds, radii, 0xffff_ffffu32, 1u32))
+  encodePaintOp(paintBuffer, PaintOp.ReleaseBitmap(5u32))
+  encodePaintOp(
+    paintBuffer,
+    PaintOp.PlaceTextField(99u64, bounds, 1u32, 0u32, 2u32, 14.0f32, 0xffff_ffffu32, b"ed")
+  )
+
+  var offset = 0u64
+  var paintCount = 0u32
+  while (offset < paintBuffer.len) decreases (paintBuffer.len - offset) {
+    val decoded = decodePaintOp(paintBuffer, offset) ?: return 50u32
+    offset = decoded.nextOffset
+    paintCount = paintCount + 1u32
+  }
+  if (paintCount != 21u32 || offset != paintBuffer.len) { return 51u32 }
+  1u32
+}
+
+// Every platform command decodes; WindowAction is also compared byte for byte.
+private fun platformCmdSmoke(): U32 {
+  val bounds = Rect(1.0f32, 2.0f32, 100.0f32, 50.0f32)
+  var platformBuffer = Bytes()
+  encodePlatformCmd(platformBuffer, PlatformCmd.SetCursor(CursorShape.Text))
+  encodePlatformCmd(platformBuffer, PlatformCmd.SetTitle(b"Cuju"))
+  encodePlatformCmd(platformBuffer, PlatformCmd.SetClipboard(b"copy"))
+  encodePlatformCmd(platformBuffer, PlatformCmd.RequestClipboard)
+  encodePlatformCmd(
+    platformBuffer,
+    PlatformCmd.SetImeEnabled(1u32, 10.0f32, 20.0f32, 200.0f32, 32.0f32)
+  )
+  encodePlatformCmd(platformBuffer, PlatformCmd.OpenPopup(77u64, bounds, 180.0f32, 240.0f32, 1u32))
+  encodePlatformCmd(platformBuffer, PlatformCmd.ClosePopup(77u64))
+  encodePlatformCmd(platformBuffer, PlatformCmd.WindowAction(3u32, 5u8))
+  encodePlatformCmd(platformBuffer, PlatformCmd.OpenFileDialog(4u32, 1u32, b"Open"))
+  encodePlatformCmd(
+    platformBuffer,
+    PlatformCmd.RequestImageDecode(
+      8u32,
+      ImageDecodeKind.Raster.discriminant,
+      0u32,
+      0u32,
+      x"89504e47"
+    )
+  )
+  encodePlatformCmd(platformBuffer, PlatformCmd.SetWindowMaterial(2u32, 12.0f32))
+  encodePlatformCmd(platformBuffer, PlatformCmd.SetFontConfig(b"Inter", b"JetBrains Mono"))
+  encodePlatformCmd(platformBuffer, PlatformCmd.ReleaseBitmap(9u32))
+
+  var offset = 0u64
+  var platformCount = 0u32
+  while (offset < platformBuffer.len) decreases (platformBuffer.len - offset) {
+    val decoded = decodePlatformCmd(platformBuffer, offset) ?: return 60u32
+    if (platformCount == 7u32) {
+      if (!isWindowAction3Edge5(decoded.command) || decoded.flags != 0u8) { return 61u32 }
+      if (platformBuffer.sub(
+        offset,
+        decoded.nextOffset - offset
+      ).toBuf() != x"0800050000000300000005") {
+        return 62u32
+      }
+    }
+    if (platformCount == 11u32) {
+      if (!isSetFontConfigInterJetBrains(decoded.command) || decoded.flags != 0u8) { return 65u32 }
+    }
+    if (platformCount == 12u32) {
+      if (platformBuffer.sub(
+        offset,
+        decoded.nextOffset - offset
+      ).toBuf() != x"0d000400000009000000") {
+        return 66u32
+      }
+    }
+    offset = decoded.nextOffset
+    platformCount = platformCount + 1u32
+  }
+  if (platformCount != 13u32 || offset != platformBuffer.len) { return 63u32 }
+
+  val modeWithFlags =
+    RenderMode.PaintSink.discriminant | RENDER_FLAG_DISABLE_MEMO | RENDER_FLAG_DISABLE_PATCH |
+    RENDER_FLAG_FORCE_FULL_REBUILD
+  if ((modeWithFlags & RENDER_MODE_MASK) != RenderMode.PaintSink.discriminant) { return 64u32 }
+  1u32
+}
+
+// Every accessibility diff op decodes and consumes the whole buffer.
+private fun a11yDiffSmoke(): U32 {
+  val bounds = Rect(1.0f32, 2.0f32, 100.0f32, 50.0f32)
+  var a11yBuffer = Bytes()
+  var children = Buf<U64>()
+  children.push(2u64)
+  children.push(3u64)
+  encodeA11yDiffOp(a11yBuffer, A11yDiffOp.SetRoot(1u64, 2u64))
+  encodeA11yDiffOp(
+    a11yBuffer,
+    A11yDiffOp.UpsertNode(1u64, 0u64, A11yRole.Window, 3u32, bounds, children, b"root", b"v")
+  )
+  encodeA11yDiffOp(a11yBuffer, A11yDiffOp.RemoveNode(3u64))
+  encodeA11yDiffOp(a11yBuffer, A11yDiffOp.SetFocus(2u64))
+
+  var offset = 0u64
+  var a11yCount = 0u32
+  while (offset < a11yBuffer.len) decreases (a11yBuffer.len - offset) {
+    val decoded = decodeA11yDiffOp(a11yBuffer, offset) ?: return 70u32
+    offset = decoded.nextOffset
+    a11yCount = a11yCount + 1u32
+  }
+  if (a11yCount != 4u32 || offset != a11yBuffer.len) { return 71u32 }
+  1u32
+}
+
+// Truncated and unknown records are rejected.
+private fun malformedInputSmoke(): U32 {
+  if (decodeInputEvent(x"0100", 0u64) != null) { return 80u32 }
+  if (decodePaintOp(x"ff0000000000", 0u64) != null) { return 81u32 }
+  if (decodePlatformCmd(x"080001000000", 0u64) != null) { return 82u32 }
+  if (decodePlatformCmd(x"08000400000003000000", 0u64) != null) { return 84u32 }
+  if (decodeA11yDiffOp(x"01000400000000000000", 0u64) != null) { return 83u32 }
+  1u32
+}
+
+fun protocolSmoke(): U32 {
+  val frameHeader = frameHeaderSmoke()
+  if (frameHeader != 1u32) { return frameHeader }
+  val sceneStream = sceneStreamSmoke()
+  if (sceneStream != 1u32) { return sceneStream }
+  val inputEvent = inputEventSmoke()
+  if (inputEvent != 1u32) { return inputEvent }
+  val paintOperation = paintOpSmoke()
+  if (paintOperation != 1u32) { return paintOperation }
+  val platformCommand = platformCmdSmoke()
+  if (platformCommand != 1u32) { return platformCommand }
+  val a11yDifference = a11yDiffSmoke()
+  if (a11yDifference != 1u32) { return a11yDifference }
+  malformedInputSmoke()
+}

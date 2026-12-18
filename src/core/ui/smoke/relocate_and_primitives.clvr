@@ -1,0 +1,1521 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Standalone smoke tests for:
+// - P10: Overlay-depth skip during post-hoc subtree relocation (clips, primitives, arena, a11y, memo)
+// - P1:  Adaptive surface container (`surface` / `beginSurface` / `endSurface`) with shadow, border,
+//        clip, and PaintSink auto-size prefix rewrite (`Fast == Naive`)
+// - P2:  Transform-aware `Ui.pushClip` / `Ui.popClip` and `targetPushTextClip` inside a `Viewbox`
+// - P3:  `beginNodeScope` / `closeInlineNode`, `withArenaParent`, `withA11yParent`, `beginSpan` / `endSpan`
+// - W4:  `targetFinishFrame` `hadAnyEvent` handling in `PaintSink` mode
+
+private fun approxEq(first: F32, second: F32): Bool = (first - second).abs() <= 1.0e-3f32
+
+private fun paintBytesWithoutLeadingReset(bytes: &Bytes): Bytes {
+  var copy = Bytes.withCapacity(bytes.len)
+  if (bytes.len == 0u64) { return copy }
+  val first = decodePaintOp(bytes, 0u64)
+  if (first == null) {
+    copy.append(bytes)
+    return copy
+  }
+  val operation = first.operation.share()
+  when (operation) {
+    is PaintOp.Reset -> {
+      copy.append(bytes.sub(first.nextOffset, bytes.len - first.nextOffset))
+      copy
+    }
+    else -> {
+      copy.append(bytes)
+      copy
+    }
+  }
+}
+
+private fun rectApproxEq(first: Rect, second: Rect): Bool =
+  approxEq(first.x, second.x) && approxEq(first.y, second.y) &&
+  approxEq(first.width, second.width) && approxEq(first.height, second.height)
+
+// --- P10: Aligned container relocation must skip deeper-overlay clips, primitives, arena, and a11y ---
+
+private fun buildOverlaySkipTree(
+  ui: &mut Ui,
+  normalChildIdOut: &mut U64,
+  overlayNodeIdOut: &mut U64,
+  nestedOverlayNodeIdOut: &mut U64
+) {
+  ui.column(Style(id = "centered_col", width = 400.0f32, align = Align.Center)) {
+    val normalNodeId = childId("normal_box")
+    normalChildIdOut = normalNodeId
+    val normalBounds = allocRect(100.0f32, 40.0f32)
+    val spanStart = beginSpan()
+    val normalArenaIndex = pushArenaNode(
+      normalNodeId,
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      normalNodeId,
+      0u64,
+      normalBounds,
+      NODE_NONE
+    )
+    pushA11yNode(normalNodeId, A11yRole.Group, 0u32, normalBounds, "normal", "")
+    val _ = paintQuad(normalBounds, 0x2266_aaffu32, 0u32, 0.0f32, 0.0f32)
+
+    // Overlay at depth 1 opened while inside the centered column's child: must NOT be shifted when
+    // centered_col moves normal_box from x=0 to x=150!
+    withArenaParent(normalArenaIndex, normalBounds) {
+      withA11yParent(normalNodeId) {
+        beginOverlay()
+        val overlayRectangle = Rect(20.0f32, 30.0f32, 120.0f32, 60.0f32)
+        val overlayClipGuard = pushClip(overlayRectangle, 4.0f32)
+        val overlayNodeId = childId("overlay_panel")
+        overlayNodeIdOut = overlayNodeId
+        val overlayArenaIndex = pushArenaNode(
+          overlayNodeId,
+          NodeKind.Popup,
+          NODE_FLAG_VISIBLE,
+          overlayNodeId,
+          0u64,
+          overlayRectangle,
+          NODE_NONE
+        )
+        pushA11yNode(overlayNodeId, A11yRole.Dialog, 0u32, overlayRectangle, "overlay", "")
+        val _ = paintQuad(overlayRectangle, 0xff88_22ffu32, 0u32, 0.0f32, 4.0f32)
+
+        // Nested overlay at depth 2 inside an aligned column inside depth 1:
+        // depth-1 aligned column shifts its own depth-1 child, while skipping depth-2 overlay.
+        withArenaParent(overlayArenaIndex, overlayRectangle) {
+          column(Style(id = "overlay_centered", width = 120.0f32, align = Align.Center)) {
+            val innerNodeId = childId("overlay_inner")
+            val innerBounds = allocRect(40.0f32, 20.0f32)
+            val innerSpanStart = beginSpan()
+            val innerArenaIndex = pushArenaNode(
+              innerNodeId,
+              NodeKind.Box,
+              NODE_FLAG_VISIBLE,
+              innerNodeId,
+              0u64,
+              innerBounds,
+              NODE_NONE
+            )
+            pushA11yNode(innerNodeId, A11yRole.Group, 0u32, innerBounds, "inner", "")
+            val _ = paintQuad(innerBounds, 0x33aa_55ffu32, 0u32, 0.0f32, 0.0f32)
+
+            withArenaParent(innerArenaIndex, innerBounds) {
+              beginOverlay()
+              val nestedOverlayRectangle = Rect(250.0f32, 100.0f32, 80.0f32, 40.0f32)
+              val nestedClipGuard = pushClip(nestedOverlayRectangle, 2.0f32)
+              val nestedId = childId("overlay_depth2")
+              nestedOverlayNodeIdOut = nestedId
+              val _ = pushArenaNode(
+                nestedId,
+                NodeKind.Popup,
+                NODE_FLAG_VISIBLE,
+                nestedId,
+                0u64,
+                nestedOverlayRectangle,
+                NODE_NONE
+              )
+              pushA11yNode(nestedId, A11yRole.Dialog, 0u32, nestedOverlayRectangle, "nested", "")
+              { val _ = paintQuad(nestedOverlayRectangle, 0xaa22_ccffu32, 0u32, 0.0f32, 2.0f32) }
+              popClip(nestedClipGuard)
+              endOverlay()
+            }
+            val innerSpan = endSpan(innerSpanStart)
+            recordChildMeta(innerArenaIndex, innerSpan)
+          }
+        }
+        popClip(overlayClipGuard)
+        endOverlay()
+      }
+    }
+
+    val finalSpan = endSpan(spanStart)
+    recordChildMeta(normalArenaIndex, finalSpan)
+  }
+}
+
+private fun smokeOverlayDepthSkip(): U32 {
+  var fastRuntime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var fastSceneBytes = Bytes()
+  var fastPaintBytes = Bytes()
+  var fastPlatformBytes = Bytes()
+  var fastA11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformBytes = Bytes()
+  var naiveA11yBytes = Bytes()
+
+  var normalNodeId = 0u64
+  var overlayNodeId = 0u64
+  var nestedOverlayNodeId = 0u64
+
+  for (frameIndex in 0u32 until 2u32) {
+    val fastFrame = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformBytes,
+      fastA11yBytes
+    ) {
+      buildOverlaySkipTree(this, normalNodeId, overlayNodeId, nestedOverlayNodeId)
+    }
+    var naiveNormalId = 0u64
+    var naiveOverlayId = 0u64
+    var naiveNestedId = 0u64
+    val naiveFrame = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformBytes,
+      naiveA11yBytes
+    ) {
+      buildOverlaySkipTree(this, naiveNormalId, naiveOverlayId, naiveNestedId)
+    }
+    if (
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+        !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena) ||
+        fastFrame.header.quadCount != naiveFrame.header.quadCount
+    ) {
+      return 10u32 +% frameIndex
+    }
+  }
+
+  // Normal child must have been centered to x=150
+  val normalArenaBounds = uiSmokeNodeRect(fastRuntime, normalNodeId) ?: return 12u32
+  if (!rectApproxEq(normalArenaBounds, Rect(150.0f32, 0.0f32, 100.0f32, 40.0f32))) { return 13u32 }
+  val normalA11yIndex = a11yFindNode(fastRuntime.prevA11y, normalNodeId)
+  if (normalA11yIndex == NODE_NONE) { return 14u32 }
+  val normalA11yBounds =
+    rectFromBits(fastRuntime.prevA11y.nodes[normalA11yIndex.toU64()].boundsBits)
+  if (!rectApproxEq(normalA11yBounds, Rect(150.0f32, 0.0f32, 100.0f32, 40.0f32))) { return 15u32 }
+
+  // Depth-1 overlay arena & a11y bounds must remain unshifted at (20, 30, 120, 60)
+  val expectedOverlayRect = Rect(20.0f32, 30.0f32, 120.0f32, 60.0f32)
+  val overlayArenaBounds = uiSmokeNodeRect(fastRuntime, overlayNodeId) ?: return 16u32
+  if (!rectApproxEq(overlayArenaBounds, expectedOverlayRect)) { return 17u32 }
+  val overlayA11yIndex = a11yFindNode(fastRuntime.prevA11y, overlayNodeId)
+  if (overlayA11yIndex == NODE_NONE) { return 18u32 }
+  val overlayA11yBounds =
+    rectFromBits(fastRuntime.prevA11y.nodes[overlayA11yIndex.toU64()].boundsBits)
+  if (!rectApproxEq(overlayA11yBounds, expectedOverlayRect)) { return 19u32 }
+
+  // Depth-2 overlay arena & a11y bounds must remain unshifted at (250, 100, 80, 40)
+  val expectedNestedRect = Rect(250.0f32, 100.0f32, 80.0f32, 40.0f32)
+  val nestedArenaBounds = uiSmokeNodeRect(fastRuntime, nestedOverlayNodeId) ?: return 20u32
+  if (!rectApproxEq(nestedArenaBounds, expectedNestedRect)) { return 21u32 }
+  val nestedA11yIndex = a11yFindNode(fastRuntime.prevA11y, nestedOverlayNodeId)
+  if (nestedA11yIndex == NODE_NONE) { return 22u32 }
+  val nestedA11yBounds =
+    rectFromBits(fastRuntime.prevA11y.nodes[nestedA11yIndex.toU64()].boundsBits)
+  if (!rectApproxEq(nestedA11yBounds, expectedNestedRect)) { return 23u32 }
+
+  // Verify scene clips & quads for both overlays were NOT shifted:
+  // clips: [0]=root, [1]=depth-1 overlay clip (20,30,120,60), [2]=depth-2 overlay clip (250,100,80,40)
+  val scene = fastRuntime.prevScene.share()
+  if (scene.clips.len < 3u64 || scene.clipShapes.len < 3u64) { return 24u32 }
+  if (
+    scene.clipShapes[1u64].overlayDepth != 1u32 ||
+      !rectApproxEq(clipCmdBounds(scene.clips[1u64]), expectedOverlayRect)
+  ) {
+    return 25u32
+  }
+  if (
+    scene.clipShapes[2u64].overlayDepth != 2u32 ||
+      !rectApproxEq(clipCmdBounds(scene.clips[2u64]), expectedNestedRect)
+  ) {
+    return 26u32
+  }
+
+  // quads: [0]=clear, [1]=normal_box (x=150), [2]=overlay_panel (x=20,y=30),
+  //        [3]=overlay_inner (centered inside 120w at x=20+40=60), [4]=overlay_depth2 (x=250,y=100)
+  if (scene.quads.len < 5u64) { return 27u32 }
+  val normalQuadRect = Rect(
+    bitsToF32(scene.quads[1u64].boundsX),
+    bitsToF32(scene.quads[1u64].boundsY),
+    bitsToF32(scene.quads[1u64].boundsWidth),
+    bitsToF32(scene.quads[1u64].boundsHeight)
+  )
+  val overlayQuadRect = Rect(
+    bitsToF32(scene.quads[2u64].boundsX),
+    bitsToF32(scene.quads[2u64].boundsY),
+    bitsToF32(scene.quads[2u64].boundsWidth),
+    bitsToF32(scene.quads[2u64].boundsHeight)
+  )
+  val innerQuadRect = Rect(
+    bitsToF32(scene.quads[3u64].boundsX),
+    bitsToF32(scene.quads[3u64].boundsY),
+    bitsToF32(scene.quads[3u64].boundsWidth),
+    bitsToF32(scene.quads[3u64].boundsHeight)
+  )
+  val nestedQuadRect = Rect(
+    bitsToF32(scene.quads[4u64].boundsX),
+    bitsToF32(scene.quads[4u64].boundsY),
+    bitsToF32(scene.quads[4u64].boundsWidth),
+    bitsToF32(scene.quads[4u64].boundsHeight)
+  )
+  if (!rectApproxEq(normalQuadRect, Rect(150.0f32, 0.0f32, 100.0f32, 40.0f32))) { return 28u32 }
+  if (!rectApproxEq(overlayQuadRect, expectedOverlayRect)) { return 29u32 }
+  if (!rectApproxEq(innerQuadRect, Rect(60.0f32, 30.0f32, 40.0f32, 20.0f32))) { return 30u32 }
+  if (!rectApproxEq(nestedQuadRect, expectedNestedRect)) { return 31u32 }
+
+  1u32
+}
+
+// --- P1: Auto-sized surface with shadow, border, clip in GpuScene and PaintSink modes ---
+
+private fun buildAutoSurfaceTree(ui: &mut Ui, surfaceBoundsOut: &mut Rect) {
+  ui.column(Style(id = "surface_root", pad = 10.0f32, gap = 8.0f32)) {
+    val frame = beginSurface(
+      "card_surface",
+      SurfaceStyle(
+        background = 0xfafa_faffu32,
+        borderColor = 0xcccc_ccffu32,
+        borderWidth = 1.0f32,
+        cornerRadius = 8.0f32,
+        shadowColor = 0x0000_0044u32,
+        shadowBlur = 12.0f32,
+        shadowOffsetY = 4.0f32,
+        clipChildren = true,
+        padding = 12.0f32,
+        gap = 6.0f32,
+        testId = "test-card-surface"
+      )
+    )
+    val firstChild = allocRect(140.0f32, 24.0f32)
+    { val _ = paintQuad(firstChild, 0x3366_ccffu32, 0u32, 0.0f32, 2.0f32) }
+    val secondChild = allocRect(180.0f32, 30.0f32)
+    { val _ = paintQuad(secondChild, 0x4488_ddffu32, 0u32, 0.0f32, 2.0f32) }
+    surfaceBoundsOut = endSurface(frame, a11yLabel = "Card Surface")
+
+    // Also test closure-based horizontal surface with pushId = false
+    surface(
+      "row_surface",
+      SurfaceStyle(
+        background = 0xeeee_eeffu32,
+        padding = 4.0f32,
+        gap = 4.0f32,
+        horizontal = true,
+        pushId = false
+      )
+    ) {
+      val leftRect = allocRect(30.0f32, 20.0f32)
+      { val _ = paintQuad(leftRect, 0x1122_33ffu32, 0u32, 0.0f32, 0.0f32) }
+      val rightRect = allocRect(50.0f32, 20.0f32)
+      { val _ = paintQuad(rightRect, 0x4455_66ffu32, 0u32, 0.0f32, 0.0f32) }
+    }
+  }
+}
+
+private fun verifySurfacePaintSinkOps(bytes: &Bytes, expectedRect: Rect): Bool {
+  var offset = 0u64
+  var sawBeginNode = false
+  var sawDrawShadow = false
+  var sawFillQuad = false
+  var sawPushClip = false
+  val expectedTestId = b"test-card-surface"
+  while (offset < bytes.len) decreases (bytes.len - offset) {
+    val decoded = decodePaintOp(bytes, offset) ?: return false
+    offset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.BeginNode -> {
+        if (operation.testId == expectedTestId) {
+          val nodeRect = Rect(operation.x, operation.y, operation.width, operation.height)
+          if (!rectApproxEq(nodeRect, expectedRect)) { return false }
+          sawBeginNode = true
+        }
+      }
+      is PaintOp.DrawShadow -> {
+        if (rectApproxEq(operation.bounds, expectedRect) && approxEq(operation.offsetY, 4.0f32)) {
+          sawDrawShadow = true
+        }
+      }
+      is PaintOp.FillQuad -> {
+        if (rectApproxEq(operation.bounds, expectedRect)) {
+          sawFillQuad = true
+        }
+      }
+      is PaintOp.PushClip -> {
+        if (rectApproxEq(operation.bounds, expectedRect)) {
+          sawPushClip = true
+        }
+      }
+      else -> {}
+    }
+  }
+  sawBeginNode && sawDrawShadow && sawFillQuad && sawPushClip
+}
+
+private fun smokeAdaptiveSurface(): U32 {
+  // Expected auto-sized bounds for card_surface:
+  // x = 10, y = 10, width = 180 + 24 = 204, height = 24 + 6 + 30 + 24 = 84
+  val expectedRect = Rect(10.0f32, 10.0f32, 204.0f32, 84.0f32)
+
+  // GpuScene mode: Fast == Naive across 2 frames
+  var fastGpu = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var naiveGpu = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  var fastPlatform = Bytes()
+  var fastA11y = Bytes()
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  var naivePlatform = Bytes()
+  var naiveA11y = Bytes()
+  var surfaceBounds = rectZero()
+
+  for (frameIndex in 0u32 until 2u32) {
+    val fastFrame = uiStepFast(
+      fastGpu,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastPlatform,
+      fastA11y
+    ) {
+      buildAutoSurfaceTree(this, surfaceBounds)
+    }
+    var naiveBounds = rectZero()
+    val naiveFrame = uiStepNaive(
+      naiveGpu,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveScene,
+      naivePaint,
+      naivePlatform,
+      naiveA11y
+    ) {
+      buildAutoSurfaceTree(this, naiveBounds)
+    }
+    if (
+      !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene) ||
+        !arenasLayoutEq(fastGpu.prevArena, naiveGpu.prevArena) ||
+        fastFrame.header.shadowCount != naiveFrame.header.shadowCount
+    ) {
+      return 40u32 +% frameIndex
+    }
+    if (!rectApproxEq(surfaceBounds, expectedRect)) { return 42u32 }
+  }
+
+  val gpuScene = fastGpu.prevScene.share()
+  if (gpuScene.shadows.len != 1u64) { return 43u32 }
+  val shadow = gpuScene.shadows[0u64]
+  val shadowBoxRect = Rect(
+    bitsToF32(shadow.boundsX),
+    bitsToF32(shadow.boundsY),
+    bitsToF32(shadow.boundsWidth),
+    bitsToF32(shadow.boundsHeight)
+  )
+  val shadowShapeRect = Rect(
+    bitsToF32(shadow.shadowX),
+    bitsToF32(shadow.shadowY),
+    bitsToF32(shadow.shadowWidth),
+    bitsToF32(shadow.shadowHeight)
+  )
+  if (!rectApproxEq(shadowBoxRect, expectedRect)) { return 44u32 }
+  if (
+    !rectApproxEq(
+      shadowShapeRect,
+      Rect(expectedRect.x, expectedRect.y + 4.0f32, expectedRect.width, expectedRect.height)
+    )
+  ) {
+    return 45u32
+  }
+  if (gpuScene.quads.len < 2u64) { return 46u32 }
+  val backdropQuad = gpuScene.quads[1u64]
+  val backdropRect = Rect(
+    bitsToF32(backdropQuad.boundsX),
+    bitsToF32(backdropQuad.boundsY),
+    bitsToF32(backdropQuad.boundsWidth),
+    bitsToF32(backdropQuad.boundsHeight)
+  )
+  if (!rectApproxEq(backdropRect, expectedRect)) { return 47u32 }
+  if (gpuScene.clips.len < 2u64) { return 48u32 }
+  if (!rectApproxEq(clipCmdBounds(gpuScene.clips[1u64]), expectedRect)) { return 49u32 }
+
+  // PaintSink mode: Fast == Naive and auto-sized prefix ops rewritten to expectedRect
+  var fastPaintSink = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var naivePaintSink = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var fastPaintSinkBytes = Bytes()
+  var naivePaintSinkBytes = Bytes()
+  var paintSinkBounds = rectZero()
+  var naivePaintSinkBounds = rectZero()
+
+  val fastPaintSinkResult = uiStepFast(
+    fastPaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    fastScene,
+    fastPaintSinkBytes,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildAutoSurfaceTree(this, paintSinkBounds)
+  }
+  val naivePaintSinkResult = uiStepNaive(
+    naivePaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    naiveScene,
+    naivePaintSinkBytes,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildAutoSurfaceTree(this, naivePaintSinkBounds)
+  }
+  if (
+    fastPaintSinkBytes != naivePaintSinkBytes ||
+      fastPaintSinkResult.droppedNodes != naivePaintSinkResult.droppedNodes
+  ) {
+    return 50u32
+  }
+  if (!psIsBalanced(fastPaintSink.prevPaintSink)) { return 51u32 }
+  if (!verifySurfacePaintSinkOps(fastPaintSinkBytes, expectedRect)) { return 52u32 }
+
+  1u32
+}
+
+// --- P2: Transform-aware Ui.pushClip / Ui.popClip & targetPushTextClip inside Viewbox ---
+
+private fun buildViewboxClipTree(ui: &mut Ui) {
+  ui.viewbox("scaled_viewbox", width = 200.0f32, height = 200.0f32) {
+    val contentRect = allocRect(100.0f32, 100.0f32)
+    val clipGuard = pushClip(Rect(10.0f32, 10.0f32, 50.0f32, 40.0f32), 4.0f32)
+    val _ = paintQuad(contentRect, 0x3366_99ffu32, 0u32, 0.0f32, 0.0f32)
+    popClip(clipGuard)
+    paintTextClipped(10.0f32, 60.0f32, 50.0f32, 20.0f32, "Clipped", 14.0f32, 0x1111_11ffu32)
+  }
+}
+
+private fun smokeViewboxClipGuard(): U32 {
+  // GpuScene mode: viewbox scales 100x100 -> 200x200 (scale = 2.0, offset = (0, 0))
+  var gpuRuntime = uiRuntimeNew(400u32, 400u32, 1.0f32, ThemeMode.Light)
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformBytes = Bytes()
+  var a11yBytes = Bytes()
+
+  val gpuFrame = uiStepFast(
+    gpuRuntime,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformBytes,
+    a11yBytes
+  ) {
+    buildViewboxClipTree(this)
+  }
+  if (gpuFrame.header.clipCount < 4u32) { return 59u32 }
+
+  // clips: [0]=root, [1]=viewbox (scale=2), [2]=pushClip (mapped to 20,20,100,80, r=8, scale=2),
+  //        [3]=textClip (mapped to 20,120,100,40, scale=2)
+  val scene = gpuRuntime.prevScene.share()
+  if (scene.clips.len < 4u64) { return 60u32 }
+  val pushedClip = scene.clips[2u64]
+  if (
+    !approxEq(bitsToF32(pushedClip.transformScale), 2.0f32) ||
+      !rectApproxEq(clipCmdBounds(pushedClip), Rect(20.0f32, 20.0f32, 100.0f32, 80.0f32)) ||
+      !approxEq(bitsToF32(pushedClip.radiusTopLeft), 8.0f32)
+  ) {
+    return 61u32
+  }
+  val textClip = scene.clips[3u64]
+  if (
+    !approxEq(bitsToF32(textClip.transformScale), 2.0f32) ||
+      !rectApproxEq(clipCmdBounds(textClip), Rect(20.0f32, 120.0f32, 100.0f32, 40.0f32))
+  ) {
+    return 62u32
+  }
+
+  // PaintSink mode: balanced PushClip / PopClip inside PushTransform / PopTransform
+  var paintRuntime = uiRuntimeNew(400u32, 400u32, 1.0f32, ThemeMode.Light)
+  val paintFrame = uiStepFast(
+    paintRuntime,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    sceneBytes,
+    paintBytes,
+    platformBytes,
+    a11yBytes
+  ) {
+    buildViewboxClipTree(this)
+  }
+  if (!paintFrame.isBoundary || !psIsBalanced(paintRuntime.prevPaintSink)) { return 63u32 }
+  var offset = 0u64
+  var pushClipCount = 0u32
+  var popClipCount = 0u32
+  var pushTransformCount = 0u32
+  var popTransformCount = 0u32
+  while (offset < paintBytes.len) decreases (paintBytes.len - offset) {
+    val decoded = decodePaintOp(paintBytes, offset) ?: return 64u32
+    offset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.PushClip -> pushClipCount = pushClipCount +% 1u32
+      is PaintOp.PopClip -> popClipCount = popClipCount +% 1u32
+      is PaintOp.PushTransform -> pushTransformCount = pushTransformCount +% 1u32
+      is PaintOp.PopTransform -> popTransformCount = popTransformCount +% 1u32
+      else -> {}
+    }
+  }
+  if (
+    pushClipCount < 3u32 || pushClipCount != popClipCount || pushTransformCount != 1u32 ||
+      popTransformCount != 1u32
+  ) {
+    return 65u32
+  }
+
+  1u32
+}
+
+// --- P3: beginNodeScope / closeInlineNode, withArenaParent, withA11yParent, beginSpan / endSpan ---
+
+private fun buildNodeScopeTree(
+  ui: &mut Ui,
+  childColorRgba8: U32,
+  parentArenaIndexOut: &mut U32,
+  childArenaIndexOut: &mut U32,
+  parentNodeIdOut: &mut U64,
+  childNodeIdOut: &mut U64
+) {
+  ui.column(Style(id = "scope_root", pad = 8.0f32)) {
+    val compositeBounds = allocRect(160.0f32, 48.0f32)
+    val compositeNodeId = childId("composite_widget")
+    parentNodeIdOut = compositeNodeId
+    val spanStart = beginSpan()
+    val paintOpened = beginPaintNode(compositeNodeId, compositeBounds, b"composite_widget")
+    val compositeArenaIndex = pushArenaNode(
+      compositeNodeId,
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      compositeNodeId,
+      1u64,
+      compositeBounds,
+      NODE_NONE
+    )
+    parentArenaIndexOut = compositeArenaIndex
+    pushA11yNode(compositeNodeId, A11yRole.Group, 0u32, compositeBounds, "composite", "")
+
+    val scope = beginNodeScope(
+      compositeNodeId,
+      compositeArenaIndex,
+      compositeBounds,
+      paintOpened,
+      Some(spanStart)
+    )
+    val innerNodeId = childId("inner_leaf")
+    childNodeIdOut = innerNodeId
+    val innerBounds = Rect(
+      compositeBounds.x + 4.0f32,
+      compositeBounds.y + 4.0f32,
+      compositeBounds.width - 8.0f32,
+      compositeBounds.height - 8.0f32
+    )
+    val innerArenaIndex = pushArenaNode(
+      innerNodeId,
+      NodeKind.Button,
+      NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+      innerNodeId,
+      childColorRgba8.toU64(),
+      innerBounds,
+      NODE_NONE
+    )
+    childArenaIndexOut = innerArenaIndex
+    pushA11yNode(innerNodeId, A11yRole.Button, A11Y_FLAG_CLICKABLE, innerBounds, "inner", "")
+    val _ = paintQuad(innerBounds, childColorRgba8, 0u32, 0.0f32, 4.0f32)
+    closeInlineNode(scope)
+  }
+}
+
+private fun smokeNodeScopeAndParents(): U32 {
+  var fastGpu = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naiveGpu = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  var fastPlatform = Bytes()
+  var fastA11y = Bytes()
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  var naivePlatform = Bytes()
+  var naiveA11y = Bytes()
+
+  var parentArenaIndex = NODE_NONE
+  var childArenaIndex = NODE_NONE
+  var parentNodeId = 0u64
+  var childNodeId = 0u64
+
+  // Frame 1: initial mount -> rebuild
+  val frame1 = uiStepFast(
+    fastGpu,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    fastScene,
+    fastPaint,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      parentArenaIndex,
+      childArenaIndex,
+      parentNodeId,
+      childNodeId
+    )
+  }
+  var naiveParentArena = NODE_NONE
+  var naiveChildArena = NODE_NONE
+  var naiveParentId = 0u64
+  var naiveChildId = 0u64
+  val naiveFrame1 = uiStepNaive(
+    naiveGpu,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    naiveScene,
+    naivePaint,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      naiveParentArena,
+      naiveChildArena,
+      naiveParentId,
+      naiveChildId
+    )
+  }
+  if (
+    !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene) ||
+      !arenasLayoutEq(fastGpu.prevArena, naiveGpu.prevArena) || frame1.fullRebuilds == 0u32 ||
+      naiveFrame1.fullRebuilds == 0u32
+  ) {
+    return 70u32
+  }
+
+  // Verify arena & a11y parent linkage established by beginNodeScope
+  if (
+    childArenaIndex == NODE_NONE || childArenaIndex.toU64() >= fastGpu.prevArena.nodes.len ||
+      fastGpu.prevArena.nodes[childArenaIndex.toU64()].parent != parentArenaIndex
+  ) {
+    return 71u32
+  }
+  val childA11yIndex = a11yFindNode(fastGpu.prevA11y, childNodeId)
+  if (
+    childA11yIndex == NODE_NONE ||
+      fastGpu.prevA11y.nodes[childA11yIndex.toU64()].parentId != parentNodeId
+  ) {
+    return 72u32
+  }
+
+  // Frame 2: identical output -> GPU inline change detection sees unchanged span (fullRebuilds == 0)
+  val frame2 = uiStepFast(
+    fastGpu,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    fastScene,
+    fastPaint,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      parentArenaIndex,
+      childArenaIndex,
+      parentNodeId,
+      childNodeId
+    )
+  }
+  val naiveFrame2 = uiStepNaive(
+    naiveGpu,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    naiveScene,
+    naivePaint,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      naiveParentArena,
+      naiveChildArena,
+      naiveParentId,
+      naiveChildId
+    )
+  }
+  if (
+    !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene) ||
+      !arenasLayoutEq(fastGpu.prevArena, naiveGpu.prevArena) || frame2.fullRebuilds != 0u32 ||
+      frame2.header.quadCount != naiveFrame2.header.quadCount
+  ) {
+    return 73u32
+  }
+
+  // Frame 3: child quad color changes -> inline change detection detects diff (fullRebuilds > 0)
+  val frame3 = uiStepFast(
+    fastGpu,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    fastScene,
+    fastPaint,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0xee44_22ffu32,
+      parentArenaIndex,
+      childArenaIndex,
+      parentNodeId,
+      childNodeId
+    )
+  }
+  val naiveFrame3 = uiStepNaive(
+    naiveGpu,
+    Bytes(),
+    RenderMode.GpuScene.discriminant,
+    naiveScene,
+    naivePaint,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0xee44_22ffu32,
+      naiveParentArena,
+      naiveChildArena,
+      naiveParentId,
+      naiveChildId
+    )
+  }
+  if (
+    !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene) ||
+      !arenasLayoutEq(fastGpu.prevArena, naiveGpu.prevArena) || frame3.fullRebuilds == 0u32 ||
+      naiveFrame3.fullRebuilds == 0u32
+  ) {
+    return 74u32
+  }
+
+  // PaintSink mode: unchanged frame2 -> fullRebuilds == 0; changed frame3 -> fullRebuilds > 0; Fast == Naive
+  var fastPaintSink = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var naivePaintSink = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  val paintSinkFrame1 = uiStepFast(
+    fastPaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    fastScene,
+    fastPaint,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      parentArenaIndex,
+      childArenaIndex,
+      parentNodeId,
+      childNodeId
+    )
+  }
+  val naivePaintSinkFrame1 = uiStepNaive(
+    naivePaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    naiveScene,
+    naivePaint,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      naiveParentArena,
+      naiveChildArena,
+      naiveParentId,
+      naiveChildId
+    )
+  }
+  if (
+    fastPaint != naivePaint || paintSinkFrame1.fullRebuilds == 0u32 ||
+      naivePaintSinkFrame1.fullRebuilds == 0u32
+  ) {
+    return 75u32
+  }
+
+  val paintSinkFrame2 = uiStepFast(
+    fastPaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    fastScene,
+    fastPaint,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      parentArenaIndex,
+      childArenaIndex,
+      parentNodeId,
+      childNodeId
+    )
+  }
+  val naivePaintSinkFrame2 = uiStepNaive(
+    naivePaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    naiveScene,
+    naivePaint,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0x3366_ccffu32,
+      naiveParentArena,
+      naiveChildArena,
+      naiveParentId,
+      naiveChildId
+    )
+  }
+  if (
+    paintBytesWithoutLeadingReset(fastPaint) != paintBytesWithoutLeadingReset(naivePaint) ||
+      !arenasLayoutEq(fastPaintSink.prevArena, naivePaintSink.prevArena) ||
+      paintSinkFrame2.fullRebuilds != 0u32 ||
+      paintSinkFrame2.droppedNodes != naivePaintSinkFrame2.droppedNodes
+  ) {
+    return 76u32
+  }
+
+  val paintSinkFrame3 = uiStepFast(
+    fastPaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    fastScene,
+    fastPaint,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0xee44_22ffu32,
+      parentArenaIndex,
+      childArenaIndex,
+      parentNodeId,
+      childNodeId
+    )
+  }
+  val naivePaintSinkFrame3 = uiStepNaive(
+    naivePaintSink,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    naiveScene,
+    naivePaint,
+    naivePlatform,
+    naiveA11y
+  ) {
+    buildNodeScopeTree(
+      this,
+      0xee44_22ffu32,
+      naiveParentArena,
+      naiveChildArena,
+      naiveParentId,
+      naiveChildId
+    )
+  }
+  if (
+    paintBytesWithoutLeadingReset(fastPaint) != paintBytesWithoutLeadingReset(naivePaint) ||
+      !arenasLayoutEq(fastPaintSink.prevArena, naivePaintSink.prevArena) ||
+      paintSinkFrame3.fullRebuilds == 0u32 || naivePaintSinkFrame3.fullRebuilds == 0u32
+  ) {
+    return 77u32
+  }
+
+  // W4: targetFinishFrame hadAnyEvent in PaintSink mode
+  var idleTarget = targetNew(RenderMode.PaintSink, 200u32, 100u32, 1.0f32, paintSinkNew())
+  targetBeginFrame(
+    idleTarget,
+    1u64,
+    Rect(0.0f32, 0.0f32, 200.0f32, 100.0f32),
+    0xffff_ffffu32,
+    f32ToBits(1.0f32),
+    200u32,
+    100u32,
+    true
+  )
+  var outputScene = Bytes()
+  var outputPaint = Bytes()
+  val idleResult = targetFinishFrame(
+    idleTarget,
+    sceneEmpty(),
+    200u32,
+    100u32,
+    200u32,
+    100u32,
+    0i32,
+    0i32,
+    Buf<U64>(),
+    0xffff_ffffu32,
+    false,
+    0u32,
+    0u32,
+    frameHeaderEmpty(1u64, RenderMode.PaintSink.discriminant, 0xffff_ffffu32),
+    outputScene,
+    outputPaint,
+    hadAnyEvent = false
+  )
+  if (idleResult.visualChanged) { return 78u32 }
+
+  var eventTarget = targetNew(RenderMode.PaintSink, 200u32, 100u32, 1.0f32, paintSinkNew())
+  targetBeginFrame(
+    eventTarget,
+    1u64,
+    Rect(0.0f32, 0.0f32, 200.0f32, 100.0f32),
+    0xffff_ffffu32,
+    f32ToBits(1.0f32),
+    200u32,
+    100u32,
+    true
+  )
+  val eventResult = targetFinishFrame(
+    eventTarget,
+    sceneEmpty(),
+    200u32,
+    100u32,
+    200u32,
+    100u32,
+    0i32,
+    0i32,
+    Buf<U64>(),
+    0xffff_ffffu32,
+    false,
+    0u32,
+    0u32,
+    frameHeaderEmpty(2u64, RenderMode.PaintSink.discriminant, 0xffff_ffffu32),
+    outputScene,
+    outputPaint,
+    hadAnyEvent = true
+  )
+  if (!eventResult.visualChanged) { return 79u32 }
+
+  // PaintSink boundary frame and dropped-node frame must both report visualChanged = true
+  var boundaryTarget = targetNew(RenderMode.PaintSink, 200u32, 100u32, 1.0f32, paintSinkNew())
+  targetBeginFrame(
+    boundaryTarget,
+    1u64,
+    Rect(0.0f32, 0.0f32, 200.0f32, 100.0f32),
+    0xffff_ffffu32,
+    f32ToBits(1.0f32),
+    200u32,
+    100u32,
+    true
+  )
+  val boundaryResult = targetFinishFrame(
+    boundaryTarget,
+    sceneEmpty(),
+    200u32,
+    100u32,
+    200u32,
+    100u32,
+    0i32,
+    0i32,
+    Buf<U64>(),
+    0xffff_ffffu32,
+    true,
+    0u32,
+    0u32,
+    frameHeaderEmpty(3u64, RenderMode.PaintSink.discriminant, 0xffff_ffffu32),
+    outputScene,
+    outputPaint,
+    hadAnyEvent = false
+  )
+  if (!boundaryResult.visualChanged || !boundaryResult.fullRedraw) { return 80u32 }
+
+  var dropFirstTarget = targetNew(RenderMode.PaintSink, 200u32, 100u32, 1.0f32, paintSinkNew())
+  targetBeginFrame(
+    dropFirstTarget,
+    1u64,
+    Rect(0.0f32, 0.0f32, 200.0f32, 100.0f32),
+    0xffff_ffffu32,
+    f32ToBits(1.0f32),
+    200u32,
+    100u32,
+    true
+  )
+  val openedChild =
+    targetBeginNode(dropFirstTarget, 99u64, Rect(10.0f32, 10.0f32, 20.0f32, 20.0f32), b"ephemeral")
+  if (!openedChild) { return 81u32 }
+  targetEndNode(dropFirstTarget)
+  val _ = targetFinishFrame(
+    dropFirstTarget,
+    sceneEmpty(),
+    200u32,
+    100u32,
+    200u32,
+    100u32,
+    0i32,
+    0i32,
+    Buf<U64>(),
+    0xffff_ffffu32,
+    true,
+    1u32,
+    0u32,
+    frameHeaderEmpty(4u64, RenderMode.PaintSink.discriminant, 0xffff_ffffu32),
+    outputScene,
+    outputPaint,
+    hadAnyEvent = false
+  )
+  var dropSecondTarget =
+    targetNew(RenderMode.PaintSink, 200u32, 100u32, 1.0f32, dropFirstTarget.paintSink.share())
+  targetBeginFrame(
+    dropSecondTarget,
+    1u64,
+    Rect(0.0f32, 0.0f32, 200.0f32, 100.0f32),
+    0xffff_ffffu32,
+    f32ToBits(1.0f32),
+    200u32,
+    100u32,
+    false
+  )
+  val dropResult = targetFinishFrame(
+    dropSecondTarget,
+    sceneEmpty(),
+    200u32,
+    100u32,
+    200u32,
+    100u32,
+    0i32,
+    0i32,
+    Buf<U64>(),
+    0xffff_ffffu32,
+    false,
+    0u32,
+    0u32,
+    frameHeaderEmpty(5u64, RenderMode.PaintSink.discriminant, 0xffff_ffffu32),
+    outputScene,
+    outputPaint,
+    hadAnyEvent = false
+  )
+  if (dropResult.droppedNodes == 0u32 || !dropResult.visualChanged || !dropResult.fullRedraw) {
+    return 82u32
+  }
+
+  1u32
+}
+
+// --- P10 viewport-space contract: overlay content nested inside a settling + aligned container
+//     stays fixed at its viewport coordinates rather than being shifted by enclosing relocation ---
+
+private fun buildOverlayViewportContractTree(
+  ui: &mut Ui,
+  childWidth: F32,
+  settledChildIdOut: &mut U64,
+  overlayPopupIdOut: &mut U64
+) {
+  ui.column(Style(id = "vp_root", width = 400.0f32, align = Align.End)) {
+    // Opposite-direction container settles at close AND is end-aligned by `vp_root`.
+    withDirection(true) {
+      row(Style(id = "settling_row")) {
+        val anchorId = childId("settled_anchor")
+        settledChildIdOut = anchorId
+        val anchorBounds = allocRect(childWidth, 24.0f32)
+        val spanStart = beginSpan()
+        val anchorArenaIndex = pushArenaNode(
+          anchorId,
+          NodeKind.Box,
+          NODE_FLAG_VISIBLE,
+          anchorId,
+          0u64,
+          anchorBounds,
+          NODE_NONE
+        )
+        pushA11yNode(anchorId, A11yRole.Group, 0u32, anchorBounds, "anchor", "")
+        val _ = paintQuad(anchorBounds, 0x2266_aaffu32, 0u32, 0.0f32, 0.0f32)
+
+        // Overlay popup parented inside the settling/aligned container, positioned in viewport
+        // space at (32, 48, 96, 44): must NEVER be shifted by settling or end-alignment.
+        withArenaParent(anchorArenaIndex, anchorBounds) {
+          withA11yParent(anchorId) {
+            beginOverlay()
+            val viewportRect = Rect(32.0f32, 48.0f32, 96.0f32, 44.0f32)
+            val popupClip = pushClip(viewportRect, 4.0f32)
+            val popupId = childId("viewport_popup")
+            overlayPopupIdOut = popupId
+            val _ = pushArenaNode(
+              popupId,
+              NodeKind.Popup,
+              NODE_FLAG_VISIBLE,
+              popupId,
+              0u64,
+              viewportRect,
+              NODE_NONE
+            )
+            pushA11yNode(popupId, A11yRole.Dialog, 0u32, viewportRect, "viewport-popup", "")
+            { val _ = paintQuad(viewportRect, 0xee77_22ffu32, 0u32, 0.0f32, 4.0f32) }
+            popClip(popupClip)
+            endOverlay()
+          }
+        }
+        recordChildMeta(anchorArenaIndex, endSpan(spanStart))
+      }
+    }
+  }
+}
+
+private fun smokeOverlayViewportContract(): U32 {
+  var fastRuntime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(500u32, 400u32, 1.0f32, ThemeMode.Light)
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  var fastPlatform = Bytes()
+  var fastA11y = Bytes()
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  var naivePlatform = Bytes()
+  var naiveA11y = Bytes()
+
+  val expectedPopup = Rect(32.0f32, 48.0f32, 96.0f32, 44.0f32)
+  var settledChildId = 0u64
+  var overlayPopupId = 0u64
+
+  // Frame 0: width=80 (triggers both settle and Align.End move to x=320)
+  // Frame 1: width=140 (changes width -> settles again and aligns to x=260)
+  // Frame 2: width=140 (already settled at x=260)
+  for (frameIndex in 0u32 until 3u32) {
+    val childWidth = if (frameIndex == 0u32) { 80.0f32 } else { 140.0f32 }
+    val _ = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastPlatform,
+      fastA11y
+    ) {
+      buildOverlayViewportContractTree(this, childWidth, settledChildId, overlayPopupId)
+    }
+    var naiveAnchorId = 0u64
+    var naivePopupId = 0u64
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naivePlatform,
+        naiveA11y
+      ) {
+        buildOverlayViewportContractTree(this, childWidth, naiveAnchorId, naivePopupId)
+      }
+    }
+    if (
+      !scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene) ||
+        !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+    ) {
+      return 90u32 +% frameIndex
+    }
+
+    val expectedAnchorX = 400.0f32 - childWidth
+    val anchorBounds = uiSmokeNodeRect(fastRuntime, settledChildId) ?: return 93u32
+    if (!rectApproxEq(anchorBounds, Rect(expectedAnchorX, 0.0f32, childWidth, 24.0f32))) {
+      return 94u32
+    }
+
+    val popupArenaBounds = uiSmokeNodeRect(fastRuntime, overlayPopupId) ?: return 95u32
+    if (!rectApproxEq(popupArenaBounds, expectedPopup)) { return 96u32 }
+    val popupA11yIndex = a11yFindNode(fastRuntime.prevA11y, overlayPopupId)
+    if (popupA11yIndex == NODE_NONE) { return 97u32 }
+    val popupA11yBounds =
+      rectFromBits(fastRuntime.prevA11y.nodes[popupA11yIndex.toU64()].boundsBits)
+    if (!rectApproxEq(popupA11yBounds, expectedPopup)) { return 98u32 }
+
+    val scene = fastRuntime.prevScene.share()
+    if (scene.clips.len < 2u64 || scene.quads.len < 3u64) { return 99u32 }
+    if (
+      scene.clipShapes[1u64].overlayDepth != 1u32 ||
+        !rectApproxEq(clipCmdBounds(scene.clips[1u64]), expectedPopup)
+    ) {
+      return 100u32
+    }
+    val popupQuad = scene.quads[2u64]
+    val popupQuadRect = Rect(
+      bitsToF32(popupQuad.boundsX),
+      bitsToF32(popupQuad.boundsY),
+      bitsToF32(popupQuad.boundsWidth),
+      bitsToF32(popupQuad.boundsHeight)
+    )
+    if (!rectApproxEq(popupQuadRect, expectedPopup)) { return 101u32 }
+  }
+  1u32
+}
+
+// --- P1 vertical aligned surface & nested auto-sized PaintSink in-place prefix patching ---
+
+private fun buildVerticalAlignedSurfaceTree(
+  ui: &mut Ui,
+  firstChildIdOut: &mut U64,
+  secondChildIdOut: &mut U64
+) {
+  ui.surface(
+    "vertical_centered_surface",
+    SurfaceStyle(
+      width = 240.0f32,
+      height = 160.0f32,
+      padding = 10.0f32,
+      gap = 10.0f32,
+      horizontal = false,
+      align = Align.Center,
+      justify = Justify.Center,
+      background = 0xf4f4_f8ffu32,
+      borderColor = 0xbbbb_ccffu32,
+      borderWidth = 1.0f32,
+      cornerRadius = 6.0f32,
+      clipChildren = true
+    )
+  ) {
+    // Inner width = 220, inner height = 140; children heights = 20 + 10 + 30 = 60 -> vertical
+    // offset = (140 - 60) / 2 = 40 -> y1 = 10 + 40 = 50, y2 = 50 + 20 + 10 = 80.
+    // x1 = 10 + (220 - 80) / 2 = 80; x2 = 10 + (220 - 120) / 2 = 60.
+    val firstId = childId("aligned_first")
+    firstChildIdOut = firstId
+    val firstSpanStart = beginSpan()
+    val firstRect = allocRect(80.0f32, 20.0f32)
+    val firstArena = pushArenaNode(
+      firstId,
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      firstId,
+      0u64,
+      firstRect,
+      NODE_NONE
+    )
+    pushA11yNode(firstId, A11yRole.Group, 0u32, firstRect, "first", "")
+    val _ = paintQuad(firstRect, 0x3366_ccffu32, 0u32, 0.0f32, 2.0f32)
+    recordChildMeta(firstArena, endSpan(firstSpanStart))
+
+    val secondId = childId("aligned_second")
+    secondChildIdOut = secondId
+    val secondSpanStart = beginSpan()
+    val secondRect = allocRect(120.0f32, 30.0f32)
+    val secondArena = pushArenaNode(
+      secondId,
+      NodeKind.Box,
+      NODE_FLAG_VISIBLE,
+      secondId,
+      0u64,
+      secondRect,
+      NODE_NONE
+    )
+    pushA11yNode(secondId, A11yRole.Group, 0u32, secondRect, "second", "")
+    { val _ = paintQuad(secondRect, 0x44aa_77ffu32, 0u32, 0.0f32, 2.0f32) }
+    recordChildMeta(secondArena, endSpan(secondSpanStart))
+  }
+
+  // Nested auto-sized surfaces verify in-place PaintSink prefix patching preserves child bytes
+  ui.surface(
+    "outer_auto_surface",
+    SurfaceStyle(
+      padding = 8.0f32,
+      background = 0xeeee_f4ffu32,
+      borderColor = 0x8888_99ffu32,
+      borderWidth = 1.0f32,
+      cornerRadius = 6.0f32,
+      shadowColor = 0x0000_0033u32,
+      shadowBlur = 8.0f32,
+      shadowOffsetY = 2.0f32,
+      clipChildren = true
+    )
+  ) {
+    surface(
+      "inner_auto_surface",
+      SurfaceStyle(
+        padding = 6.0f32,
+        background = 0xffff_ffffu32,
+        borderColor = 0xcccc_ddffu32,
+        borderWidth = 1.0f32,
+        cornerRadius = 4.0f32,
+        clipChildren = true
+      )
+    ) {
+      val leaf = allocRect(90.0f32, 24.0f32)
+      val _ = paintQuad(leaf, 0x2255_88ffu32, 0u32, 0.0f32, 2.0f32)
+    }
+  }
+}
+
+private fun smokeVerticalAlignedSurface(): U32 {
+  var fastGpu = uiRuntimeNew(400u32, 400u32, 1.0f32, ThemeMode.Light)
+  var naiveGpu = uiRuntimeNew(400u32, 400u32, 1.0f32, ThemeMode.Light)
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  var fastPlatform = Bytes()
+  var fastA11y = Bytes()
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  var naivePlatform = Bytes()
+  var naiveA11y = Bytes()
+
+  var firstId = 0u64
+  var secondId = 0u64
+  for (frameIndex in 0u32 until 2u32) {
+    val _ = uiStepFast(
+      fastGpu,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastPlatform,
+      fastA11y
+    ) {
+      buildVerticalAlignedSurfaceTree(this, firstId, secondId)
+    }
+    var naiveFirstId = 0u64
+    var naiveSecondId = 0u64
+    {
+      val _ = uiStepNaive(
+        naiveGpu,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naivePlatform,
+        naiveA11y
+      ) {
+        buildVerticalAlignedSurfaceTree(this, naiveFirstId, naiveSecondId)
+      }
+    }
+    if (
+      !scenesPrimitivesEq(fastGpu.prevScene, naiveGpu.prevScene) ||
+        !arenasLayoutEq(fastGpu.prevArena, naiveGpu.prevArena)
+    ) {
+      return 110u32 +% frameIndex
+    }
+  }
+
+  val expectedFirst = Rect(80.0f32, 50.0f32, 80.0f32, 20.0f32)
+  val expectedSecond = Rect(60.0f32, 80.0f32, 120.0f32, 30.0f32)
+  val firstBounds = uiSmokeNodeRect(fastGpu, firstId) ?: return 112u32
+  val secondBounds = uiSmokeNodeRect(fastGpu, secondId) ?: return 113u32
+  if (!rectApproxEq(firstBounds, expectedFirst)) { return 114u32 }
+  if (!rectApproxEq(secondBounds, expectedSecond)) { return 115u32 }
+
+  val scene = fastGpu.prevScene.share()
+  if (scene.quads.len < 4u64) { return 116u32 }
+  val firstQuad = scene.quads[2u64]
+  val secondQuad = scene.quads[3u64]
+  val firstQuadRect = Rect(
+    bitsToF32(firstQuad.boundsX),
+    bitsToF32(firstQuad.boundsY),
+    bitsToF32(firstQuad.boundsWidth),
+    bitsToF32(firstQuad.boundsHeight)
+  )
+  val secondQuadRect = Rect(
+    bitsToF32(secondQuad.boundsX),
+    bitsToF32(secondQuad.boundsY),
+    bitsToF32(secondQuad.boundsWidth),
+    bitsToF32(secondQuad.boundsHeight)
+  )
+  if (!rectApproxEq(firstQuadRect, expectedFirst)) { return 117u32 }
+  if (!rectApproxEq(secondQuadRect, expectedSecond)) { return 118u32 }
+
+  // PaintSink mode: nested auto-sized surfaces must produce 100% identical Fast == Naive bytes
+  var fastPs = uiRuntimeNew(400u32, 400u32, 1.0f32, ThemeMode.Light)
+  var naivePs = uiRuntimeNew(400u32, 400u32, 1.0f32, ThemeMode.Light)
+  var fastPsBytes = Bytes()
+  var naivePsBytes = Bytes()
+  val _ = uiStepFast(
+    fastPs,
+    Bytes(),
+    RenderMode.PaintSink.discriminant,
+    fastScene,
+    fastPsBytes,
+    fastPlatform,
+    fastA11y
+  ) {
+    buildVerticalAlignedSurfaceTree(this, firstId, secondId)
+  }
+  var naivePsFirst = 0u64
+  var naivePsSecond = 0u64
+  {
+    val _ = uiStepNaive(
+      naivePs,
+      Bytes(),
+      RenderMode.PaintSink.discriminant,
+      naiveScene,
+      naivePsBytes,
+      naivePlatform,
+      naiveA11y
+    ) {
+      buildVerticalAlignedSurfaceTree(this, naivePsFirst, naivePsSecond)
+    }
+  }
+  if (fastPsBytes != naivePsBytes || !psIsBalanced(fastPs.prevPaintSink)) { return 119u32 }
+  // Inner auto surface: leaf 90x24 + pad 12 = 102x36; outer auto surface: 102x36 + pad 16 = 118x52
+  val expectedOuterAuto = Rect(0.0f32, 160.0f32, 118.0f32, 52.0f32)
+  val expectedInnerAuto = Rect(8.0f32, 168.0f32, 102.0f32, 36.0f32)
+  var offset = 0u64
+  var sawOuterAuto = false
+  var sawInnerAuto = false
+  while (offset < fastPsBytes.len) decreases (fastPsBytes.len - offset) {
+    val decoded = decodePaintOp(fastPsBytes, offset) ?: return 120u32
+    offset = decoded.nextOffset
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.BeginNode -> {
+        val rectangle = Rect(operation.x, operation.y, operation.width, operation.height)
+        if (operation.testId == b"outer_auto_surface" && rectApproxEq(
+          rectangle,
+          expectedOuterAuto
+        )) {
+          sawOuterAuto = true
+        }
+        if (operation.testId == b"inner_auto_surface" && rectApproxEq(
+          rectangle,
+          expectedInnerAuto
+        )) {
+          sawInnerAuto = true
+        }
+      }
+      else -> {}
+    }
+  }
+  if (!sawOuterAuto || !sawInnerAuto) { return 121u32 }
+
+  1u32
+}
+
+fun uiSmokeRelocateAndPrimitives(): U32 {
+  val overlayResult = smokeOverlayDepthSkip()
+  if (overlayResult != 1u32) { return overlayResult }
+  val overlayViewportResult = smokeOverlayViewportContract()
+  if (overlayViewportResult != 1u32) { return overlayViewportResult }
+  val surfaceResult = smokeAdaptiveSurface()
+  if (surfaceResult != 1u32) { return surfaceResult }
+  val verticalSurfaceResult = smokeVerticalAlignedSurface()
+  if (verticalSurfaceResult != 1u32) { return verticalSurfaceResult }
+  val viewboxClipResult = smokeViewboxClipGuard()
+  if (viewboxClipResult != 1u32) { return viewboxClipResult }
+  smokeNodeScopeAndParents()
+}

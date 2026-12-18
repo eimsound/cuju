@@ -1,0 +1,87 @@
+package cuju
+
+import self.core.*
+
+// Bounded, trap-free binary readers / writers and wire identifiers shared by the desktop codecs.
+
+const DESKTOP_WIRE_VERSION: U32 = 1u32
+const DESKTOP_DRAG_MAGIC: U32 = 0x434a_4444u32 // "CJDD"
+const DESKTOP_NOTIF_MAGIC: U32 = 0x434a_4e54u32 // "CJNT"
+const DESKTOP_MENU_MAGIC: U32 = 0x434a_4d4eu32 // "CJMN"
+const DESKTOP_TRAY_MAGIC: U32 = 0x434a_5452u32 // "CJTR"
+
+internal const DESKTOP_MAX_ITEMS: U32 = 4096u32
+internal const DESKTOP_MAX_MENU_DEPTH: U32 = 16u32
+internal const DESKTOP_MAX_PAYLOAD_BYTES: U64 = 16_777_216u64 // 16 MiB OOM bound
+
+internal fun dskCopyBytes(source: &Bytes): Bytes {
+  var output = Bytes.withCapacity(source.len)
+  output.append(source)
+  output
+}
+
+internal fun dskBytesEq(left: &Bytes, right: &Bytes): Bool {
+  if (left.len != right.len) { return false }
+  for (i in 0u64 until left.len) {
+    val leftByte = left.get(i) ?: return false
+    val rightByte = right.get(i) ?: return false
+    if (leftByte != rightByte) { return false }
+  }
+  true
+}
+
+internal fun dskReadU8(bytes: &Bytes, cursor: &mut U64, limit: U64): U8? {
+  if (cursor > limit || 1u64 > limit -% cursor) { return null }
+  val value = readU8(bytes, cursor) ?: return null
+  cursor = cursor +% 1u64
+  Some(value)
+}
+
+internal fun dskReadU32(bytes: &Bytes, cursor: &mut U64, limit: U64): U32? {
+  if (cursor > limit || 4u64 > limit -% cursor) { return null }
+  val value = readU32Le(bytes, cursor) ?: return null
+  cursor = cursor +% 4u64
+  Some(value)
+}
+
+internal fun dskReadU64(bytes: &Bytes, cursor: &mut U64, limit: U64): U64? {
+  if (cursor > limit || 8u64 > limit -% cursor) { return null }
+  val value = readU64Le(bytes, cursor) ?: return null
+  cursor = cursor +% 8u64
+  Some(value)
+}
+
+internal fun dskReadF32(bytes: &Bytes, cursor: &mut U64, limit: U64): F32? {
+  val bits = dskReadU32(bytes, cursor, limit) ?: return null
+  Some(bitsToF32(bits))
+}
+
+internal fun dskReadBytes(bytes: &Bytes, cursor: &mut U64, limit: U64): Bytes? {
+  val lengthU32 = dskReadU32(bytes, cursor, limit) ?: return null
+  val length = lengthU32.toU64()
+  if (length > DESKTOP_MAX_PAYLOAD_BYTES || cursor > limit || length > limit -% cursor) {
+    return null
+  }
+  val rawBytes = sliceBytes(bytes, ByteSpan(cursor, length))
+  cursor = cursor +% length
+  Some(rawBytes)
+}
+
+internal fun dskReadString(bytes: &Bytes, cursor: &mut U64, limit: U64): String? {
+  val rawBytes = dskReadBytes(bytes, cursor, limit) ?: return null
+  if (!isValidUtf8(rawBytes)) { return null }
+  String.fromUtf8(rawBytes)
+}
+
+internal fun dskWriteString(output: &mut Buf<U8>, text: &String) {
+  writeBytesPrefixed(output, text.utf8)
+}
+
+@noabort
+fun desktopWireHeaderValid(magic: U32, expectedMagic: U32, version: U32): Bool =
+  magic == expectedMagic && version == DESKTOP_WIRE_VERSION
+
+law desktopWireHeaderValid_exact(magic: U32, expected: U32, version: U32):
+  desktopWireHeaderValid(magic, expected, version) ==
+  (magic == expected && version == DESKTOP_WIRE_VERSION)
+  proof by bv

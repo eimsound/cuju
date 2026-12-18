@@ -1,0 +1,969 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever ports of Fuju's path coverage shelf packer and vertex
+// transform (`layoutPathsImpl`, `MIN_PATH_TEX_WIDTH`, `MAX_PATH_LAYERS`, ported from
+// `src/Fuju/Graphics/PathCoverageLayout.cs`) and draw-order rank / multi-kind batch merge
+// (`kindRank`, `buildBatchesImpl`, ported from `src/Fuju/Graphics/Scene.cs`) of Fuju
+// (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks"). The
+// ported portions are modified (translated from C# to Clever by the Cuju contributors) and remain
+// under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`). Other code in this file is
+// offered under the MIT License. See `NOTICE` and section 1.5 of `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Scene preparation: clip normalization, stable primitive sorting by (layer, order),
+// offscreen layer rectangle planning, draw batching by (order, kind rank), and path atlas layout.
+
+const LAYER_PLAN_STRIDE: U64 = 6u64
+const DRAW_BATCH_STRIDE: U64 = 4u64
+const PATH_VERTEX_STRIDE: U64 = 4u64
+
+const KIND_QUAD: U32 = 0u32
+const KIND_MONO_SPRITE: U32 = 1u32
+const KIND_SHADOW: U32 = 2u32
+const KIND_UNDERLINE: U32 = 3u32
+const KIND_POLY_SPRITE: U32 = 4u32
+const KIND_LAYER: U32 = 5u32
+const KIND_PATH: U32 = 6u32
+
+const MIN_PATH_TEX_WIDTH: U32 = 256u32
+const MAX_PATH_LAYERS: U32 = 64u32
+
+@derive(Eq)
+data PathLayoutRes(
+  val textureWidth: U32,
+  val textureHeight: U32,
+  val textureLayers: U32,
+  val outputVertexCount: U32,
+  val outputDrawCount: U32
+)
+
+@noabort
+internal fun kindRank(kind: U32): U32 =
+  if (kind == KIND_SHADOW) {
+    0u32
+  } else if (kind == KIND_QUAD) {
+    1u32
+  } else if (kind == KIND_UNDERLINE) {
+    2u32
+  } else if (kind == KIND_MONO_SPRITE) {
+    3u32
+  } else if (kind == KIND_POLY_SPRITE) {
+    4u32
+  } else if (kind == KIND_LAYER) {
+    5u32
+  } else if (kind == KIND_PATH) {
+    6u32
+  } else {
+    7u32
+  }
+
+@noabort
+fun normalizeClipsImpl(clips: &mut Slice<U32>, wasEmpty: U32) {
+  if (wasEmpty != 0u32) {
+    setU32(clips, 0u64, (-1.0e7f32).toBits())
+    setU32(clips, 1u64, (-1.0e7f32).toBits())
+    setU32(clips, 2u64, (2.0e7f32).toBits())
+    setU32(clips, 3u64, (2.0e7f32).toBits())
+    setU32(clips, 4u64, 0u32)
+    setU32(clips, 5u64, 0u32)
+    setU32(clips, 6u64, 0u32)
+    setU32(clips, 7u64, 0u32)
+    setU32(clips, 8u64, (1.0f32).toBits())
+    setU32(clips, 9u64, 0u32)
+    setU32(clips, 10u64, 0u32)
+    setU32(clips, 11u64, 0u32)
+    return
+  }
+  val count = clips.len / CLIP_STRIDE
+  for (i in 0u64 until count) {
+    val base = i *% CLIP_STRIDE
+    val scale = sliceF32Mut(clips, base +% 8u64)
+    val offsetX = sliceF32Mut(clips, base +% 9u64)
+    val offsetY = sliceF32Mut(clips, base +% 10u64)
+    if (scale == 0.0f32 && offsetX == 0.0f32 && offsetY == 0.0f32) {
+      setU32(clips, base +% 8u64, (1.0f32).toBits())
+    }
+  }
+}
+
+@noabort
+internal fun recordKeyLe(
+  buffer: &mut Slice<U32>,
+  firstIndex: U64,
+  secondIndex: U64,
+  stride: U64,
+  layerOffset: U64,
+  orderOffset: U64
+): Bool {
+  val firstBase = firstIndex *% stride
+  val secondBase = secondIndex *% stride
+  val firstLayer = sliceU32Mut(buffer, firstBase +% layerOffset)
+  val secondLayer = sliceU32Mut(buffer, secondBase +% layerOffset)
+  if (firstLayer != secondLayer) {
+    firstLayer < secondLayer
+  } else {
+    sliceU32Mut(buffer, firstBase +% orderOffset) <= sliceU32Mut(buffer, secondBase +% orderOffset)
+  }
+}
+
+@noabort
+internal fun copyRecord(
+  source: &mut Slice<U32>,
+  sourceIndex: U64,
+  destination: &mut Slice<U32>,
+  destinationIndex: U64,
+  stride: U64
+) {
+  val sourceBase = sourceIndex *% stride
+  val destinationBase = destinationIndex *% stride
+  for (wordIndex in 0u64 until stride) {
+    setU32(destination, destinationBase +% wordIndex, sliceU32Mut(source, sourceBase +% wordIndex))
+  }
+}
+
+@noabort
+internal fun mergeRunPass(
+  from: &mut Slice<U32>,
+  to: &mut Slice<U32>,
+  count: U64,
+  runWidth: U64,
+  stride: U64,
+  layerOffset: U64,
+  orderOffset: U64
+) {
+  var left = 0u64
+  for (_chunk in 0u64 until count) {
+    if (left >= count) { break }
+    val middle = minU64(left +% runWidth, count)
+    val right = minU64(middle +% runWidth, count)
+    var i = left
+    var j = middle
+    for (k in left until right) {
+      if (i < middle && (j >= right || recordKeyLe(from, i, j, stride, layerOffset, orderOffset))) {
+        copyRecord(from, i, to, k, stride)
+        i = i +% 1u64
+      } else {
+        copyRecord(from, j, to, k, stride)
+        j = j +% 1u64
+      }
+    }
+    left = right
+  }
+}
+
+/// Copies `source` into `destination` and stable-sorts records by `(layer, order)` using caller-owned
+/// `scratch` (O(N) fast path when already sorted, O(N log N) bottom-up merge sort otherwise).
+@noabort
+fun stableSortRecordsImpl(
+  source: &Slice<U32>,
+  destination: &mut Slice<U32>,
+  scratch: &mut Slice<U32>,
+  count: U32,
+  stride: U32,
+  layerOffset: U32,
+  orderOffset: U32
+) {
+  val recordCount = count.toU64()
+  val recordStride = stride.toU64()
+  if (recordCount == 0u64 || recordStride == 0u64) { return }
+  val totalWords = minU64(recordCount *% recordStride, minU64(source.len, destination.len))
+  for (wordIndex in 0u64 until totalWords) {
+    destination[wordIndex] = source[wordIndex]
+  }
+  if (recordCount <= 1u64) { return }
+
+  val layerOffsetU64 = layerOffset.toU64()
+  val orderOffsetU64 = orderOffset.toU64()
+  var sorted = true
+  for (i in 1u64 until recordCount) {
+    if (!recordKeyLe(destination, i -% 1u64, i, recordStride, layerOffsetU64, orderOffsetU64)) {
+      sorted = false
+      break
+    }
+  }
+  if (sorted) { return }
+
+  var width = 1u64
+  var inDestination = true
+  for (_pass in 0u64 until 33u64) {
+    if (width >= recordCount) { break }
+    if (inDestination) {
+      mergeRunPass(
+        destination,
+        scratch,
+        recordCount,
+        width,
+        recordStride,
+        layerOffsetU64,
+        orderOffsetU64
+      )
+    } else {
+      mergeRunPass(
+        scratch,
+        destination,
+        recordCount,
+        width,
+        recordStride,
+        layerOffsetU64,
+        orderOffsetU64
+      )
+    }
+    inDestination = !inDestination
+    width = width << 1u64
+  }
+
+  if (!inDestination) {
+    val copyWords = minU64(totalWords, scratch.len)
+    for (wordIndex in 0u64 until copyWords) {
+      destination[wordIndex] = scratch[wordIndex]
+    }
+  }
+}
+
+@noabort
+internal fun loadLayerPlanRect(layerPlans: &Slice<U32>, layerIndex: U64): PxRect {
+  val base = layerIndex *% LAYER_PLAN_STRIDE
+  PxRect(
+    sliceI32(layerPlans, base +% 2u64),
+    sliceI32(layerPlans, base +% 3u64),
+    sliceI32(layerPlans, base +% 4u64),
+    sliceI32(layerPlans, base +% 5u64)
+  )
+}
+
+@noabort
+internal fun loadLayerPlanRectMut(layerPlans: &mut Slice<U32>, layerIndex: U64): PxRect {
+  val base = layerIndex *% LAYER_PLAN_STRIDE
+  PxRect(
+    sliceI32Mut(layerPlans, base +% 2u64),
+    sliceI32Mut(layerPlans, base +% 3u64),
+    sliceI32Mut(layerPlans, base +% 4u64),
+    sliceI32Mut(layerPlans, base +% 5u64)
+  )
+}
+
+@noabort
+internal fun storeLayerPlanRect(layerPlans: &mut Slice<U32>, layerIndex: U64, rectangle: PxRect) {
+  val base = layerIndex *% LAYER_PLAN_STRIDE
+  setU32(layerPlans, base +% 2u64, rectangle.x.truncU32())
+  setU32(layerPlans, base +% 3u64, rectangle.y.truncU32())
+  setU32(layerPlans, base +% 4u64, rectangle.width.truncU32())
+  setU32(layerPlans, base +% 5u64, rectangle.height.truncU32())
+}
+
+@noabort
+fun planLayerRectsImpl(
+  layers: &Slice<U32>,
+  clips: &Slice<U32>,
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  layerCount: U32,
+  outputLayerPlans: &mut Slice<U32>
+) {
+  val totalLayers = layerCount.toU64()
+  if (totalLayers == 0u64) { return }
+  val totalWords = minU64(totalLayers *% LAYER_PLAN_STRIDE, outputLayerPlans.len)
+  for (wordIndex in 0u64 until totalWords) {
+    outputLayerPlans[wordIndex] = 0u32
+  }
+  val surfaceBounds = pxRectFromSurface(surfaceWidth, surfaceHeight)
+  storeLayerPlanRect(outputLayerPlans, 0u64, surfaceBounds)
+
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val compositeCount = layers.len / LAYER_COMPOSITE_STRIDE
+  for (i in 0u64 until compositeCount) {
+    val base = i *% LAYER_COMPOSITE_STRIDE
+    val parent = sliceU32(layers, base +% 2u64).toU64()
+    val sourceLayer = sliceU32(layers, base +% 3u64).toU64()
+    if (sourceLayer != 0u64 && sourceLayer < totalLayers) {
+      val parentBounds = if (parent < totalLayers) {
+        val loaded = loadLayerPlanRectMut(outputLayerPlans, parent)
+        if (!pxRectIsEmpty(loaded)) { loaded } else { surfaceBounds }
+      } else {
+        surfaceBounds
+      }
+      val clipIndex = checkedClipIdx(sliceU32(layers, base +% 1u64), totalClips)
+      val clip = loadClip(clips, clipIndex)
+      val clipBounds = pxRectCover(clip.boundsX, clip.boundsY, clip.boundsWidth, clip.boundsHeight)
+      val compositeBounds = pxRectCover(
+        sliceF32(layers, base +% 4u64),
+        sliceF32(layers, base +% 5u64),
+        sliceF32(layers, base +% 6u64),
+        sliceF32(layers, base +% 7u64)
+      )
+      var bounds = pxRectIntersect(pxRectIntersect(compositeBounds, clipBounds), parentBounds)
+      val contentWidth = sliceF32(layers, base +% 14u64)
+      val contentHeight = sliceF32(layers, base +% 15u64)
+      if (contentWidth > 0.0f32 && contentHeight > 0.0f32) {
+        val contentBounds = pxRectCover(
+          sliceF32(layers, base +% 12u64),
+          sliceF32(layers, base +% 13u64),
+          contentWidth,
+          contentHeight
+        )
+        bounds = pxRectIntersect(bounds, contentBounds)
+      }
+      storeLayerPlanRect(outputLayerPlans, sourceLayer, bounds)
+    }
+  }
+}
+
+@noabort
+internal fun peekLayerOrder(
+  kind: U32,
+  index: U64,
+  quads: &Slice<U32>,
+  monochromeSprites: &Slice<U32>,
+  shadows: &Slice<U32>,
+  underlines: &Slice<U32>,
+  polychromeSprites: &Slice<U32>,
+  layers: &Slice<U32>,
+  pathFills: &Slice<U32>
+): (Bool, U32, U32) {
+  if (kind == KIND_QUAD) {
+    if (index < quads.len / QUAD_STRIDE) {
+      val base = index *% QUAD_STRIDE
+      (true, sliceU32(quads, base +% 2u64), sliceU32(quads, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  } else if (kind == KIND_MONO_SPRITE) {
+    if (index < monochromeSprites.len / MONO_SPRITE_STRIDE) {
+      val base = index *% MONO_SPRITE_STRIDE
+      (true, sliceU32(monochromeSprites, base +% 3u64), sliceU32(monochromeSprites, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  } else if (kind == KIND_SHADOW) {
+    if (index < shadows.len / SHADOW_STRIDE) {
+      val base = index *% SHADOW_STRIDE
+      (true, sliceU32(shadows, base +% 2u64), sliceU32(shadows, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  } else if (kind == KIND_UNDERLINE) {
+    if (index < underlines.len / UNDERLINE_STRIDE) {
+      val base = index *% UNDERLINE_STRIDE
+      (true, sliceU32(underlines, base +% 3u64), sliceU32(underlines, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  } else if (kind == KIND_POLY_SPRITE) {
+    if (index < polychromeSprites.len / POLY_SPRITE_STRIDE) {
+      val base = index *% POLY_SPRITE_STRIDE
+      (true, sliceU32(polychromeSprites, base +% 3u64), sliceU32(polychromeSprites, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  } else if (kind == KIND_LAYER) {
+    if (index < layers.len / LAYER_COMPOSITE_STRIDE) {
+      val base = index *% LAYER_COMPOSITE_STRIDE
+      (true, sliceU32(layers, base +% 2u64), sliceU32(layers, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  } else {
+    if (index < pathFills.len / WIRE_PATH_FILL_STRIDE) {
+      val base = index *% WIRE_PATH_FILL_STRIDE
+      (true, sliceU32(pathFills, base +% 3u64), sliceU32(pathFills, base))
+    } else {
+      (false, 0u32, 0u32)
+    }
+  }
+}
+
+@noabort
+internal fun textureIdAt(
+  kind: U32,
+  index: U64,
+  monochromeSprites: &Slice<U32>,
+  polychromeSprites: &Slice<U32>
+): U32 =
+  if (kind == KIND_MONO_SPRITE) {
+    sliceU32(monochromeSprites, index *% MONO_SPRITE_STRIDE +% 2u64)
+  } else if (kind == KIND_POLY_SPRITE) {
+    sliceU32(polychromeSprites, index *% POLY_SPRITE_STRIDE +% 2u64)
+  } else {
+    0u32
+  }
+
+@noabort
+internal fun kindLen(
+  kind: U32,
+  quads: &Slice<U32>,
+  monochromeSprites: &Slice<U32>,
+  shadows: &Slice<U32>,
+  underlines: &Slice<U32>,
+  polychromeSprites: &Slice<U32>,
+  layers: &Slice<U32>,
+  pathFills: &Slice<U32>
+): U64 =
+  if (kind == KIND_QUAD) {
+    quads.len / QUAD_STRIDE
+  } else if (kind == KIND_MONO_SPRITE) {
+    monochromeSprites.len / MONO_SPRITE_STRIDE
+  } else if (kind == KIND_SHADOW) {
+    shadows.len / SHADOW_STRIDE
+  } else if (kind == KIND_UNDERLINE) {
+    underlines.len / UNDERLINE_STRIDE
+  } else if (kind == KIND_POLY_SPRITE) {
+    polychromeSprites.len / POLY_SPRITE_STRIDE
+  } else if (kind == KIND_LAYER) {
+    layers.len / LAYER_COMPOSITE_STRIDE
+  } else {
+    pathFills.len / WIRE_PATH_FILL_STRIDE
+  }
+
+/// Builds draw batches per layer ordered by `(order, kindRank(kind))` matching `cuju-vulkan`.
+@noabort
+fun buildBatchesImpl(
+  quads: &Slice<U32>,
+  monochromeSprites: &Slice<U32>,
+  shadows: &Slice<U32>,
+  underlines: &Slice<U32>,
+  polychromeSprites: &Slice<U32>,
+  layers: &Slice<U32>,
+  pathFills: &Slice<U32>,
+  layerCount: U32,
+  layerPlans: &mut Slice<U32>,
+  outputBatches: &mut Slice<U32>
+): U32 {
+  var quadCursor = 0u64
+  var monochromeSpriteCursor = 0u64
+  var shadowCursor = 0u64
+  var underlineCursor = 0u64
+  var polychromeSpriteCursor = 0u64
+  var layerCursor = 0u64
+  var pathCursor = 0u64
+
+  val maxBatches = outputBatches.len / DRAW_BATCH_STRIDE
+  var batchCount = 0u64
+
+  for (layerIndex in 0u32 until layerCount) {
+    val batchStart = batchCount
+
+    for (_iteration in 0u64 until maxBatches) {
+      if (batchCount >= maxBatches) { break }
+
+      // Find lowest pending (order, rank) on layerIndex across the 7 kinds.
+      var hasBest = false
+      var bestKind = 0u32
+      var bestOrder = 0u32
+      var bestRank = 0u32
+
+      for (kind in 0u32 until 7u32) {
+        val cursor = if (kind == 0u32) {
+          quadCursor
+        } else if (kind == 1u32) {
+          monochromeSpriteCursor
+        } else if (kind == 2u32) {
+          shadowCursor
+        } else if (kind == 3u32) {
+          underlineCursor
+        } else if (kind == 4u32) {
+          polychromeSpriteCursor
+        } else if (kind == 5u32) {
+          layerCursor
+        } else {
+          pathCursor
+        }
+        val (hasItem, itemLayer, itemOrder) = peekLayerOrder(
+          kind,
+          cursor,
+          quads,
+          monochromeSprites,
+          shadows,
+          underlines,
+          polychromeSprites,
+          layers,
+          pathFills
+        )
+        if (hasItem && itemLayer == layerIndex) {
+          val rank = kindRank(kind)
+          if (!hasBest ||
+              itemOrder < bestOrder ||
+              (itemOrder == bestOrder && rank < bestRank)) {
+            hasBest = true
+            bestKind = kind
+            bestOrder = itemOrder
+            bestRank = rank
+          }
+        }
+      }
+
+      if (!hasBest) { break }
+
+      // Find lowest competing (order, rank) among the other 6 kinds on layerIndex.
+      var hasLimit = false
+      var limitOrder = 0u32
+      var limitRank = 0u32
+      for (other in 0u32 until 7u32) {
+        if (other != bestKind) {
+          val cursor = if (other == 0u32) {
+            quadCursor
+          } else if (other == 1u32) {
+            monochromeSpriteCursor
+          } else if (other == 2u32) {
+            shadowCursor
+          } else if (other == 3u32) {
+            underlineCursor
+          } else if (other == 4u32) {
+            polychromeSpriteCursor
+          } else if (other == 5u32) {
+            layerCursor
+          } else {
+            pathCursor
+          }
+          val (hasItem, itemLayer, itemOrder) = peekLayerOrder(
+            other,
+            cursor,
+            quads,
+            monochromeSprites,
+            shadows,
+            underlines,
+            polychromeSprites,
+            layers,
+            pathFills
+          )
+          if (hasItem && itemLayer == layerIndex) {
+            val rank = kindRank(other)
+            if (!hasLimit ||
+                itemOrder < limitOrder ||
+                (itemOrder == limitOrder && rank < limitRank)) {
+              hasLimit = true
+              limitOrder = itemOrder
+              limitRank = rank
+            }
+          }
+        }
+      }
+
+      val first = if (bestKind == 0u32) {
+        quadCursor
+      } else if (bestKind == 1u32) {
+        monochromeSpriteCursor
+      } else if (bestKind == 2u32) {
+        shadowCursor
+      } else if (bestKind == 3u32) {
+        underlineCursor
+      } else if (bestKind == 4u32) {
+        polychromeSpriteCursor
+      } else if (bestKind == 5u32) {
+        layerCursor
+      } else {
+        pathCursor
+      }
+      val firstTexture = textureIdAt(bestKind, first, monochromeSprites, polychromeSprites)
+      var end = first +% 1u64
+
+      if (bestKind != KIND_LAYER) {
+        val kindTotal = kindLen(
+          bestKind,
+          quads,
+          monochromeSprites,
+          shadows,
+          underlines,
+          polychromeSprites,
+          layers,
+          pathFills
+        )
+        for (_scan in 0u64 until kindTotal) {
+          if (end >= kindTotal) { break }
+          val (hasItem, itemLayer, itemOrder) = peekLayerOrder(
+            bestKind,
+            end,
+            quads,
+            monochromeSprites,
+            shadows,
+            underlines,
+            polychromeSprites,
+            layers,
+            pathFills
+          )
+          if (!hasItem || itemLayer != layerIndex) { break }
+          if ((bestKind == KIND_MONO_SPRITE || bestKind == KIND_POLY_SPRITE) &&
+              textureIdAt(bestKind, end, monochromeSprites, polychromeSprites) != firstTexture) {
+            break
+          }
+          if (hasLimit &&
+              (itemOrder > limitOrder || (itemOrder == limitOrder && bestRank >= limitRank))) {
+            break
+          }
+          end = end +% 1u64
+        }
+      }
+
+      if (bestKind == 0u32) {
+        quadCursor = end
+      } else if (bestKind == 1u32) {
+        monochromeSpriteCursor = end
+      } else if (bestKind == 2u32) {
+        shadowCursor = end
+      } else if (bestKind == 3u32) {
+        underlineCursor = end
+      } else if (bestKind == 4u32) {
+        polychromeSpriteCursor = end
+      } else if (bestKind == 5u32) {
+        layerCursor = end
+      } else {
+        pathCursor = end
+      }
+
+      val batchBase = batchCount *% DRAW_BATCH_STRIDE
+      setU32(outputBatches, batchBase, bestKind)
+      setU32(outputBatches, batchBase +% 1u64, first.truncU32())
+      setU32(outputBatches, batchBase +% 2u64, (end -% first).truncU32())
+      setU32(outputBatches, batchBase +% 3u64, firstTexture)
+      batchCount = batchCount +% 1u64
+    }
+
+    val layerPlanBase = layerIndex.toU64() *% LAYER_PLAN_STRIDE
+    setU32(layerPlans, layerPlanBase, batchStart.truncU32())
+    setU32(layerPlans, layerPlanBase +% 1u64, (batchCount -% batchStart).truncU32())
+  }
+
+  batchCount.truncU32()
+}
+
+@noabort
+internal fun writeHiddenGpuPath(
+  outputGpuPathFills: &mut Slice<U32>,
+  gpuBase: U64,
+  order: U32,
+  clipField: U32,
+  pathLayer: U32,
+  colorRedBits: U32,
+  colorGreenBits: U32,
+  colorBlueBits: U32
+) {
+  setU32(outputGpuPathFills, gpuBase, order)
+  setU32(outputGpuPathFills, gpuBase +% 1u64, clipField)
+  setU32(outputGpuPathFills, gpuBase +% 2u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 3u64, pathLayer)
+  setU32(outputGpuPathFills, gpuBase +% 4u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 5u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 6u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 7u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 8u64, colorRedBits)
+  setU32(outputGpuPathFills, gpuBase +% 9u64, colorGreenBits)
+  setU32(outputGpuPathFills, gpuBase +% 10u64, colorBlueBits)
+  setU32(outputGpuPathFills, gpuBase +% 11u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 12u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 13u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 14u64, 0u32)
+  setU32(outputGpuPathFills, gpuBase +% 15u64, 0u32)
+}
+
+/// Shelf-allocates 4x MSAA coverage regions and transforms read-only wire PathFill records
+/// (stride 14) into GPU-layout path records (stride 16) and transformed triangle vertices.
+@noabort
+fun layoutPathsImpl(
+  wirePathFills: &Slice<U32>,
+  outputGpuPathFills: &mut Slice<U32>,
+  pathVerticesInput: &Slice<U32>,
+  clips: &Slice<U32>,
+  layerPlans: &Slice<U32>,
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  maxTextureSize: U32,
+  outputVerticesXy: &mut Slice<U32>,
+  outputDraws: &mut Slice<U32>
+): PathLayoutRes {
+  val wirePathCount = wirePathFills.len / WIRE_PATH_FILL_STRIDE
+  val gpuPathCapacity = outputGpuPathFills.len / GPU_PATH_FILL_STRIDE
+  val pathCount = minU64(wirePathCount, gpuPathCapacity)
+  if (pathCount == 0u64) {
+    return PathLayoutRes(0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) {
+    for (pathIndex in 0u64 until pathCount) {
+      val wireBase = pathIndex *% WIRE_PATH_FILL_STRIDE
+      val gpuBase = pathIndex *% GPU_PATH_FILL_STRIDE
+      writeHiddenGpuPath(
+        outputGpuPathFills,
+        gpuBase,
+        sliceU32(wirePathFills, wireBase),
+        sliceU32(wirePathFills, wireBase +% 1u64),
+        sliceU32(wirePathFills, wireBase +% 3u64),
+        sliceU32(wirePathFills, wireBase +% 8u64),
+        sliceU32(wirePathFills, wireBase +% 9u64),
+        sliceU32(wirePathFills, wireBase +% 10u64)
+      )
+    }
+    return PathLayoutRes(0u32, 0u32, 0u32, 0u32, 0u32)
+  }
+
+  val surfaceBounds = pxRectFromSurface(surfaceWidth, surfaceHeight)
+  val limit = maxU32(maxTextureSize, 1u32)
+  var textureWidth = MIN_PATH_TEX_WIDTH
+  for (_doubleStep in 0u64 until 32u64) {
+    if (textureWidth >= surfaceWidth || textureWidth >= limit) { break }
+    textureWidth = satMulU32(textureWidth, 2u32)
+  }
+  textureWidth = minU32(textureWidth, limit)
+
+  var currentX = 0u32
+  var currentY = 0u32
+  var rowHeight = 0u32
+  var currentLayer = 0u32
+  var maxHeight = 0u32
+  var used = false
+
+  val inputVertexCount = pathVerticesInput.len / PATH_VERTEX_STRIDE
+  val outputVertexCapacity = outputVerticesXy.len >> 1u64
+  val outputDrawCapacity = outputDraws.len / PATH_DRAW_STRIDE
+  val layerPlanCount = layerPlans.len / LAYER_PLAN_STRIDE
+
+  var outputVertexCount = 0u64
+  var outputDrawCount = 0u64
+
+  for (pathIndex in 0u64 until pathCount) {
+    val wireBase = pathIndex *% WIRE_PATH_FILL_STRIDE
+    val gpuBase = pathIndex *% GPU_PATH_FILL_STRIDE
+
+    val order = sliceU32(wirePathFills, wireBase)
+    val clipField = sliceU32(wirePathFills, wireBase +% 1u64)
+    val rawCount = sliceU32(wirePathFills, wireBase +% 2u64).toU64()
+    val pathLayerU32 = sliceU32(wirePathFills, wireBase +% 3u64)
+    val pathLayer = pathLayerU32.toU64()
+    val boundsXBits = sliceU32(wirePathFills, wireBase +% 4u64)
+    val boundsYBits = sliceU32(wirePathFills, wireBase +% 5u64)
+    val boundsWidthBits = sliceU32(wirePathFills, wireBase +% 6u64)
+    val boundsHeightBits = sliceU32(wirePathFills, wireBase +% 7u64)
+    val colorRedBits = sliceU32(wirePathFills, wireBase +% 8u64)
+    val colorGreenBits = sliceU32(wirePathFills, wireBase +% 9u64)
+    val colorBlueBits = sliceU32(wirePathFills, wireBase +% 10u64)
+    val colorAlphaBits = sliceU32(wirePathFills, wireBase +% 11u64)
+    val fillRule = sliceU32(wirePathFills, wireBase +% 12u64)
+    val inputVertexStart = sliceU32(wirePathFills, wireBase +% 13u64).toU64()
+    val evenOdd = if ((fillRule & PATH_FILL_RULE_EVEN_ODD_FLAG) != 0u32) { 1u32 } else { 0u32 }
+
+    val available = satSubU64(inputVertexCount, inputVertexStart)
+    var vertexCount = minU64(rawCount, available)
+    vertexCount = vertexCount -% (vertexCount % 3u64)
+
+    var placed = false
+    if (vertexCount > 0u64 &&
+        outputDrawCount < outputDrawCapacity &&
+        outputVertexCount +% vertexCount <= outputVertexCapacity) {
+      val pathBoundsX = F32.fromBits(boundsXBits)
+      val pathBoundsY = F32.fromBits(boundsYBits)
+      val pathBoundsWidth = F32.fromBits(boundsWidthBits)
+      val pathBoundsHeight = F32.fromBits(boundsHeightBits)
+
+      val clipIndex = checkedClipIdx(clipField, totalClips)
+      val clip = loadClip(clips, clipIndex)
+      if (clipIsFinite(clip) &&
+          allFinite4(pathBoundsX, pathBoundsY, pathBoundsWidth, pathBoundsHeight)) {
+        val mappedBoundsX = mapRectX(pathBoundsX, clip.transformScale, clip.transformOffsetX)
+        val mappedBoundsY = mapRectY(pathBoundsY, clip.transformScale, clip.transformOffsetY)
+        val mappedBoundsWidth = pathBoundsWidth * clip.transformScale
+        val mappedBoundsHeight = pathBoundsHeight * clip.transformScale
+        if (allFinite4(mappedBoundsX, mappedBoundsY, mappedBoundsWidth, mappedBoundsHeight)) {
+          val targetBounds = if (pathLayer < layerPlanCount) {
+            val layerBounds = loadLayerPlanRect(layerPlans, pathLayer)
+            if (!pxRectIsEmpty(layerBounds)) { layerBounds } else { surfaceBounds }
+          } else {
+            surfaceBounds
+          }
+          val clipBounds =
+            pxRectCover(clip.boundsX, clip.boundsY, clip.boundsWidth, clip.boundsHeight)
+          val region = pxRectIntersect(
+            pxRectIntersect(
+              pxRectCover(mappedBoundsX, mappedBoundsY, mappedBoundsWidth, mappedBoundsHeight),
+              clipBounds
+            ),
+            targetBounds
+          )
+          if (!pxRectIsEmpty(region)) {
+            val regionWidth = region.width.truncU32()
+            val regionHeight = region.height.truncU32()
+            if (regionWidth <= textureWidth && regionHeight <= limit) {
+              if (satAddU32(currentX, regionWidth) > textureWidth) {
+                currentX = 0u32
+                currentY = satAddU32(satAddU32(currentY, rowHeight), 1u32)
+                rowHeight = 0u32
+              }
+              var allocationOk = true
+              if (satAddU32(currentY, regionHeight) > limit) {
+                if (currentLayer +% 1u32 >= MAX_PATH_LAYERS) {
+                  allocationOk = false
+                } else {
+                  currentLayer = currentLayer +% 1u32
+                  currentX = 0u32
+                  currentY = 0u32
+                  rowHeight = 0u32
+                }
+              }
+              if (allocationOk) {
+                val placeX = currentX.truncI32()
+                val placeY = currentY.truncI32()
+                val layer = currentLayer
+                currentX = currentX +% regionWidth +% 1u32
+                rowHeight = maxU32(rowHeight, regionHeight)
+                maxHeight = maxU32(maxHeight, currentY +% rowHeight)
+                used = true
+
+                val dx = (placeX -% region.x).toF32()
+                val dy = (placeY -% region.y).toF32()
+                setU32(outputGpuPathFills, gpuBase, order)
+                setU32(outputGpuPathFills, gpuBase +% 1u64, clipField)
+                setU32(outputGpuPathFills, gpuBase +% 2u64, vertexCount.truncU32())
+                setU32(outputGpuPathFills, gpuBase +% 3u64, pathLayerU32)
+                setU32(outputGpuPathFills, gpuBase +% 4u64, boundsXBits)
+                setU32(outputGpuPathFills, gpuBase +% 5u64, boundsYBits)
+                setU32(outputGpuPathFills, gpuBase +% 6u64, boundsWidthBits)
+                setU32(outputGpuPathFills, gpuBase +% 7u64, boundsHeightBits)
+                setU32(outputGpuPathFills, gpuBase +% 8u64, colorRedBits)
+                setU32(outputGpuPathFills, gpuBase +% 9u64, colorGreenBits)
+                setU32(outputGpuPathFills, gpuBase +% 10u64, colorBlueBits)
+                setU32(outputGpuPathFills, gpuBase +% 11u64, colorAlphaBits)
+                setU32(outputGpuPathFills, gpuBase +% 12u64, 0u32)
+                setU32(outputGpuPathFills, gpuBase +% 13u64, layer)
+                setU32(outputGpuPathFills, gpuBase +% 14u64, dx.toBits())
+                setU32(outputGpuPathFills, gpuBase +% 15u64, dy.toBits())
+
+                val outputVertexStart = outputVertexCount
+                for (vertexIndex in 0u64 until vertexCount) {
+                  val inputBase = (inputVertexStart +% vertexIndex) *% PATH_VERTEX_STRIDE
+                  val vertexX = sliceF32(pathVerticesInput, inputBase)
+                  val vertexY = sliceF32(pathVerticesInput, inputBase +% 1u64)
+                  val pointX =
+                    clip.transformScale * (pathBoundsX + vertexX) + clip.transformOffsetX + dx
+                  val pointY =
+                    clip.transformScale * (pathBoundsY + vertexY) + clip.transformOffsetY + dy
+                  val outputBase = (outputVertexCount +% vertexIndex) << 1u64
+                  setU32(outputVerticesXy, outputBase, pointX.toBits())
+                  setU32(outputVerticesXy, outputBase +% 1u64, pointY.toBits())
+                }
+                outputVertexCount = outputVertexCount +% vertexCount
+
+                val drawBase = outputDrawCount *% PATH_DRAW_STRIDE
+                setU32(outputDraws, drawBase, placeX.truncU32())
+                setU32(outputDraws, drawBase +% 1u64, placeY.truncU32())
+                setU32(outputDraws, drawBase +% 2u64, regionWidth)
+                setU32(outputDraws, drawBase +% 3u64, regionHeight)
+                setU32(outputDraws, drawBase +% 4u64, layer)
+                setU32(outputDraws, drawBase +% 5u64, outputVertexStart.truncU32())
+                setU32(outputDraws, drawBase +% 6u64, vertexCount.truncU32())
+                setU32(outputDraws, drawBase +% 7u64, evenOdd)
+                outputDrawCount = outputDrawCount +% 1u64
+                placed = true
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!placed) {
+      writeHiddenGpuPath(
+        outputGpuPathFills,
+        gpuBase,
+        order,
+        clipField,
+        pathLayerU32,
+        colorRedBits,
+        colorGreenBits,
+        colorBlueBits
+      )
+    }
+  }
+
+  if (used) {
+    PathLayoutRes(
+      textureWidth,
+      maxU32(maxHeight, 1u32),
+      currentLayer +% 1u32,
+      outputVertexCount.truncU32(),
+      outputDrawCount.truncU32()
+    )
+  } else {
+    PathLayoutRes(0u32, 0u32, 0u32, outputVertexCount.truncU32(), outputDrawCount.truncU32())
+  }
+}
+
+test "scene stableSortRecords preserves order on equal keys and sorts by (layer, order)" {
+  // 4 records of stride 4: [order, tag, layer, unused]
+  var source = Buf<U32>()
+  // rec 0: layer=1, order=2, tag=10
+  source.push(2u32)
+  source.push(10u32)
+  source.push(1u32)
+  source.push(0u32)
+  // rec 1: layer=0, order=5, tag=20
+  source.push(5u32)
+  source.push(20u32)
+  source.push(0u32)
+  source.push(0u32)
+  // rec 2: layer=0, order=5, tag=30 (equal key -> must stay after tag=20)
+  source.push(5u32)
+  source.push(30u32)
+  source.push(0u32)
+  source.push(0u32)
+  // rec 3: layer=0, order=1, tag=40
+  source.push(1u32)
+  source.push(40u32)
+  source.push(0u32)
+  source.push(0u32)
+
+  var destination = Buf<U32>()
+  var scratch = Buf<U32>()
+  for (_index in 0u64 until 16u64) {
+    destination.push(0u32)
+    scratch.push(0u32)
+  }
+  stableSortRecordsImpl(
+    source.sub(0u64, 16u64),
+    destination.sub(0u64, 16u64),
+    scratch.sub(0u64, 16u64),
+    4u32,
+    4u32,
+    2u32,
+    0u32
+  )
+  check(destination[1u64] == 40u32)
+  check(destination[5u64] == 20u32)
+  check(destination[9u64] == 30u32)
+  check(destination[13u64] == 10u32)
+}
+
+test "scene buildBatches orders Shadow before Quad before Underline on equal order" {
+  var quads = Buf<U32>()
+  for (_index in 0u64 until QUAD_STRIDE) { quads.push(0u32) }
+  quads[0u64] = 5u32 // order=5, layer=0
+
+  var shadows = Buf<U32>()
+  for (_index in 0u64 until SHADOW_STRIDE) { shadows.push(0u32) }
+  shadows[0u64] = 5u32 // order=5, layer=0
+
+  var underlines = Buf<U32>()
+  for (_index in 0u64 until UNDERLINE_STRIDE) { underlines.push(0u32) }
+  underlines[0u64] = 5u32 // order=5, layer=0
+
+  var empty = Buf<U32>()
+  var plans = Buf<U32>()
+  for (_index in 0u64 until LAYER_PLAN_STRIDE) { plans.push(0u32) }
+  var batches = Buf<U32>()
+  for (_index in 0u64 until 16u64) { batches.push(0u32) }
+
+  val batchCount = buildBatchesImpl(
+    quads.sub(0u64, quads.len),
+    empty.sub(0u64, 0u64),
+    shadows.sub(0u64, shadows.len),
+    underlines.sub(0u64, underlines.len),
+    empty.sub(0u64, 0u64),
+    empty.sub(0u64, 0u64),
+    empty.sub(0u64, 0u64),
+    1u32,
+    plans.sub(0u64, plans.len),
+    batches.sub(0u64, batches.len)
+  )
+  check(batchCount == 3u32)
+  check(batches[0u64] == KIND_SHADOW)
+  check(batches[4u64] == KIND_QUAD)
+  check(batches[8u64] == KIND_UNDERLINE)
+}

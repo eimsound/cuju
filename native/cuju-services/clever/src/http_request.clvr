@@ -1,0 +1,705 @@
+package cuju.services.clever
+
+// Pure HTTP/1.1 request logic matching `native/cuju-services/src/effects/http/request.rs`:
+// URL parsing, host/port & Host header formatting, RFC 9110 tchar header validation,
+// and HTTP/1.1 request wire serialization.
+
+const HTTP_URL_RES_OK: U8 = 0u8
+const HTTP_URL_RES_ERR: U8 = 1u8
+
+const HTTP_HDR_RES_OK: U8 = 0u8
+const HTTP_HDR_RES_ERR: U8 = 1u8
+
+const HTTP_REQ_RES_OK: U8 = 0u8
+const HTTP_REQ_RES_ERR: U8 = 1u8
+
+const HTTP_HDR_ERR_MALFORMED_LINE: U8 = 1u8
+const HTTP_HDR_ERR_INVALID_NAME: U8 = 2u8
+const HTTP_HDR_ERR_FORBIDDEN_HEADER: U8 = 3u8
+const HTTP_HDR_ERR_CONTROL_CHARS: U8 = 4u8
+
+// RFC 9110 Section 5.6.2 `tchar` check for HTTP header field names.
+internal fun isHttpTchar(byte: U8): Bool {
+  if (
+    (byte >= 0x30u8 && byte <= 0x39u8) ||
+      (byte >= 0x41u8 && byte <= 0x5Au8) ||
+      (byte >= 0x61u8 && byte <= 0x7Au8)
+  ) {
+    return true
+  }
+  byte == 0x21u8 || // !
+    byte == 0x23u8 || // #
+    byte == 0x24u8 || // $
+    byte == 0x25u8 || // %
+    byte == 0x26u8 || // &
+    byte == 0x27u8 || // '
+    byte == 0x2Au8 || // *
+    byte == 0x2Bu8 || // +
+    byte == 0x2Du8 || // -
+    byte == 0x2Eu8 || // .
+    byte == 0x5Eu8 || // ^
+    byte == 0x5Fu8 || // _
+    byte == 0x60u8 || // `
+    byte == 0x7Cu8 || // |
+    byte == 0x7Eu8  // ~
+}
+
+internal fun pushFormatHostPort(
+  output: &mut Buf<U8>,
+  host: &Slice<U8>,
+  start: U64,
+  end: U64,
+  port: U16
+) {
+  val isIpv6 = sliceContainsByte(host, start, end, 0x3Au8)
+  if (isIpv6) {
+    output.push(0x5Bu8) // [
+    pushSliceRange(output, host, start, end)
+    output.push(0x5Du8) // ]
+    output.push(0x3Au8) // :
+    pushDecimalU64(output, port.toU64())
+  } else {
+    pushSliceRange(output, host, start, end)
+    output.push(0x3Au8) // :
+    pushDecimalU64(output, port.toU64())
+  }
+}
+
+internal fun pushFormatHostHeader(
+  output: &mut Buf<U8>,
+  host: &Slice<U8>,
+  start: U64,
+  end: U64,
+  port: U16
+) {
+  val isIpv6 = sliceContainsByte(host, start, end, 0x3Au8)
+  if (isIpv6) {
+    output.push(0x5Bu8) // [
+    pushSliceRange(output, host, start, end)
+    output.push(0x5Du8) // ]
+    if (port != 80u16) {
+      output.push(0x3Au8) // :
+      pushDecimalU64(output, port.toU64())
+    }
+  } else {
+    pushSliceRange(output, host, start, end)
+    if (port != 80u16) {
+      output.push(0x3Au8) // :
+      pushDecimalU64(output, port.toU64())
+    }
+  }
+}
+
+internal fun httpFormatHostPortBytes(host: &Slice<U8>, port: U16): Bytes {
+  var output = Bytes()
+  pushFormatHostPort(output, host, 0u64, host.len, port)
+  output
+}
+
+internal fun httpFormatHostHeaderBytes(host: &Slice<U8>, port: U16): Bytes {
+  var output = Bytes()
+  pushFormatHostHeader(output, host, 0u64, host.len, port)
+  output
+}
+
+private fun makeHttpUrlErr(code: U32, message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(HTTP_URL_RES_ERR)
+  pushLe32(output, code)
+  pushLe32(output, message.len.truncU32())
+  pushBytesLit(output, message)
+  output
+}
+
+private fun makeHttpUrlErrWithSuffix(
+  code: U32,
+  prefix: &Bytes,
+  source: &Slice<U8>,
+  start: U64,
+  end: U64
+): Bytes {
+  val clampedEnd = if (end <= source.len) {
+    end
+  } else {
+    source.len
+  }
+  val suffixLength = if (start < clampedEnd) {
+    clampedEnd -% start
+  } else {
+    0u64
+  }
+  val totalLength = prefix.len +% suffixLength
+  var output = Bytes()
+  output.push(HTTP_URL_RES_ERR)
+  pushLe32(output, code)
+  pushLe32(output, totalLength.truncU32())
+  pushBytesLit(output, prefix)
+  pushSliceRange(output, source, start, clampedEnd)
+  output
+}
+
+// Parses an HTTP URL into spans:
+// OK:  [0u8 | hostStart: u32 LE | hostLength: u32 LE | port: u16 LE | pathStart: u32 LE | pathLength: u32 LE]
+//      (pathLength == 0 indicates default "/")
+// Err: [1u8 | code: u32 LE | messageLength: u32 LE | message]
+internal fun httpParseUrlBytes(url: &Slice<U8>): Bytes {
+  val length = url.len
+  // Reject control chars (< 0x20), DEL (0x7F), or ASCII whitespace (0x20, 0x09..0x0D).
+  for (i in 0u64 until length) {
+    val byte = sliceByteAt(url, i)
+    if (byte <= 0x20u8 || byte == 0x7Fu8) {
+      return makeHttpUrlErr(400u32, b"URL contains whitespace or control chars")
+    }
+  }
+
+  val restStart = if (length >= 7u64 && sliceEqIgnoreAsciiCase(url, 0u64, 7u64, b"http://")) {
+    7u64
+  } else if (length >= 8u64 && sliceEqIgnoreAsciiCase(url, 0u64, 8u64, b"https://")) {
+    return makeHttpUrlErr(
+      501u32,
+      b"StdHttpTransport does not bundle TLS; inject a custom HttpTransport for https://"
+    )
+  } else {
+    return makeHttpUrlErrWithSuffix(400u32, b"unsupported HTTP URL scheme: ", url, 0u64, length)
+  }
+
+  val slashOption = findByteInRange(url, restStart, length, 0x2Fu8)
+  val authorityEnd = slashOption ?: length
+  val pathStart = slashOption ?: 0u64
+  val pathLength = if (slashOption != null) {
+    length -% slashOption
+  } else {
+    0u64
+  }
+
+  if (authorityEnd <= restStart) {
+    return makeHttpUrlErr(400u32, b"missing host in HTTP URL")
+  }
+
+  var hostStart = restStart
+  var hostEnd = authorityEnd
+  var port = 80u16
+
+  if (sliceByteAt(url, restStart) == 0x5Bu8) {
+    val bracketEnd =
+      findByteInRange(url, restStart, authorityEnd, 0x5Du8) ?: return makeHttpUrlErrWithSuffix(
+        400u32,
+        b"unclosed IPv6 bracket in authority: ",
+        url,
+        restStart,
+        authorityEnd
+      )
+    hostStart = restStart +% 1u64
+    hostEnd = bracketEnd
+    val afterStart = bracketEnd +% 1u64
+    if (afterStart < authorityEnd) {
+      if (sliceByteAt(url, afterStart) == 0x3Au8) {
+        val portStart = afterStart +% 1u64
+        port =
+          parseDecU16Range(url, portStart, authorityEnd) ?: return makeHttpUrlErrWithSuffix(
+            400u32,
+            b"invalid port in URL: ",
+            url,
+            portStart,
+            authorityEnd
+          )
+      } else {
+        return makeHttpUrlErrWithSuffix(
+          400u32,
+          b"invalid IPv6 authority: ",
+          url,
+          restStart,
+          authorityEnd
+        )
+      }
+    }
+  } else {
+    val colonOption = rfindByteInRange(url, restStart, authorityEnd, 0x3Au8)
+    if (colonOption == null) {
+      hostStart = restStart
+      hostEnd = authorityEnd
+      port = 80u16
+    } else {
+      if (sliceContainsByte(url, restStart, colonOption, 0x3Au8)) {
+        return makeHttpUrlErrWithSuffix(
+          400u32,
+          b"unbracketed IPv6 literal in HTTP URL: ",
+          url,
+          restStart,
+          authorityEnd
+        )
+      }
+      val portStart = colonOption +% 1u64
+      port = parseDecU16Range(url, portStart, authorityEnd) ?: return makeHttpUrlErrWithSuffix(
+        400u32,
+        b"invalid port in URL: ",
+        url,
+        portStart,
+        authorityEnd
+      )
+      hostStart = restStart
+      hostEnd = colonOption
+    }
+  }
+
+  if (hostEnd <= hostStart) {
+    return makeHttpUrlErr(400u32, b"empty host in HTTP URL")
+  }
+
+  var output = Bytes()
+  output.push(HTTP_URL_RES_OK)
+  pushLe32(output, hostStart.truncU32())
+  pushLe32(output, (hostEnd -% hostStart).truncU32())
+  pushLe16(output, port)
+  pushLe32(output, pathStart.truncU32())
+  pushLe32(output, pathLength.truncU32())
+  output
+}
+
+private fun makeHttpHdrErr(kind: U8, source: &Slice<U8>, start: U64, end: U64): Bytes {
+  val clampedEnd = if (end <= source.len) {
+    end
+  } else {
+    source.len
+  }
+  val spanLength = if (start < clampedEnd) {
+    clampedEnd -% start
+  } else {
+    0u64
+  }
+  var output = Bytes()
+  output.push(HTTP_HDR_RES_ERR)
+  pushLe32(output, 400u32)
+  output.push(kind)
+  pushLe32(output, spanLength.truncU32())
+  pushSliceRange(output, source, start, clampedEnd)
+  output
+}
+
+private fun isForbiddenHeaderName(slice: &Slice<U8>, start: U64, end: U64): Bool =
+  sliceEqIgnoreAsciiCase(slice, start, end, b"host") ||
+  sliceEqIgnoreAsciiCase(slice, start, end, b"connection") ||
+  sliceEqIgnoreAsciiCase(slice, start, end, b"transfer-encoding") ||
+  sliceEqIgnoreAsciiCase(slice, start, end, b"content-length")
+
+// Validates one header line `[lineStart, rawLineEnd)`, appending validated `(name, value)` to
+// `bodyBuffer` and incrementing `count`, or returning `Some(errorBytes)` on error.
+private fun validateOneHeaderLine(
+  headers: &Slice<U8>,
+  lineStart: U64,
+  rawLineEnd: U64,
+  bodyBuffer: &mut Buf<U8>,
+  count: &mut U32
+): Bytes? {
+  var lineEnd = rawLineEnd
+  if (lineEnd > lineStart && sliceByteAt(headers, lineEnd -% 1u64) == 0x0Du8) {
+    lineEnd = lineEnd -% 1u64
+  }
+  var allBlank = true
+  for (i in lineStart until lineEnd) {
+    val byte = sliceByteAt(headers, i)
+    if (byte != 0x20u8 && byte != 0x09u8) {
+      allBlank = false
+      break
+    }
+  }
+  if (allBlank) {
+    return null
+  }
+  val colonIndex = findByteInRange(headers, lineStart, lineEnd, 0x3Au8)
+    ?: return Some(makeHttpHdrErr(HTTP_HDR_ERR_MALFORMED_LINE, headers, lineStart, lineEnd))
+  val nameStart = lineStart
+  val nameEnd = colonIndex
+  if (nameEnd <= nameStart) {
+    return Some(makeHttpHdrErr(HTTP_HDR_ERR_INVALID_NAME, headers, nameStart, nameEnd))
+  }
+  for (i in nameStart until nameEnd) {
+    if (!isHttpTchar(sliceByteAt(headers, i))) {
+      return Some(makeHttpHdrErr(HTTP_HDR_ERR_INVALID_NAME, headers, nameStart, nameEnd))
+    }
+  }
+  if (isForbiddenHeaderName(headers, nameStart, nameEnd)) {
+    return Some(makeHttpHdrErr(HTTP_HDR_ERR_FORBIDDEN_HEADER, headers, nameStart, nameEnd))
+  }
+  val rawValueStart = colonIndex +% 1u64
+  for (i in rawValueStart until lineEnd) {
+    val byte = sliceByteAt(headers, i)
+    if ((byte < 0x20u8 && byte != 0x09u8) || byte == 0x7Fu8) {
+      return Some(makeHttpHdrErr(HTTP_HDR_ERR_CONTROL_CHARS, headers, nameStart, nameEnd))
+    }
+  }
+  var valueStart = rawValueStart
+  for (i in rawValueStart until lineEnd) {
+    val byte = sliceByteAt(headers, i)
+    if (byte != 0x20u8 && byte != 0x09u8) {
+      break
+    }
+    valueStart = i +% 1u64
+  }
+  var valueEnd = lineEnd
+  val valueSpan = lineEnd -% valueStart
+  for (offset in 0u64 until valueSpan) {
+    val index = (lineEnd -% 1u64) -% offset
+    val byte = sliceByteAt(headers, index)
+    if (byte != 0x20u8 && byte != 0x09u8) {
+      break
+    }
+    valueEnd = index
+  }
+
+  pushLe32(bodyBuffer, (nameEnd -% nameStart).truncU32())
+  pushSliceRange(bodyBuffer, headers, nameStart, nameEnd)
+  pushLe32(bodyBuffer, (valueEnd -% valueStart).truncU32())
+  pushSliceRange(bodyBuffer, headers, valueStart, valueEnd)
+  count = count +% 1u32
+  null
+}
+
+// Validates newline-delimited HTTP request headers.
+// OK:  [0u8 | count: u32 LE | (nameLength: u32 LE, name, valueLength: u32 LE, value)*]
+// Err: [1u8 | code: u32 LE (400) | errorKind: u8 | offendingLength: u32 LE | offendingBytes]
+internal fun httpValidateHeadersBytes(headers: &Slice<U8>): Bytes {
+  val length = headers.len
+  var bodyBuffer = Bytes()
+  var count = 0u32
+
+  var lineStart = 0u64
+  for (position in 0u64 until length) {
+    if (sliceByteAt(headers, position) == 0x0Au8) {
+      val error = validateOneHeaderLine(headers, lineStart, position, bodyBuffer, count)
+      if (error != null) {
+        return error
+      }
+      lineStart = position +% 1u64
+    }
+  }
+  val tailError = validateOneHeaderLine(headers, lineStart, length, bodyBuffer, count)
+  if (tailError != null) {
+    return tailError
+  }
+
+  var output = Bytes()
+  output.push(HTTP_HDR_RES_OK)
+  pushLe32(output, count)
+  pushBytesLit(output, bodyBuffer)
+  output
+}
+
+private fun makeHttpReqErr(message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(HTTP_REQ_RES_ERR)
+  pushLe32(output, message.len.truncU32())
+  pushBytesLit(output, message)
+  output
+}
+
+// Serializes ONLY the HTTP/1.1 request head (`<METHOD> <path> HTTP/1.1\r\n...\r\n\r\n`)
+// from binary wire buffer + 64-bit `bodyLength` (never copying the body onto the Clever heap):
+//   methodLength: u32 LE, method
+//   hostLength: u32 LE, host
+//   port: u16 LE
+//   pathLength: u32 LE, pathAndQuery
+//   headerCount: u32 LE, (nameLength: u32 LE, name, valueLength: u32 LE, value)*
+// OK:  [0u8 | headBytes]
+// Err: [1u8 | messageLength: u32 LE | message]
+internal fun httpBuildRequestHeadWire(wire: &Slice<U8>, bodyLength: U64): Bytes {
+  var position = 0u64
+  if (wire.len -% position < 4u64) {
+    return makeHttpReqErr(b"truncated HTTP request wire: method length")
+  }
+  val methodLength = readLe32(wire, position).toU64()
+  position = position +% 4u64
+  if (wire.len -% position < methodLength) {
+    return makeHttpReqErr(b"truncated HTTP request wire: method")
+  }
+  val methodStart = position
+  val methodEnd = position +% methodLength
+  position = methodEnd
+
+  if (wire.len -% position < 4u64) {
+    return makeHttpReqErr(b"truncated HTTP request wire: host length")
+  }
+  val hostLength = readLe32(wire, position).toU64()
+  position = position +% 4u64
+  if (wire.len -% position < hostLength) {
+    return makeHttpReqErr(b"truncated HTTP request wire: host")
+  }
+  val hostStart = position
+  val hostEnd = position +% hostLength
+  position = hostEnd
+
+  if (wire.len -% position < 2u64) {
+    return makeHttpReqErr(b"truncated HTTP request wire: port")
+  }
+  val port = readLe16(wire, position)
+  position = position +% 2u64
+
+  if (wire.len -% position < 4u64) {
+    return makeHttpReqErr(b"truncated HTTP request wire: path length")
+  }
+  val pathLength = readLe32(wire, position).toU64()
+  position = position +% 4u64
+  if (wire.len -% position < pathLength) {
+    return makeHttpReqErr(b"truncated HTTP request wire: path")
+  }
+  val pathStart = position
+  val pathEnd = position +% pathLength
+  position = pathEnd
+
+  if (wire.len -% position < 4u64) {
+    return makeHttpReqErr(b"truncated HTTP request wire: header count")
+  }
+  val headerCount = readLe32(wire, position).toU64()
+  position = position +% 4u64
+
+  var output = Bytes()
+  output.push(HTTP_REQ_RES_OK)
+  // Request line: "{method} {path_and_query} HTTP/1.1\r\n"
+  pushSliceRange(output, wire, methodStart, methodEnd)
+  output.push(0x20u8)
+  pushSliceRange(output, wire, pathStart, pathEnd)
+  pushBytesLit(output, b" HTTP/1.1\r\nHost: ")
+  pushFormatHostHeader(output, wire, hostStart, hostEnd, port)
+  pushBytesLit(output, b"\r\nConnection: close\r\n")
+
+  for (_ in 0u64 until headerCount) {
+    if (wire.len -% position < 4u64) {
+      return makeHttpReqErr(b"truncated HTTP request wire: header name length")
+    }
+    val nameLength = readLe32(wire, position).toU64()
+    position = position +% 4u64
+    if (wire.len -% position < nameLength) {
+      return makeHttpReqErr(b"truncated HTTP request wire: header name")
+    }
+    val nameStart = position
+    val nameEnd = position +% nameLength
+    position = nameEnd
+
+    if (wire.len -% position < 4u64) {
+      return makeHttpReqErr(b"truncated HTTP request wire: header value length")
+    }
+    val valueLength = readLe32(wire, position).toU64()
+    position = position +% 4u64
+    if (wire.len -% position < valueLength) {
+      return makeHttpReqErr(b"truncated HTTP request wire: header value")
+    }
+    val valueStart = position
+    val valueEnd = position +% valueLength
+    position = valueEnd
+
+    pushSliceRange(output, wire, nameStart, nameEnd)
+    pushBytesLit(output, b": ")
+    pushSliceRange(output, wire, valueStart, valueEnd)
+    pushBytesLit(output, b"\r\n")
+  }
+
+  if (position != wire.len) {
+    return makeHttpReqErr(b"unexpected trailing bytes in HTTP request wire")
+  }
+
+  val needContentLength =
+    bodyLength > 0u64 ||
+    sliceEqBytes(wire, methodStart, methodEnd, b"POST") ||
+    sliceEqBytes(wire, methodStart, methodEnd, b"PUT") ||
+    sliceEqBytes(wire, methodStart, methodEnd, b"PATCH")
+
+  if (needContentLength) {
+    pushBytesLit(output, b"Content-Length: ")
+    pushDecimalU64(output, bodyLength)
+    pushBytesLit(output, b"\r\n")
+  }
+  pushBytesLit(output, b"\r\n")
+  output
+}
+
+test "http url parser handles ipv4, ipv6, default port, case-insensitive schemes, and errors" {
+  // IPv6 with explicit port and query
+  val ipv6Url = b"http://[::1]:8080/api?x=1"
+  val ipv6Result = httpParseUrlBytes(ipv6Url.sub(0u64, ipv6Url.len))
+  checkEq(ipv6Result[0u64], HTTP_URL_RES_OK)
+  checkEq(readLe32(ipv6Result.sub(0u64, ipv6Result.len), 1u64), 8u32)  // "::1" starts at 8
+  checkEq(readLe32(ipv6Result.sub(0u64, ipv6Result.len), 5u64), 3u32)  // "::1" len 3
+  checkEq(readLe16(ipv6Result.sub(0u64, ipv6Result.len), 9u64), 8080u16)
+  checkEq(readLe32(ipv6Result.sub(0u64, ipv6Result.len), 11u64), 17u32) // "/api?x=1" starts at 17
+  checkEq(readLe32(ipv6Result.sub(0u64, ipv6Result.len), 15u64), 8u32)
+
+  // Uppercase HTTP with default port and no path
+  val upperUrl = b"HTTP://example.com"
+  val upperResult = httpParseUrlBytes(upperUrl.sub(0u64, upperUrl.len))
+  checkEq(upperResult[0u64], HTTP_URL_RES_OK)
+  checkEq(readLe16(upperResult.sub(0u64, upperResult.len), 9u64), 80u16)
+  checkEq(readLe32(upperResult.sub(0u64, upperResult.len), 15u64), 0u32) // default "/"
+
+  // HTTPS returns 501
+  val httpsUrl = b"HTTPS://example.com/"
+  val httpsResult = httpParseUrlBytes(httpsUrl.sub(0u64, httpsUrl.len))
+  checkEq(httpsResult[0u64], HTTP_URL_RES_ERR)
+  checkEq(readLe32(httpsResult.sub(0u64, httpsResult.len), 1u64), 501u32)
+
+  // Unbracketed IPv6 -> 400
+  val unbracketedUrl = b"http://::1/"
+  val unbracketedResult = httpParseUrlBytes(unbracketedUrl.sub(0u64, unbracketedUrl.len))
+  checkEq(unbracketedResult[0u64], HTTP_URL_RES_ERR)
+  checkEq(readLe32(unbracketedResult.sub(0u64, unbracketedResult.len), 1u64), 400u32)
+
+  // Unclosed bracket -> 400
+  val unclosedUrl = b"http://[::1/"
+  val unclosedResult = httpParseUrlBytes(unclosedUrl.sub(0u64, unclosedUrl.len))
+  checkEq(unclosedResult[0u64], HTTP_URL_RES_ERR)
+  checkEq(readLe32(unclosedResult.sub(0u64, unclosedResult.len), 1u64), 400u32)
+
+  // Whitespace -> 400
+  val spaceUrl = b"http://example.com/a b"
+  val spaceResult = httpParseUrlBytes(spaceUrl.sub(0u64, spaceUrl.len))
+  checkEq(spaceResult[0u64], HTTP_URL_RES_ERR)
+  checkEq(readLe32(spaceResult.sub(0u64, spaceResult.len), 1u64), 400u32)
+
+  // Port overflow -> 400
+  val portOverflowUrl = b"http://example.com:70000/"
+  val portOverflowResult = httpParseUrlBytes(portOverflowUrl.sub(0u64, portOverflowUrl.len))
+  checkEq(portOverflowResult[0u64], HTTP_URL_RES_ERR)
+  checkEq(readLe32(portOverflowResult.sub(0u64, portOverflowResult.len), 1u64), 400u32)
+}
+
+test "http host formatting handles ipv4 and ipv6 default vs custom ports" {
+  val ipv6Host = b"::1"
+  checkEq(httpFormatHostPortBytes(ipv6Host.sub(0u64, ipv6Host.len), 8080u16), b"[::1]:8080")
+  checkEq(httpFormatHostPortBytes(ipv6Host.sub(0u64, ipv6Host.len), 80u16), b"[::1]:80")
+  checkEq(httpFormatHostHeaderBytes(ipv6Host.sub(0u64, ipv6Host.len), 8080u16), b"[::1]:8080")
+  checkEq(httpFormatHostHeaderBytes(ipv6Host.sub(0u64, ipv6Host.len), 80u16), b"[::1]")
+
+  val ipv4Host = b"example.com"
+  checkEq(httpFormatHostPortBytes(ipv4Host.sub(0u64, ipv4Host.len), 80u16), b"example.com:80")
+  checkEq(httpFormatHostHeaderBytes(ipv4Host.sub(0u64, ipv4Host.len), 80u16), b"example.com")
+  checkEq(
+    httpFormatHostHeaderBytes(ipv4Host.sub(0u64, ipv4Host.len), 8080u16),
+    b"example.com:8080"
+  )
+}
+
+test "http header validation trims whitespace and rejects forbidden or invalid headers" {
+  val validHeaders = b"X-Custom: abc\r\nAccept: text/plain\t\n  \t \n"
+  val validResult = httpValidateHeadersBytes(validHeaders.sub(0u64, validHeaders.len))
+  checkEq(validResult[0u64], HTTP_HDR_RES_OK)
+  checkEq(readLe32(validResult.sub(0u64, validResult.len), 1u64), 2u32)
+
+  val forbiddenHeader = b"Host: evil.example"
+  val forbiddenResult = httpValidateHeadersBytes(forbiddenHeader.sub(0u64, forbiddenHeader.len))
+  checkEq(forbiddenResult[0u64], HTTP_HDR_RES_ERR)
+  checkEq(forbiddenResult[5u64], HTTP_HDR_ERR_FORBIDDEN_HEADER)
+
+  val invalidNameHeader = b"Bad Name: val"
+  val invalidNameResult =
+    httpValidateHeadersBytes(invalidNameHeader.sub(0u64, invalidNameHeader.len))
+  checkEq(invalidNameResult[0u64], HTTP_HDR_RES_ERR)
+  checkEq(invalidNameResult[5u64], HTTP_HDR_ERR_INVALID_NAME)
+
+  val noColonHeader = b"NoColonLine"
+  val noColonResult = httpValidateHeadersBytes(noColonHeader.sub(0u64, noColonHeader.len))
+  checkEq(noColonResult[0u64], HTTP_HDR_RES_ERR)
+  checkEq(noColonResult[5u64], HTTP_HDR_ERR_MALFORMED_LINE)
+
+  val controlCharacterHeader = b"X-Ctrl: a\x01b"
+  val controlCharacterResult =
+    httpValidateHeadersBytes(controlCharacterHeader.sub(0u64, controlCharacterHeader.len))
+  checkEq(controlCharacterResult[0u64], HTTP_HDR_RES_ERR)
+  checkEq(controlCharacterResult[5u64], HTTP_HDR_ERR_CONTROL_CHARS)
+}
+
+test "http request head serialization formats headers and 64-bit content-length" {
+  var wire = Bytes()
+  val method = b"POST"
+  val host = b"::1"
+  val path = b"/submit"
+  val headerName = b"X-Test"
+  val headerValue = b"1"
+  pushLe32(wire, method.len.truncU32())
+  pushBytesLit(wire, method)
+  pushLe32(wire, host.len.truncU32())
+  pushBytesLit(wire, host)
+  pushLe16(wire, 8080u16)
+  pushLe32(wire, path.len.truncU32())
+  pushBytesLit(wire, path)
+  pushLe32(wire, 1u32)
+  pushLe32(wire, headerName.len.truncU32())
+  pushBytesLit(wire, headerName)
+  pushLe32(wire, headerValue.len.truncU32())
+  pushBytesLit(wire, headerValue)
+
+  val requestHead = httpBuildRequestHeadWire(wire.sub(0u64, wire.len), 2u64)
+  checkEq(requestHead[0u64], HTTP_REQ_RES_OK)
+  checkEq(
+    sliceEqBytes(
+      requestHead.sub(0u64, requestHead.len),
+      1u64,
+      requestHead.len,
+      b"POST /submit HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\nX-Test: 1\r\nContent-Length: 2\r\n\r\n"
+    ),
+    true
+  )
+
+  // Body length > u32::MAX (4 GiB) formats accurately without truncation
+  val largeBodyRequestHead = httpBuildRequestHeadWire(wire.sub(0u64, wire.len), 4_294_967_296u64)
+  checkEq(largeBodyRequestHead[0u64], HTTP_REQ_RES_OK)
+  checkEq(
+    sliceEqBytes(
+      largeBodyRequestHead.sub(0u64, largeBodyRequestHead.len),
+      1u64,
+      largeBodyRequestHead.len,
+      b"POST /submit HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\nX-Test: 1\r\nContent-Length: 4294967296\r\n\r\n"
+    ),
+    true
+  )
+
+  // GET with empty body omits Content-Length; POST with empty body includes Content-Length: 0
+  var getWire = Bytes()
+  val getMethod = b"GET"
+  val getHost = b"example.com"
+  val getPath = b"/"
+  pushLe32(getWire, getMethod.len.truncU32())
+  pushBytesLit(getWire, getMethod)
+  pushLe32(getWire, getHost.len.truncU32())
+  pushBytesLit(getWire, getHost)
+  pushLe16(getWire, 80u16)
+  pushLe32(getWire, getPath.len.truncU32())
+  pushBytesLit(getWire, getPath)
+  pushLe32(getWire, 0u32)
+  val getHead = httpBuildRequestHeadWire(getWire.sub(0u64, getWire.len), 0u64)
+  checkEq(getHead[0u64], HTTP_REQ_RES_OK)
+  checkEq(
+    sliceEqBytes(
+      getHead.sub(0u64, getHead.len),
+      1u64,
+      getHead.len,
+      b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+    ),
+    true
+  )
+
+  var postEmpty = Bytes()
+  val postMethod = b"POST"
+  pushLe32(postEmpty, postMethod.len.truncU32())
+  pushBytesLit(postEmpty, postMethod)
+  pushLe32(postEmpty, getHost.len.truncU32())
+  pushBytesLit(postEmpty, getHost)
+  pushLe16(postEmpty, 80u16)
+  pushLe32(postEmpty, getPath.len.truncU32())
+  pushBytesLit(postEmpty, getPath)
+  pushLe32(postEmpty, 0u32)
+  val postHead = httpBuildRequestHeadWire(postEmpty.sub(0u64, postEmpty.len), 0u64)
+  checkEq(postHead[0u64], HTTP_REQ_RES_OK)
+  checkEq(
+    sliceEqBytes(
+      postHead.sub(0u64, postHead.len),
+      1u64,
+      postHead.len,
+      b"POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    ),
+    true
+  )
+
+  // Truncated wire input returns structured error instead of empty bytes
+  val badWire = b"abc"
+  val errorHead = httpBuildRequestHeadWire(badWire.sub(0u64, badWire.len), 0u64)
+  checkEq(errorHead[0u64], HTTP_REQ_RES_ERR)
+}

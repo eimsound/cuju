@@ -1,0 +1,349 @@
+package cuju.testing.clever
+
+// Damage-rectangle planning matching `cuju-vulkan/src/damage.rs`, operating 100% in-place
+// inside a caller-owned `outputRectangles` slice (`PxRect` stride 4) with zero Clever heap allocations.
+
+const DAMAGE_RECT_STRIDE: U64 = 4u64
+const LAYER_COMPOSITE_STRIDE: U64 = 20u64
+const LAYER_SHAPE_FLAG: U32 = 1u32
+const LAYER_BACKDROP_FLAG: U32 = 2u32
+const MAX_DAMAGE_RECTS: U64 = 16u64
+const MAX_DAMAGE_PERCENT: U64 = 85u64
+
+@derive(Eq)
+data DamagePlanRes(val isPartial: U32, val rectangleCount: U32)
+
+@noabort
+internal fun clampDamageRect(
+  rectangleX: I32,
+  rectangleY: I32,
+  rectangleWidth: U32,
+  rectangleHeight: U32,
+  viewport: PxRect
+): PxRect {
+  if (rectangleWidth == 0u32 || rectangleHeight == 0u32 || pxRectIsEmpty(viewport)) {
+    return pxRectEmpty()
+  }
+  val left = maxI64(rectangleX.toI64(), viewport.x.toI64())
+  val top = maxI64(rectangleY.toI64(), viewport.y.toI64())
+  val right =
+    minI64(
+      rectangleX.toI64() +% rectangleWidth.toI64(),
+      viewport.x.toI64() +% viewport.width.toI64()
+    )
+  val bottom = minI64(
+    rectangleY.toI64() +% rectangleHeight.toI64(),
+    viewport.y.toI64() +% viewport.height.toI64()
+  )
+  if (right > left && bottom > top) {
+    PxRect(
+      clampI64(left, I32_MIN_I64, I32_MAX_I64).truncI32(),
+      clampI64(top, I32_MIN_I64, I32_MAX_I64).truncI32(),
+      minI64(right -% left, I32_MAX_I64).truncI32(),
+      minI64(bottom -% top, I32_MAX_I64).truncI32()
+    )
+  } else {
+    pxRectEmpty()
+  }
+}
+
+@noabort
+internal fun rectsOverlapOrTouch(first: PxRect, second: PxRect): Bool =
+  first.x.toI64() <= second.x.toI64() +% second.width.toI64() &&
+  second.x.toI64() <= first.x.toI64() +% first.width.toI64() &&
+  first.y.toI64() <= second.y.toI64() +% second.height.toI64() &&
+  second.y.toI64() <= first.y.toI64() +% first.height.toI64()
+
+@noabort
+internal fun rectUnion(first: PxRect, second: PxRect): PxRect {
+  val left = minI64(first.x.toI64(), second.x.toI64())
+  val top = minI64(first.y.toI64(), second.y.toI64())
+  val right =
+    maxI64(first.x.toI64() +% first.width.toI64(), second.x.toI64() +% second.width.toI64())
+  val bottom =
+    maxI64(first.y.toI64() +% first.height.toI64(), second.y.toI64() +% second.height.toI64())
+  PxRect(
+    clampI64(left, I32_MIN_I64, I32_MAX_I64).truncI32(),
+    clampI64(top, I32_MIN_I64, I32_MAX_I64).truncI32(),
+    clampI64(right -% left, 0i64, I32_MAX_I64).truncI32(),
+    clampI64(bottom -% top, 0i64, I32_MAX_I64).truncI32()
+  )
+}
+
+@noabort
+internal fun rectArea(rectangle: PxRect): U64 {
+  val width = maxI32(rectangle.width, 0i32).truncU32().toU64()
+  val height = maxI32(rectangle.height, 0i32).truncU32().toU64()
+  satMulU64(width, height)
+}
+
+@noabort
+internal fun mergeOverlappingOnly(rectangles: &mut Slice<U32>, initialLength: U64): U64 {
+  var length = initialLength
+  for (_pass in 0u64 until initialLength) {
+    var merged = false
+    for (i in 0u64 until length) {
+      if (merged) { break }
+      val firstRectangle = loadPxRectMut(rectangles, i)
+      var j = i +% 1u64
+      for (_step in 0u64 until length) {
+        if (j >= length) { break }
+        val secondRectangle = loadPxRectMut(rectangles, j)
+        if (rectsOverlapOrTouch(firstRectangle, secondRectangle)) {
+          storePxRect(rectangles, i, rectUnion(firstRectangle, secondRectangle))
+          val lastIndex = length -% 1u64
+          if (j != lastIndex) {
+            val lastRectangle = loadPxRectMut(rectangles, lastIndex)
+            storePxRect(rectangles, j, lastRectangle)
+          }
+          length = lastIndex
+          merged = true
+          break
+        }
+        j = j +% 1u64
+      }
+    }
+    if (!merged) { break }
+  }
+  length
+}
+
+@noabort
+fun planDamageRectsImpl(
+  rawDamage: &Slice<U32>,
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  layers: &Slice<U32>,
+  outputRectangles: &mut Slice<U32>
+): DamagePlanRes {
+  val viewport = pxRectFromSurface(surfaceWidth, surfaceHeight)
+  if (pxRectIsEmpty(viewport)) {
+    return DamagePlanRes(0u32, 0u32)
+  }
+
+  val capacity = outputRectangles.len / PX_RECT_STRIDE
+  val rawCount = rawDamage.len / DAMAGE_RECT_STRIDE
+  var length = 0u64
+  for (i in 0u64 until rawCount) {
+    val base = i *% DAMAGE_RECT_STRIDE
+    val clamped = clampDamageRect(
+      sliceI32(rawDamage, base),
+      sliceI32(rawDamage, base +% 1u64),
+      sliceU32(rawDamage, base +% 2u64),
+      sliceU32(rawDamage, base +% 3u64),
+      viewport
+    )
+    if (!pxRectIsEmpty(clamped)) {
+      if (length >= capacity) {
+        return DamagePlanRes(0u32, 0u32)
+      }
+      storePxRect(outputRectangles, length, clamped)
+      length = length +% 1u64
+    }
+  }
+  if (length == 0u64) {
+    return DamagePlanRes(1u32, 0u32)
+  }
+
+  // Expand for backdrop blurs on layer 0.
+  val compositeCount = layers.len / LAYER_COMPOSITE_STRIDE
+  val maxBlurPasses = compositeCount +% 1u64
+  for (_iteration in 0u64 until maxBlurPasses) {
+    var changed = false
+    for (compositeIndex in 0u64 until compositeCount) {
+      val base = compositeIndex *% LAYER_COMPOSITE_STRIDE
+      val compositeLayer = sliceU32(layers, base +% 2u64)
+      val compositeFlags = sliceU32(layers, base +% 18u64)
+      if (compositeLayer == 0u32 && (compositeFlags & LAYER_BACKDROP_FLAG) != 0u32) {
+        val sigma = sliceF32(layers, base +% 17u64)
+        if (f32IsFinite(sigma) && sigma > 0.0f32) {
+          val factor = if (sigma <= 8.0f32) {
+            1i32
+          } else if (sigma <= 16.0f32) {
+            2i32
+          } else if (sigma <= 32.0f32) {
+            4i32
+          } else {
+            8i32
+          }
+          val margin =
+            f32ToI32Sat(f32Clamp(f32Ceil(3.0f32 * sigma), 0.0f32, 1.0e7f32)) +% factor +% 1i32
+          val boundsX = sliceF32(layers, base +% 4u64)
+          val boundsY = sliceF32(layers, base +% 5u64)
+          val boundsWidth = sliceF32(layers, base +% 6u64)
+          val boundsHeight = sliceF32(layers, base +% 7u64)
+          val blurReach = pxRectIntersect(
+            pxRectInflate(pxRectCover(boundsX, boundsY, boundsWidth, boundsHeight), margin),
+            viewport
+          )
+          if (!pxRectIsEmpty(blurReach)) {
+            var touches = false
+            var alreadyCovers = false
+            val blurRight = blurReach.x.toI64() +% blurReach.width.toI64()
+            val blurBottom = blurReach.y.toI64() +% blurReach.height.toI64()
+            for (k in 0u64 until length) {
+              val candidate = loadPxRectMut(outputRectangles, k)
+              if (!pxRectIsEmpty(pxRectIntersect(candidate, blurReach))) {
+                touches = true
+                if (candidate.x.toI64() <= blurReach.x.toI64() &&
+                    candidate.y.toI64() <= blurReach.y.toI64() &&
+                    candidate.x.toI64() +% candidate.width.toI64() >= blurRight &&
+                    candidate.y.toI64() +% candidate.height.toI64() >= blurBottom) {
+                  alreadyCovers = true
+                }
+              }
+            }
+            if (touches && !alreadyCovers) {
+              if (length >= capacity) {
+                return DamagePlanRes(0u32, 0u32)
+              }
+              storePxRect(outputRectangles, length, blurReach)
+              length = mergeOverlappingOnly(outputRectangles, length +% 1u64)
+              changed = true
+            }
+          }
+        }
+      }
+    }
+    if (!changed) { break }
+  }
+
+  // Intersect all rectangles with viewport and compact empty ones.
+  var writeIndex = 0u64
+  for (i in 0u64 until length) {
+    val intersection = pxRectIntersect(loadPxRectMut(outputRectangles, i), viewport)
+    if (!pxRectIsEmpty(intersection)) {
+      storePxRect(outputRectangles, writeIndex, intersection)
+      writeIndex = writeIndex +% 1u64
+    }
+  }
+  length = mergeOverlappingOnly(outputRectangles, writeIndex)
+
+  // Reduce count to <= MAX_DAMAGE_RECTS by greedily merging minimum-overhead pairs.
+  val maxReduce = length
+  for (_step in 0u64 until maxReduce) {
+    if (length <= MAX_DAMAGE_RECTS) { break }
+    var bestFirst = 0u64
+    var bestSecond = 1u64
+    var bestOverhead = 0xFFFF_FFFF_FFFF_FFFFu64
+    for (i in 0u64 until length) {
+      val firstRectangle = loadPxRectMut(outputRectangles, i)
+      val firstArea = rectArea(firstRectangle)
+      var j = i +% 1u64
+      for (_inner in 0u64 until length) {
+        if (j >= length) { break }
+        val secondRectangle = loadPxRectMut(outputRectangles, j)
+        val combined = rectUnion(firstRectangle, secondRectangle)
+        val overhead =
+          satSubU64(rectArea(combined), satAddU64(firstArea, rectArea(secondRectangle)))
+        if (overhead < bestOverhead) {
+          bestOverhead = overhead
+          bestFirst = i
+          bestSecond = j
+        }
+        j = j +% 1u64
+      }
+    }
+    val bestFirstRectangle = loadPxRectMut(outputRectangles, bestFirst)
+    val bestSecondRectangle = loadPxRectMut(outputRectangles, bestSecond)
+    val mergedRectangle = rectUnion(bestFirstRectangle, bestSecondRectangle)
+    storePxRect(outputRectangles, bestFirst, mergedRectangle)
+    val lastIndex = length -% 1u64
+    if (bestSecond != lastIndex) {
+      val lastRectangle = loadPxRectMut(outputRectangles, lastIndex)
+      storePxRect(outputRectangles, bestSecond, lastRectangle)
+    }
+    length = mergeOverlappingOnly(outputRectangles, lastIndex)
+  }
+
+  val viewportArea = satMulU64(surfaceWidth.toU64(), surfaceHeight.toU64())
+  var damagedArea = 0u64
+  for (i in 0u64 until length) {
+    damagedArea = satAddU64(damagedArea, rectArea(loadPxRectMut(outputRectangles, i)))
+  }
+  if (viewportArea == 0u64 ||
+      satMulU64(damagedArea, 100u64) > satMulU64(viewportArea, MAX_DAMAGE_PERCENT)) {
+    return DamagePlanRes(0u32, 0u32)
+  }
+
+  DamagePlanRes(1u32, length.truncU32())
+}
+
+test "damage planning clamps, merges overlaps, and enforces 85% fallback" {
+  var raw = Buf<U32>()
+  // Rect 1: (-5, 10, 25, 20) -> clamped to (0, 10, 20, 20)
+  raw.push((-5i32).truncU32())
+  raw.push(10u32)
+  raw.push(25u32)
+  raw.push(20u32)
+  // Rect 2: (15, 15, 20, 20) -> overlaps Rect 1 -> union (0, 10, 35, 25)
+  raw.push(15u32)
+  raw.push(15u32)
+  raw.push(20u32)
+  raw.push(20u32)
+
+  var emptyLayers = Buf<U32>()
+  var output = Buf<U32>()
+  for (_index in 0u64 until 32u64) { output.push(0u32) }
+
+  val result = planDamageRectsImpl(
+    raw.sub(0u64, raw.len),
+    100u32,
+    100u32,
+    emptyLayers.sub(0u64, 0u64),
+    output.sub(0u64, output.len)
+  )
+  check(result.isPartial == 1u32 && result.rectangleCount == 1u32)
+  check(loadPxRect(output.sub(0u64, output.len), 0u64) == PxRect(0i32, 10i32, 35i32, 25i32))
+
+  // > 85% coverage triggers fallback to full redraw
+  var large = Buf<U32>()
+  large.push(0u32)
+  large.push(0u32)
+  large.push(95u32)
+  large.push(95u32)
+  val fullResult = planDamageRectsImpl(
+    large.sub(0u64, large.len),
+    100u32,
+    100u32,
+    emptyLayers.sub(0u64, 0u64),
+    output.sub(0u64, output.len)
+  )
+  check(fullResult.isPartial == 0u32 && fullResult.rectangleCount == 0u32)
+
+  // Backdrop blur on layer 0 inflates intersecting damage rectangle to blur reach
+  var blurLayer = Buf<U32>()
+  // order=0, clip=0, layer=0, source=1
+  blurLayer.push(0u32)
+  blurLayer.push(0u32)
+  blurLayer.push(0u32)
+  blurLayer.push(1u32)
+  // bounds [40, 40, 10, 10]
+  blurLayer.push((40.0f32).toBits())
+  blurLayer.push((40.0f32).toBits())
+  blurLayer.push((10.0f32).toBits())
+  blurLayer.push((10.0f32).toBits())
+  // corner_radii [0;4], content_bounds [0;4]
+  for (_index in 0u64 until 8u64) { blurLayer.push(0u32) }
+  // opacity=1, backdrop_sigma=2.0, flags=BACKDROP_FLAG(2), reserved=0
+  blurLayer.push((1.0f32).toBits())
+  blurLayer.push((2.0f32).toBits())
+  blurLayer.push(LAYER_BACKDROP_FLAG)
+  blurLayer.push(0u32)
+
+  var touchingDamage = Buf<U32>()
+  touchingDamage.push(42u32)
+  touchingDamage.push(42u32)
+  touchingDamage.push(4u32)
+  touchingDamage.push(4u32)
+  val blurResult = planDamageRectsImpl(
+    touchingDamage.sub(0u64, touchingDamage.len),
+    200u32,
+    200u32,
+    blurLayer.sub(0u64, blurLayer.len),
+    output.sub(0u64, output.len)
+  )
+  // sigma=2 -> factor=1, margin=ceil(6)+1+1=8 -> [40-8, 40-8, 10+16, 10+16] = [32, 32, 26, 26]
+  check(blurResult.isPartial == 1u32 && blurResult.rectangleCount == 1u32)
+  check(loadPxRect(output.sub(0u64, output.len), 0u64) == PxRect(32i32, 32i32, 26i32, 26i32))
+}

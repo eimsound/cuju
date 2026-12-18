@@ -1,0 +1,246 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.render.scene.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Second layout pass: moving already recorded children to their final place inside a closed container.
+
+// One child on its way to its final rect (already snapped when the presentation backend snaps).
+private data ChildMove(
+  val arenaIndex: U32,
+  val span: PrimitiveSpan,
+  val target: Rect
+)
+
+private fun hasChildMeta(frame: &ContainerFrame): Bool =
+  frame.childSizes.len > 0u64 && frame.childArenaIndices.len == frame.childSizes.len &&
+  frame.childSpans.len == frame.childSizes.len
+
+// Shifts everything the child recorded via the authoritative SubtreeRelocator boundary.
+private fun moveChild(ui: &mut Ui, child: ChildMove) {
+  if (child.arenaIndex.toU64() >= ui.arena.nodes.len) { return }
+  val oldRectangle = rectFromBits(ui.arena.nodes[child.arenaIndex.toU64()].boundsBits)
+  val dx = child.target.x - oldRectangle.x
+  val dy = child.target.y - oldRectangle.y
+  uiRelocateTranslate(ui, child.arenaIndex, child.span, dx, dy, RelocateMode.MoveWithPaint)
+}
+
+private fun arrangeStack(ui: &mut Ui, frame: &ContainerFrame, bounds: Rect) {
+  val innerX = bounds.x + frame.padding.left
+  val innerY = bounds.y + frame.padding.top
+  val innerWidth = f32Max(0.0f32, bounds.width - edgesHorizontal(frame.padding))
+  val innerHeight = f32Max(0.0f32, bounds.height - edgesVertical(frame.padding))
+  var arranged = Buf<Rect>()
+  if (frame.kind == ContainerKind.Row) {
+    val _ = hstack(
+      innerX,
+      innerY,
+      innerWidth,
+      innerHeight,
+      frame.childSizes,
+      frame.gap,
+      frame.align,
+      frame.justify,
+      arranged
+    )
+  } else {
+    val _ = vstack(
+      innerX,
+      innerY,
+      innerWidth,
+      innerHeight,
+      frame.childSizes,
+      frame.gap,
+      frame.align,
+      frame.justify,
+      arranged
+    )
+  }
+  moveChildren(ui, frame, bounds, arranged)
+}
+
+private fun arrangeWrap(ui: &mut Ui, frame: &ContainerFrame, bounds: Rect) {
+  val innerX = bounds.x + frame.padding.left
+  val innerY = bounds.y + frame.padding.top
+  var arranged = Buf<Rect>()
+  val _ = wrapLayout(
+    innerX,
+    innerY,
+    f32Max(0.0f32, frame.availableWidth - edgesHorizontal(frame.padding)),
+    frame.childSizes,
+    frame.gap,
+    frame.lineGap,
+    frame.align,
+    frame.justify,
+    uiEffectiveSnapScale(ui),
+    arranged
+  )
+  moveChildren(ui, frame, bounds, arranged)
+}
+
+// Moves every child to its arranged rect, flipped inside the container's padding for RTL flow.
+private fun moveChildren(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  bounds: Rect,
+  arranged: &Buf<Rect>
+) {
+  val startX = bounds.x + frame.padding.left
+  val endX = bounds.x + bounds.width - frame.padding.right
+  for (i in 0u64 until arranged.len) {
+    val rectangle = arranged[i]
+    val x = if (frame.rtl) { endX - (rectangle.x - startX) - rectangle.width } else { rectangle.x }
+    val child = ChildMove(
+      frame.childArenaIndices[i],
+      frame.childSpans[i],
+      uiSnapRect(ui, Rect(x, rectangle.y, rectangle.width, rectangle.height))
+    )
+    moveChild(ui, child)
+  }
+}
+
+// Horizontal cell alignment of a grid: `justify` read as an alignment, flipped for RTL.
+private fun gridCellAlign(justify: Justify, rtl: Bool): Align {
+  val base = when (justify) {
+    Justify.Center -> Align.Center
+    Justify.End -> Align.End
+    else -> Align.Start
+  }
+  if (rtl) {
+    when (base) {
+      Align.Start -> Align.End
+      Align.End -> Align.Start
+      else -> base
+    }
+  } else {
+    base
+  }
+}
+
+private fun arrangeGrid(ui: &mut Ui, frame: &ContainerFrame, bounds: Rect) {
+  val startX = bounds.x + frame.padding.left
+  val endX = bounds.x + bounds.width - frame.padding.right
+  val columnCount = frame.gridColumnWidths.len
+  val totalItems = frame.childSizes.len
+  val horizontalAlign = gridCellAlign(frame.justify, frame.rtl)
+  var rowStart = 0u64
+  var rowY = bounds.y + frame.padding.top
+  while (rowStart < totalItems) decreases (totalItems - rowStart) {
+    val rowEnd =
+      if (rowStart + columnCount < totalItems) { rowStart + columnCount } else { totalItems }
+    var maxRowHeight = 0.0f32
+    for (i in rowStart until rowEnd) {
+      maxRowHeight = f32Max(maxRowHeight, frame.childSizes[i].height)
+    }
+    for (i in rowStart until rowEnd) {
+      val columnWidth = frame.gridColumnWidths[i - rowStart]
+      val columnOffset = frame.gridColumnOffsets[i - rowStart]
+      val cellX =
+        if (frame.rtl) { endX - columnOffset - columnWidth } else { startX + columnOffset }
+      val size = frame.childSizes[i]
+      val targetX = cellX + alignOffset(horizontalAlign, columnWidth, size.width)
+      val targetY = rowY + alignOffset(frame.align, maxRowHeight, size.height)
+      val target = uiSnapRect(ui, Rect(targetX, targetY, size.width, size.height))
+      val child = ChildMove(frame.childArenaIndices[i], frame.childSpans[i], target)
+      moveChild(ui, child)
+    }
+    rowY = rowY + maxRowHeight + frame.lineGap
+    rowStart = rowEnd
+  }
+}
+
+// Placements and paint slices recorded by absolute children; empty for any other container.
+internal fun uiAbsoluteData(frame: &ContainerFrame): AbsoluteContainerData {
+  val recorded = frame.absoluteData.share()
+  if (recorded != null) { return recorded }
+  AbsoluteContainerData(Buf<AbsolutePlacement>(), Buf<U64>(), Buf<U64>())
+}
+
+// Reorders arena siblings and their recorded paint output by z-index.
+private fun reorderAbsoluteChildren(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  childCount: U64
+) {
+  val placed = uiAbsoluteData(frame)
+  var zPermutation = Buf<U64>()
+  val zChanged = absoluteSortOrder(placed.placements, childCount, zPermutation)
+  if (!zChanged) { return }
+  uiRelocateReorder(ui, frame, zPermutation)
+}
+
+// Absolute and RelativePanel layouts resolve position and size of every child, measured from the
+// frame's origin; Absolute also stacks them.
+private fun placeChildren(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  contentX: F32,
+  childRectangles: &Buf<Rect>
+) {
+  val dx = contentX - frame.originX
+  for (i in 0u64 until childRectangles.len) {
+    val rectangle = childRectangles[i]
+    val placed = Rect(rectangle.x + dx, rectangle.y, rectangle.width, rectangle.height)
+    val target = uiSnapRect(ui, placed)
+    val child = ChildMove(frame.childArenaIndices[i], frame.childSpans[i], target)
+    moveChild(ui, child)
+    uiRelocateResize(ui, child.arenaIndex, child.target)
+    val node = ui.arena.nodes.get(child.arenaIndex.toU64())
+    if (node != null && (node.flags & NODE_FLAG_SETTLES) != 0u32) {
+      uiFollowSettled(ui, child.arenaIndex)
+    }
+  }
+  if (frame.kind == ContainerKind.Absolute) {
+    reorderAbsoluteChildren(ui, frame, childRectangles.len)
+  }
+}
+
+// `contentX` is where a box as wide as the measured content starts inside `bounds`.
+internal fun uiArrangeChildren(
+  ui: &mut Ui,
+  frame: &ContainerFrame,
+  bounds: Rect,
+  contentX: F32,
+  childRectangles: &Buf<Rect>,
+  viewbox: ViewboxTransform
+) {
+  val startAligned = frame.align == Align.Start && frame.justify == Justify.Start
+  val canShift = uiSupportsSpanShift(ui)
+  when (frame.kind) {
+    ContainerKind.Column, ContainerKind.Row -> {
+      if (canShift && hasChildMeta(frame) && !startAligned) {
+        arrangeStack(ui, frame, bounds)
+      }
+    }
+    ContainerKind.Wrap -> {
+      if (canShift && hasChildMeta(frame)) {
+        arrangeWrap(ui, frame, bounds)
+      }
+    }
+    ContainerKind.Grid -> {
+      if (
+        canShift && frame.gridColumnWidths.len > 0u64 &&
+          frame.gridColumnOffsets.len == frame.gridColumnWidths.len && hasChildMeta(frame) &&
+          (!startAligned || frame.rtl)
+      ) {
+        arrangeGrid(ui, frame, bounds)
+      }
+    }
+    ContainerKind.Absolute, ContainerKind.RelativePanel -> {
+      if (
+        childRectangles.len > 0u64 && frame.childArenaIndices.len == childRectangles.len &&
+          frame.childSpans.len == childRectangles.len
+      ) {
+        placeChildren(ui, frame, contentX, childRectangles)
+      }
+    }
+    ContainerKind.Viewbox -> {
+      uiRelocateTransform(ui, frame, bounds, contentX, viewbox)
+    }
+    else -> {}
+  }
+}

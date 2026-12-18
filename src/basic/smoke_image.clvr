@@ -1,0 +1,494 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Image smoke: loading through the host, restoring a saved state, and fitting into a box.
+
+private data ImageRun(
+  val runtime: UiRuntime,
+  val source: ImageSource,
+  val requests: Buf<U32>,
+  val releases: Buf<U32>,
+  val memoHits: U32 = 0u32
+)
+
+private fun imageRunNew(): ImageRun =
+  ImageRun(
+    uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light),
+    ImageSource(ImageStatus.Loading, 0u32, sizeZero()),
+    Buf<U32>(),
+    Buf<U32>()
+  )
+
+// The run after a frame that ended in `runtime` and sent `commands`.
+private fun imageRunNext(
+  run: &ImageRun,
+  runtime: UiRuntime,
+  source: ImageSource,
+  memoHits: U32,
+  commands: &Bytes
+): ImageRun {
+  var requests = run.requests.share()
+  var releases = run.releases.share()
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len - offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    if (decoded.nextOffset <= offset) { break }
+    offset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.RequestImageDecode -> { requests.push(command.requestId) }
+      is PlatformCmd.ReleaseBitmap -> { releases.push(command.bitmapId) }
+      else -> {}
+    }
+  }
+  ImageRun(runtime, source, requests, releases, memoHits)
+}
+
+// One frame that loads "photo" inside a memo scope when `shown`.
+private fun imageStep(run: &mut ImageRun, events: &Bytes, shown: Bool) {
+  var runtime = run.runtime.share()
+  var source = run.source
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val frame =
+    uiStepFast(runtime, events, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+      if (shown) {
+        memo("cached", true, 1u64) {
+          source = loadImage("photo") { x"0102" }
+          image("photo", source, 100.0f32, 100.0f32, ImageFit.Contain)
+        }
+      }
+    }
+  run = imageRunNext(run, runtime, source, frame.memoHits, commands)
+}
+
+private fun imageDecodedEvent(
+  requestId: U32,
+  bitmapId: U32,
+  width: U32,
+  height: U32,
+  succeeded: U32
+): Bytes {
+  var events = Bytes()
+  encodeInputEvent(events, InputEvent.ImageDecoded(requestId, bitmapId, width, height, succeeded))
+  events
+}
+
+// One request per key; the result reaches a memoised caller and outlives a long absence.
+private fun imageCheckLoad(): U32 {
+  var run = imageRunNew()
+  imageStep(run, Bytes(), true)
+  if (run.source.status != ImageStatus.Loading || run.requests.len != 1u64) { return 200u32 }
+  if (run.runtime.prevScene.polySprites.len != 0u64) { return 201u32 }
+  imageStep(run, Bytes(), true)
+  if (run.memoHits != 1u32 || run.requests.len != 1u64) { return 208u32 }
+  imageStep(run, imageDecodedEvent(run.requests[0u64], 9u32, 80u32, 40u32, 1u32), true)
+  if (run.memoHits != 0u32) { return 209u32 }
+  if (run.source.status != ImageStatus.Ready || run.source.bitmapId != 9u32) { return 202u32 }
+  if (run.source.size.width != 80.0f32 || run.source.size.height != 40.0f32) { return 203u32 }
+  if (run.runtime.prevScene.polySprites.len != 1u64) { return 204u32 }
+  val sprite = run.runtime.prevScene.polySprites[0u64]
+  if (bitsToF32(sprite.sourceWidth) != 80.0f32 || bitsToF32(sprite.sourceHeight) != 40.0f32) {
+    return 207u32
+  }
+  if (bitsToF32(sprite.boundsY) != 25.0f32 || bitsToF32(sprite.boundsHeight) != 50.0f32) {
+    return 205u32
+  }
+  for (i in 0u32 until 80u32) {
+    imageStep(run, Bytes(), false)
+  }
+  imageStep(run, Bytes(), true)
+  if (run.source.status != ImageStatus.Ready || run.requests.len != 1u64) { return 206u32 }
+  if (run.releases.len != 0u64) { return 215u32 }
+  1u32
+}
+
+// One frame that loads each of "a" to "c" whose bit is in `shown`.
+private fun imageAlbumStep(run: &mut ImageRun, events: &Bytes, shown: U32) {
+  var runtime = run.runtime.share()
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val frame =
+    uiStepFast(runtime, events, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+      if ((shown & 1u32) != 0u32) { { val _ = loadImage("a") { x"01" } } }
+      if ((shown & 2u32) != 0u32) { { val _ = loadImage("b") { x"02" } } }
+      if ((shown & 4u32) != 0u32) {
+        memo("kept", true, 0u64) { { val _ = loadImage("c") { x"03" } } }
+      }
+    }
+  run = imageRunNext(run, runtime, run.source, frame.memoHits, commands)
+}
+
+// When the images outgrow the budget, the one longest out of use goes and is asked for again later.
+private fun imageCheckBudget(): U32 {
+  var run = imageRunNew()
+  imageAlbumStep(run, Bytes(), 7u32)
+  if (run.requests.len != 3u64) { return 216u32 }
+  var answers = Bytes()
+  for (i in 0u64 until 3u64) {
+    val bitmapId = 11u32 + i.truncU32()
+    val answer = imageDecodedEvent(run.requests[i], bitmapId, 8192u32, 2048u32, 1u32)
+    answers.append(answer)
+  }
+  imageAlbumStep(run, answers, 7u32)
+  for (i in 0u32 until 80u32) {
+    imageAlbumStep(run, Bytes(), 7u32)
+  }
+  if (run.releases.len != 0u64) { return 217u32 }
+  imageAlbumStep(run, Bytes(), 6u32)
+  for (i in 0u32 until 80u32) {
+    imageAlbumStep(run, Bytes(), 4u32)
+  }
+  if (run.releases.len != 1u64 || run.releases[0u64] != 11u32) { return 218u32 }
+  imageAlbumStep(run, Bytes(), 7u32)
+  if (run.requests.len != 4u64 || run.releases.len != 1u64) { return 219u32 }
+  1u32
+}
+
+// An image the host cannot decode or upload is reported as failed and not asked for again.
+private fun imageCheckFailedAnswer(bitmapId: U32, width: U32, height: U32, succeeded: U32): Bool {
+  var run = imageRunNew()
+  imageStep(run, Bytes(), true)
+  imageStep(run, imageDecodedEvent(run.requests[0u64], bitmapId, width, height, succeeded), true)
+  imageStep(run, Bytes(), true)
+  run.source.status == ImageStatus.Failed && run.source.bitmapId == 0u32 &&
+    run.source.size.width == 0.0f32 && run.source.size.height == 0.0f32 &&
+    run.requests.len == 1u64 && run.runtime.prevScene.polySprites.len == 0u64
+}
+
+private fun imageCheckFailure(): U32 {
+  if (!imageCheckFailedAnswer(0u32, 0u32, 0u32, 0u32)) { return 210u32 }
+  if (!imageCheckFailedAnswer(0u32, 80u32, 40u32, 0u32)) { return 211u32 }
+  if (!imageCheckFailedAnswer(0u32, 80u32, 40u32, 1u32)) { return 212u32 }
+  if (!imageCheckFailedAnswer(9u32, 0u32, 40u32, 1u32)) { return 213u32 }
+  if (!imageCheckFailedAnswer(9u32, 80u32, 0u32, 1u32)) { return 214u32 }
+  1u32
+}
+
+private fun imageRestored(run: &ImageRun, sameHost: Bool): ImageRun? {
+  var wire = Bytes()
+  encodeUiRuntime(wire, run.runtime, sameHost = sameHost)
+  val runtime = decodeUiRuntime(wire, 0u64) ?: return null
+  val source = ImageSource(ImageStatus.Loading, 0u32, sizeZero())
+  Some(ImageRun(runtime, source, run.requests.share(), run.releases.share()))
+}
+
+// A saved state holds no images: the app it is restored into asks for them again, and the answer to
+// a request from before the restore is released, not taken for the new one.
+private fun imageCheckRestore(decoded: Bool): U32 {
+  var run = imageRunNew()
+  imageStep(run, Bytes(), true)
+  val before = run.requests[0u64]
+  if (decoded) {
+    imageStep(run, imageDecodedEvent(before, 9u32, 80u32, 40u32, 1u32), true)
+  }
+  run = imageRestored(run, false) ?: return 240u32
+  imageStep(run, Bytes(), true)
+  if (run.source.status != ImageStatus.Loading || run.requests.len != 2u64) { return 241u32 }
+  val after = run.requests[1u64]
+  if (after == before || run.runtime.prevScene.polySprites.len != 0u64) { return 242u32 }
+  imageStep(run, imageDecodedEvent(before, 9u32, 80u32, 40u32, 1u32), true)
+  if (run.source.status != ImageStatus.Loading) { return 243u32 }
+  if (run.releases.len != 1u64 || run.releases[0u64] != 9u32) { return 255u32 }
+  imageStep(run, imageDecodedEvent(after, 10u32, 80u32, 40u32, 1u32), true)
+  if (run.source.status != ImageStatus.Ready || run.source.bitmapId != 10u32) { return 244u32 }
+  imageStep(run, imageDecodedEvent(after, 11u32, 80u32, 40u32, 1u32), true)
+  if (run.source.bitmapId != 10u32 || run.requests.len != 2u64) { return 245u32 }
+  1u32
+}
+
+// The state one frame hands to the next inside a running host does hold them.
+private fun imageCheckSameHost(): U32 {
+  var run = imageRunNew()
+  imageStep(run, Bytes(), true)
+  run = imageRestored(run, true) ?: return 246u32
+  imageStep(run, imageDecodedEvent(run.requests[0u64], 9u32, 80u32, 40u32, 1u32), true)
+  run = imageRestored(run, true) ?: return 247u32
+  imageStep(run, Bytes(), true)
+  if (run.source.status != ImageStatus.Ready || run.source.bitmapId != 9u32) { return 248u32 }
+  if (run.requests.len != 1u64) { return 249u32 }
+  1u32
+}
+
+// Distinct image loads get tagged, distinct request ids through the public `loadImage` API.
+private fun imageCheckRequestIds(): U32 {
+  var firstRun = imageRunNew()
+  imageStep(firstRun, Bytes(), true)
+  if (firstRun.requests.len != 1u64) { return 250u32 }
+  val first = firstRun.requests[0u64]
+  if ((first & IMAGE_REQUEST_BIT) == 0u32) { return 250u32 }
+  var secondRun = imageRunNew()
+  imageStep(secondRun, Bytes(), false)
+  imageStep(secondRun, Bytes(), true)
+  if (secondRun.requests.len != 1u64) { return 251u32 }
+  val second = secondRun.requests[0u64]
+  if ((second & IMAGE_REQUEST_BIT) == 0u32 || second == first) { return 252u32 }
+  1u32
+}
+
+// A source made by hand without a bitmap draws nothing.
+private fun imageCheckNoBitmap(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val source = ImageSource(ImageStatus.Ready, 0u32, Size(80.0f32, 40.0f32))
+  {
+    val _ =
+      uiStepFast(runtime, Bytes(), RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+        image("empty", source, 100.0f32, 100.0f32, ImageFit.Contain)
+      }
+  }
+  if (runtime.prevScene.polySprites.len != 0u64) { return 232u32 }
+  1u32
+}
+
+// Two images answered out of order get their own pictures.
+private fun imageCheckTwoKeys(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var firstRequest = 0u32
+  var secondRequest = 0u32
+  val mode = RenderMode.GpuScene.discriminant
+  {
+    val _ = uiStepFast(runtime, Bytes(), mode, scene, paint, commands, a11y) {
+      { val _ = loadImage("a") { x"01" } }
+      { val _ = loadImage("b") { x"02" } }
+    }
+  }
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len - offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    if (decoded.nextOffset <= offset) { break }
+    offset = decoded.nextOffset
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.RequestImageDecode -> {
+        if (command.payload == x"01") {
+          firstRequest = command.requestId
+        } else {
+          secondRequest = command.requestId
+        }
+      }
+      else -> {}
+    }
+  }
+  if (firstRequest == 0u32 || secondRequest == 0u32 || firstRequest == secondRequest) {
+    return 253u32
+  }
+  var answers = imageDecodedEvent(secondRequest, 22u32, 20u32, 20u32, 1u32)
+  val second = imageDecodedEvent(firstRequest, 11u32, 10u32, 10u32, 1u32)
+  answers.append(second)
+  var bitmaps = 0u32
+  {
+    val _ = uiStepFast(runtime, answers, mode, scene, paint, commands, a11y) {
+      val firstImage = loadImage("a") { x"01" }
+      val secondImage = loadImage("b") { x"02" }
+      bitmaps = firstImage.bitmapId * 100u32 + secondImage.bitmapId
+    }
+  }
+  if (bitmaps != 1122u32) { return 254u32 }
+  1u32
+}
+
+private data ImageNode(val propertiesHash: U64, val appearanceHash: U64, val label: String)
+
+// The arena hashes and the accessible label ("" for none) `body` gives its image.
+private fun imageNodeOf(body: once(&mut Ui).() -> Unit): ImageNode {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  {
+    val _ =
+      uiStepFast(
+        runtime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        scene,
+        paint,
+        commands,
+        a11y,
+        body
+      )
+  }
+  var node = ImageNode(0u64, 0u64, "")
+  val nodes = runtime.prevArena.nodes.share()
+  for (arenaNode in nodes) {
+    if (arenaNode.kind == NodeKind.Image) {
+      node = ImageNode(arenaNode.propsHash, arenaNode.appearanceHash, "")
+    }
+  }
+  val labels = runtime.prevA11y.nodes.share()
+  for (a11yNode in labels) {
+    if (a11yNode.role == A11yRole.Image) {
+      val label = if (a11yNode.label.len > 0u64) { a11yNode.label.share() } else { "unnamed" }
+      node = ImageNode(node.propertiesHash, node.appearanceHash, label)
+    }
+  }
+  node
+}
+
+// Only an image with a description is exposed, whatever became of its file.
+private fun imageCheckA11y(): U32 {
+  val ready = ImageSource(ImageStatus.Ready, 9u32, Size(80.0f32, 40.0f32))
+  val failed = ImageSource(ImageStatus.Failed, 0u32, sizeZero())
+  val silent = imageNodeOf { image("i", ready, 50.0f32, 50.0f32, ImageFit.Contain) }
+  if (silent.label != "") { return 260u32 }
+  val named =
+    imageNodeOf { image("i", ready, 50.0f32, 50.0f32, ImageFit.Contain, alternativeText = "A cat") }
+  if (named.label != "A cat") { return 261u32 }
+  val broken =
+    imageNodeOf { image(
+      "i",
+      failed,
+      50.0f32,
+      50.0f32,
+      ImageFit.Contain,
+      alternativeText = "A cat"
+    ) }
+  if (broken.label != "A cat") { return 262u32 }
+  1u32
+}
+
+// Everything that changes the picture changes one of the two hashes.
+private fun imageCheckHashes(): U32 {
+  val ready = ImageSource(ImageStatus.Ready, 9u32, Size(80.0f32, 40.0f32))
+  val failed = ImageSource(ImageStatus.Failed, 9u32, Size(80.0f32, 40.0f32))
+  val larger = ImageSource(ImageStatus.Ready, 9u32, Size(80.0f32, 50.0f32))
+  val base = imageNodeOf { image("i", ready, 50.0f32, 50.0f32, ImageFit.Contain) }
+  var others = Buf<ImageNode>()
+  others.push(imageNodeOf { image("i", failed, 50.0f32, 50.0f32, ImageFit.Contain) })
+  others.push(imageNodeOf { image("i", larger, 50.0f32, 50.0f32, ImageFit.Contain) })
+  others.push(imageNodeOf { image("i", ready, 50.0f32, 50.0f32, ImageFit.Cover) })
+  others.push(imageNodeOf { image(
+    "i",
+    ready,
+    50.0f32,
+    50.0f32,
+    ImageFit.Contain,
+    alignX = 0.0f32
+  ) })
+  others.push(imageNodeOf { image(
+    "i",
+    ready,
+    50.0f32,
+    50.0f32,
+    ImageFit.Contain,
+    alignY = 0.0f32
+  ) })
+  for (i in 0u64 until others.len) {
+    if (others[i].propertiesHash == base.propertiesHash) { return 270u32 + i.truncU32() }
+  }
+  val round = imageNodeOf { image("i", ready, 50.0f32, 50.0f32, ImageFit.Contain, radius = 4.0f32) }
+  val sharp = imageNodeOf { image("i", ready, 50.0f32, 50.0f32, ImageFit.Contain, nearest = true) }
+  if (round.appearanceHash == base.appearanceHash) { return 275u32 }
+  if (sharp.appearanceHash == base.appearanceHash) { return 276u32 }
+  1u32
+}
+
+private fun imagePlaced(fit: ImageFit, align: F32): ImagePlacement =
+  imagePlacement(
+    Rect(10.0f32, 20.0f32, 100.0f32, 100.0f32),
+    Size(200.0f32, 50.0f32),
+    fit,
+    align,
+    align
+  )
+
+private fun imageRectIs(bounds: Rect, x: F32, y: F32, width: F32, height: F32): Bool =
+  bounds.x == x && bounds.y == y && bounds.width == width && bounds.height == height
+
+private fun imageCheckFit(): U32 {
+  val fill = imagePlaced(ImageFit.Fill, 0.5f32)
+  val contain = imagePlaced(ImageFit.Contain, 1.0f32)
+  val cover = imagePlaced(ImageFit.Cover, 1.0f32)
+  val actual = imagePlaced(ImageFit.None, 0.0f32)
+  if (
+    !imageRectIs(fill.destination, 10.0f32, 20.0f32, 100.0f32, 100.0f32) ||
+      !imageRectIs(fill.source, 0.0f32, 0.0f32, 200.0f32, 50.0f32)
+  ) {
+    return 220u32
+  }
+  if (
+    !imageRectIs(contain.destination, 10.0f32, 95.0f32, 100.0f32, 25.0f32) ||
+      !imageRectIs(contain.source, 0.0f32, 0.0f32, 200.0f32, 50.0f32)
+  ) {
+    return 221u32
+  }
+  if (
+    !imageRectIs(cover.destination, 10.0f32, 20.0f32, 100.0f32, 100.0f32) ||
+      !imageRectIs(cover.source, 150.0f32, 0.0f32, 50.0f32, 50.0f32)
+  ) {
+    return 222u32
+  }
+  if (
+    !imageRectIs(actual.destination, 10.0f32, 20.0f32, 100.0f32, 50.0f32) ||
+      !imageRectIs(actual.source, 0.0f32, 0.0f32, 100.0f32, 50.0f32)
+  ) {
+    return 223u32
+  }
+  1u32
+}
+
+// Leading alignment is on the right when the app reads right to left.
+private fun imageCheckRtlAlign(): U32 {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val source = ImageSource(ImageStatus.Ready, 9u32, Size(200.0f32, 50.0f32))
+  {
+    val _ =
+      uiStepFast(runtime, Bytes(), RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+        withDirection(true) {
+          image("rtl", source, 100.0f32, 100.0f32, ImageFit.Cover, 0.0f32)
+        }
+      }
+  }
+  if (runtime.prevScene.polySprites.len != 1u64) { return 230u32 }
+  if (bitsToF32(runtime.prevScene.polySprites[0u64].sourceX) != 150.0f32) { return 231u32 }
+  1u32
+}
+
+internal fun ctrlCheckImages(): U32 {
+  val load = imageCheckLoad()
+  if (load != 1u32) { return load }
+  val budget = imageCheckBudget()
+  if (budget != 1u32) { return budget }
+  val failure = imageCheckFailure()
+  if (failure != 1u32) { return failure }
+  val restoredReady = imageCheckRestore(true)
+  if (restoredReady != 1u32) { return restoredReady }
+  val restoredLoading = imageCheckRestore(false)
+  if (restoredLoading != 1u32) { return restoredLoading }
+  val sameHost = imageCheckSameHost()
+  if (sameHost != 1u32) { return sameHost }
+  val requestIds = imageCheckRequestIds()
+  if (requestIds != 1u32) { return requestIds }
+  val twoKeys = imageCheckTwoKeys()
+  if (twoKeys != 1u32) { return twoKeys }
+  val a11y = imageCheckA11y()
+  if (a11y != 1u32) { return a11y }
+  val hashes = imageCheckHashes()
+  if (hashes != 1u32) { return hashes }
+  val fit = imageCheckFit()
+  if (fit != 1u32) { return fit }
+  val noBitmap = imageCheckNoBitmap()
+  if (noBitmap != 1u32) { return noBitmap }
+  val rtl = imageCheckRtlAlign()
+  if (rtl != 1u32) { return rtl }
+  0u32
+}

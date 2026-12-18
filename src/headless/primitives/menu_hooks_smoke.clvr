@@ -1,0 +1,428 @@
+package cuju
+
+import self.core.*
+
+// Smoke for type-ahead and the context-menu request.
+
+private fun hlLabels(first: String, second: String, third: String, fourth: String): Buf<String> {
+  var output = Buf<String>()
+  output.push(first)
+  output.push(second)
+  output.push(third)
+  output.push(fourth)
+  output
+}
+
+private fun hlSmokeTypeAheadFind(): U32 {
+  val labels = hlLabels("Save", "Open", "sort", "Élan")
+  if (typeAheadFind(labels, "s", INDEX_NONE) != 0u32) { return 1u32 }
+  if (typeAheadFind(labels, "S", 0u32) != 2u32) { return 2u32 }
+  if (typeAheadFind(labels, "ss", 2u32) != 0u32) { return 3u32 }
+  if (typeAheadFind(labels, "sa", 0u32) != 0u32) { return 4u32 }
+  if (typeAheadFind(labels, "so", 0u32) != 2u32) { return 5u32 }
+  if (typeAheadFind(labels, "é", 1u32) != 3u32) { return 6u32 }
+  if (typeAheadFind(labels, "x", 1u32) != INDEX_NONE) { return 7u32 }
+  if (typeAheadFind(labels, "", 1u32) != INDEX_NONE) { return 8u32 }
+  if (typeAheadFind(hlLabels("", "", "", ""), "a", 0u32) != INDEX_NONE) { return 9u32 }
+  if (typeAheadFind(Buf<String>(), "a", 0u32) != INDEX_NONE) { return 10u32 }
+  val chinese = hlLabels("打开", "保存", "打印", "全选")
+  if (typeAheadFind(chinese, "打", INDEX_NONE) != 0u32) { return 11u32 }
+  if (typeAheadFind(chinese, "打", 0u32) != 2u32) { return 12u32 }
+  if (typeAheadFind(chinese, "打打", 2u32) != 0u32) { return 13u32 }
+  if (typeAheadFind(chinese, "打印", 0u32) != 2u32) { return 14u32 }
+  if (typeAheadFind(chinese, "保存为", 0u32) != INDEX_NONE) { return 15u32 }
+  1u32
+}
+
+private fun hlSmokeTypeAheadQuery(): U32 {
+  var state = typeAheadType(typeAheadStart(), "n", 100u64)
+  state = typeAheadType(state, "e", 1000u64)
+  state = typeAheadType(state, " ", 0u64)
+  if (state.query.share() != "ne " || state.lastMilliseconds != 1000u64) { return 2u32 }
+  state = typeAheadType(state, "w", 2000u64)
+  if (state.query.share() != "w") { return 3u32 }
+  if (typeAheadType(typeAheadStart(), " ", 100u64).query.len != 0u64) { return 4u32 }
+  1u32
+}
+
+private data HlMenuHooks(
+  val typed: String?,
+  val context: Point?,
+  val area: U64,
+  val inside: U64,
+  val keyLeft: Bool
+)
+
+// A focusable child in an area with a context menu, optionally covered by a popup.
+private fun hlMenuHooksStep(
+  runtime: &mut UiRuntime,
+  events: &Bytes,
+  covered: Bool = false,
+  reset: Bool = false
+): HlMenuHooks {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var typed: String? = null
+  var context: Point? = null
+  var areaId = 0u64
+  var insideId = 0u64
+  var keyLeft = false
+  val _ = uiStepFast(
+    runtime,
+    events,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    areaId = childId("area")
+    column(Some(Style(id = "area", width = 200.0f32, height = 100.0f32))) {
+      val inside = headlessClickable("inside", Rect(40.0f32, 40.0f32, 60.0f32, 20.0f32))
+      insideId = inside.nodeId
+    }
+    typed = headlessTypeAhead(areaId)
+    if (reset) { headlessTypeAheadReset(areaId) }
+    context = headlessContextTrigger(areaId)
+    keyLeft = !st.keyConsumed
+    if (covered) {
+      val _ = headlessOverlayScope(
+        "cover",
+        true,
+        Rect(0.0f32, 0.0f32, 10.0f32, 10.0f32),
+        300.0f32,
+        300.0f32
+      ) {}
+    }
+  }
+  HlMenuHooks(typed, context, areaId, insideId, keyLeft)
+}
+
+private fun hlKeyEvent(code: U32, modifiers: U32 = 0u32): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, InputEvent.KeyDown(code, modifiers, 0u32))
+  output
+}
+
+private fun hlTypeEvent(code: U32, text: String, modifiers: U32 = 0u32): Bytes {
+  var output = hlKeyEvent(code, modifiers)
+  encodeInputEvent(output, InputEvent.TextInput(text.utf8))
+  output
+}
+
+private fun hlRightPress(point: Point): Bytes {
+  var output = Bytes()
+  encodeInputEvent(output, InputEvent.PointerMove(point.x, point.y, 0u32))
+  encodeInputEvent(
+    output,
+    InputEvent.PointerDown(point.x, point.y, PointerButton.Secondary, 1u32, 0u32)
+  )
+  output
+}
+
+private fun hlSmokeNodeRect(runtime: &UiRuntime, id: U64): Rect? {
+  val index = arenaFindByNodeId(runtime.prevArena, id)
+  val node = runtime.prevArena.nodes.get(index.toU64()) ?: return null
+  Some(uiNodeBounds(node))
+}
+
+private fun hlSmokeRuntime(): UiRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+
+private fun hlSmokeTypeAheadHook(): U32 {
+  var runtime = hlSmokeRuntime()
+  val _ = hlMenuHooksStep(runtime, Bytes())
+  val shortcut = hlMenuHooksStep(runtime, hlTypeEvent(110u32, "n", MOD_CONTROL))
+  if (shortcut.typed.share() != null) { return 2u32 }
+  val blank = hlMenuHooksStep(runtime, hlTypeEvent(KEY_SPACE, " "))
+  if (blank.typed.share() != null || !blank.keyLeft) { return 3u32 }
+  val first = hlMenuHooksStep(runtime, hlTypeEvent(110u32, "n"))
+  if ((first.typed.share() ?: "") != "n") { return 4u32 }
+  val second = hlMenuHooksStep(runtime, hlTypeEvent(KEY_SPACE, " "))
+  if ((second.typed.share() ?: "") != "n " || second.keyLeft) { return 5u32 }
+  val enter = hlMenuHooksStep(runtime, hlTypeEvent(KEY_ENTER, "\r"))
+  if (enter.typed.share() != null) { return 6u32 }
+  1u32
+}
+
+// Committed CJK text joins the query like any other; a reset starts over at once.
+private fun hlSmokeTypeAheadReset(): U32 {
+  var runtime = hlSmokeRuntime()
+  val first = hlMenuHooksStep(runtime, hlTypeEvent(0u32, "打"))
+  if ((first.typed.share() ?: "") != "打") { return 2u32 }
+  val second = hlMenuHooksStep(runtime, hlTypeEvent(0u32, "印机"))
+  if ((second.typed.share() ?: "") != "打印机") { return 3u32 }
+  val _ = hlMenuHooksStep(runtime, Bytes(), reset = true)
+  val fresh = hlMenuHooksStep(runtime, hlTypeEvent(0u32, "保"))
+  if ((fresh.typed.share() ?: "") != "保") { return 4u32 }
+  1u32
+}
+
+private fun hlSmokeContextTrigger(): U32 {
+  var runtime = hlSmokeRuntime()
+  val initialFrame = hlMenuHooksStep(runtime, Bytes())
+  val area = hlSmokeNodeRect(runtime, initialFrame.area) ?: return 2u32
+  val inside = hlSmokeNodeRect(runtime, initialFrame.inside) ?: return 3u32
+  val point = Point(inside.x + 3.0f32, inside.y + 3.0f32)
+  val press = hlMenuHooksStep(runtime, hlRightPress(point)).context ?: return 4u32
+  if (press.x != point.x || press.y != point.y) { return 5u32 }
+  val beyond = Point(area.x + area.width + 20.0f32, area.y + 3.0f32)
+  if (hlMenuHooksStep(runtime, hlRightPress(beyond)).context != null) { return 6u32 }
+
+  var bare = hlSmokeRuntime()
+  { val _ = hlMenuHooksStep(bare, Bytes()) }
+  if (hlMenuHooksStep(bare, hlKeyEvent(KEY_CONTEXT_MENU)).context != null) { return 7u32 }
+  { val _ = hlMenuHooksStep(bare, hlKeyEvent(KEY_TAB)) }
+  if (bare.focusedId != initialFrame.inside) { return 8u32 }
+  if (hlMenuHooksStep(bare, hlKeyEvent(KEY_F10)).context != null) { return 9u32 }
+  val shifted = hlMenuHooksStep(bare, hlKeyEvent(KEY_F10, MOD_SHIFT))
+  val key = shifted.context ?: return 10u32
+  if (!rectContains(inside, key.x, key.y - 1.0f32) || shifted.keyLeft) { return 11u32 }
+  if (hlMenuHooksStep(bare, hlKeyEvent(KEY_CONTEXT_MENU)).context == null) { return 13u32 }
+  val held = [MOD_CONTROL, MOD_ALT, MOD_META]
+  for (i in 0u64 until 3u64) {
+    val menu = hlMenuHooksStep(bare, hlKeyEvent(KEY_CONTEXT_MENU, held[i]))
+    val functionKey = hlMenuHooksStep(bare, hlKeyEvent(KEY_F10, MOD_SHIFT | held[i]))
+    if (menu.context != null || functionKey.context != null) { return 14u32 }
+  }
+
+  var under = hlSmokeRuntime()
+  { val _ = hlMenuHooksStep(under, Bytes(), covered = true) }
+  if (hlMenuHooksStep(under, hlRightPress(point), covered = true).context != null) { return 12u32 }
+  1u32
+}
+
+private data HlNested(val inner: Bool, val outer: Bool, val keyLeft: Bool)
+
+private fun hlNestedLeaf(inInner: Bool): Rect =
+  Rect(40.0f32, if (inInner) { 40.0f32 } else { 150.0f32 }, 60.0f32, 20.0f32)
+
+// What a nested step does besides running both areas: `innerAsks` gives the inner one its menu, `menu` shows a
+// popup beside both, and `focus` takes the focus.
+private data HlNestedOpts(
+  val outerFirst: Bool,
+  val innerAsks: Bool = true,
+  val menu: Bool = false,
+  val focus: U64 = 0u64
+)
+
+// A context area in a memo in another context area, each with a focusable leaf.
+private fun hlNestedStep(runtime: &mut UiRuntime, events: &Bytes, options: HlNestedOpts): HlNested {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var inner = false
+  var outer = false
+  var keyLeft = false
+  val _ = uiStepFast(
+    runtime,
+    events,
+    RenderMode.GpuScene.discriminant,
+    sceneBytes,
+    paintBytes,
+    commandBytes,
+    a11yBytes
+  ) {
+    requestFocus(options.focus)
+    val outerId = childId("outer")
+    column(Some(Style(id = "outer", width = 300.0f32, height = 200.0f32))) {
+      { val _ = headlessClickable("out", hlNestedLeaf(false)) }
+      if (options.outerFirst) { outer = headlessContextTrigger(outerId) != null }
+      val anchor = Rect(500.0f32, 300.0f32, 1.0f32, 1.0f32)
+      { val _ = headlessOverlayScope("menu", options.menu, anchor, 80.0f32, 40.0f32) {} }
+      memo("memo", true, if (options.innerAsks) { 1u64 } else { 2u64 }) {
+        val innerId = childId("inner")
+        column(Some(Style(id = "inner", width = 200.0f32, height = 100.0f32))) {
+          val _ = headlessClickable("in", hlNestedLeaf(true))
+        }
+        if (options.innerAsks) { inner = headlessContextTrigger(innerId) != null }
+      }
+    }
+    if (!options.outerFirst) { outer = headlessContextTrigger(outerId) != null }
+    keyLeft = !st.keyConsumed
+  }
+  HlNested(inner, outer, keyLeft)
+}
+
+private fun hlNestedLeafId(runtime: &UiRuntime, inInner: Bool): U64 {
+  val bounds = hlNestedLeaf(inInner)
+  val hit = arenaHitTestInteractive(runtime.prevArena, bounds.x + 5.0f32, bounds.y + 5.0f32)
+  val node = runtime.prevArena.nodes.get(hit.toU64())
+  if (node == null) { 0u64 } else { node.nodeId }
+}
+
+private enum HlAsk { RightClick, ShiftF10, MenuKey, Assistive }
+
+// Asks for a context menu by pointer beside the leaf of one of the areas, else on that leaf.
+private fun hlNestedAsk(
+  runtime: &mut UiRuntime,
+  ask: HlAsk,
+  inInner: Bool,
+  options: HlNestedOpts
+): HlNested {
+  val bounds = hlNestedLeaf(inInner)
+  val leafId = hlNestedLeafId(runtime, inInner)
+  var events = Bytes()
+  when (ask) {
+    HlAsk.RightClick -> { events = hlRightPress(Point(bounds.x - 20.0f32, bounds.y + 5.0f32)) }
+    HlAsk.ShiftF10 -> { events = hlKeyEvent(KEY_F10, MOD_SHIFT) }
+    HlAsk.MenuKey -> { events = hlKeyEvent(KEY_CONTEXT_MENU) }
+    HlAsk.Assistive -> { events = hlShowContextMenu(leafId) }
+  }
+  if (ask == HlAsk.ShiftF10 || ask == HlAsk.MenuKey) {
+    val _ = hlNestedStep(runtime, Bytes(), options.copy(focus = leafId))
+  }
+  hlNestedStep(runtime, events, options)
+}
+
+private fun hlShowContextMenu(id: U64): Bytes {
+  var output = Bytes()
+  val noValue = Bytes()
+  encodeInputEvent(output, InputEvent.A11yAction(id, A11yAction.ShowContextMenu, noValue))
+  output
+}
+
+// Of nested areas only the innermost opens its menu, whichever calls first.
+private fun hlSmokeNestedAsk(ask: HlAsk, options: HlNestedOpts): U32 {
+  var runtime = hlSmokeRuntime()
+  for (_ in 0u32 until 2u32) {
+    val idle = hlNestedStep(runtime, Bytes(), options)
+    if (idle.inner || idle.outer) { return 2u32 }
+  }
+  val inside = hlNestedAsk(runtime, ask, true, options)
+  if (!inside.inner || inside.outer) { return 3u32 }
+  val around = hlNestedAsk(runtime, ask, false, options)
+  if (around.inner || !around.outer) { return 4u32 }
+
+  // An inner area that stops asking for its menu leaves requests to the outer one.
+  val plain = options.copy(innerAsks = false)
+  val _ = hlNestedStep(runtime, Bytes(), plain)
+  if (!hlNestedAsk(runtime, ask, true, plain).outer) { return 5u32 }
+  1u32
+}
+
+private fun hlSmokeContextNested(outerFirst: Bool): U32 {
+  val options = HlNestedOpts(outerFirst)
+  val asks = [HlAsk.RightClick, HlAsk.ShiftF10, HlAsk.MenuKey, HlAsk.Assistive]
+  for (i in 0u64 until 4u64) {
+    val result = hlSmokeNestedAsk(asks[i], options)
+    if (result != 1u32) { return result }
+  }
+
+  // The right click that closes an open menu goes to the innermost area all the same.
+  var runtime = hlSmokeRuntime()
+  val open = options.copy(menu = true)
+  for (_ in 0u32 until 2u32) {
+    val _ = hlNestedStep(runtime, Bytes(), open)
+  }
+  val away = hlNestedAsk(runtime, HlAsk.RightClick, true, open)
+  if (!away.inner || away.outer) { return 6u32 }
+
+  // An assistive request leaves a key in the same frame alone.
+  var both = hlSmokeRuntime()
+  val _ = hlNestedStep(both, Bytes(), options)
+  var asked = hlShowContextMenu(hlNestedLeafId(both, true))
+  asked.append(hlKeyEvent(KEY_ENTER))
+  val mixed = hlNestedStep(both, asked, options)
+  if (!mixed.inner || !mixed.keyLeft) { return 7u32 }
+  1u32
+}
+
+// A press on the point an overlay is anchored to leaves it open, also where it opens above the point. An overlay
+// that closes asks for another frame.
+private fun hlSmokePointAnchor(): U32 {
+  var runtime = hlSmokeRuntime()
+  var press = Bytes()
+  encodeInputEvent(press, InputEvent.PointerMove(400.0f32, 590.0f32, 0u32))
+  encodeInputEvent(
+    press,
+    InputEvent.PointerDown(400.0f32, 590.0f32, PointerButton.Secondary, 1u32, 0u32)
+  )
+  for (frame in 0u32 until 4u32) {
+    var sceneBytes = Bytes()
+    var paintBytes = Bytes()
+    var commandBytes = Bytes()
+    var a11yBytes = Bytes()
+    val events = if (frame == 2u32) { press.share() } else { Bytes() }
+    val x = if (frame < 2u32) { 100.0f32 } else { 400.0f32 }
+    var isOpen = false
+    val frameResult = uiStepFast(
+      runtime,
+      events,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      commandBytes,
+      a11yBytes
+    ) {
+      val anchor = Rect(x, 590.0f32, 0.0f32, 0.0f32)
+      isOpen = headlessOverlayScope("ov", frame < 3u32, anchor, 80.0f32, 40.0f32) {}.isOpen
+    }
+    if (isOpen != (frame < 3u32)) { return 2u32 }
+    if ((frameResult.header.nextFrameDelayMs == 0u64) != (frame == 3u32)) { return 3u32 }
+  }
+  1u32
+}
+
+private fun hlSmokePointerInside(): U32 {
+  var runtime = hlSmokeRuntime()
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var commandBytes = Bytes()
+  var a11yBytes = Bytes()
+  var press = Bytes()
+  encodeInputEvent(press, InputEvent.PointerMove(700.0f32, 500.0f32, 0u32))
+  encodeInputEvent(
+    press,
+    InputEvent.PointerDown(700.0f32, 500.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  var dismissed = false
+  for (frame in 0u32 until 3u32) {
+    val events = if (frame == 0u32) { Bytes() } else { press.share() }
+    val _ = uiStepFast(
+      runtime,
+      events,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      commandBytes,
+      a11yBytes
+    ) {
+      val overlay = headlessOverlayScope(
+        "ov",
+        true,
+        Rect(20.0f32, 20.0f32, 10.0f32, 10.0f32),
+        80.0f32,
+        40.0f32,
+        pointerInside = frame < 2u32
+      ) {}
+      dismissed = overlay.dismissed
+    }
+    if (dismissed != (frame == 2u32)) { return 2u32 +% frame }
+  }
+  1u32
+}
+
+internal fun hlSmokeMenuHooks(): U32 {
+  val find = hlSmokeTypeAheadFind()
+  if (find != 1u32) { return 160u32 +% find }
+  val query = hlSmokeTypeAheadQuery()
+  if (query != 1u32) { return 170u32 +% query }
+  val typing = hlSmokeTypeAheadHook()
+  if (typing != 1u32) { return 180u32 +% typing }
+  val context = hlSmokeContextTrigger()
+  if (context != 1u32) { return 190u32 +% context }
+  val pointer = hlSmokePointerInside()
+  if (pointer != 1u32) { return 210u32 +% pointer }
+  val reset = hlSmokeTypeAheadReset()
+  if (reset != 1u32) { return 220u32 +% reset }
+  val nested = hlSmokeContextNested(false)
+  if (nested != 1u32) { return 230u32 +% nested }
+  val point = hlSmokePointAnchor()
+  if (point != 1u32) { return 240u32 +% point }
+  val outerFirst = hlSmokeContextNested(true)
+  if (outerFirst != 1u32) { return 250u32 +% outerFirst }
+  1u32
+}

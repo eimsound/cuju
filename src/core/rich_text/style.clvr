@@ -1,0 +1,80 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.ui.*
+
+// Theme colours resolved for rich text painting.
+
+internal data RtThemeColors(
+  val textPrimary: U32,
+  val linkDefault: U32,
+  val linkHover: U32,
+  val linkPressed: U32,
+  val codeBackground: U32,
+  val codeForeground: U32,
+  val selectionBackground: U32,
+  val focusRing: U32,
+  val objectBackground: U32,
+  val objectBorder: U32,
+  val isHighContrast: Bool
+)
+
+internal fun rtResolveThemeColors(ui: &Ui, textColor: U32, linkColor: U32): RtThemeColors {
+  val mode = ui.st.themeMode
+  val rawAccent = ui.st.accentRgba8
+  val accent = when (mode) {
+    ThemeMode.HighContrast -> 0x8ee3_f0ffu32
+    ThemeMode.Dark -> if (rgbaA(rawAccent) != 0u8) { rawAccent } else { 0x4cc2_ffffu32 }
+    ThemeMode.Light -> if (rgbaA(rawAccent) != 0u8) { rawAccent } else { 0x0067_c0ffu32 }
+  }
+  val defaultText = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xffff_ffffu32
+    ThemeMode.Light -> 0x0000_00e4u32
+  }
+  val defaultCodeBackground = when (mode) {
+    ThemeMode.HighContrast -> 0x3030_30ffu32
+    ThemeMode.Dark -> 0xffff_ff18u32
+    ThemeMode.Light -> 0x0000_0012u32
+  }
+  val defaultCodeForeground = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xe6e6_e6ffu32
+    ThemeMode.Light -> 0x1a1a_1affu32
+  }
+  val defaultObjectBackground = when (mode) {
+    ThemeMode.HighContrast -> 0x263b_50ffu32
+    ThemeMode.Dark -> 0xffff_ff14u32
+    ThemeMode.Light -> 0x0000_000du32
+  }
+  val defaultObjectBorder = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xffff_ff2au32
+    ThemeMode.Light -> 0x0000_0024u32
+  }
+  val effectiveLink = if (linkColor != 0u32) { linkColor } else { accent }
+  val defaultFocus = when (mode) {
+    ThemeMode.HighContrast -> 0xffff_ffffu32
+    ThemeMode.Dark -> 0xffff_ffffu32
+    ThemeMode.Light -> 0x0000_00e4u32
+  }
+  RtThemeColors(
+    textPrimary = if (textColor != 0u32) { textColor } else { defaultText },
+    linkDefault = effectiveLink,
+    linkHover = rgbaWithAlpha(effectiveLink, 0xe6u8),
+    linkPressed = rgbaWithAlpha(effectiveLink, 0xb8u8),
+    codeBackground = defaultCodeBackground,
+    codeForeground = defaultCodeForeground,
+    selectionBackground = rgbaWithAlpha(accent, 0x55u8),
+    focusRing = defaultFocus,
+    objectBackground = defaultObjectBackground,
+    objectBorder = defaultObjectBorder,
+    isHighContrast = mode == ThemeMode.HighContrast
+  )
+}
+
+internal fun rtScaleAlpha(rgba8: U32, opacity: F32): U32 {
+  val baseAlpha = rgbaA(rgba8).toF32()
+  val scaled = clampF32(f32Round(baseAlpha * clampF32(opacity, 0.0f32, 1.0f32)), 0.0f32, 255.0f32)
+  rgbaWithAlpha(rgba8, scaled.truncU32().truncU8())
+}

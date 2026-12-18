@@ -1,0 +1,165 @@
+package cuju
+
+import self.core.*
+import self.headless.*
+
+// Images, SVG paths and the built-in icon set.
+
+@derive(Eq, Show)
+enum BasicIcon: U32 {
+  Check = 1,
+  Close = 2,
+  ChevronDown = 3,
+  Plus = 4,
+  Search = 5
+}
+
+private fun ctrlIconSvg(iconKind: BasicIcon): String =
+  when (iconKind) {
+    BasicIcon.Check -> "M3 8 L7 12 L13 4"
+    BasicIcon.Close -> "M4 4 L12 12 M12 4 L4 12"
+    BasicIcon.ChevronDown -> "M4 6 L8 10 L12 6"
+    BasicIcon.Plus -> "M8 3 L8 13 M3 8 L13 8"
+    BasicIcon.Search -> "M7 3 A4 4 0 1 0 7 11 A4 4 0 1 0 7 3 M10 10 L14 14"
+  }
+
+private fun ctrlIconTriangles(width: F32, height: F32): Buf<PathVertexCmd> {
+  var vertices = Buf<PathVertexCmd>()
+  val centerX = width * 0.5f32
+  val centerY = height * 0.5f32
+  val radius = f32Min(width, height) * 0.35f32
+  vertices.push(PathVertexCmd(f32ToBits(centerX), f32ToBits(centerY - radius), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(centerX + radius), f32ToBits(centerY + radius), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(centerX - radius), f32ToBits(centerY + radius), 0u32, 0u32))
+  vertices
+}
+
+private fun imagePropsHash(
+  nodeId: U64,
+  source: &ImageSource,
+  fit: ImageFit,
+  alignX: F32,
+  alignY: F32
+): U64 {
+  val picture =
+    ctrlHashU32x3(nodeId, source.status.discriminant, source.bitmapId, f32ToBits(source.size.width))
+  val placed = ctrlHashU32x3(
+    picture,
+    f32ToBits(source.size.height),
+    fit.discriminant.toU32(),
+    f32ToBits(alignX)
+  )
+  ctrlHash2(placed, f32ToBits(alignY).toU64())
+}
+
+impl Ui {
+  /// Draws an image from `loadImage` scaled by `fit`, or keeps the box empty until it is ready.
+  /// Alignment runs from 0 (leading, top) to 1 (trailing, bottom). `alternativeText` describes the
+  /// picture to assistive technology, also while it is loading or after it failed; leave it empty
+  /// for decoration.
+  fun image(
+    &mut this,
+    id: String,
+    source: &ImageSource,
+    width: F32,
+    height: F32,
+    fit: ImageFit,
+    alignX: F32 = 0.5f32,
+    alignY: F32 = 0.5f32,
+    radius: F32 = 0.0f32,
+    tintRgba8: U32 = 0xffff_ffffu32,
+    nearest: Bool = false,
+    alternativeText: String = ""
+  ) {
+    val nodeId = childId(id)
+    val bounds = allocRect(f32Max(1.0f32, width), f32Max(1.0f32, height))
+    val physicalX = if (this.st.isRtl) { 1.0f32 - alignX } else { alignX }
+    val placement = imagePlacement(bounds, source.size, fit, physicalX, alignY)
+    val bitmapId = source.bitmapId
+
+    val propertiesHash = imagePropsHash(nodeId, source, fit, physicalX, alignY)
+    val nearestBit = if (nearest) { 1u32 } else { 0u32 }
+    val appearanceHash = ctrlHashU32x3(0u64, tintRgba8, f32ToBits(radius), nearestBit)
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    if (source.status == ImageStatus.Ready && bitmapId != 0u32 && placement.source.width > 0.0f32) {
+      paintImage(bitmapId, placement.source, placement.destination, radius, tintRgba8, nearest)
+    }
+    if (opened) { endPaintNode() }
+    val finalSpan = endSceneSpan(spanStart)
+    markFullRebuild()
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, finalSpan)
+
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Image,
+      NODE_FLAG_VISIBLE,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      NODE_NONE
+    )
+    recordChildMeta(arenaIndex, finalSpan)
+    if (alternativeText.len > 0u64) {
+      pushA11yNode(nodeId, A11yRole.Image, 0u32, bounds, alternativeText, "")
+    }
+  }
+
+  fun svgView(
+    &mut this,
+    id: String,
+    pathId: U32,
+    svgData: String,
+    width: F32,
+    height: F32,
+    colorRgba8: U32 = 0u32,
+    isStroke: Bool = false,
+    strokeWidth: F32 = 1.5f32,
+    alternativeText: String = ""
+  ) {
+    val nodeId = childId(id)
+    val effectiveWidth = f32Max(1.0f32, width)
+    val effectiveHeight = f32Max(1.0f32, height)
+    val bounds = allocRect(effectiveWidth, effectiveHeight)
+    val palette = theme()
+    val color = if (colorRgba8 != 0u32) { colorRgba8 } else { palette.textPrimary }
+    val viewbox = Rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+    val vertices = ctrlIconTriangles(effectiveWidth, effectiveHeight)
+    val svgBytes = svgData.utf8
+
+    val propertiesHash = ctrlHash2(nodeId, pathId.toU64())
+    val appearanceHash = color.toU64()
+
+    val spanStart = beginSceneSpan()
+    val opened = beginPaintNode(nodeId, bounds, id.utf8)
+    paintVectorPath(pathId, viewbox, svgBytes, bounds, isStroke, strokeWidth, color, vertices)
+    if (opened) { endPaintNode() }
+    val finalSpan = endSceneSpan(spanStart)
+    markFullRebuild()
+    recordMemoEntry(nodeId, propertiesHash, appearanceHash, bounds, finalSpan)
+
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Path,
+      NODE_FLAG_VISIBLE,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      NODE_NONE
+    )
+    recordChildMeta(arenaIndex, finalSpan)
+    pushA11yNode(nodeId, A11yRole.Image, 0u32, bounds, alternativeText, "")
+  }
+
+  fun icon(
+    &mut this,
+    id: String,
+    iconKind: BasicIcon,
+    size: F32 = 16.0f32,
+    colorRgba8: U32 = 0u32
+  ) {
+    val svg = ctrlIconSvg(iconKind)
+    svgView(id, iconKind.discriminant, svg, size, size, colorRgba8, true, 1.5f32, "icon")
+  }
+}

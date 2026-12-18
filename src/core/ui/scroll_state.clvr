@@ -1,0 +1,271 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+
+// What a scroll view remembers between frames, keyboard-scroll eligibility queries, and scrolling from code.
+
+/// Axes a scroll view scrolls along.
+@derive(Eq, Show)
+enum ScrollAxes: U8 {
+  Vertical = 0,
+  Horizontal = 1,
+  Both = 2
+}
+
+/// Offset of a scroll view in logical px. `x` is measured from the start edge, so it mirrors right to left.
+data ScrollPosition(val x: F32, val y: F32, val maxX: F32, val maxY: F32)
+
+const SCROLL_ANIM_MS: U64 = 250u64
+
+private const SCROLL_MOTION_SALT: U64 = 0x5356_4d4f_0000_0001u64
+
+// `startMs` of a scroll past the known content, which waits one frame for the content to be measured.
+private const SCROLL_SETTLING: U64 = 0xffff_ffff_ffff_ffffu64
+
+// Offset, content size and viewport of a scroll view.
+internal data ScrollState(
+  val offset: Point,
+  val content: Size,
+  val viewport: Size
+)
+
+internal fun scrollLimit(state: &ScrollState): Point =
+  Point(
+    f32Max(0.0f32, state.content.width - state.viewport.width),
+    f32Max(0.0f32, state.content.height - state.viewport.height)
+  )
+
+internal fun clampToScrollLimit(state: &ScrollState, offset: Point): Point {
+  val limit = scrollLimit(state)
+  Point(clampF32(offset.x, 0.0f32, limit.x), clampF32(offset.y, 0.0f32, limit.y))
+}
+
+internal fun samePoint(first: Point, second: Point): Bool =
+  first.x == second.x && first.y == second.y
+
+// State saved last frame; null before the first one or when it is damaged.
+internal fun savedScrollState(ui: &Ui, nodeId: U64): ScrollState? {
+  val record = slotTableGet(ui.slotTable, nodeId)
+  if (record == null || record.kindTag != SlotKind.Scroll) { return null }
+  val y = readF32Bits(record.payload, 0u64) ?: return null
+  val contentHeight = readF32Bits(record.payload, 4u64) ?: return null
+  val x = readF32Bits(record.payload, 8u64) ?: return null
+  val contentWidth = readF32Bits(record.payload, 12u64) ?: return null
+  val viewportWidth = readF32Bits(record.payload, 16u64) ?: return null
+  val viewportHeight = readF32Bits(record.payload, 20u64) ?: return null
+  val finite = f32IsFinite(x) && f32IsFinite(y) && f32IsFinite(contentWidth) &&
+    f32IsFinite(contentHeight) && f32IsFinite(viewportWidth) && f32IsFinite(viewportHeight)
+  if (!finite) { return null }
+  Some(
+    ScrollState(
+      Point(x, y),
+      Size(contentWidth, contentHeight),
+      Size(viewportWidth, viewportHeight)
+    )
+  )
+}
+
+internal fun saveScrollState(ui: &mut Ui, nodeId: U64, state: &ScrollState) {
+  var payload = Bytes.withCapacity(24u64)
+  writeF32Bits(payload, state.offset.y)
+  writeF32Bits(payload, state.content.height)
+  writeF32Bits(payload, state.offset.x)
+  writeF32Bits(payload, state.content.width)
+  writeF32Bits(payload, state.viewport.width)
+  writeF32Bits(payload, state.viewport.height)
+  ui.putSlot(nodeId, SlotKind.Scroll, payload)
+}
+
+// Keyboard-scroll eligibility queries shared between `core.ui` memo invalidation and `core.ui.container`.
+internal fun isScrollKey(key: U32): Bool =
+  key == KEY_ARROW_UP || key == KEY_ARROW_DOWN || key == KEY_ARROW_LEFT ||
+  key == KEY_ARROW_RIGHT || key == KEY_PAGE_UP || key == KEY_PAGE_DOWN || key == KEY_HOME ||
+  key == KEY_END || key == KEY_SPACE
+
+// Text fields and sliders keep the keys they do not react to as well.
+internal fun focusKeepsKeys(a11y: &A11yTree, focusedId: U64): Bool {
+  val index = a11yFindNode(a11y, focusedId)
+  if (index == NODE_NONE) { return false }
+  when (a11y.nodes[index.toU64()].role) {
+    A11yRole.TextInput, A11yRole.MultilineTextInput, A11yRole.PasswordInput,
+    A11yRole.Slider -> true
+    else -> false
+  }
+}
+
+// Whether some scroll view contains the node at `index` of `arena`.
+internal fun hasScrollViewAround(ui: &Ui, arena: &UiArena, index: U32): Bool {
+  var current = index
+  var steps = arena.nodes[index.toU64()].depth
+  while (current != NODE_NONE) decreases (steps) {
+    val node = arena.nodes[current.toU64()]
+    if (node.kind == NodeKind.Scroll && savedScrollState(ui, node.nodeId) != null) { return true }
+    if (steps == 0u32) { break }
+    current = node.parent
+    steps = steps -% 1u32
+  }
+  false
+}
+
+// Whether the pressed key may scroll a scroll view that the focus is not in.
+internal fun keyMayScroll(ui: &Ui): Bool {
+  if (
+    !ui.input.keyDown || ui.st.keyConsumed || !ui.st.windowFocused ||
+      !isScrollKey(ui.input.keyDownCode)
+  ) {
+    return false
+  }
+  val index = arenaFindByNodeId(ui.previousArena, ui.st.focusedId)
+  index == NODE_NONE ||
+    (!focusKeepsKeys(ui.previousA11y, ui.st.focusedId) &&
+        !hasScrollViewAround(ui, ui.previousArena, index))
+}
+
+// A scroll asked for from code or the keyboard. `startMilliseconds` is 0 until a smooth one started.
+private data ScrollMotion(
+  val smooth: Bool,
+  val target: Point,
+  val origin: Point,
+  val startMilliseconds: U64
+)
+
+private fun motionSlot(nodeId: U64): U64 = widgetIdMixU64(nodeId, SCROLL_MOTION_SALT)
+
+private fun readMotion(ui: &Ui, nodeId: U64): ScrollMotion? {
+  val record = slotTableGet(ui.slotTable, motionSlot(nodeId))
+  if (record == null || record.kindTag != SlotKind.Anim) { return null }
+  val smooth = readU8(record.payload, 0u64) ?: return null
+  val targetX = readF32Bits(record.payload, 1u64) ?: return null
+  val targetY = readF32Bits(record.payload, 5u64) ?: return null
+  val originX = readF32Bits(record.payload, 9u64) ?: return null
+  val originY = readF32Bits(record.payload, 13u64) ?: return null
+  val startMilliseconds = readU64Le(record.payload, 17u64) ?: return null
+  Some(
+    ScrollMotion(
+      smooth != 0u8,
+      Point(targetX, targetY),
+      Point(originX, originY),
+      startMilliseconds
+    )
+  )
+}
+
+private fun writeMotion(ui: &mut Ui, nodeId: U64, motion: &ScrollMotion) {
+  var payload = Bytes.withCapacity(25u64)
+  writeU8(payload, if (motion.smooth) { 1u8 } else { 0u8 })
+  writeF32Bits(payload, motion.target.x)
+  writeF32Bits(payload, motion.target.y)
+  writeF32Bits(payload, motion.origin.x)
+  writeF32Bits(payload, motion.origin.y)
+  writeU64Le(payload, motion.startMilliseconds)
+  ui.putSlot(motionSlot(nodeId), SlotKind.Anim, payload)
+}
+
+internal fun cancelScrollMotion(ui: &mut Ui, nodeId: U64) {
+  val _ = slotTableRemove(ui.slotTable, motionSlot(nodeId))
+}
+
+private fun finishMotion(ui: &mut Ui, nodeId: U64, motion: &ScrollMotion, limit: Point) {
+  val reachable = motion.target.x <= limit.x && motion.target.y <= limit.y
+  if (reachable || motion.startMilliseconds == SCROLL_SETTLING) {
+    cancelScrollMotion(ui, nodeId)
+  } else {
+    // Content added this frame extends the limit only once it was measured.
+    writeMotion(ui, nodeId, motion.copy(smooth = false, startMilliseconds = SCROLL_SETTLING))
+    ui.requestAnimationFrame()
+  }
+}
+
+// Offset for this frame after following a scroll that is in progress.
+internal fun stepScrollMotion(ui: &mut Ui, nodeId: U64, state: &ScrollState): Point {
+  ui.recordTouchedSlot(motionSlot(nodeId))
+  val motion = readMotion(ui, nodeId) ?: return state.offset
+  val target = clampToScrollLimit(state, motion.target)
+  val now = ui.timestampMs()
+  val limit = scrollLimit(state)
+  if (!motion.smooth || ui.st.reducedMotion || now == 0u64) {
+    finishMotion(ui, nodeId, motion, limit)
+    return target
+  }
+  if (motion.startMilliseconds == 0u64) {
+    writeMotion(ui, nodeId, motion.copy(origin = state.offset, startMilliseconds = now))
+    ui.requestAnimationFrame()
+    return state.offset
+  }
+  if (samePoint(target, state.offset)) {
+    cancelScrollMotion(ui, nodeId)
+    return target
+  }
+  val elapsed = animElapsedMs(now, motion.startMilliseconds)
+  if (elapsed >= SCROLL_ANIM_MS) {
+    finishMotion(ui, nodeId, motion, limit)
+    return target
+  }
+  ui.touchSlot(motionSlot(nodeId))
+  ui.requestAnimationFrame()
+  ui.markChanged()
+  val t = evalEase(EaseCurve.FastOutSlowIn, elapsed.toF32() / SCROLL_ANIM_MS.toF32())
+  Point(f32Lerp(motion.origin.x, target.x, t), f32Lerp(motion.origin.y, target.y, t))
+}
+
+// Where the scroll view is heading: the end of a scroll in progress, else its saved offset.
+internal fun scrollDestination(ui: &Ui, nodeId: U64): Point {
+  val motion = readMotion(ui, nodeId)
+  val saved =
+    savedScrollState(ui, nodeId) ?:
+    return if (motion != null) { motion.target } else { pointZero() }
+  clampToScrollLimit(saved, if (motion != null) { motion.target } else { saved.offset })
+}
+
+impl Ui {
+  /// Offset of the scroll view `nodeId` and how far it goes, as of its last frame.
+  fun scrollPosition(&this, nodeId: U64): ScrollPosition {
+    val saved =
+      savedScrollState(this, nodeId) ?: return ScrollPosition(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    val limit = scrollLimit(saved)
+    ScrollPosition(saved.offset.x, saved.offset.y, limit.x, limit.y)
+  }
+
+  /// Size of what the scroll view `nodeId` holds, as of its last frame; null before the first one.
+  fun scrollContentSize(&this, nodeId: U64): Size? {
+    val saved = savedScrollState(this, nodeId) ?: return null
+    Some(saved.content)
+  }
+
+  /// Scrolls the scroll view `nodeId` (`childId` of its id, taken where it is placed) to an offset,
+  /// clamped to its content. An axis left null stays where it is. `smooth` animates the scroll unless
+  /// motion is reduced.
+  fun scrollTo(
+    &mut this,
+    nodeId: U64,
+    x: F32? = null,
+    y: F32? = null,
+    smooth: Bool = false
+  ) {
+    val origin = scrollDestination(this, nodeId)
+    val target = Point(scrollTarget(x, origin.x), scrollTarget(y, origin.y))
+    writeMotion(this, nodeId, ScrollMotion(smooth, target, origin, 0u64))
+    markChanged()
+    requestAnimationFrame()
+  }
+
+  /// Scrolls the scroll view `nodeId` by a distance, from where an unfinished scroll would end.
+  fun scrollBy(
+    &mut this,
+    nodeId: U64,
+    dx: F32 = 0.0f32,
+    dy: F32 = 0.0f32,
+    smooth: Bool = false
+  ) {
+    val origin = scrollDestination(this, nodeId)
+    scrollTo(nodeId, Some(origin.x + dx), Some(origin.y + dy), smooth)
+  }
+}
+
+private fun scrollTarget(wanted: F32?, current: F32): F32 {
+  val value = wanted ?: current
+  if (f32IsFinite(value)) { f32Max(0.0f32, value) } else { current }
+}

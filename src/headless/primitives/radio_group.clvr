@@ -1,0 +1,136 @@
+package cuju
+
+import self.core.*
+
+// Radio group: exclusive option selection and arrow-key movement.
+
+@noabort
+fun radioGroupSelect(
+  selectedIndex: U32,
+  targetIndex: U32,
+  count: U32,
+  disabled: Bool
+): U32 {
+  if (count == 0u32) { return INDEX_NONE }
+  val currentIndex = if (selectedIndex < count) { selectedIndex } else { INDEX_NONE }
+  if (disabled || targetIndex >= count) { return currentIndex }
+  targetIndex
+}
+
+@noabort
+fun radioGroupKeyStep(
+  selectedIndex: U32,
+  count: U32,
+  keyCode: U32,
+  isRtl: Bool = false
+): U32 {
+  if (count == 0u32) { return INDEX_NONE }
+  if (keyCode == KEY_HOME) {
+    0u32
+  } else if (keyCode == KEY_END) {
+    count -% 1u32
+  } else if (keyCode == KEY_ARROW_DOWN) {
+    rovingTabIndexStep(selectedIndex, count, 1i32, true)
+  } else if (keyCode == KEY_ARROW_UP) {
+    rovingTabIndexStep(selectedIndex, count, -1i32, true)
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    rovingTabIndexStep(selectedIndex, count, if (isRtl) { -1i32 } else { 1i32 }, true)
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    rovingTabIndexStep(selectedIndex, count, if (isRtl) { 1i32 } else { -1i32 }, true)
+  } else if (selectedIndex < count) {
+    selectedIndex
+  } else {
+    INDEX_NONE
+  }
+}
+
+// Step of `keyCode` along the options, or 0 when it moves no selection.
+@noabort
+private fun radioGroupKeyDir(keyCode: U32, isRtl: Bool): I32 {
+  val forward = if (isRtl) { KEY_ARROW_LEFT } else { KEY_ARROW_RIGHT }
+  val backward = if (isRtl) { KEY_ARROW_RIGHT } else { KEY_ARROW_LEFT }
+  if (keyCode == KEY_HOME || keyCode == KEY_ARROW_DOWN || keyCode == forward) {
+    1i32
+  } else if (keyCode == KEY_END || keyCode == KEY_ARROW_UP || keyCode == backward) {
+    -1i32
+  } else {
+    0i32
+  }
+}
+
+/// Option that an arrow key, Home or End moves to from `activeIndex`, wrapping around and passing over
+/// disabled options. `null` for any other key, or when every option is disabled.
+fun radioGroupKeyTarget(
+  enabled: &Buf<Bool>,
+  activeIndex: U32,
+  keyCode: U32,
+  isRtl: Bool = false
+): U32? {
+  val direction = radioGroupKeyDir(keyCode, isRtl)
+  if (direction == 0i32) { return null }
+  val count = enabled.len.truncU32()
+  // Stepping from no option at all lands on the first one, or going backwards on the last.
+  var index = if (keyCode == KEY_HOME || keyCode == KEY_END) { INDEX_NONE } else { activeIndex }
+  for (_ in 0u32 until count) {
+    index = rovingTabIndexStep(index, count, direction, true)
+    if (enabled.get(index.toU64()) ?: false) { return Some(index) }
+  }
+  null
+}
+
+law radioGroupSelect_bounds(selectedIndex: U32, target: U32, count: U32, disabled: Bool):
+  {
+    val result = radioGroupSelect(selectedIndex, target, count, disabled)
+    count == 0u32 || result == INDEX_NONE || result < count
+  }
+  proof by
+    simp
+    bv
+
+law radioGroupSelect_disabled_preserves(selectedIndex: U32, target: U32, count: U32):
+  selectedIndex >= count || radioGroupSelect(selectedIndex, target, count, true) == selectedIndex
+  proof by
+    simp
+    bv
+
+data HeadlessRadioOut(
+  val nodeId: U64,
+  val state: InteractionState,
+  val selectedIndex: U32,
+  val isSelected: Bool,
+  val changed: Bool
+)
+
+impl Ui {
+  fun headlessRadioOption(
+    &mut this,
+    id: String,
+    bounds: Rect,
+    groupSelected: U32,
+    optionIndex: U32,
+    optionCount: U32,
+    disabled: Bool = false,
+    a11yLabel: String = ""
+  ): HeadlessRadioOut {
+    val clickable = headlessClickable(id, bounds, disabled, A11yRole.RadioButton, a11yLabel.share())
+    var nextSelection = if (groupSelected < optionCount) { groupSelected } else { INDEX_NONE }
+    if (clickable.clicked && !disabled) {
+      nextSelection = radioGroupSelect(nextSelection, optionIndex, optionCount, disabled)
+    } else if (clickable.focused && !disabled && this.input.keyDown && !this.st.keyConsumed) {
+      val stepped =
+        radioGroupKeyStep(optionIndex, optionCount, this.input.keyDownCode, this.st.isRtl)
+      if (stepped != optionIndex && stepped < optionCount) {
+        nextSelection = radioGroupSelect(nextSelection, stepped, optionCount, false)
+        markKeyConsumed()
+      }
+    }
+    val isSelected = nextSelection == optionIndex && optionIndex < optionCount
+    val changed = nextSelection != groupSelected
+    if (changed) { markChanged() }
+    var a11yFlags = A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE
+    if (disabled) { a11yFlags = a11yFlags | A11Y_FLAG_DISABLED }
+    if (isSelected) { a11yFlags = a11yFlags | A11Y_FLAG_CHECKED | A11Y_FLAG_SELECTED }
+    pushA11yNode(clickable.nodeId, A11yRole.RadioButton, a11yFlags, bounds, a11yLabel, "")
+    HeadlessRadioOut(clickable.nodeId, clickable.state, nextSelection, isSelected, changed)
+  }
+}

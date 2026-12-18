@@ -1,0 +1,157 @@
+package cuju.testing.clever
+
+// Pure UTF-8 char-boundary snapping, selection clamping, and zero-copy text replacement
+// state machine for `TestNativeTextField`. All functions are `@noabort` with 0 trap sites.
+
+const TF_EVENT_TEXT_CHANGE: U32 = 1u32
+const TF_EVENT_SELECTION_CHANGE: U32 = 2u32
+const TF_EVENT_FOCUS: U32 = 3u32
+const TF_EVENT_BLUR: U32 = 4u32
+
+@derive(Eq)
+data TextEditPlanRes(
+  val start: U64,
+  val end: U64,
+  val newLength: U64,
+  val newCaret: U32,
+  val kind: U32
+)
+
+@derive(Eq)
+data TextSelectionRes(val start: U32, val end: U32, val kind: U32)
+
+@noabort
+private fun tfSliceU8(slice: &Slice<U8>, index: U64): U8 =
+  if (index < slice.len) { slice[index] } else { 0u8 }
+
+@noabort
+private fun tfSetU8(slice: &mut Slice<U8>, index: U64, value: U8) {
+  if (index < slice.len) {
+    slice[index] = value
+  }
+}
+
+@noabort
+private fun tfIsUtf8CharBoundary(bytes: &Slice<U8>, index: U64): Bool =
+  if (index >= bytes.len) {
+    index == bytes.len
+  } else {
+    (tfSliceU8(bytes, index) & 0xC0u8) != 0x80u8
+  }
+
+/// Snaps `rawIndex` downward to the nearest valid UTF-8 character boundary within `[0, bytes.len]`.
+@noabort
+internal fun tfSnapCharBoundaryImpl(bytes: &Slice<U8>, rawIndex: U64): U64 {
+  var index = if (rawIndex < bytes.len) { rawIndex } else { bytes.len }
+  while (index > 0u64 && !tfIsUtf8CharBoundary(bytes, index)) decreases (index) {
+    index = index -% 1u64
+  }
+  index
+}
+
+/// Plans a UTF-8 safe selection replacement for `simulate_type`, normalizing reversed or
+/// out-of-bounds `(selectionStart, selectionEnd)` and snapping both endpoints to UTF-8 char boundaries.
+@noabort
+internal fun tfPlanReplaceImpl(
+  text: &Slice<U8>,
+  selectionStart: U32,
+  selectionEnd: U32,
+  inputLength: U64
+): TextEditPlanRes {
+  val length = text.len
+  val startOffset = selectionStart.toU64()
+  val endOffset = selectionEnd.toU64()
+  val clampedStart = if (startOffset < length) { startOffset } else { length }
+  val clampedEnd = if (endOffset < length) { endOffset } else { length }
+  val rawStart = if (clampedStart <= clampedEnd) { clampedStart } else { clampedEnd }
+  val rawEnd = if (clampedStart <= clampedEnd) { clampedEnd } else { clampedStart }
+  val start = tfSnapCharBoundaryImpl(text, rawStart)
+  val end = tfSnapCharBoundaryImpl(text, rawEnd)
+  val tailLength = if (length >= end) { length -% end } else { 0u64 }
+  val newLength = start +% inputLength +% tailLength
+  val newCaret = (start +% inputLength).truncU32()
+  TextEditPlanRes(start, end, newLength, newCaret, TF_EVENT_TEXT_CHANGE)
+}
+
+/// Applies the UTF-8 safe selection replacement zero-copy into `outputBuffer` (caller-owned) and
+/// returns the resulting edit plan and collapsed caret position.
+@noabort
+internal fun tfApplyReplaceImpl(
+  text: &Slice<U8>,
+  input: &Slice<U8>,
+  selectionStart: U32,
+  selectionEnd: U32,
+  outputBuffer: &mut Slice<U8>
+): TextEditPlanRes {
+  val plan = tfPlanReplaceImpl(text, selectionStart, selectionEnd, input.len)
+  if (outputBuffer.len >= plan.newLength) {
+    for (i in 0u64 until plan.start) {
+      tfSetU8(outputBuffer, i, tfSliceU8(text, i))
+    }
+    for (i in 0u64 until input.len) {
+      tfSetU8(outputBuffer, plan.start +% i, tfSliceU8(input, i))
+    }
+    val tailStart = plan.start +% input.len
+    val tailLength = if (text.len >= plan.end) { text.len -% plan.end } else { 0u64 }
+    for (i in 0u64 until tailLength) {
+      tfSetU8(outputBuffer, tailStart +% i, tfSliceU8(text, plan.end +% i))
+    }
+  }
+  plan
+}
+
+/// Clamps `(start, end)` to `[0, min(textLength, u32::MAX)]` for `simulate_select`.
+@noabort
+internal fun tfClampSelectionImpl(textLength: U64, start: U32, end: U32): TextSelectionRes {
+  val maximum = if (textLength > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { textLength.truncU32() }
+  val clampedStart = if (start < maximum) { start } else { maximum }
+  val clampedEnd = if (end < maximum) { end } else { maximum }
+  TextSelectionRes(clampedStart, clampedEnd, TF_EVENT_SELECTION_CHANGE)
+}
+
+/// Returns the wire event kind for focus (`3`) vs blur (`4`).
+@noabort
+internal fun tfFocusEventKindImpl(focused: U32): U32 =
+  if (focused != 0u32) { TF_EVENT_FOCUS } else { TF_EVENT_BLUR }
+
+test "headless text_field UTF-8 boundary snapping, selection clamp, and replace" {
+  // "a中b" = [0x61, 0xE4, 0xB8, 0xAD, 0x62] (len 5)
+  val sample = b"a\xE4\xB8\xADb"
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 0u64) == 0u64)
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 1u64) == 1u64)
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 2u64) == 1u64)
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 3u64) == 1u64)
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 4u64) == 4u64)
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 5u64) == 5u64)
+  check(tfSnapCharBoundaryImpl(sample.sub(0u64, sample.len), 99u64) == 5u64)
+
+  // Reversed selection (4, 2) snaps to start=1, end=4 (replacing "中" with "XY") -> "aXYb"
+  val insertion = b"XY"
+  val plan = tfPlanReplaceImpl(sample.sub(0u64, sample.len), 4u32, 2u32, insertion.len)
+  check(
+    plan.start == 1u64 && plan.end == 4u64 && plan.newLength == 4u64 && plan.newCaret == 3u32
+  )
+  check(plan.kind == TF_EVENT_TEXT_CHANGE)
+
+  var output = Bytes.zeros(plan.newLength)
+  val applied = tfApplyReplaceImpl(
+    sample.sub(0u64, sample.len),
+    insertion.sub(0u64, insertion.len),
+    4u32,
+    2u32,
+    output.sub(0u64, output.len)
+  )
+  check(applied == plan)
+  check(
+    output[0u64] == 0x61u8 &&
+      output[1u64] == 0x58u8 &&
+      output[2u64] == 0x59u8 &&
+      output[3u64] == 0x62u8
+  )
+
+  // Selection clamping preserves order (reversed allowed) while clamping to textLength
+  val selection = tfClampSelectionImpl(5u64, 10u32, 2u32)
+  check(selection.start == 5u32 && selection.end == 2u32 && selection.kind == TF_EVENT_SELECTION_CHANGE)
+  check(tfFocusEventKindImpl(1u32) == TF_EVENT_FOCUS)
+  check(tfFocusEventKindImpl(0u32) == TF_EVENT_BLUR)
+}

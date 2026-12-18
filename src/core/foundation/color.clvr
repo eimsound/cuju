@@ -1,0 +1,168 @@
+package cuju
+
+// Packed RGBA8 and linear float colours: conversion, premultiplied blending and interpolation.
+
+data ColorF32(val r: F32, val g: F32, val b: F32, val a: F32)
+
+fun packRgba8(r: U8, g: U8, b: U8, a: U8): U32 =
+  (r.toU32() << 24u32) | (g.toU32() << 16u32) | (b.toU32() << 8u32) | a.toU32()
+
+fun rgbaR(color: U32): U8 = (color >> 24u32).truncU8()
+
+fun rgbaG(color: U32): U8 = (color >> 16u32).truncU8()
+
+fun rgbaB(color: U32): U8 = (color >> 8u32).truncU8()
+
+fun rgbaA(color: U32): U8 = color.truncU8()
+
+fun rgbaWithAlpha(color: U32, alpha: U8): U32 = (color & 0xffff_ff00u32) | alpha.toU32()
+
+fun rgba8ToF32x4(color: U32): ColorF32 {
+  val inverseScale = 1.0f32 / 255.0f32
+  ColorF32(
+    rgbaR(color).toF32() * inverseScale,
+    rgbaG(color).toF32() * inverseScale,
+    rgbaB(color).toF32() * inverseScale,
+    rgbaA(color).toF32() * inverseScale
+  )
+}
+
+fun f32x4ToRgba8(color: ColorF32): U32 {
+  val r = f32Round(clampF32(color.r, 0.0f32, 1.0f32) * 255.0f32).truncU32().truncU8()
+  val g = f32Round(clampF32(color.g, 0.0f32, 1.0f32) * 255.0f32).truncU32().truncU8()
+  val b = f32Round(clampF32(color.b, 0.0f32, 1.0f32) * 255.0f32).truncU32().truncU8()
+  val a = f32Round(clampF32(color.a, 0.0f32, 1.0f32) * 255.0f32).truncU32().truncU8()
+  packRgba8(r, g, b, a)
+}
+
+fun premultiplyChannel(channel: U8, alpha: U8): U8 =
+  ((channel.toU32() * alpha.toU32() + 127u32) / 255u32).truncU8()
+
+private fun blendChannelOver(
+  sourceChannel: U32,
+  sourceAlpha: U32,
+  destinationChannel: U32,
+  destinationAlpha: U32,
+  inverseSourceAlpha: U32,
+  outputAlpha: U32
+): U8 {
+  val numerator = sourceChannel * sourceAlpha * 255u32 +
+    destinationChannel * destinationAlpha * inverseSourceAlpha
+  val channel = (numerator + (outputAlpha * 255u32) / 2u32) / (outputAlpha * 255u32)
+  clampU32(channel, 0u32, 255u32).truncU8()
+}
+
+fun blendOverRgba8(source: U32, destination: U32): U32 {
+  val sourceAlpha = rgbaA(source).toU32()
+  if (sourceAlpha == 255u32) { return source }
+  if (sourceAlpha == 0u32) { return destination }
+  val destinationAlpha = rgbaA(destination).toU32()
+  if (destinationAlpha == 0u32) { return source }
+  val inverseSourceAlpha = 255u32 - sourceAlpha
+  val outputAlpha = clampU32(
+    sourceAlpha + (destinationAlpha * inverseSourceAlpha + 127u32) / 255u32,
+    1u32,
+    255u32
+  )
+  val r = blendChannelOver(
+    rgbaR(source).toU32(),
+    sourceAlpha,
+    rgbaR(destination).toU32(),
+    destinationAlpha,
+    inverseSourceAlpha,
+    outputAlpha
+  )
+  val g = blendChannelOver(
+    rgbaG(source).toU32(),
+    sourceAlpha,
+    rgbaG(destination).toU32(),
+    destinationAlpha,
+    inverseSourceAlpha,
+    outputAlpha
+  )
+  val b = blendChannelOver(
+    rgbaB(source).toU32(),
+    sourceAlpha,
+    rgbaB(destination).toU32(),
+    destinationAlpha,
+    inverseSourceAlpha,
+    outputAlpha
+  )
+  packRgba8(r, g, b, outputAlpha.truncU8())
+}
+
+fun lerpColorPremulRgba8(fromRgba: U32, toRgba: U32, t: F32): U32 {
+  if (!(t > 0.0f32)) { return fromRgba }
+  if (t >= 1.0f32) { return toRgba }
+  if (fromRgba == toRgba) { return fromRgba }
+  val fromColor = rgba8ToF32x4(fromRgba)
+  val toColor = rgba8ToF32x4(toRgba)
+  val premultipliedAlpha = f32Lerp(fromColor.a, toColor.a, t)
+  if (!(premultipliedAlpha > 1.0e-5f32)) { return 0u32 }
+  val premultipliedRed = f32Lerp(fromColor.r * fromColor.a, toColor.r * toColor.a, t)
+  val premultipliedGreen = f32Lerp(fromColor.g * fromColor.a, toColor.g * toColor.a, t)
+  val premultipliedBlue = f32Lerp(fromColor.b * fromColor.a, toColor.b * toColor.a, t)
+  val inverseAlpha = 1.0f32 / premultipliedAlpha
+  f32x4ToRgba8(
+    ColorF32(
+      clampF32(premultipliedRed * inverseAlpha, 0.0f32, 1.0f32),
+      clampF32(premultipliedGreen * inverseAlpha, 0.0f32, 1.0f32),
+      clampF32(premultipliedBlue * inverseAlpha, 0.0f32, 1.0f32),
+      clampF32(premultipliedAlpha, 0.0f32, 1.0f32)
+    )
+  )
+}
+
+law packRgba8_roundtrip(r: U8, g: U8, b: U8, a: U8):
+  {
+    val color = packRgba8(r, g, b, a)
+    rgbaR(color) == r && rgbaG(color) == g && rgbaB(color) == b && rgbaA(color) == a
+  }
+  proof by bv
+
+law unpackRgba8_roundtrip(color: U32):
+  packRgba8(rgbaR(color), rgbaG(color), rgbaB(color), rgbaA(color)) == color
+  proof by bv
+
+law premultiplyChannel_bounds(channel: U8, alpha: U8):
+  premultiplyChannel(channel, alpha) <= channel && premultiplyChannel(channel, alpha) <= alpha
+  proof by bv
+
+law premultiplyChannel_identity(channel: U8):
+  premultiplyChannel(channel, 255u8) == channel && premultiplyChannel(channel, 0u8) == 0u8
+  proof by bv
+
+law blendOverRgba8_opaque(r: U8, g: U8, b: U8, destination: U32):
+  blendOverRgba8(packRgba8(r, g, b, 255u8), destination) == packRgba8(r, g, b, 255u8)
+  proof by simp
+
+law blendOverRgba8_transparent(r: U8, g: U8, b: U8, destination: U32):
+  blendOverRgba8(packRgba8(r, g, b, 0u8), destination) == destination
+  proof by simp
+
+fun colorSmoke(): U32 {
+  val packed = packRgba8(0x12u8, 0x34u8, 0x56u8, 0x78u8)
+  if (packed != 0x1234_5678u32) { return 10u32 }
+  if (
+    rgbaR(packed) != 0x12u8 || rgbaG(packed) != 0x34u8 || rgbaB(packed) != 0x56u8 ||
+      rgbaA(packed) != 0x78u8
+  ) {
+    return 11u32
+  }
+  val linearColor = rgba8ToF32x4(packRgba8(255u8, 0u8, 255u8, 0u8))
+  if (linearColor.r != 1.0f32 || linearColor.g != 0.0f32 || linearColor.b != 1.0f32 || linearColor.a != 0.0f32) {
+    return 12u32
+  }
+  if (f32x4ToRgba8(ColorF32(1.0f32, 0.0f32, 0.0f32, 1.0f32)) != 0xff00_00ffu32) { return 13u32 }
+  if (premultiplyChannel(200u8, 128u8) != 100u8) { return 14u32 }
+
+  val whiteOpaque = packRgba8(255u8, 255u8, 255u8, 255u8)
+  val blackOpaque = packRgba8(0u8, 0u8, 0u8, 255u8)
+  val redHalf = packRgba8(255u8, 0u8, 0u8, 128u8)
+  val blended = blendOverRgba8(redHalf, blackOpaque)
+  if (rgbaA(blended) != 255u8 || rgbaR(blended) < 127u8 || rgbaR(blended) > 129u8 || rgbaG(blended) != 0u8) {
+    return 15u32
+  }
+  if (blendOverRgba8(whiteOpaque, blackOpaque) != whiteOpaque) { return 16u32 }
+  1u32
+}

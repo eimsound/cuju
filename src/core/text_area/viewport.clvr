@@ -1,0 +1,260 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.ui.*
+import self.core.ui.scrollbar.*
+
+// Scrolling after edits: caret reveal, the visible row window and both scrollbars.
+
+/// Laid-out rows intersecting the viewport; `firstRowY` is the content Y of the first one.
+internal data TaVisibleWindow(
+  val firstLine: U64,
+  val lastLine: U64,
+  val rows: Buf<TaVisualRow>,
+  val firstRowY: F32
+)
+
+internal data TaScrollBars(
+  val vertical: InteractiveScrollBarStep,
+  val horizontal: InteractiveScrollBarStep
+)
+
+private fun taStepHBar(
+  ui: &mut Ui,
+  id: &String,
+  bounds: Rect,
+  scrollX: F32,
+  contentWidth: F32,
+  metrics: &TaMetrics,
+  style: &TextAreaStyle,
+  cornerInset: F32
+): InteractiveScrollBarStep = ui.interactiveScrollBarStep(
+  "${id}__hbar",
+  bounds,
+  scrollX,
+  metrics.bounds.width,
+  contentWidth,
+  ScrollBarAxis.Horizontal,
+  style.scrollbar ?: ScrollbarStyle(),
+  !metrics.disabled,
+  cornerInset
+)
+
+/// Steps both scrollbars before pointer hit-testing, so dragging a thumb never selects text.
+internal fun taStepScrollBars(
+  ui: &mut Ui,
+  id: &String,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  style: &TextAreaStyle
+): TaScrollBars {
+  val cornerInset =
+    if (taNeedsVBar(
+      metrics,
+      extent
+    ) && taNeedsHBar(metrics, extent)) { SCROLLBAR_THICKNESS } else { 0.0f32 }
+  val vertical = ui.interactiveScrollBarStep(
+    "${id}__vbar",
+    metrics.hitBounds,
+    viewState.scrollY,
+    metrics.bounds.height,
+    extent.contentHeight,
+    ScrollBarAxis.Vertical,
+    style.scrollbar ?: ScrollbarStyle(),
+    !metrics.disabled,
+    cornerInset
+  )
+  // A wrapped document has nothing to scroll sideways, but its bar keeps its slot state.
+  val horizontal =
+    if (metrics.wrap) {
+      taStepHBar(ui, id, metrics.hitBounds, 0.0f32, metrics.bounds.width, metrics, style, 0.0f32)
+    } else {
+      taStepHBar(
+        ui,
+        id,
+        metrics.hitBounds,
+        viewState.scrollX,
+        extent.contentWidth,
+        metrics,
+        style,
+        cornerInset
+      )
+    }
+  viewState = viewState.copy(
+    scrollX = if (metrics.wrap) { 0.0f32 } else { horizontal.nextOffset },
+    scrollY = vertical.nextOffset
+  )
+  TaScrollBars(vertical, horizontal)
+}
+
+/// Content extent after this frame's edits; rebuilds `rows` when they went stale and re-clamps
+/// `scrollY`. `contentWidth` is provisional until `taSyncHorizontalScroll`.
+internal fun taRemeasureExtent(
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  before: &TaExtent,
+  changed: Bool,
+  rows: &mut Buf<TaVisualRow>
+): TaExtent {
+  val lineCount = textDocLineCount(document)
+  val fullWrap = metrics.wrap && lineCount <= TEXT_AREA_WRAP_FULL_THRESHOLD
+  if (fullWrap && (changed || !before.fullWrap)) {
+    rows = taBuildAllRows(document, lineCount, metrics)
+  }
+  val contentHeight = taContentHeight(metrics, if (fullWrap) { rows.len } else { lineCount })
+  val extent = TaExtent(lineCount, fullWrap, before.contentWidth, contentHeight)
+  viewState =
+    viewState.copy(scrollY = clampF32(viewState.scrollY, 0.0f32, taMaxScrollY(metrics, extent)))
+  extent
+}
+
+/// Scrolls by the smallest amount that shows the caret.
+internal fun taRevealCaret(
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  rows: &Buf<TaVisualRow>
+) {
+  val caretPosition = textDocPosOf(document, viewState.cursor)
+  val caretRowY =
+    if (extent.fullWrap) {
+      val rowIndex = taFindVisualRowForOffset(rows, viewState.cursor)
+      rowIndex.toF32() * metrics.lineHeight
+    } else {
+      caretPosition.line.toF32() * metrics.lineHeight
+    }
+  if (caretRowY < viewState.scrollY) {
+    viewState = viewState.copy(scrollY = caretRowY)
+  } else if (caretRowY + metrics.lineHeight > viewState.scrollY + metrics.innerHeight) {
+    viewState = viewState.copy(
+      scrollY = clampF32(
+        (caretRowY + metrics.lineHeight) - metrics.innerHeight,
+        0.0f32,
+        taMaxScrollY(metrics, extent)
+      )
+    )
+  }
+  if (!metrics.wrap) {
+    val caretLineBytes = textDocGetLineBytes(document, caretPosition.line)
+    val caretX = textDocMeasureSliceWidth(
+      caretLineBytes,
+      0u64,
+      caretPosition.column,
+      metrics.fontSize,
+      metrics.face.share()
+    )
+    if (caretX < viewState.scrollX) {
+      viewState = viewState.copy(scrollX = caretX)
+    } else if (caretX + 8.0f32 > viewState.scrollX + metrics.innerWidth) {
+      viewState = viewState.copy(scrollX = f32Max(0.0f32, (caretX + 8.0f32) - metrics.innerWidth))
+    }
+  }
+}
+
+/// Resolves the rows to paint. Cost depends on the viewport, never on the document size.
+internal fun taResolveVisibleWindow(
+  document: &mut TextDocument,
+  scrollY: F32,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  allRows: &Buf<TaVisualRow>
+): TaVisibleWindow {
+  val cached = extent.fullWrap && allRows.len > 0u64
+  val count = if (cached) { allRows.len } else { extent.lineCount }
+  if (count == 0u64) {
+    return TaVisibleWindow(0u64, 0u64, Buf<TaVisualRow>(), 0.0f32)
+  }
+  val first = taClampF32ToU64(scrollY / metrics.lineHeight, count -% 1u64)
+  val lastCandidate = first +% metrics.approximateVisibleRows
+  val last = if (lastCandidate < count) { lastCandidate } else { count -% 1u64 }
+  val firstRowY = first.toF32() * metrics.lineHeight
+  var rows = Buf<TaVisualRow>()
+  if (cached) {
+    for (rowIndex in first until last +% 1u64) {
+      rows.push(allRows[rowIndex])
+    }
+    return TaVisibleWindow(allRows[first].logicalLine, allRows[last].logicalLine, rows, firstRowY)
+  }
+  textDocSyncStartsUpTo(document, last)
+  if (metrics.wrap) {
+    rows = taBuildWrappedRows(
+      document,
+      first,
+      last,
+      metrics.innerWidth,
+      metrics.fontSize,
+      metrics.face
+    )
+  } else {
+    for (line in first until last +% 1u64) {
+      val lineLength = textDocLineLen(document, line)
+      val lineStart = textDocLineStart(document, line)
+      rows.push(TaVisualRow(line, 0u64, lineLength, lineStart))
+    }
+  }
+  TaVisibleWindow(first, last, rows, firstRowY)
+}
+
+private fun taMeasureRowsWidth(
+  document: &TextDocument,
+  rows: &Buf<TaVisualRow>,
+  fontSize: F32,
+  face: &TextFace
+): F32 {
+  var maxWidth = 0.0f32
+  for (i in 0u64 until rows.len) {
+    val row = rows[i]
+    val lineBytes = textDocGetLineBytes(document, row.logicalLine)
+    val lineWidth =
+      textDocMeasureSliceWidth(lineBytes, row.byteStart, row.byteEnd, fontSize, face.share())
+    if (lineWidth > maxWidth) { maxWidth = lineWidth }
+  }
+  maxWidth
+}
+
+/// Tracks the widest line, clamps `scrollX` and steps the horizontal bar again if an edit just made
+/// it necessary. Returns the extent with its final `contentWidth`.
+internal fun taSyncHorizontalScroll(
+  ui: &mut Ui,
+  id: &String,
+  document: &TextDocument,
+  viewState: &mut TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  style: &TextAreaStyle,
+  visible: &TaVisibleWindow,
+  bars: &mut TaScrollBars
+): TaExtent {
+  if (metrics.wrap) {
+    viewState = viewState.copy(maxLineWidth = 0.0f32, scrollX = 0.0f32)
+    return extent.copy(contentWidth = metrics.innerWidth)
+  }
+  if (extent.lineCount <= TEXT_AREA_WRAP_FULL_THRESHOLD) {
+    viewState = viewState.copy(maxLineWidth = taMeasureLinesWidth(
+      document,
+      0u64,
+      extent.lineCount,
+      metrics.fontSize,
+      metrics.face
+    ))
+  } else {
+    val visibleWidth = taMeasureRowsWidth(document, visible.rows, metrics.fontSize, metrics.face)
+    if (visibleWidth > viewState.maxLineWidth) { viewState = viewState.copy(maxLineWidth = visibleWidth) }
+  }
+  val contentWidth = taUnwrappedContentW(metrics, viewState.maxLineWidth)
+  val maxScrollX = f32Max(0.0f32, contentWidth - metrics.bounds.width)
+  viewState = viewState.copy(scrollX = clampF32(viewState.scrollX, 0.0f32, maxScrollX))
+  if (!bars.horizontal.active && contentWidth > metrics.bounds.width) {
+    val corner = if (taNeedsVBar(metrics, extent)) { SCROLLBAR_THICKNESS } else { 0.0f32 }
+    val stepped =
+      taStepHBar(ui, id, metrics.bounds, viewState.scrollX, contentWidth, metrics, style, corner)
+    viewState = viewState.copy(scrollX = stepped.nextOffset)
+    bars = bars.copy(horizontal = stepped)
+  }
+  extent.copy(contentWidth = contentWidth)
+}

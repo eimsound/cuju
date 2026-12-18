@@ -1,0 +1,890 @@
+package cuju
+
+import self.core.protocol.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Focus smoke: keyboard versus pointer modality and window blur.
+
+// Focus modality (keyboard vs pointer), WindowFocus hiding, setFocus/requestFocusVisible
+internal fun uiSmokeFocusModality(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var focusRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var buttonId = 0u64
+  var initialFocusVisible = false
+  var initialAnyFocusVisible = false
+  {
+    val _ = uiStepFast(
+      focusRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        buttonId = childId("fm_btn")
+        val rectangle = allocRect(100.0f32, 32.0f32)
+        val _ = pushArenaNode(
+          buttonId,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          buttonId,
+          1u64,
+          rectangle,
+          NODE_NONE
+        )
+        registerFocusable(buttonId, false)
+        initialFocusVisible = isFocusVisible(buttonId)
+        initialAnyFocusVisible = isAnyFocusVisible()
+      }
+    }
+  }
+  if (
+    initialFocusVisible || initialAnyFocusVisible || focusRuntime.focusVisible ||
+      focusRuntime.lastInputWasKeyboard
+  ) {
+    return 102u32
+  }
+
+  // PointerDown on focusable sets focusedId, keeps focusVisible = false
+  var clickEvent = Bytes()
+  encodeInputEvent(
+    clickEvent,
+    InputEvent.PointerDown(30.0f32, 20.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  var focusedAfterClick = false
+  var focusVisibleAfterClick = true
+  var keyboardInputAfterClick = true
+  {
+    val _ = uiStepFast(
+      focusRuntime,
+      clickEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val id = childId("fm_btn")
+        val rectangle = allocRect(100.0f32, 32.0f32)
+        val _ = pushArenaNode(
+          id,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          id,
+          1u64,
+          rectangle,
+          NODE_NONE
+        )
+        registerFocusable(id, false)
+        focusedAfterClick = isFocused(id)
+        focusVisibleAfterClick = isFocusVisible(id)
+        keyboardInputAfterClick = lastInputWasKeyboard()
+      }
+    }
+  }
+  if (
+    !focusedAfterClick || focusVisibleAfterClick || keyboardInputAfterClick ||
+      focusRuntime.focusedId != buttonId
+  ) {
+    return 103u32
+  }
+
+  // Tab enables focusVisible = true, lastInputWasKeyboard = true; WindowFocus(0) hides visual focus while keeping focusedId
+  var tabEvent = Bytes()
+  encodeInputEvent(tabEvent, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  var focusVisibleAfterTab = false
+  var anyFocusVisibleAfterTab = false
+  var keyboardInputAfterTab = false
+  {
+    val _ = uiStepFast(
+      focusRuntime,
+      tabEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val id = childId("fm_btn")
+        val rectangle = allocRect(100.0f32, 32.0f32)
+        val _ = pushArenaNode(
+          id,
+          NodeKind.Button,
+          NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+          id,
+          1u64,
+          rectangle,
+          NODE_NONE
+        )
+        registerFocusable(id, false)
+        focusVisibleAfterTab = isFocusVisible(id)
+        anyFocusVisibleAfterTab = isAnyFocusVisible()
+        keyboardInputAfterTab = lastInputWasKeyboard()
+      }
+    }
+  }
+  if (!focusVisibleAfterTab || !anyFocusVisibleAfterTab || !keyboardInputAfterTab) { return 104u32 }
+
+  var windowBlurEvent = Bytes()
+  encodeInputEvent(windowBlurEvent, InputEvent.Focus(0u32))
+  var focusedAfterBlur = false
+  var focusVisibleAfterBlur = true
+  {
+    val _ = uiStepFast(
+      focusRuntime,
+      windowBlurEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      focusedAfterBlur = isFocused(buttonId)
+      focusVisibleAfterBlur = isFocusVisible(buttonId)
+    }
+  }
+  if (!focusedAfterBlur || focusVisibleAfterBlur) { return 105u32 }
+
+  // PointerDown on non-focusable background clears focusedId to 0
+  var backgroundClickEvent = Bytes()
+  encodeInputEvent(backgroundClickEvent, InputEvent.Focus(1u32))
+  encodeInputEvent(
+    backgroundClickEvent,
+    InputEvent.PointerDown(500.0f32, 500.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  {
+    val _ = uiStepFast(
+      focusRuntime,
+      backgroundClickEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      val _ = allocRect(10.0f32, 10.0f32)
+    }
+  }
+  if (focusRuntime.focusedId != 0u64 || focusRuntime.focusVisible) { return 106u32 }
+
+  1u32
+}
+
+private fun pushSmokeFocusableButton(ui: &mut Ui, keyName: String): U64 {
+  val buttonId = ui.childId(keyName)
+  val rectangle = ui.allocRect(100.0f32, 32.0f32)
+  val _ = ui.pushArenaNode(
+    buttonId,
+    NodeKind.Button,
+    NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_FOCUSABLE,
+    buttonId,
+    1u64,
+    rectangle,
+    NODE_NONE
+  )
+  ui.registerFocusable(buttonId, false)
+  buttonId
+}
+
+private fun focusOrderMatches2(focusOrder: &Buf<U64>, first: U64, second: U64): Bool =
+  focusOrder.len == 2u64 && focusOrder[0u64] == first && focusOrder[1u64] == second
+
+private fun focusOrderMatches3(
+  focusOrder: &Buf<U64>,
+  first: U64,
+  second: U64,
+  third: U64
+): Bool =
+  focusOrder.len == 3u64 && focusOrder[0u64] == first && focusOrder[1u64] == second &&
+  focusOrder[2u64] == third
+
+private fun focusOrderMatches4(
+  focusOrder: &Buf<U64>,
+  first: U64,
+  second: U64,
+  third: U64,
+  fourth: U64
+): Bool =
+  focusOrder.len == 4u64 && focusOrder[0u64] == first && focusOrder[1u64] == second &&
+  focusOrder[2u64] == third && focusOrder[3u64] == fourth
+
+private fun focusOrdersEqual(first: &Buf<U64>, second: &Buf<U64>): Bool {
+  if (first.len != second.len) { return false }
+  for (index in 0u64 until first.len) {
+    if (first[index] != second[index]) { return false }
+  }
+  true
+}
+
+private fun focusFastNaiveParity(fast: &UiRuntime, naive: &UiRuntime): Bool =
+  focusOrdersEqual(fast.prevFocusOrder, naive.prevFocusOrder) &&
+  fast.focusedId == naive.focusedId && fast.focusVisible == naive.focusVisible &&
+  scenesPrimitivesEq(fast.prevScene, naive.prevScene) &&
+  arenasLayoutEq(fast.prevArena, naive.prevArena)
+
+private fun roundtripFocusRuntimeFull(runtime: &UiRuntime): UiRuntime? {
+  var encoded = Bytes()
+  encodeUiRuntimeFull(encoded, runtime)
+  decodeUiRuntimeFull(encoded, 0u64)
+}
+
+private fun stepOuterMemoReorderBody(
+  ui: &mut Ui,
+  memoButtonId: &mut U64,
+  plainButtonId: &mut U64,
+  memoBodyRuns: &mut U32
+) {
+  ui.column(Style(pad = 10.0f32)) {
+    val scope = beginFocusScope()
+    memo("rf_outer_memo_a", true, 101u64) {
+      memoBodyRuns = memoBodyRuns +% 1u32
+      memoButtonId = pushSmokeFocusableButton(this, "rf_memo_a")
+    }
+    plainButtonId = pushSmokeFocusableButton(this, "rf_plain_b")
+    var desiredOrder = Buf<U64>()
+    desiredOrder.push(plainButtonId)
+    desiredOrder.push(memoButtonId)
+    val _ = reorderFocusScope(scope, desiredOrder)
+  }
+}
+
+// Case A: outer reorderFocusScope wrapping `memo { A }` + `B` across memo hits, full-codec
+// round-trip, and Tab / Shift+Tab cycling, asserting exact fast == naive parity.
+private fun smokeReorderFocusScopeOuterMemo(): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fastSceneBytes = Bytes()
+  var fastPaintBytes = Bytes()
+  var fastPlatformCommands = Bytes()
+  var fastA11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformCommands = Bytes()
+  var naiveA11yBytes = Bytes()
+
+  var fastMemoAId = 0u64
+  var fastPlainBId = 0u64
+  var fastBodyRuns = 0u32
+  var naiveMemoAId = 0u64
+  var naivePlainBId = 0u64
+  var naiveBodyRuns = 0u32
+
+  var tabEvent = Bytes()
+  encodeInputEvent(tabEvent, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  var shiftTabEvent = Bytes()
+  encodeInputEvent(shiftTabEvent, InputEvent.KeyDown(KEY_TAB, MOD_SHIFT, 0u32))
+
+  // Frames 1..3: cold build + two consecutive memo-hit frames.
+  for (frameIndex in 0u32 until 3u32) {
+    val fastResult = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformCommands,
+      fastA11yBytes
+    ) {
+      stepOuterMemoReorderBody(this, fastMemoAId, fastPlainBId, fastBodyRuns)
+    }
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      stepOuterMemoReorderBody(this, naiveMemoAId, naivePlainBId, naiveBodyRuns)
+    }
+    if (
+      fastMemoAId == 0u64 || fastPlainBId == 0u64 || fastMemoAId != naiveMemoAId ||
+        fastPlainBId != naivePlainBId || fastBodyRuns != 1u32 ||
+        (frameIndex > 0u32 && fastResult.memoHits < 1u32) ||
+        !focusOrderMatches2(fastRuntime.prevFocusOrder, fastPlainBId, fastMemoAId) ||
+        !focusFastNaiveParity(fastRuntime, naiveRuntime)
+    ) {
+      return 370u32 +% frameIndex
+    }
+  }
+
+  // Round-trip fastRuntime through the full inter-frame codec to verify focusIds serialization.
+  fastRuntime = roundtripFocusRuntimeFull(fastRuntime) ?: return 373u32
+
+  // Frame 4 (Tab -> B; memo still hits because B is outside memo),
+  // Frame 5 (Tab -> A), Frame 6 (Shift+Tab -> B), Frame 7 (idle -> memo hits again).
+  for (step in 0u32 until 4u32) {
+    val input = if (step == 0u32 || step == 1u32) {
+      tabEvent.share()
+    } else if (step == 2u32) {
+      shiftTabEvent.share()
+    } else {
+      Bytes()
+    }
+    val fastResult = uiStepFast(
+      fastRuntime,
+      input,
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformCommands,
+      fastA11yBytes
+    ) {
+      stepOuterMemoReorderBody(this, fastMemoAId, fastPlainBId, fastBodyRuns)
+    }
+    val _ = uiStepNaive(
+      naiveRuntime,
+      input,
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      stepOuterMemoReorderBody(this, naiveMemoAId, naivePlainBId, naiveBodyRuns)
+    }
+    val expectedFocusedId = if (step == 1u32) { fastMemoAId } else { fastPlainBId }
+    val expectMemoHit = step == 0u32 || step == 3u32
+    if (
+      fastRuntime.focusedId != expectedFocusedId ||
+        (expectMemoHit && fastResult.memoHits < 1u32) ||
+        !focusOrderMatches2(fastRuntime.prevFocusOrder, fastPlainBId, fastMemoAId) ||
+        !focusFastNaiveParity(fastRuntime, naiveRuntime)
+    ) {
+      return 374u32 +% step
+    }
+  }
+
+  1u32
+}
+
+private fun stepInnerMemoReorderBody(
+  ui: &mut Ui,
+  firstButtonId: &mut U64,
+  secondButtonId: &mut U64,
+  memoBodyRuns: &mut U32
+) {
+  ui.column(Style(pad = 10.0f32)) {
+    memo("rf_inner_reorder_memo", true, 202u64) {
+      memoBodyRuns = memoBodyRuns +% 1u32
+      val scope = beginFocusScope()
+      firstButtonId = pushSmokeFocusableButton(this, "rf_in_a")
+      secondButtonId = pushSmokeFocusableButton(this, "rf_in_b")
+      var desiredOrder = Buf<U64>()
+      desiredOrder.push(secondButtonId)
+      desiredOrder.push(firstButtonId)
+      val _ = reorderFocusScope(scope, desiredOrder)
+    }
+  }
+}
+
+// Case B: inner reorderFocusScope inside a cached memo subtree; on frame 2+ memo hits (body
+// skipped) and after full-codec round-trip, replayed focus order stays [B, A] matching naive.
+private fun smokeReorderFocusScopeInnerMemo(): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fastSceneBytes = Bytes()
+  var fastPaintBytes = Bytes()
+  var fastPlatformCommands = Bytes()
+  var fastA11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformCommands = Bytes()
+  var naiveA11yBytes = Bytes()
+
+  var fastFirstId = 0u64
+  var fastSecondId = 0u64
+  var fastBodyRuns = 0u32
+  var naiveFirstId = 0u64
+  var naiveSecondId = 0u64
+  var naiveBodyRuns = 0u32
+
+  // Frame 1 (cold) + Frame 2 (memo hit, body skipped).
+  for (frameIndex in 0u32 until 2u32) {
+    val fastResult = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformCommands,
+      fastA11yBytes
+    ) {
+      stepInnerMemoReorderBody(this, fastFirstId, fastSecondId, fastBodyRuns)
+    }
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      stepInnerMemoReorderBody(this, naiveFirstId, naiveSecondId, naiveBodyRuns)
+    }
+    if (
+      fastFirstId == 0u64 || fastSecondId == 0u64 || fastFirstId != naiveFirstId ||
+        fastSecondId != naiveSecondId || fastBodyRuns != 1u32 ||
+        (frameIndex > 0u32 && fastResult.memoHits < 1u32) ||
+        !focusOrderMatches2(fastRuntime.prevFocusOrder, fastSecondId, fastFirstId) ||
+        !focusFastNaiveParity(fastRuntime, naiveRuntime)
+    ) {
+      return 380u32 +% frameIndex
+    }
+  }
+
+  // Round-trip fastRuntime through full codec, then verify Frame 3 still hits memo with [B, A].
+  fastRuntime = roundtripFocusRuntimeFull(fastRuntime) ?: return 382u32
+  {
+    val thirdFastResult = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformCommands,
+      fastA11yBytes
+    ) {
+      stepInnerMemoReorderBody(this, fastFirstId, fastSecondId, fastBodyRuns)
+    }
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      stepInnerMemoReorderBody(this, naiveFirstId, naiveSecondId, naiveBodyRuns)
+    }
+    if (
+      thirdFastResult.memoHits < 1u32 || fastBodyRuns != 1u32 ||
+        !focusOrderMatches2(fastRuntime.prevFocusOrder, fastSecondId, fastFirstId) ||
+        !focusFastNaiveParity(fastRuntime, naiveRuntime)
+    ) {
+      return 383u32
+    }
+  }
+
+  // Verify Tab -> B, Tab -> A, Shift+Tab -> B cycling with fast == naive parity.
+  var tabEvent = Bytes()
+  encodeInputEvent(tabEvent, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  var shiftTabEvent = Bytes()
+  encodeInputEvent(shiftTabEvent, InputEvent.KeyDown(KEY_TAB, MOD_SHIFT, 0u32))
+  for (step in 0u32 until 3u32) {
+    val input = if (step == 2u32) { shiftTabEvent.share() } else { tabEvent.share() }
+    {
+      val _ = uiStepFast(
+        fastRuntime,
+        input,
+        RenderMode.GpuScene.discriminant,
+        fastSceneBytes,
+        fastPaintBytes,
+        fastPlatformCommands,
+        fastA11yBytes
+      ) {
+        stepInnerMemoReorderBody(this, fastFirstId, fastSecondId, fastBodyRuns)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        naiveRuntime,
+        input,
+        RenderMode.GpuScene.discriminant,
+        naiveSceneBytes,
+        naivePaintBytes,
+        naivePlatformCommands,
+        naiveA11yBytes
+      ) {
+        stepInnerMemoReorderBody(this, naiveFirstId, naiveSecondId, naiveBodyRuns)
+      }
+    }
+    val expectedFocusedId = if (step == 1u32) { fastFirstId } else { fastSecondId }
+    if (
+      fastRuntime.focusedId != expectedFocusedId ||
+        !focusOrderMatches2(fastRuntime.prevFocusOrder, fastSecondId, fastFirstId) ||
+        !focusFastNaiveParity(fastRuntime, naiveRuntime)
+    ) {
+      return 384u32 +% step
+    }
+  }
+
+  1u32
+}
+
+private fun stepNestedMemoReorderBody(
+  ui: &mut Ui,
+  outerVersion: U64,
+  innerButtonId: &mut U64,
+  siblingButtonId: &mut U64,
+  outerBodyRuns: &mut U32,
+  innerBodyRuns: &mut U32
+) {
+  ui.column(Style(pad = 10.0f32)) {
+    memo("rf_nested_outer", true, outerVersion) {
+      outerBodyRuns = outerBodyRuns +% 1u32
+      val scope = beginFocusScope()
+      memo("rf_nested_inner", true, 303u64) {
+        innerBodyRuns = innerBodyRuns +% 1u32
+        innerButtonId = pushSmokeFocusableButton(this, "rf_nested_a")
+      }
+      siblingButtonId = pushSmokeFocusableButton(this, "rf_nested_b")
+      var desiredOrder = Buf<U64>()
+      desiredOrder.push(siblingButtonId)
+      desiredOrder.push(innerButtonId)
+      val _ = reorderFocusScope(scope, desiredOrder)
+    }
+  }
+}
+
+// Nested memos + reorder: outer misses while inner hits, then outer hits on the next frame.
+private fun smokeReorderFocusScopeNestedMemo(): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+  var fastSceneBytes = Bytes()
+  var fastPaintBytes = Bytes()
+  var fastPlatformCommands = Bytes()
+  var fastA11yBytes = Bytes()
+  var naiveSceneBytes = Bytes()
+  var naivePaintBytes = Bytes()
+  var naivePlatformCommands = Bytes()
+  var naiveA11yBytes = Bytes()
+
+  var fastInnerId = 0u64
+  var fastSiblingId = 0u64
+  var fastOuterRuns = 0u32
+  var fastInnerRuns = 0u32
+  var naiveInnerId = 0u64
+  var naiveSiblingId = 0u64
+  var naiveOuterRuns = 0u32
+  var naiveInnerRuns = 0u32
+
+  for (frameIndex in 0u32 until 3u32) {
+    val outerVersion = if (frameIndex == 0u32) { 1u64 } else { 2u64 }
+    val fastResult = uiStepFast(
+      fastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastSceneBytes,
+      fastPaintBytes,
+      fastPlatformCommands,
+      fastA11yBytes
+    ) {
+      stepNestedMemoReorderBody(
+        this,
+        outerVersion,
+        fastInnerId,
+        fastSiblingId,
+        fastOuterRuns,
+        fastInnerRuns
+      )
+    }
+    val _ = uiStepNaive(
+      naiveRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      naiveSceneBytes,
+      naivePaintBytes,
+      naivePlatformCommands,
+      naiveA11yBytes
+    ) {
+      stepNestedMemoReorderBody(
+        this,
+        outerVersion,
+        naiveInnerId,
+        naiveSiblingId,
+        naiveOuterRuns,
+        naiveInnerRuns
+      )
+    }
+    val expectedOuterRuns = if (frameIndex == 0u32) { 1u32 } else { 2u32 }
+    if (
+      fastOuterRuns != expectedOuterRuns || fastInnerRuns != 1u32 ||
+        (frameIndex > 0u32 && fastResult.memoHits < 1u32) ||
+        !focusOrderMatches2(fastRuntime.prevFocusOrder, fastSiblingId, fastInnerId) ||
+        !focusFastNaiveParity(fastRuntime, naiveRuntime)
+    ) {
+      return 390u32 +% frameIndex
+    }
+  }
+
+  1u32
+}
+
+// Focus scope reordering: full reorder + Tab cycle, partial reorder + prefix preservation,
+// duplicate/unknown/out-of-range/empty safety, and multiset preservation.
+fun uiSmokeReorderFocusScope(): U32 {
+  var sceneBytes = Bytes()
+  var paintBytes = Bytes()
+  var platformCommands = Bytes()
+  var a11yBytes = Bytes()
+  var runtime = uiRuntimeNew(800u32, 600u32, 1.0f32, ThemeMode.Light)
+
+  // Case 1: [third, first, second] reordered with [first, second, third] -> [first, second, third]
+  // and Tab cycles first -> second -> third.
+  var firstId = 0u64
+  var secondId = 0u64
+  var thirdId = 0u64
+  var reorderedFirstTime = false
+  var reorderedSecondTime = true
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val scope = beginFocusScope()
+        thirdId = pushSmokeFocusableButton(this, "rf_third")
+        firstId = pushSmokeFocusableButton(this, "rf_first")
+        secondId = pushSmokeFocusableButton(this, "rf_second")
+        var desiredOrder = Buf<U64>()
+        desiredOrder.push(firstId)
+        desiredOrder.push(secondId)
+        desiredOrder.push(thirdId)
+        reorderedFirstTime = reorderFocusScope(scope, desiredOrder)
+        reorderedSecondTime = reorderFocusScope(scope, desiredOrder)
+      }
+    }
+  }
+  if (
+    !reorderedFirstTime || reorderedSecondTime ||
+      !focusOrderMatches3(runtime.prevFocusOrder, firstId, secondId, thirdId)
+  ) {
+    return 360u32
+  }
+
+  // Tab four times across frames to verify cycling first -> second -> third -> first (wrap-around).
+  var tabEvent = Bytes()
+  encodeInputEvent(tabEvent, InputEvent.KeyDown(KEY_TAB, 0u32, 0u32))
+  for (step in 0u32 until 4u32) {
+    var observedFocusedId = 0u64
+    val _ = uiStepFast(
+      runtime,
+      tabEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val scope = beginFocusScope()
+        val loopThirdId = pushSmokeFocusableButton(this, "rf_third")
+        val loopFirstId = pushSmokeFocusableButton(this, "rf_first")
+        val loopSecondId = pushSmokeFocusableButton(this, "rf_second")
+        var desiredOrder = Buf<U64>()
+        desiredOrder.push(loopFirstId)
+        desiredOrder.push(loopSecondId)
+        desiredOrder.push(loopThirdId)
+        val _ = reorderFocusScope(scope, desiredOrder)
+        observedFocusedId = focusedId()
+      }
+    }
+    val expectedId =
+      if (step == 0u32 || step == 3u32) {
+        firstId
+      } else if (step == 1u32) {
+        secondId
+      } else {
+        thirdId
+      }
+    if (observedFocusedId != expectedId || runtime.focusedId != expectedId) {
+      return 361u32 +% step
+    }
+  }
+
+  // Shift+Tab three times across frames to verify reverse cycling first -> third -> second -> first.
+  var shiftTabEvent = Bytes()
+  encodeInputEvent(shiftTabEvent, InputEvent.KeyDown(KEY_TAB, MOD_SHIFT, 0u32))
+  for (step in 0u32 until 3u32) {
+    var observedFocusedId = 0u64
+    val _ = uiStepFast(
+      runtime,
+      shiftTabEvent,
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val scope = beginFocusScope()
+        val loopThirdId = pushSmokeFocusableButton(this, "rf_third")
+        val loopFirstId = pushSmokeFocusableButton(this, "rf_first")
+        val loopSecondId = pushSmokeFocusableButton(this, "rf_second")
+        var desiredOrder = Buf<U64>()
+        desiredOrder.push(loopFirstId)
+        desiredOrder.push(loopSecondId)
+        desiredOrder.push(loopThirdId)
+        val _ = reorderFocusScope(scope, desiredOrder)
+        observedFocusedId = focusedId()
+      }
+    }
+    val expectedId =
+      if (step == 0u32) { thirdId } else if (step == 1u32) { secondId } else { firstId }
+    if (observedFocusedId != expectedId || runtime.focusedId != expectedId) {
+      return 365u32 +% step
+    }
+  }
+
+  // Case 2: Partial reorder [second] on [third, first, second] after a prefix control outside scope
+  // moves second first in scope, preserves [third, first] relative order, and leaves prefix untouched.
+  var prefixId = 0u64
+  var prefixOutsideScopeChanged = true
+  var partialReorderChanged = false
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        prefixId = pushSmokeFocusableButton(this, "rf_prefix")
+        val scope = beginFocusScope()
+        val localThirdId = pushSmokeFocusableButton(this, "rf_third")
+        val localFirstId = pushSmokeFocusableButton(this, "rf_first")
+        val localSecondId = pushSmokeFocusableButton(this, "rf_second")
+        if (localThirdId != thirdId || localFirstId != firstId || localSecondId != secondId) {
+          prefixOutsideScopeChanged = true
+        } else {
+          var prefixOnlyOrder = Buf<U64>()
+          prefixOnlyOrder.push(prefixId)
+          prefixOutsideScopeChanged = reorderFocusScope(scope, prefixOnlyOrder)
+
+          var partialOrder = Buf<U64>()
+          partialOrder.push(localSecondId)
+          partialReorderChanged = reorderFocusScope(scope, partialOrder)
+        }
+      }
+    }
+  }
+  if (
+    prefixOutsideScopeChanged || !partialReorderChanged ||
+      !focusOrderMatches4(runtime.prevFocusOrder, prefixId, secondId, thirdId, firstId)
+  ) {
+    return 368u32
+  }
+
+  // Case 3: Duplicate IDs, unknown IDs, out-of-range scope, and empty orderedIds are handled
+  // safely without dropping, duplicating, or fabricating entries.
+  var emptyOrderChanged = true
+  var outOfRangeScopeChanged = true
+  var emptyScopeChanged = true
+  var unknownOnlyChanged = true
+  var mixedOrderChanged = false
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      column(Style(pad = 10.0f32)) {
+        val localPrefixId = pushSmokeFocusableButton(this, "rf_prefix")
+        val scope = beginFocusScope()
+        val localThirdId = pushSmokeFocusableButton(this, "rf_third")
+        val localFirstId = pushSmokeFocusableButton(this, "rf_first")
+        val localSecondId = pushSmokeFocusableButton(this, "rf_second")
+        val emptyScopeAtEnd = beginFocusScope()
+        if (localPrefixId != prefixId || localThirdId != thirdId) {
+          mixedOrderChanged = false
+        } else {
+          val emptyOrder = Buf<U64>()
+          emptyOrderChanged = reorderFocusScope(scope, emptyOrder)
+
+          var singleOrder = Buf<U64>()
+          singleOrder.push(localFirstId)
+          outOfRangeScopeChanged = reorderFocusScope(FocusScopeMark(99u64), singleOrder)
+          emptyScopeChanged = reorderFocusScope(emptyScopeAtEnd, singleOrder)
+
+          var unknownOnlyOrder = Buf<U64>()
+          unknownOnlyOrder.push(0xdead_0001u64)
+          unknownOnlyOrder.push(0xdead_0002u64)
+          unknownOnlyChanged = reorderFocusScope(scope, unknownOnlyOrder)
+
+          var mixedOrder = Buf<U64>()
+          mixedOrder.push(0xdead_0001u64)
+          mixedOrder.push(localSecondId)
+          mixedOrder.push(localSecondId)
+          mixedOrder.push(0xdead_0002u64)
+          mixedOrder.push(localFirstId)
+          mixedOrder.push(localSecondId)
+          mixedOrderChanged = reorderFocusScope(scope, mixedOrder)
+        }
+      }
+    }
+  }
+  if (
+    emptyOrderChanged || outOfRangeScopeChanged || emptyScopeChanged || unknownOnlyChanged ||
+      !mixedOrderChanged ||
+      !focusOrderMatches4(runtime.prevFocusOrder, prefixId, secondId, firstId, thirdId)
+  ) {
+    return 369u32
+  }
+
+  // Case 4: Exact multiset preservation when focusOrder itself contains duplicate entries.
+  var duplicateScopeChanged = false
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      sceneBytes,
+      paintBytes,
+      platformCommands,
+      a11yBytes
+    ) {
+      val scope = beginFocusScope()
+      registerFocusable(thirdId, false)
+      registerFocusable(firstId, false)
+      registerFocusable(secondId, false)
+      registerFocusable(firstId, false)
+      var requestedOrder = Buf<U64>()
+      requestedOrder.push(firstId)
+      requestedOrder.push(firstId)
+      requestedOrder.push(0xdead_0003u64)
+      requestedOrder.push(secondId)
+      duplicateScopeChanged = reorderFocusScope(scope, requestedOrder)
+    }
+  }
+  if (
+    !duplicateScopeChanged ||
+      !focusOrderMatches4(runtime.prevFocusOrder, firstId, firstId, secondId, thirdId)
+  ) {
+    return 393u32
+  }
+
+  val outerMemoResult = smokeReorderFocusScopeOuterMemo()
+  if (outerMemoResult != 1u32) { return outerMemoResult }
+  val innerMemoResult = smokeReorderFocusScopeInnerMemo()
+  if (innerMemoResult != 1u32) { return innerMemoResult }
+  val nestedMemoResult = smokeReorderFocusScopeNestedMemo()
+  if (nestedMemoResult != 1u32) { return nestedMemoResult }
+
+  1u32
+}

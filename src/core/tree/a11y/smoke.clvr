@@ -1,0 +1,355 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.tree.arena.*
+
+// Smoke test for accessibility diffs and actions.
+
+private fun decodedA11yUpsertId(operation: &A11yDiffOp): U64 = when (operation) {
+  is A11yDiffOp.UpsertNode -> operation.nodeId
+  else -> 0u64
+}
+
+private fun decodedA11yRemoveId(operation: &A11yDiffOp): U64 = when (operation) {
+  is A11yDiffOp.RemoveNode -> operation.nodeId
+  else -> 0u64
+}
+
+private fun decodedA11ySetFocusId(operation: &A11yDiffOp): U64 = when (operation) {
+  is A11yDiffOp.SetFocus -> operation.nodeId
+  else -> 0u64
+}
+
+private fun decodedA11ySetRootMatches(
+  operation: &A11yDiffOp,
+  rootId: U64,
+  focusId: U64
+): Bool = when (operation) {
+  is A11yDiffOp.SetRoot -> operation.rootId == rootId && operation.focusId == focusId
+  else -> false
+}
+
+// Window 1 holding button 2 and text input 3; returns whether they landed at indices 0, 1 and 2.
+private fun a11ySmokeAddForm(tree: &mut A11yTree, name: String): Bool {
+  val rootIndex = a11yAddNode(
+    tree,
+    1u64,
+    0u64,
+    A11yRole.Window,
+    0u32,
+    Rect(0.0f32, 0.0f32, 800.0f32, 600.0f32),
+    "Main Window",
+    ""
+  )
+  val buttonIndex = a11yAddNode(
+    tree,
+    2u64,
+    1u64,
+    A11yRole.Button,
+    A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE,
+    Rect(20.0f32, 20.0f32, 120.0f32, 36.0f32),
+    "Save",
+    ""
+  )
+  val inputIndex = a11yAddNode(
+    tree,
+    3u64,
+    1u64,
+    A11yRole.TextInput,
+    A11Y_FLAG_FOCUSABLE,
+    Rect(20.0f32, 70.0f32, 200.0f32, 32.0f32),
+    "Name",
+    name
+  )
+  rootIndex == 0u32 && buttonIndex == 1u32 && inputIndex == 2u32
+}
+
+// Disabled status label 4.
+private fun a11ySmokeAddStatus(tree: &mut A11yTree, parentId: U64, value: String): U32 =
+  a11yAddNode(
+    tree,
+    4u64,
+    parentId,
+    A11yRole.Label,
+    A11Y_FLAG_DISABLED,
+    Rect(20.0f32, 110.0f32, 180.0f32, 20.0f32),
+    "Status",
+    value
+  )
+
+private fun a11ySmokeBuild(tree: &mut A11yTree): U32 {
+  val formIndexed = a11ySmokeAddForm(tree, "Alice")
+  val labelIndex = a11ySmokeAddStatus(tree, 1u64, "Ready")
+  a11ySetRoot(tree, 1u64)
+  a11ySetFocus(tree, 2u64)
+  if (!formIndexed || labelIndex != 3u32) { return 10u32 }
+  if (tree.nodes[0u64].children.len != 3u64) { return 11u32 }
+  // Invalid nodeId 0 must be rejected
+  if (a11yAddNode(tree, 0u64, 1u64, A11yRole.Label, 0u32, rectZero(), "bad", "") != NODE_NONE) {
+    return 12u32
+  }
+  1u32
+}
+
+// Initial reset diff against empty tree -> 4 UpsertNode + 1 SetRoot = 5 ops
+private fun a11ySmokeResetDiff(firstTree: &A11yTree): U32 {
+  val empty = a11yTreeNew()
+  var resetDiffBytes = Bytes()
+  val resetStatistics = a11yComputeDiff(empty, firstTree, true, resetDiffBytes)
+  if (
+    !resetStatistics.resetEmitted || resetStatistics.removedCount != 0u32 ||
+      resetStatistics.upsertedCount != 4u32 || !resetStatistics.rootChanged ||
+      !resetStatistics.focusChanged || resetStatistics.totalOperations != 5u32
+  ) {
+    return 20u32
+  }
+  var offset = 0u64
+  var operationCount = 0u32
+  var sawRoot = false
+  while (offset < resetDiffBytes.len) decreases (resetDiffBytes.len - offset) {
+    val decoded = decodeA11yDiffOp(resetDiffBytes, offset) ?: return 21u32
+    if (decodedA11ySetRootMatches(decoded.operation, 1u64, 2u64)) { sawRoot = true }
+    offset = decoded.nextOffset
+    operationCount = operationCount +% 1u32
+  }
+  if (offset != resetDiffBytes.len || operationCount != 5u32 || !sawRoot) { return 22u32 }
+  1u32
+}
+
+// Unchanged diff (forceReset = false) -> 0 ops, 0 bytes
+private fun a11ySmokeUnchangedDiff(firstTree: &A11yTree): U32 {
+  var unchangedDiffBytes = Bytes()
+  val unchangedStatistics = a11yComputeDiff(firstTree, firstTree, false, unchangedDiffBytes)
+  if (
+    unchangedStatistics.totalOperations != 0u32 || unchangedDiffBytes.len != 0u64 ||
+      unchangedStatistics.rootChanged || unchangedStatistics.focusChanged
+  ) {
+    return 30u32
+  }
+  1u32
+}
+
+// Incremental diff: label 4 removed, input 3 updated, button 2 untouched, focus moved 2 -> 3
+private fun a11ySmokeIncrementalDiff(previous: &A11yTree, next: &A11yTree): U32 {
+  var incrementalDiffBytes = Bytes()
+  val incrementalStatistics = a11yComputeDiff(previous, next, false, incrementalDiffBytes)
+  if (
+    incrementalStatistics.resetEmitted || incrementalStatistics.removedCount != 1u32 ||
+      incrementalStatistics.upsertedCount != 2u32 || incrementalStatistics.rootChanged ||
+      !incrementalStatistics.focusChanged || incrementalStatistics.totalOperations != 4u32
+  ) {
+    return 40u32
+  }
+  var offset = 0u64
+  var operationCount = 0u32
+  var sawRemove4 = false
+  var sawUpsert1 = false
+  var sawUpsert2 = false
+  var sawUpsert3 = false
+  var sawFocus3 = false
+  while (offset < incrementalDiffBytes.len) decreases (incrementalDiffBytes.len - offset) {
+    val decoded = decodeA11yDiffOp(incrementalDiffBytes, offset) ?: return 41u32
+    if (decodedA11yRemoveId(decoded.operation) == 4u64) { sawRemove4 = true }
+    val upsertedId = decodedA11yUpsertId(decoded.operation)
+    if (upsertedId == 1u64) { sawUpsert1 = true }
+    if (upsertedId == 2u64) { sawUpsert2 = true }
+    if (upsertedId == 3u64) { sawUpsert3 = true }
+    if (decodedA11ySetFocusId(decoded.operation) == 3u64) { sawFocus3 = true }
+    offset = decoded.nextOffset
+    operationCount = operationCount +% 1u32
+  }
+  if (
+    offset != incrementalDiffBytes.len || operationCount != 4u32 || !sawRemove4 || !sawUpsert1 ||
+      sawUpsert2 || !sawUpsert3 || !sawFocus3
+  ) {
+    return 42u32
+  }
+  1u32
+}
+
+// Action matching & dispatch safety
+private fun a11ySmokeActions(firstTree: &A11yTree): U32 {
+  val clickButton = InputEvent.A11yAction(2u64, A11yAction.Click, Bytes())
+  val setInput = InputEvent.A11yAction(3u64, A11yAction.SetValue, b"Charlie")
+  val clickDisabled = InputEvent.A11yAction(4u64, A11yAction.Click, Bytes())
+  val nonA11y = InputEvent.PointerLeave
+
+  if (!a11yMatchAction(clickButton, 2u64, A11yAction.Click)) { return 50u32 }
+  if (a11yMatchAction(clickButton, 3u64, A11yAction.Click)) { return 51u32 }
+  if (!a11yCanDispatchEvent(firstTree, clickButton)) { return 52u32 }
+  if (!a11yCanDispatchEvent(firstTree, setInput)) { return 53u32 }
+  if (a11yCanDispatchEvent(firstTree, clickDisabled)) { return 54u32 }
+  if (a11yCanDispatchEvent(firstTree, nonA11y)) { return 55u32 }
+  val valueBytes = a11yActionValueBytes(setInput) ?: return 56u32
+  if (valueBytes != b"Charlie") { return 57u32 }
+  1u32
+}
+
+// Reparenting removes node from old parent's children and attaches to new parent (MF-6)
+private fun a11ySmokeReparent(tree: &mut A11yTree): U32 {
+  val rootIndex = a11yFindNode(tree, 1u64)
+  val labelIndex = a11yFindNode(tree, 4u64)
+  val groupIndex = a11yAddNode(
+    tree,
+    5u64,
+    1u64,
+    A11yRole.Group,
+    0u32,
+    Rect(10.0f32, 100.0f32, 220.0f32, 60.0f32),
+    "Footer",
+    ""
+  )
+  if (groupIndex == NODE_NONE) { return 60u32 }
+  val movedIndex = a11ySmokeAddStatus(tree, 5u64, "Moved")
+  if (movedIndex != labelIndex) { return 61u32 }
+  if (tree.nodes[movedIndex.toU64()].parentId != 5u64) { return 62u32 }
+  if (a11yU64BufContains(tree.nodes[rootIndex.toU64()].children, 4u64)) { return 63u32 }
+  if (!a11yU64BufContains(tree.nodes[groupIndex.toU64()].children, 4u64)) { return 64u32 }
+  if (
+    tree.nodes[rootIndex.toU64()].children.len != 3u64 ||
+      tree.nodes[groupIndex.toU64()].children.len != 1u64
+  ) {
+    return 65u32
+  }
+  1u32
+}
+
+private fun a11ySmokeScale1024(): U32 {
+  val nodeCount = 1024u64
+  var firstTree = a11yTreeNew()
+  val rootId = 1u64
+  a11yAddNode(
+    firstTree,
+    rootId,
+    0u64,
+    A11yRole.Window,
+    0u32,
+    Rect(0.0f32, 0.0f32, 1280.0f32, 800.0f32),
+    "Root",
+    ""
+  )
+  a11ySetRoot(firstTree, rootId)
+  for (i in 0u64 until nodeCount) {
+    val nodeId = i +% 2u64
+    a11yAddNode(
+      firstTree,
+      nodeId,
+      rootId,
+      A11yRole.Button,
+      A11Y_FLAG_CLICKABLE,
+      Rect(0.0f32, i.toF32(), 80.0f32, 20.0f32),
+      "Item",
+      "v"
+    )
+  }
+  if (firstTree.nodes[0u64].children.len != nodeCount) { return 70u32 }
+  if (a11yFindNode(firstTree, 502u64) != 501u32) { return 71u32 }
+
+  // Build secondTree: modify node 502, remove node 1025, add node 9999
+  var secondTree = a11yTreeNew()
+  a11yAddNode(
+    secondTree,
+    rootId,
+    0u64,
+    A11yRole.Window,
+    0u32,
+    Rect(0.0f32, 0.0f32, 1280.0f32, 800.0f32),
+    "Root",
+    ""
+  )
+  a11ySetRoot(secondTree, rootId)
+  for (i in 0u64 until (nodeCount - 1u64)) {
+    val nodeId = i +% 2u64
+    val valueText = if (nodeId == 502u64) { "updated" } else { "v" }
+    a11yAddNode(
+      secondTree,
+      nodeId,
+      rootId,
+      A11yRole.Button,
+      A11Y_FLAG_CLICKABLE,
+      Rect(0.0f32, i.toF32(), 80.0f32, 20.0f32),
+      "Item",
+      valueText
+    )
+  }
+  a11yAddNode(
+    secondTree,
+    9999u64,
+    rootId,
+    A11yRole.Button,
+    A11Y_FLAG_CLICKABLE,
+    Rect(0.0f32, 1024.0f32, 80.0f32, 20.0f32),
+    "New",
+    "v"
+  )
+  var diffBytes = Bytes()
+  val statistics = a11yComputeDiff(firstTree, secondTree, false, diffBytes)
+  // Expect: 1 removed (1025), 3 upserted (root children changed, node 502 updated, node 9999 added)
+  if (
+    statistics.removedCount != 1u32 || statistics.upsertedCount != 3u32 ||
+      statistics.totalOperations != 4u32
+  ) {
+    return 72u32
+  }
+
+  // Regression (Finding 6): a11yBuildLocalIndex must be first-wins on duplicate nodeIds, matching a11yFindNode.
+  var duplicatePreviousNodes = Buf<A11yNode>()
+  var duplicateCurrentNodes = Buf<A11yNode>()
+  val emptyChildren = Buf<U64>()
+  val boundsBits = rectToBits(Rect(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+  // First entry for nodeId 100 has label "first"; 18 other nodes follow (>16 triggers a11yBuildLocalIndex);
+  // final duplicate entry for nodeId 100 has label "second".
+  duplicatePreviousNodes.push(
+    A11yNode(100u64, 0u64, A11yRole.Button, 0u32, boundsBits, "first", "", emptyChildren.share())
+  )
+  duplicateCurrentNodes.push(
+    A11yNode(100u64, 0u64, A11yRole.Button, 0u32, boundsBits, "first", "", emptyChildren.share())
+  )
+  for (i in 1u64 until 19u64) {
+    val nodeId = 200u64 +% i
+    duplicatePreviousNodes.push(
+      A11yNode(nodeId, 100u64, A11yRole.Label, 0u32, boundsBits, "n", "", emptyChildren.share())
+    )
+    duplicateCurrentNodes.push(
+      A11yNode(nodeId, 100u64, A11yRole.Label, 0u32, boundsBits, "n", "", emptyChildren.share())
+    )
+  }
+  duplicatePreviousNodes.push(
+    A11yNode(100u64, 0u64, A11yRole.Button, 0u32, boundsBits, "second", "", emptyChildren.share())
+  )
+  val duplicatePrevious = A11yTree(duplicatePreviousNodes, 100u64, 0u64)
+  val duplicateCurrent = A11yTree(duplicateCurrentNodes, 100u64, 0u64)
+  if (a11yFindNode(duplicatePrevious, 100u64) != 0u32) { return 73u32 }
+  var duplicateDiff = Bytes()
+  val duplicateStatistics =
+    a11yComputeDiff(duplicatePrevious, duplicateCurrent, false, duplicateDiff)
+  // First-wins matches duplicateCurrent's node 100 ("first") -> 0 upserts and 0 removes!
+  if (duplicateStatistics.upsertedCount != 0u32 || duplicateStatistics.removedCount != 0u32) {
+    return 74u32
+  }
+  1u32
+}
+
+fun a11ySmoke(): U32 {
+  var firstTree = a11yTreeNew()
+  val build = a11ySmokeBuild(firstTree)
+  if (build != 1u32) { return build }
+  val reset = a11ySmokeResetDiff(firstTree)
+  if (reset != 1u32) { return reset }
+  val unchanged = a11ySmokeUnchangedDiff(firstTree)
+  if (unchanged != 1u32) { return unchanged }
+
+  var secondTree = a11yTreeNew()
+  a11ySmokeAddForm(secondTree, "Bob")
+  a11ySetRoot(secondTree, 1u64)
+  a11ySetFocus(secondTree, 3u64)
+  val incremental = a11ySmokeIncrementalDiff(firstTree, secondTree)
+  if (incremental != 1u32) { return incremental }
+
+  val actions = a11ySmokeActions(firstTree)
+  if (actions != 1u32) { return actions }
+  val reparent = a11ySmokeReparent(firstTree)
+  if (reparent != 1u32) { return reparent }
+  a11ySmokeScale1024()
+}

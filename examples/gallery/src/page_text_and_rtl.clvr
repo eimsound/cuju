@@ -1,0 +1,103 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Text page: text input, Unicode diagnostics and RTL preview.
+
+private fun fmtDirPreview(rtl: Bool): String =
+  if (rtl) { "Direction Preview (RTL)" } else { "Direction Preview (LTR)" }
+
+private fun fmtTextDiag(graphemeCount: U32, breakCount: U32, directionBadge: &String): String =
+  "Graphemes: $graphemeCount | Line breaks: $breakCount | Base dir: $directionBadge"
+
+private fun fmtLocaleVer(localeVersion: U32): String = "Locale v$localeVersion"
+
+impl Ui {
+  // Page 2: Text Editing, IME & Unicode / Bidi
+  fun pageTextAndRtl(&mut this, model: &mut GalleryModel, contentWidth: F32) {
+    val palette = theme()
+    label(
+      "gallery.text.heading",
+      "Text Editing, IME & Unicode/Bidi",
+      fontSize = palette.fontSizeSubtitle,
+      bold = true
+    )
+
+    val textFieldWidth = f32Max(180.0f32, f32Min(420.0f32, contentWidth - 32.0f32))
+    val currentText = textField(
+      "gallery.text.input",
+      initialText = model.textValue.share(),
+      placeholder = "Type ASCII / 中文 / Emoji...",
+      width = textFieldWidth,
+      height = 34.0f32
+    )
+    model = model.copy(textValue = currentText.share())
+
+    // Live Unicode/Bidi diagnostics powered by src/core/text/unicode/
+    val utf8 = currentText.utf8
+    val boundaries = graphemeFindBoundaries(utf8)
+    val graphemeCount =
+      if (boundaries.len > 0u64) { (boundaries.len - 1u64).truncU32() } else { 0u32 }
+    val breaks = lineBreakFindOpportunities(utf8)
+    val breakCount = breaks.len.truncU32()
+    val baseDirection = bidiDetectBaseDir(utf8)
+    val directionBadge = if (baseDirection == BidiDirection.Rtl) { "RTL" } else { "LTR" }
+    val diagnosticsText = fmtTextDiag(graphemeCount, breakCount, directionBadge)
+    label("gallery.text.diag", diagnosticsText, fontSize = palette.fontSizeBody, muted = true)
+
+    val rtlButtonLabel = if (model.rtlPreview) { "RTL Preview: ON" } else { "RTL Preview: OFF" }
+    val localeVersion = model.localeVersion
+    val localeLabel = fmtLocaleVer(localeVersion)
+    row(Style(gap = 8.0f32, align = Align.Center)) {
+      val _ = button(
+        "gallery.text.rtl",
+        rtlButtonLabel,
+        primary = model.rtlPreview,
+        width = 132.0f32,
+        height = 28.0f32
+      ) {
+        model = model.copy(rtlPreview = !model.rtlPreview)
+      }
+      if (button("gallery.text.locale", localeLabel, width = 104.0f32, height = 28.0f32) {}) {
+        val nextVersion = model.localeVersion +% 1u32
+        model = model.copy(localeVersion = nextVersion)
+        setLocaleVersion(nextVersion)
+      }
+    }
+
+    val previewWidth = f32Max(180.0f32, contentWidth - 32.0f32)
+    withDirection(model.rtlPreview) {
+      box(
+        "gallery.text.preview",
+        Style(
+          bg = palette.surfaceSecondary,
+          border = palette.border,
+          borderWidth = palette.borderWidth,
+          radius = palette.radiusControl,
+          pad = 8.0f32,
+          gap = 6.0f32,
+          width = previewWidth,
+          height = 58.0f32,
+          clip = true
+        )
+      ) {
+        label(
+          "gallery.text.preview_lbl",
+          fmtDirPreview(model.rtlPreview),
+          fontSize = palette.fontSizeCaption,
+          bold = true
+        )
+        row(Style(gap = 8.0f32, align = Align.Center)) {
+          val _ = toggleSwitch(
+            "gallery.text.preview_sw",
+            model.rtlPreview,
+            label = "Mirrored",
+            enabled = false
+          ) { _ -> }
+        }
+      }
+    }
+  }
+}

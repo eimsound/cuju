@@ -1,0 +1,282 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// One GridView row and tile: placement, click handling, selection chrome and accessibility.
+
+const GRID_VIEW_SELECTION_BORDER_THICKNESS: F32 = 2.0f32
+const GRID_VIEW_SELECTION_BADGE_SIZE: F32 = 18.0f32
+const GRID_VIEW_SELECTION_BADGE_RADIUS: F32 = 2.0f32
+const GRID_VIEW_SELECTION_BADGE_MARGIN: F32 = 4.0f32
+const GRID_VIEW_CHECKMARK_SIZE: F32 = 12.0f32
+
+internal const GRID_VIEW_CHECKMARK_PATH_ID: U32 = 0x434a_4756u32
+
+// Theme-resolved tile colors.
+internal data GridViewColors(
+  val restBackground: U32,
+  val hoverBackground: U32,
+  val pressedBackground: U32,
+  val selectedBackground: U32,
+  val accent: U32,
+  val badgeBackground: U32,
+  val badgeForeground: U32,
+  val focusRing: U32
+)
+
+// What the user did to the grid this frame.
+internal data GridViewActions(val invokedIndex: U32, val selectionChanged: Bool)
+
+// Everything the tiles of one frame have in common.
+internal data GridViewTiles(
+  val nodeId: U64,
+  val itemCount: U32,
+  val columns: U32,
+  val viewportWidth: F32,
+  val itemWidth: F32,
+  val itemHeight: F32,
+  val spacing: F32,
+  val radius: F32,
+  val colors: GridViewColors,
+  val pointer: CollectionPointer,
+  val showFocus: Bool,
+  val isRtl: Bool,
+  val disabled: Bool
+)
+
+/// Paints a crisp 12x12 checkmark inside the 18x18 selection badge in both GpuScene & PaintSink.
+private fun gridViewPaintCheckmark(ui: &mut Ui, bounds: Rect, colorRgba8: U32) {
+  if (rgbaA(colorRgba8) == 0u8) { return }
+  val snapped = ui.snapRect(bounds)
+  val width = snapped.width
+  val height = snapped.height
+  // Two connected quads (4 triangles) forming a clean Fluent checkmark inside [0..width, 0..height]
+  val startX = width * 0.16f32
+  val startY = height * 0.52f32
+  val bottomX = width * 0.40f32
+  val bottomY = height * 0.78f32
+  val tipX = width * 0.86f32
+  val tipY = height * 0.24f32
+  val upperTipX = width * 0.76f32
+  val upperTipY = height * 0.14f32
+  val innerBendX = width * 0.40f32
+  val innerBendY = height * 0.58f32
+  val upperStartX = width * 0.25f32
+  val upperStartY = height * 0.42f32
+
+  var vertices = Buf<PathVertexCmd>.withCapacity(12u64)
+  // Left leg (start, bottom, innerBend) and (start, innerBend, upperStart)
+  vertices.push(PathVertexCmd(f32ToBits(startX), f32ToBits(startY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(bottomX), f32ToBits(bottomY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(innerBendX), f32ToBits(innerBendY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(startX), f32ToBits(startY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(innerBendX), f32ToBits(innerBendY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(upperStartX), f32ToBits(upperStartY), 0u32, 0u32))
+  // Right leg (innerBend, bottom, tip) and (innerBend, tip, upperTip)
+  vertices.push(PathVertexCmd(f32ToBits(innerBendX), f32ToBits(innerBendY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(bottomX), f32ToBits(bottomY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(tipX), f32ToBits(tipY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(innerBendX), f32ToBits(innerBendY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(tipX), f32ToBits(tipY), 0u32, 0u32))
+  vertices.push(PathVertexCmd(f32ToBits(upperTipX), f32ToBits(upperTipY), 0u32, 0u32))
+
+  val svg = b"M1.92 6.24 L4.8 9.36 L10.32 2.88 L9.12 1.68 L4.8 6.96 L3.0 5.04 Z"
+  ui.paintVectorPath(
+    GRID_VIEW_CHECKMARK_PATH_ID,
+    Rect(0.0f32, 0.0f32, GRID_VIEW_CHECKMARK_SIZE, GRID_VIEW_CHECKMARK_SIZE),
+    svg,
+    snapped,
+    false,
+    0.0f32,
+    colorRgba8,
+    vertices
+  )
+}
+
+/// Top-end 18x18px accent checkmark badge (4px inset, 2px radius, 12px checkmark).
+private fun gridViewPaintBadge(ui: &mut Ui, tiles: &GridViewTiles, tileBounds: Rect) {
+  val badgeX = if (tiles.isRtl) {
+    tileBounds.x + GRID_VIEW_SELECTION_BADGE_MARGIN
+  } else {
+    tileBounds.x + f32Max(
+      0.0f32,
+      tiles.itemWidth - GRID_VIEW_SELECTION_BADGE_SIZE - GRID_VIEW_SELECTION_BADGE_MARGIN
+    )
+  }
+  val badgeY = tileBounds.y + GRID_VIEW_SELECTION_BADGE_MARGIN
+  val badgeBounds =
+    Rect(badgeX, badgeY, GRID_VIEW_SELECTION_BADGE_SIZE, GRID_VIEW_SELECTION_BADGE_SIZE)
+  val snappedBadge = ui.snapRect(badgeBounds)
+  val _ = ui.paintQuad(
+    snappedBadge,
+    tiles.colors.badgeBackground,
+    0u32,
+    0.0f32,
+    GRID_VIEW_SELECTION_BADGE_RADIUS
+  )
+  val checkPadding = (GRID_VIEW_SELECTION_BADGE_SIZE - GRID_VIEW_CHECKMARK_SIZE) * 0.5f32
+  val checkBounds = Rect(
+    badgeX + checkPadding,
+    badgeY + checkPadding,
+    GRID_VIEW_CHECKMARK_SIZE,
+    GRID_VIEW_CHECKMARK_SIZE
+  )
+  gridViewPaintCheckmark(ui, checkBounds, tiles.colors.badgeForeground)
+}
+
+private fun gridViewTileBg(
+  tiles: &GridViewTiles,
+  selected: Bool,
+  hovered: Bool,
+  pressed: Bool
+): U32 {
+  val colors = tiles.colors
+  if (tiles.disabled) {
+    if (selected) { colors.selectedBackground } else { colors.restBackground }
+  } else if (selected) {
+    if (hovered && !pressed) { colors.pressedBackground } else { colors.selectedBackground }
+  } else if (pressed) {
+    colors.pressedBackground
+  } else if (hovered) {
+    colors.hoverBackground
+  } else {
+    colors.restBackground
+  }
+}
+
+private fun gridViewTileStyle(
+  tiles: &GridViewTiles,
+  selected: Bool,
+  hovered: Bool,
+  pressed: Bool
+): Style =
+  Style(
+    pad = GRID_VIEW_SELECTION_BORDER_THICKNESS,
+    width = tiles.itemWidth,
+    height = tiles.itemHeight,
+    bg = gridViewTileBg(tiles, selected, hovered, pressed),
+    border = if (selected) { tiles.colors.accent } else { 0u32 },
+    borderWidth = if (selected) { GRID_VIEW_SELECTION_BORDER_THICKNESS } else { 0.0f32 },
+    radius = tiles.radius,
+    clip = true
+  )
+
+// Accessibility actions on a tile. Click selects it like a plain press, Focus makes it active. Both leave
+// the keyboard focus on the grid: a screen reader focuses the tile itself before it clicks.
+private fun gridViewTileA11yAction(
+  ui: &mut Ui,
+  tiles: &GridViewTiles,
+  tileNodeId: U64,
+  index: U32,
+  selection: &mut SelectionModel,
+  actions: &mut GridViewActions
+) {
+  if (ui.hasA11yAction(tileNodeId, A11yAction.Click)) {
+    selectionModelPress(selection, index, 0u32)
+    actions = actions.copy(selectionChanged = true)
+    ui.requestFocus(tiles.nodeId)
+    ui.markChanged()
+  } else if (ui.hasA11yAction(tileNodeId, A11yAction.Focus)) {
+    selection = SelectionModel(
+      selection.mode,
+      selection.itemCount,
+      index,
+      selection.anchorIndex,
+      selection.selectedWords.share()
+    )
+    ui.requestFocus(tiles.nodeId)
+  }
+}
+
+// Pointer press on a tile: updates the selection, takes focus and reports a double click as invoke.
+private fun gridViewPressTile(
+  ui: &mut Ui,
+  tiles: &GridViewTiles,
+  index: U32,
+  selection: &mut SelectionModel,
+  actions: &mut GridViewActions
+) {
+  val modifiers = tiles.pointer.modifiers
+  selectionModelPress(selection, index, modifiers)
+  actions = actions.copy(selectionChanged = true)
+  ui.headlessTypeAheadReset(tiles.nodeId)
+  ui.requestFocus(tiles.nodeId)
+  ui.markPointerConsumed()
+  val plain = (modifiers & (MOD_SHIFT | MOD_CONTROL | MOD_META)) == 0u32
+  if (tiles.pointer.clickCount >= 2u32 && plain) {
+    actions = actions.copy(invokedIndex = index)
+  }
+}
+
+private fun gridViewTile(
+  ui: &mut Ui,
+  tiles: &GridViewTiles,
+  index: U32,
+  labels: &Buf<String>,
+  selection: &mut SelectionModel,
+  actions: &mut GridViewActions,
+  itemBuilder: (&mut Ui).(U32, Rect, Bool) -> Unit
+) {
+  val tileTag = "gv_tile_$index"
+  val tileNodeId = ui.childId(tileTag)
+  val origin = ui.peekNextOriginForWidth(tiles.itemWidth)
+  val tileBounds = Rect(origin.x, origin.y, tiles.itemWidth, tiles.itemHeight)
+  val hovered =
+    tiles.pointer.hovering && rectContains(tileBounds, ui.st.pointerX, ui.st.pointerY)
+  val clicked =
+    tiles.pointer.pressedInside && rectContains(tileBounds, ui.input.pointerX, ui.input.pointerY)
+  if (clicked) {
+    gridViewPressTile(ui, tiles, index, selection, actions)
+  } else if (!tiles.disabled) {
+    gridViewTileA11yAction(ui, tiles, tileNodeId, index, selection, actions)
+  }
+
+  val selected = selectionModelIsSelected(selection, index)
+  val active = selection.activeIndex == index
+  val pressed = clicked || (hovered && (ui.st.pointerButtons & 1u32) != 0u32)
+  val inset = GRID_VIEW_SELECTION_BORDER_THICKNESS
+  val contentBounds = Rect(
+    tileBounds.x + inset,
+    tileBounds.y + inset,
+    f32Max(0.0f32, tiles.itemWidth - inset * 2.0f32),
+    f32Max(0.0f32, tiles.itemHeight - inset * 2.0f32)
+  )
+
+  ui.box(tileTag, gridViewTileStyle(tiles, selected, hovered, pressed)) {
+    itemBuilder(this, index, contentBounds, selected)
+    if (selected) { gridViewPaintBadge(this, tiles, tileBounds) }
+    if (tiles.showFocus && active) {
+      paintFocusRing(tileBounds, tiles.radius, tiles.colors.focusRing, 2.0f32)
+    }
+  }
+
+  val a11yFlags =
+    (if (tiles.disabled) { A11Y_FLAG_DISABLED } else { A11Y_FLAG_FOCUSABLE | A11Y_FLAG_CLICKABLE }) |
+    (if (selected) { A11Y_FLAG_SELECTED } else { 0u32 })
+  val label = collectionItemLabel(labels, index, "Item $index")
+  ui.pushA11yNode(tileNodeId, A11yRole.ListItem, a11yFlags, tileBounds, label, "")
+}
+
+internal fun gridViewRow(
+  ui: &mut Ui,
+  tiles: &GridViewTiles,
+  rowIndex: U32,
+  labels: &Buf<String>,
+  selection: &mut SelectionModel,
+  actions: &mut GridViewActions,
+  itemBuilder: (&mut Ui).(U32, Rect, Bool) -> Unit
+) {
+  val rowStart = rowIndex *% tiles.columns
+  val rowEnd = minU32(rowStart +% tiles.columns, tiles.itemCount)
+  val rowTag = "gv_row_$rowIndex"
+  ui.row(
+    Style(id = rowTag, gap = tiles.spacing, width = tiles.viewportWidth, height = tiles.itemHeight)
+  ) {
+    for (itemIndex in rowStart until rowEnd) {
+      key(itemIndex.toU64()) {
+        gridViewTile(this, tiles, itemIndex, labels, selection, actions, itemBuilder)
+      }
+    }
+  }
+}

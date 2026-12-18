@@ -1,0 +1,28 @@
+package cuju.gallery
+
+import cuju.core.*
+import cuju.headless.*
+import cuju.basic.*
+
+// Page switching; closes the active popup so no xdg_popup leaks across pages.
+
+internal fun galleryCloseActivePopup(ui: &mut Ui) {
+  val popupId = ui.openPopupId()
+  if (popupId == 0u64) { return }
+  ui.saveBoolById(popupId, false)
+  ui.emitPlatformCmd(PlatformCmd.ClosePopup(popupId))
+  ui.clearOpenPopup()
+  ui.markChanged()
+}
+
+impl Ui {
+  fun switchPage(&mut this, model: &mut GalleryModel, targetPage: GalleryPage) {
+    if (
+      model.activePage != targetPage || model.menuOpen || model.controlsFlyoutOpen ||
+        this.openPopupId() != 0u64
+    ) {
+      galleryCloseActivePopup(this)
+    }
+    model = model.copy(activePage = targetPage, menuOpen = false, controlsFlyoutOpen = false)
+  }
+}

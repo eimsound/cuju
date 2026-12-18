@@ -1,0 +1,132 @@
+package cuju.cli.clever
+
+// Starter template rendering for `cuju new`: `src/main.clvr`, `cuju.toml`, `clever.toml`.
+
+/// The `CujuThemeMode` value for a `DARK_MODE_*` tag.
+internal fun themeModeLiteral(darkMode: U8): Bytes =
+  if (darkMode == DARK_MODE_DARK) {
+    cloneBytes(b"CujuThemeMode.Dark")
+  } else if (darkMode == DARK_MODE_LIGHT) {
+    cloneBytes(b"CujuThemeMode.Light")
+  } else {
+    cloneBytes(b"CujuThemeMode.System")
+  }
+
+internal fun renderStarterMainClvrWithAppIdBytes(
+  packageName: &Slice<U8>,
+  appTitle: &Slice<U8>,
+  appId: &Slice<U8>,
+  darkMode: U8
+): Bytes {
+  var escapedTitle = Bytes()
+  pushEscapedCleverString(escapedTitle, appTitle, 0u64, appTitle.len)
+  var escapedAppId = Bytes()
+  pushEscapedCleverString(escapedAppId, appId, 0u64, appId.len)
+
+  var output = Bytes()
+  pushBytes(output, b"package ")
+  pushSliceRange(output, packageName, 0u64, packageName.len)
+  pushBytes(
+    output,
+    b"\n\nimport cuju.core.*\nimport cuju.basic.*\nimport cuju.app.*\n\nconst APP_STATE_MAGIC: U32 = 0x4355_4A55u32\nconst APP_STATE_VERSION: U32 = 1u32\nconst APP_STATE_BYTES: U64 = 20u64\nconst THEME_OF_DESKTOP: U32 = 0xFFFF_FFFFu32\n\ndata AppModel(val counter: I32, val clicks: U32, val theme: ThemeMode?)\n\nfun appInit(): AppModel = AppModel(counter = 0i32, clicks = 0u32, theme = null)\n\nfun appEncodeState(m: &AppModel, out: &mut Buf<U8>) {\n  out.clear()\n  writeU32Le(out, APP_STATE_MAGIC)\n  writeU32Le(out, APP_STATE_VERSION)\n  writeI32Le(out, m.counter)\n  writeU32Le(out, m.clicks)\n  val theme = m.theme\n  writeU32Le(out, if (theme == null) { THEME_OF_DESKTOP } else { theme.discriminant })\n}\n\nfun appDecodeState(bytes: &Slice<U8>): AppModel? {\n  if (bytes.len != APP_STATE_BYTES) { return null }\n  val magic = bytes.loadLe32(0u64)\n  val version = bytes.loadLe32(4u64)\n  if (magic != APP_STATE_MAGIC || version != APP_STATE_VERSION) { return null }\n  val counter = bitsToI32(bytes.loadLe32(8u64))\n  val clicks = bytes.loadLe32(12u64)\n  val theme = ThemeMode.fromDiscriminant(bytes.loadLe32(16u64))\n  Some(AppModel(counter = counter, clicks = clicks, theme = theme))\n}\n\nprivate fun fmtCounterText(counter: I32): String = \"Counter: $counter\"\n\nprivate fun fmtClicksText(clicks: U32): String = \"Total clicks: $clicks\"\n\nimpl Ui {\n  fun appView(&mut this, m: &mut AppModel) {\n    val chosenTheme = m.theme\n    if (chosenTheme != null) { setThemeMode(chosenTheme) }\n    val t = theme()\n    val viewportW = availableWidth()\n    val viewportH = availableHeight()\n    val contentW = f32Max(200.0f32, viewportW - 32.0f32)\n    val cardH = f32Max(180.0f32, viewportH - 32.0f32)\n\n    // The card fills the window and grows with its content; in short windows (240 px high\n    // phones) the root scrolls so nothing is cut off.\n    val _ = scrollView(\"app.root\", viewportW, viewportH, gap = 12.0f32, padding = 16.0f32) {\n      box(\n        \"app.card\",\n        Style(\n          bg = t.card,\n          border = t.border,\n          borderWidth = t.borderWidth,\n          radius = t.radiusCard,\n          pad = 16.0f32,\n          gap = 12.0f32,\n          width = contentW,\n          minHeight = cardH,\n          shadowSigma = 4.0f32\n        )\n      ) {\n        val appTitle = \""
+  )
+  pushBytes(output, escapedTitle)
+  pushBytes(
+    output,
+    b"\"\n        label(\"app.title\", appTitle, fontSize = t.fontSizeTitle, bold = true)\n        label(\"app.counter\", fmtCounterText(m.counter), fontSize = t.fontSizeSubtitle, bold = true)\n\n        // `wrap` moves buttons that do not fit onto the next line in narrow windows.\n        wrap(Style(id = \"app.actions\", gap = 8.0f32, align = Align.Center)) {\n          val _dec = button(\"app.btn.dec\", \"-\", width = 56.0f32, height = 32.0f32) {\n            m = m.copy(counter = m.counter -% 1i32, clicks = m.clicks +% 1u32)\n          }\n          val _inc = button(\"app.btn.inc\", \"+\", primary = true, width = 56.0f32, height = 32.0f32) {\n            m = m.copy(counter = m.counter +% 1i32, clicks = m.clicks +% 1u32)\n          }\n          val _rst = button(\"app.btn.reset\", \"Reset\", width = 80.0f32, height = 32.0f32) {\n            m = m.copy(counter = 0i32, clicks = m.clicks +% 1u32)\n          }\n          val dark = st.themeMode == ThemeMode.Dark\n          val themeLbl = if (dark) { \"Theme: Dark\" } else { \"Theme: Light\" }\n          val themePressed = button(\"app.btn.theme\", themeLbl, width = 120.0f32, height = 32.0f32) {\n            m = m.copy(theme = Some(if (dark) { ThemeMode.Light } else { ThemeMode.Dark }))\n          }\n          if (themePressed) { requestNextFrame(0u64) }\n        }\n\n        val infoW = f32Max(160.0f32, contentW - 32.0f32)\n        memo(\"app.summary\", true, m.clicks.toU64()) {\n          box(\n            \"app.summary.box\",\n            Style(\n              bg = t.surfaceSecondary,\n              border = t.border,\n              borderWidth = t.borderWidth,\n              radius = t.radiusControl,\n              pad = 10.0f32,\n              gap = 4.0f32,\n              width = infoW,\n              minHeight = 54.0f32,\n              clip = true\n            )\n          ) {\n            label(\n              \"app.summary.heading\",\n              \"Edit src/main.clvr to change this app\",\n              fontSize = t.fontSizeCaption,\n              bold = true,\n              muted = true\n            )\n            label(\"app.summary.clicks\", fmtClicksText(m.clicks), fontSize = t.fontSizeBody)\n          }\n        }\n      }\n    }\n  }\n}\n\nfun main(io: Io, host: &mut CujuHost): U8 {\n  val (_, _, _, _, _, _, _, _) = io\n  val cfg = cujuAppConfig(\n    title = \""
+  )
+  pushBytes(output, escapedTitle)
+  pushBytes(output, b"\",\n    appId = \"")
+  pushBytes(output, escapedAppId)
+  pushBytes(output, b"\",\n    width = ")
+  pushDecimalU64(output, DEFAULT_APP_WIDTH.toU64())
+  pushBytes(output, b"u32,\n    height = ")
+  pushDecimalU64(output, DEFAULT_APP_HEIGHT.toU64())
+  pushBytes(output, b"u32,\n    minWidth = ")
+  pushDecimalU64(output, DEFAULT_APP_MIN_WIDTH.toU64())
+  pushBytes(output, b"u32,\n    minHeight = ")
+  pushDecimalU64(output, DEFAULT_APP_MIN_HEIGHT.toU64())
+  pushBytes(output, b"u32,\n    themeMode = ")
+  pushBytes(output, themeModeLiteral(darkMode))
+  pushBytes(
+    output,
+    b"\n  )\n  cujuHostRun(\n    host,\n    cfg,\n    appInit(),\n    onRestore = { raw -> appDecodeState(raw) },\n    onSave = { m, out -> appEncodeState(m, out) },\n    view = { m -> appView(m) }\n  )\n}\n"
+  )
+  output
+}
+
+internal fun renderStarterMainClvrBytes(
+  packageName: &Slice<U8>,
+  appTitle: &Slice<U8>,
+  darkMode: U8
+): Bytes {
+  val appId = defaultAppIdForNameBytes(appTitle)
+  renderStarterMainClvrWithAppIdBytes(packageName, appTitle, appId.sub(0u64, appId.len), darkMode)
+}
+
+internal fun renderStarterCujuTomlBytes(name: &Slice<U8>, appId: &Slice<U8>): Bytes {
+  var escapedName = Bytes()
+  pushEscapedTomlStr(escapedName, name, 0u64, name.len)
+  var escapedAppId = Bytes()
+  pushEscapedTomlStr(escapedAppId, appId, 0u64, appId.len)
+
+  var output = Bytes()
+  pushBytes(output, b"[app]\nname = \"")
+  pushBytes(output, escapedName)
+  pushBytes(output, b"\"\napp_id = \"")
+  pushBytes(output, escapedAppId)
+  pushBytes(output, b"\"\nversion = \"0.1.0\"\ntitle = \"")
+  pushBytes(output, escapedName)
+  pushBytes(output, b"\"\nentry = \"src/main.clvr\"\nwidth = ")
+  pushDecimalU64(output, DEFAULT_APP_WIDTH.toU64())
+  pushBytes(output, b"\nheight = ")
+  pushDecimalU64(output, DEFAULT_APP_HEIGHT.toU64())
+  pushBytes(output, b"\nmin_width = ")
+  pushDecimalU64(output, DEFAULT_APP_MIN_WIDTH.toU64())
+  pushBytes(output, b"\nmin_height = ")
+  pushDecimalU64(output, DEFAULT_APP_MIN_HEIGHT.toU64())
+  pushBytes(
+    output,
+    b"\n# dark_mode = true     # always dark (false: always light); omit to follow OS theme\n\n[assets]\ndir = \"assets\"\nembed = true\n\n[i18n]\nenabled = false\nlocales_dir = \"locales\"\nout_dir = \"src/i18n\"\ndefault_locale = \"en\"\n\n[permissions]\nnetwork = false     # true: the web app may fetch from other sites\n"
+  )
+  output
+}
+
+internal fun renderStarterCleverTomlBytes(packageName: &Slice<U8>, cujuPath: &Slice<U8>): Bytes {
+  var output = Bytes()
+  pushBytes(output, b"[package]\nname = \"")
+  pushEscapedTomlStr(output, packageName, 0u64, packageName.len)
+  pushBytes(output, b"\"\n\n[deps]\ncuju = { path = \"")
+  pushEscapedTomlStr(output, cujuPath, 0u64, cujuPath.len)
+  pushBytes(output, b"\" }\n")
+  output
+}
+
+test "starter templates render main.clvr, cuju.toml, and clever.toml" {
+  val packageName = b"demo_app"
+  val title = b"Demo $App"
+  val mainSource = renderStarterMainClvrBytes(
+    packageName.sub(0u64, packageName.len),
+    title.sub(0u64, title.len),
+    DARK_MODE_DARK
+  )
+  checkEq(projectHasCleverMainBool(mainSource.sub(0u64, mainSource.len)), true)
+
+  val name = b"demo"
+  val appId = b"org.cuju.demo"
+  val cujuToml = renderStarterCujuTomlBytes(name.sub(0u64, name.len), appId.sub(0u64, appId.len))
+  checkEq(cujuToml.len > 100u64, true)
+
+  val cujuPath = b"/opt/cuju"
+  val cleverToml = renderStarterCleverTomlBytes(
+    packageName.sub(0u64, packageName.len),
+    cujuPath.sub(0u64, cujuPath.len)
+  )
+  checkEq(
+    bytesEq(
+      cleverToml,
+      b"[package]\nname = \"demo_app\"\n\n[deps]\ncuju = { path = \"/opt/cuju\" }\n"
+    ),
+    true
+  )
+}

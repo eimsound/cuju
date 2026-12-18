@@ -1,0 +1,22 @@
+[package]
+name = "cuju-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Not the workspace's "MIT": its build script compiles the Fuju-derived
+# `shaders/wgsl/cuju.wgsl` and `storage.wgsl` (Apache-2.0) to SPIR-V and the crate embeds it
+# (also used by `cuju-android`), and its blur, batching and path-packing modules port functions
+# from Fuju (Apache-2.0). Cuju's own code in this crate stays MIT; see THIRD-PARTY-NOTICES.md,
+# sections 1.1 and 1.5.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+
+[dependencies]
+cuju-platform.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+libc.workspace = true
+
+[build-dependencies]
+cuju-clever-build.workspace = true
+naga.workspace = true

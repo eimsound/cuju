@@ -1,0 +1,59 @@
+package cuju
+
+import self.core.*
+
+// The color a design system gives text and icons that name none.
+
+/// The foreground color in each theme mode of the window.
+data ForegroundColors(val light: U32, val dark: U32, val highContrast: U32)
+
+private fun foregroundNamespace(): String = "cuju"
+
+private fun foregroundSlotKey(): String = "foreground"
+
+private fun encodeForegroundColors(colors: ForegroundColors): Bytes {
+  var output = Bytes()
+  writeU32Le(output, colors.light)
+  writeU32Le(output, colors.dark)
+  writeU32Le(output, colors.highContrast)
+  output
+}
+
+private fun decodeForegroundColors(payload: &Bytes): ForegroundColors? {
+  val light = readU32Le(payload, 0u64) ?: return null
+  val dark = readU32Le(payload, 4u64) ?: return null
+  val highContrast = readU32Le(payload, 8u64) ?: return null
+  Some(ForegroundColors(light, dark, highContrast))
+}
+
+impl Ui {
+  /// Colors for what is drawn from here on, null for none; returns the ones before. What was drawn
+  /// with other colors is drawn again only once a design token changes, such as the theme's own.
+  fun setForegroundColors(&mut this, colors: ForegroundColors?): ForegroundColors? {
+    val slotId = designSlotId(foregroundNamespace(), foregroundSlotKey())
+    var before: ForegroundColors? = null
+    val _ = withDesignTokenSlotBytes(foregroundNamespace(), foregroundSlotKey()) { payload ->
+        before = decodeForegroundColors(payload)
+    }
+    if (colors == null) {
+      dsRemoveSlot(this, slotId)
+    } else if (before != colors || !hasSlotOfKind(slotId, SlotKind.DesignToken)) {
+      this.putSlot(slotId, SlotKind.DesignToken, encodeForegroundColors(colors))
+    }
+    before
+  }
+
+  /// The color in the window's theme mode, null when no design system has set one.
+  fun foregroundColor(&this): U32? {
+    var colorsOption: ForegroundColors? = null
+    val _ = withDesignTokenSlotBytes(foregroundNamespace(), foregroundSlotKey()) { payload ->
+        colorsOption = decodeForegroundColors(payload)
+    }
+    val colors = colorsOption ?: return null
+    when (themeMode()) {
+      ThemeMode.Light -> Some(colors.light)
+      ThemeMode.Dark -> Some(colors.dark)
+      ThemeMode.HighContrast -> Some(colors.highContrast)
+    }
+  }
+}

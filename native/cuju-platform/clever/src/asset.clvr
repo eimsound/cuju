@@ -1,0 +1,289 @@
+package cuju.platform
+
+// Pure asset hashing, deterministic asset ID derivation, and path extension classification.
+// Matches `src/core/tree/arena/id.clvr` and `src/app/platform/assets.clvr` bit-for-bit.
+
+const FNV1A_OFFSET_64: U64 = 0xcbf2_9ce4_8422_2325u64
+const FNV1A_PRIME_64: U64 = 0x0000_0100_0000_01b3u64
+const FOLDHASH_MIX_64: U64 = 0x9e37_79b9_7f4a_7c15u64
+const FOLDHASH_MUL_64: U64 = 0xbf58_476d_1ce4_e5b9u64
+const WIDGET_TAG_MIX_64: U64 = 0x5441_475f_4d49_5833u64
+
+const ASSET_KIND_IMAGE: U32 = 1u32
+const ASSET_KIND_SVG: U32 = 2u32
+const ASSET_KIND_FONT: U32 = 3u32
+const ASSET_KIND_RAW: U32 = 4u32
+
+const ASSET_PATH_OK: U32 = 0u32
+const ASSET_PATH_ERR_EMPTY: U32 = 1u32
+const ASSET_PATH_ERR_FORBIDDEN_CHAR: U32 = 2u32
+const ASSET_PATH_ERR_ABSOLUTE: U32 = 3u32
+const ASSET_PATH_ERR_TRAVERSAL: U32 = 4u32
+const ASSET_PATH_ERR_DRIVE_OR_SCHEME: U32 = 5u32
+
+@noabort
+fun fnv1a64Impl(bytes: &Slice<U8>): U64 {
+  var hash = FNV1A_OFFSET_64
+  for (i in 0u64 until bytes.len) {
+    hash = (hash ^ bytes[i].toU64()) *% FNV1A_PRIME_64
+  }
+  hash
+}
+
+@noabort
+internal fun foldHash64(value: U64): U64 {
+  val firstMix = (value ^ (value >> 30u64)) *% FOLDHASH_MUL_64
+  val secondMix = (firstMix ^ (firstMix >> 27u64)) *% FOLDHASH_MIX_64
+  secondMix ^ (secondMix >> 31u64)
+}
+
+@noabort
+internal fun widgetIdMixBytes(parentId: U64, bytes: &Slice<U8>): U64 {
+  var hash = (parentId ^ WIDGET_TAG_MIX_64) *% FNV1A_PRIME_64
+  for (i in 0u64 until bytes.len) {
+    hash = (hash ^ bytes[i].toU64()) *% FNV1A_PRIME_64
+  }
+  foldHash64(hash ^ bytes.len)
+}
+
+@noabort
+fun assetIdFromPathImpl(path: &Slice<U8>): U32 {
+  val mixed = foldHash64(widgetIdMixBytes(FNV1A_OFFSET_64, path))
+  val folded = (mixed ^ (mixed >> 32u64)).truncU32()
+  if (folded == 0u32) { 1u32 } else { folded }
+}
+
+@noabort
+internal fun asciiLowerByte(byte: U8): U8 =
+  if (byte >= 0x41u8 && byte <= 0x5Au8) { byte +% 0x20u8 } else { byte }
+
+@noabort
+internal fun extByteAt(path: &Slice<U8>, start: U64, offset: U64): U8 {
+  val index = start +% offset
+  if (index < path.len) { asciiLowerByte(path[index]) } else { 0u8 }
+}
+
+@noabort
+internal fun extMatches3(
+  path: &Slice<U8>,
+  start: U64,
+  byte0: U8,
+  byte1: U8,
+  byte2: U8
+): Bool =
+  extByteAt(path, start, 0u64) == byte0 &&
+  extByteAt(path, start, 1u64) == byte1 &&
+  extByteAt(path, start, 2u64) == byte2
+
+@noabort
+internal fun extMatches4(
+  path: &Slice<U8>,
+  start: U64,
+  byte0: U8,
+  byte1: U8,
+  byte2: U8,
+  byte3: U8
+): Bool =
+  extByteAt(path, start, 0u64) == byte0 &&
+  extByteAt(path, start, 1u64) == byte1 &&
+  extByteAt(path, start, 2u64) == byte2 &&
+  extByteAt(path, start, 3u64) == byte3
+
+@noabort
+internal fun extMatches5(
+  path: &Slice<U8>,
+  start: U64,
+  byte0: U8,
+  byte1: U8,
+  byte2: U8,
+  byte3: U8,
+  byte4: U8
+): Bool =
+  extByteAt(path, start, 0u64) == byte0 &&
+  extByteAt(path, start, 1u64) == byte1 &&
+  extByteAt(path, start, 2u64) == byte2 &&
+  extByteAt(path, start, 3u64) == byte3 &&
+  extByteAt(path, start, 4u64) == byte4
+
+/// Classifies a logical asset path by its file extension after the last `.` byte
+/// (ASCII case-insensitive), matching `AssetKind::from_logical_path`.
+@noabort
+fun assetKindFromPathImpl(path: &Slice<U8>): U32 {
+  var foundDot = false
+  var dotIndex = 0u64
+  for (i in 0u64 until path.len) {
+    if (path[i] == 0x2Eu8) {
+      foundDot = true
+      dotIndex = i
+    }
+  }
+  if (!foundDot) { return ASSET_KIND_RAW }
+  val extensionStart = dotIndex +% 1u64
+  if (extensionStart >= path.len) { return ASSET_KIND_RAW }
+  val extensionLength = path.len -% extensionStart
+  if (extensionLength == 3u64) {
+    // png, jpg, gif, bmp
+    if (extMatches3(path, extensionStart, 0x70u8, 0x6Eu8, 0x67u8) ||
+        extMatches3(path, extensionStart, 0x6Au8, 0x70u8, 0x67u8) ||
+        extMatches3(path, extensionStart, 0x67u8, 0x69u8, 0x66u8) ||
+        extMatches3(path, extensionStart, 0x62u8, 0x6Du8, 0x70u8)) {
+      return ASSET_KIND_IMAGE
+    }
+    // svg
+    if (extMatches3(path, extensionStart, 0x73u8, 0x76u8, 0x67u8)) {
+      return ASSET_KIND_SVG
+    }
+    // ttf, otf, ttc
+    if (extMatches3(path, extensionStart, 0x74u8, 0x74u8, 0x66u8) ||
+        extMatches3(path, extensionStart, 0x6Fu8, 0x74u8, 0x66u8) ||
+        extMatches3(path, extensionStart, 0x74u8, 0x74u8, 0x63u8)) {
+      return ASSET_KIND_FONT
+    }
+    return ASSET_KIND_RAW
+  }
+  if (extensionLength == 4u64) {
+    // jpeg, webp
+    if (extMatches4(path, extensionStart, 0x6Au8, 0x70u8, 0x65u8, 0x67u8) ||
+        extMatches4(path, extensionStart, 0x77u8, 0x65u8, 0x62u8, 0x70u8)) {
+      return ASSET_KIND_IMAGE
+    }
+    // svgz
+    if (extMatches4(path, extensionStart, 0x73u8, 0x76u8, 0x67u8, 0x7Au8)) {
+      return ASSET_KIND_SVG
+    }
+    // woff
+    if (extMatches4(path, extensionStart, 0x77u8, 0x6Fu8, 0x66u8, 0x66u8)) {
+      return ASSET_KIND_FONT
+    }
+    return ASSET_KIND_RAW
+  }
+  if (extensionLength == 5u64) {
+    // woff2
+    if (extMatches5(path, extensionStart, 0x77u8, 0x6Fu8, 0x66u8, 0x66u8, 0x32u8)) {
+      return ASSET_KIND_FONT
+    }
+  }
+  ASSET_KIND_RAW
+}
+
+@noabort
+private fun validateAssetSegment(path: &Slice<U8>, segmentStart: U64, segmentEnd: U64): U32 {
+  val segmentLength = segmentEnd -% segmentStart
+  if (segmentLength == 0u64) {
+    return ASSET_PATH_ERR_TRAVERSAL
+  }
+  if (segmentLength == 1u64 && path[segmentStart] == 0x2Eu8) {
+    return ASSET_PATH_ERR_TRAVERSAL
+  }
+  if (
+    segmentLength == 2u64 &&
+      path[segmentStart] == 0x2Eu8 &&
+      path[segmentStart +% 1u64] == 0x2Eu8
+  ) {
+    return ASSET_PATH_ERR_TRAVERSAL
+  }
+  for (i in segmentStart until segmentEnd) {
+    if (path[i] == 0x3Au8) {
+      return ASSET_PATH_ERR_DRIVE_OR_SCHEME
+    }
+  }
+  ASSET_PATH_OK
+}
+
+/// Validates a logical asset path, rejecting empty paths, absolute paths, backslashes, NUL bytes,
+/// drive/scheme prefixes, and `.` / `..` traversal segments.
+@noabort
+fun validateLogicalAssetPathImpl(path: &Slice<U8>): U32 {
+  val pathLength = path.len
+  if (pathLength == 0u64) {
+    return ASSET_PATH_ERR_EMPTY
+  }
+  for (i in 0u64 until pathLength) {
+    val byte = path[i]
+    if (byte == 0x00u8 || byte == 0x5Cu8) {
+      return ASSET_PATH_ERR_FORBIDDEN_CHAR
+    }
+  }
+  if (path[0u64] == 0x2Fu8) {
+    return ASSET_PATH_ERR_ABSOLUTE
+  }
+  var segmentStart = 0u64
+  for (position in 0u64 until pathLength) {
+    if (path[position] == 0x2Fu8) {
+      val segmentStatus = validateAssetSegment(path, segmentStart, position)
+      if (segmentStatus != ASSET_PATH_OK) {
+        return segmentStatus
+      }
+      segmentStart = position +% 1u64
+    }
+  }
+  validateAssetSegment(path, segmentStart, pathLength)
+}
+
+test "fnv1a64 standard test vectors" {
+  val empty = b""
+  check(fnv1a64Impl(empty.sub(0u64, empty.len)) == 0xcbf2_9ce4_8422_2325u64)
+  val singleByte = b"a"
+  check(fnv1a64Impl(singleByte.sub(0u64, singleByte.len)) == 0xaf63_dc4c_8601_ec8cu64)
+  val foobar = b"foobar"
+  check(fnv1a64Impl(foobar.sub(0u64, foobar.len)) == 0x8594_4171_f739_67e8u64)
+}
+
+test "assetIdFromPath matches Cuju platform_ext contract" {
+  val emptyPath = b""
+  val svgPath = b"icons/logo.svg"
+  val fontPath = b"fonts/inter.ttf"
+  val imagePath = b"textures/hero.png"
+  check(assetIdFromPathImpl(emptyPath.sub(0u64, emptyPath.len)) == 1_918_678_769u32)
+  check(assetIdFromPathImpl(svgPath.sub(0u64, svgPath.len)) == 4_158_276_011u32)
+  check(assetIdFromPathImpl(fontPath.sub(0u64, fontPath.len)) == 1_988_791_390u32)
+  check(assetIdFromPathImpl(imagePath.sub(0u64, imagePath.len)) == 3_954_640_980u32)
+}
+
+test "assetKindFromPath classifies extensions case-insensitively" {
+  val pngPath = b"a.png"
+  val jpgPath = b"A.JPG"
+  val jpegPath = b"dir/img.JpEg"
+  val webpPath = b"x.webp"
+  val gifPath = b"y.GIF"
+  val bmpPath = b".bmp"
+  check(assetKindFromPathImpl(pngPath.sub(0u64, pngPath.len)) == ASSET_KIND_IMAGE)
+  check(assetKindFromPathImpl(jpgPath.sub(0u64, jpgPath.len)) == ASSET_KIND_IMAGE)
+  check(assetKindFromPathImpl(jpegPath.sub(0u64, jpegPath.len)) == ASSET_KIND_IMAGE)
+  check(assetKindFromPathImpl(webpPath.sub(0u64, webpPath.len)) == ASSET_KIND_IMAGE)
+  check(assetKindFromPathImpl(gifPath.sub(0u64, gifPath.len)) == ASSET_KIND_IMAGE)
+  check(assetKindFromPathImpl(bmpPath.sub(0u64, bmpPath.len)) == ASSET_KIND_IMAGE)
+
+  val svgPath = b"icons/logo.svg"
+  val svgzPath = b"icons/logo.SVGZ"
+  check(assetKindFromPathImpl(svgPath.sub(0u64, svgPath.len)) == ASSET_KIND_SVG)
+  check(assetKindFromPathImpl(svgzPath.sub(0u64, svgzPath.len)) == ASSET_KIND_SVG)
+
+  val ttfPath = b"f.ttf"
+  val otfPath = b"f.OTF"
+  val ttcPath = b"f.ttc"
+  val woffPath = b"f.woff"
+  val woff2Path = b"f.WOFF2"
+  check(assetKindFromPathImpl(ttfPath.sub(0u64, ttfPath.len)) == ASSET_KIND_FONT)
+  check(assetKindFromPathImpl(otfPath.sub(0u64, otfPath.len)) == ASSET_KIND_FONT)
+  check(assetKindFromPathImpl(ttcPath.sub(0u64, ttcPath.len)) == ASSET_KIND_FONT)
+  check(assetKindFromPathImpl(woffPath.sub(0u64, woffPath.len)) == ASSET_KIND_FONT)
+  check(assetKindFromPathImpl(woff2Path.sub(0u64, woff2Path.len)) == ASSET_KIND_FONT)
+
+  val emptyPath = b""
+  val noExtensionPath = b"no_extension"
+  val trailingDotPath = b"trailing."
+  val directoryDotPath = b"a.png/noext"
+  val jsonPath = b"data/config.json"
+  check(assetKindFromPathImpl(emptyPath.sub(0u64, emptyPath.len)) == ASSET_KIND_RAW)
+  check(
+    assetKindFromPathImpl(noExtensionPath.sub(0u64, noExtensionPath.len)) == ASSET_KIND_RAW
+  )
+  check(
+    assetKindFromPathImpl(trailingDotPath.sub(0u64, trailingDotPath.len)) == ASSET_KIND_RAW
+  )
+  check(
+    assetKindFromPathImpl(directoryDotPath.sub(0u64, directoryDotPath.len)) == ASSET_KIND_RAW
+  )
+  check(assetKindFromPathImpl(jsonPath.sub(0u64, jsonPath.len)) == ASSET_KIND_RAW)
+}

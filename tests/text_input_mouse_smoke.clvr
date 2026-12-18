@@ -1,0 +1,1084 @@
+import cuju.*
+import cuju.basic.*
+
+// End-to-end mouse caret placement, selection, multi-click, masking, read-only copy,
+// hitBounds exclusion and hover cursor smoke tests for single-line text inputs.
+
+private data EdFrameOut(val editor: HeadlessTextEditorOut, val commands: Bytes)
+
+private fun encodeEv(event: InputEvent): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, event)
+  bytes
+}
+
+private fun encodeEv2(firstEvent: InputEvent, secondEvent: InputEvent): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, firstEvent)
+  encodeInputEvent(bytes, secondEvent)
+  bytes
+}
+
+private fun clickEv(x: F32, y: F32, clicks: U32 = 1u32, modifiers: U32 = 0u32): Bytes =
+  encodeEv2(
+    InputEvent.PointerDown(x, y, PointerButton.Primary, clicks, modifiers),
+    InputEvent.PointerUp(x, y, PointerButton.Primary, modifiers)
+  )
+
+private fun hasTextCursorCmd(commands: &Bytes): Bool {
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len -% offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetCursor -> {
+        if (command.shape == CursorShape.Text) { return true }
+      }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  false
+}
+
+private fun clipboardCmdPayload(commands: &Bytes): Bytes? {
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len -% offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.SetClipboard -> { return Some(command.utf8.share()) }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  null
+}
+
+private fun hasRequestClipboardCmd(commands: &Bytes): Bool {
+  var offset = 0u64
+  while (offset < commands.len) decreases (commands.len -% offset) {
+    val decoded = decodePlatformCmd(commands, offset) ?: break
+    val command = decoded.command.share()
+    when (command) {
+      is PlatformCmd.RequestClipboard -> { return true }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  false
+}
+
+private fun stepEditor(
+  runtime: &mut UiRuntime,
+  events: &Bytes,
+  initial: String,
+  bounds: Rect,
+  disabled: Bool = false,
+  readOnly: Bool = false,
+  fontSize: F32 = 14.0f32,
+  textOriginX: F32? = null,
+  maskCodepoint: U32 = 0u32,
+  hitBounds: Rect? = null,
+  allowClipboardCopy: Bool = false,
+  paintSink: Bool = false,
+  fontScale: F32 = 1.0f32
+): EdFrameOut {
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var output =
+    HeadlessTextEditorOut(0u64, InteractionState.Idle, "", 0u64, 0u64, false, false, false)
+  val mode =
+    if (paintSink) { RenderMode.PaintSink.discriminant } else { RenderMode.GpuScene.discriminant }
+  val _ = uiStepFast(runtime, events, mode, scene, paint, commands, a11y) {
+    if (fontScale != 1.0f32) { setFontConfig("", "", fontScale) }
+    output = headlessTextEditorWithUndo(
+      "ed",
+      bounds,
+      initial,
+      disabled = disabled,
+      readOnly = readOnly,
+      fontSize = fontSize,
+      textOriginX = textOriginX,
+      maskCodepoint = maskCodepoint,
+      hitBounds = hitBounds,
+      allowClipboardCopy = allowClipboardCopy
+    )
+  }
+  EdFrameOut(output, commands)
+}
+
+private fun xAtByte(text: &Bytes, bytePosition: U64, originX: F32, fontSize: F32 = 14.0f32): F32 =
+  originX + uiMeasureBytesPrefixWidth(text, bytePosition, fontSize)
+
+// 1. Single click places caret at start, middle (ASCII & multi-byte UTF-8) and end.
+private fun smokeCaretPlacement(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 240.0f32, 32.0f32)
+  val originX = bounds.x + 10.0f32
+  val centerY = bounds.y + 16.0f32
+  // "A" (1B) + "中" (3B) + "😀" (4B) + "B" (1B) = 9B
+  val utf8Bytes = x"41e4b8adf09f988042"
+  val initialText = String.fromUtf8(utf8Bytes.share()) ?: return 10u32
+
+  // Mount frame
+  val mountFrame = stepEditor(runtime, Bytes(), initialText.share(), bounds)
+  if (mountFrame.editor.cursor != 9u64 || mountFrame.editor.anchor != 9u64) { return 11u32 }
+
+  // Click at start (left padding before textOriginX) -> offset 0
+  val startClickFrame =
+    stepEditor(runtime, clickEv(bounds.x + 2.0f32, centerY), initialText.share(), bounds)
+  if (
+    startClickFrame.editor.cursor != 0u64 || startClickFrame.editor.anchor != 0u64 ||
+      startClickFrame.editor.changed
+  ) {
+    return 12u32
+  }
+
+  // Click between 'A' (1B) and '中' (3B) -> offset 1
+  val xAfterFirstCharacter = xAtByte(utf8Bytes, 1u64, originX)
+  val secondClickFrame =
+    stepEditor(runtime, clickEv(xAfterFirstCharacter, centerY), initialText.share(), bounds)
+  if (secondClickFrame.editor.cursor != 1u64 || secondClickFrame.editor.anchor != 1u64) {
+    return 13u32
+  }
+
+  // Click past left half of '中' -> offset 4 (never mid-UTF-8 byte 2 or 3)
+  val ideographWidth = uiCodepointAdvancePx(0x4E2Du32, 14.0f32)
+  val pastHalfClickFrame = stepEditor(
+    runtime,
+    clickEv(xAfterFirstCharacter + ideographWidth * 0.75f32, centerY),
+    initialText.share(),
+    bounds
+  )
+  if (pastHalfClickFrame.editor.cursor != 4u64 || pastHalfClickFrame.editor.anchor != 4u64) {
+    return 14u32
+  }
+
+  // Click in left half of '中' -> snaps back to offset 1
+  val leftHalfClickFrame = stepEditor(
+    runtime,
+    clickEv(xAfterFirstCharacter + ideographWidth * 0.25f32, centerY),
+    initialText.share(),
+    bounds
+  )
+  if (leftHalfClickFrame.editor.cursor != 1u64 || leftHalfClickFrame.editor.anchor != 1u64) {
+    return 15u32
+  }
+
+  // Click past end -> offset 9
+  val endClickFrame =
+    stepEditor(runtime, clickEv(bounds.x + 220.0f32, centerY), initialText.share(), bounds)
+  if (endClickFrame.editor.cursor != 9u64 || endClickFrame.editor.anchor != 9u64) { return 16u32 }
+
+  // Click at offset 1 then type "!" -> "A!中😀B"
+  val _ = stepEditor(runtime, clickEv(xAfterFirstCharacter, centerY), initialText.share(), bounds)
+  val typedFrame =
+    stepEditor(runtime, encodeEv(InputEvent.TextInput(b"!")), initialText.share(), bounds)
+  if (
+    !typedFrame.editor.changed || typedFrame.editor.text.utf8 != x"4121e4b8adf09f988042" ||
+      typedFrame.editor.cursor != 2u64 || typedFrame.editor.anchor != 2u64
+  ) {
+    return 17u32
+  }
+  0u32
+}
+
+// 2. Click + drag forward & backward, typing replaces selection, out-of-bounds drag clamps cleanly.
+private fun smokeDragForwardBackward(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 240.0f32, 32.0f32)
+  val originX = bounds.x + 12.0f32
+  val centerY = bounds.y + 16.0f32
+  val textBytes = b"hello world"
+  { val _ = stepEditor(runtime, Bytes(), "hello world", bounds, textOriginX = originX) }
+
+  // Drag forward from offset 2 ('l') to offset 5 (' ') -> anchor=2, cursor=5 ("llo")
+  val secondByteX = xAtByte(textBytes, 2u64, originX)
+  val fifthByteX = xAtByte(textBytes, 5u64, originX)
+  val pressFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerDown(secondByteX, centerY, PointerButton.Primary, 1u32, 0u32)),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (pressFrame.editor.anchor != 2u64 || pressFrame.editor.cursor != 2u64) { return 20u32 }
+  val moveFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(fifthByteX, centerY, 0u32)),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (moveFrame.editor.anchor != 2u64 || moveFrame.editor.cursor != 5u64) { return 21u32 }
+  val releaseFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerUp(fifthByteX, centerY, PointerButton.Primary, 0u32)),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (releaseFrame.editor.anchor != 2u64 || releaseFrame.editor.cursor != 5u64) { return 22u32 }
+
+  // Typing "X" replaces "llo" -> "heX world"
+  val replaceFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.TextInput(b"X")),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (
+    !replaceFrame.editor.changed || replaceFrame.editor.text.utf8 != b"heX world" ||
+      replaceFrame.editor.cursor != 3u64 || replaceFrame.editor.anchor != 3u64
+  ) {
+    return 23u32
+  }
+
+  // Drag backward from offset 9 (end of "heX world") to offset 4 ('w') -> anchor=9, cursor=4
+  val currentBytes = b"heX world"
+  val ninthByteX = xAtByte(currentBytes, 9u64, originX)
+  val fourthByteX = xAtByte(currentBytes, 4u64, originX)
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(InputEvent.PointerDown(ninthByteX, centerY, PointerButton.Primary, 1u32, 0u32)),
+      "hello world",
+      bounds,
+      textOriginX = originX
+    )
+  }
+  val backwardReleaseFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerUp(fourthByteX, centerY, PointerButton.Primary, 0u32)),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (backwardReleaseFrame.editor.anchor != 9u64 || backwardReleaseFrame.editor.cursor != 4u64) {
+    return 24u32
+  }
+  val backwardTypeFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.TextInput(b"cuju")),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (backwardTypeFrame.editor.text.utf8 != b"heX cuju" || backwardTypeFrame.editor.cursor != 8u64) {
+    return 25u32
+  }
+
+  // Dragging far out of bounds left clamps cleanly to 0, far right clamps cleanly to len (8)
+  val middleX = xAtByte(b"heX cuju", 4u64, originX)
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(InputEvent.PointerDown(middleX, centerY, PointerButton.Primary, 1u32, 0u32)),
+      "hello world",
+      bounds,
+      textOriginX = originX
+    )
+  }
+  val leftClampFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(-100.0f32, centerY, 0u32)),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (leftClampFrame.editor.anchor != 4u64 || leftClampFrame.editor.cursor != 0u64) { return 26u32 }
+  val rightClampFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerUp(900.0f32, centerY, PointerButton.Primary, 0u32)),
+    "hello world",
+    bounds,
+    textOriginX = originX
+  )
+  if (rightClampFrame.editor.anchor != 4u64 || rightClampFrame.editor.cursor != 8u64) {
+    return 27u32
+  }
+  0u32
+}
+
+// 3. Shift+click extends selection from anchor; double-click selects word (and word-drags);
+//    triple-click selects entire line.
+private fun smokeShiftDoubleTripleClick(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 260.0f32, 32.0f32)
+  val originX = bounds.x + 10.0f32
+  val centerY = bounds.y + 16.0f32
+  val textBytes = b"hello world"
+  val _ = stepEditor(runtime, Bytes(), "hello world", bounds)
+
+  // Shift+click on an UNFOCUSED field must NOT extend from stale anchor (11): collapses caret to offset 2
+  val secondByteX = xAtByte(textBytes, 2u64, originX)
+  val eighthByteX = xAtByte(textBytes, 8u64, originX)
+  val unfocusedShiftFrame =
+    stepEditor(runtime, clickEv(secondByteX, centerY, 1u32, MOD_SHIFT), "hello world", bounds)
+  if (unfocusedShiftFrame.editor.anchor != 2u64 || unfocusedShiftFrame.editor.cursor != 2u64) {
+    return 29u32
+  }
+
+  // Now focused: Shift+click at offset 8 extends selection -> anchor=2, cursor=8
+  val extendedShiftFrame =
+    stepEditor(runtime, clickEv(eighthByteX, centerY, 1u32, MOD_SHIFT), "hello world", bounds)
+  if (extendedShiftFrame.editor.anchor != 2u64 || extendedShiftFrame.editor.cursor != 8u64) {
+    return 30u32
+  }
+
+  // Shift+click backward to offset 0 keeps anchor=2, moves cursor=0
+  val backwardShiftFrame =
+    stepEditor(runtime, clickEv(bounds.x + 2.0f32, centerY, 1u32, MOD_SHIFT), "hello world", bounds)
+  if (backwardShiftFrame.editor.anchor != 2u64 || backwardShiftFrame.editor.cursor != 0u64) {
+    return 31u32
+  }
+
+  // Double-click inside "hello" selects 0..5
+  val firstDoubleClickFrame =
+    stepEditor(runtime, clickEv(secondByteX, centerY, 2u32), "hello world", bounds)
+  if (firstDoubleClickFrame.editor.anchor != 0u64 || firstDoubleClickFrame.editor.cursor != 5u64) {
+    return 32u32
+  }
+
+  // Double-click inside "world" (without releasing) -> 6..11, then drag left into "hello" -> anchor=11, cursor=0
+  val secondDoubleClickPress = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerDown(eighthByteX, centerY, PointerButton.Primary, 2u32, 0u32)),
+    "hello world",
+    bounds
+  )
+  if (
+    secondDoubleClickPress.editor.anchor != 6u64 || secondDoubleClickPress.editor.cursor != 11u64
+  ) {
+    return 33u32
+  }
+  val secondDoubleClickRelease = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerUp(secondByteX, centerY, PointerButton.Primary, 0u32)),
+    "hello world",
+    bounds
+  )
+  if (
+    secondDoubleClickRelease.editor.anchor != 11u64 ||
+      secondDoubleClickRelease.editor.cursor != 0u64
+  ) {
+    return 34u32
+  }
+
+  // Triple-click anywhere selects the entire line (0..11)
+  val tripleClickFrame =
+    stepEditor(runtime, clickEv(secondByteX, centerY, 3u32), "hello world", bounds)
+  if (tripleClickFrame.editor.anchor != 0u64 || tripleClickFrame.editor.cursor != 11u64) {
+    return 35u32
+  }
+  0u32
+}
+
+// 4. Masked password field hit-testing, double-click whole-line selection, and clipboard guard.
+private fun smokeMaskedPassword(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 240.0f32, 32.0f32)
+  val originX = bounds.x + 10.0f32
+  val centerY = bounds.y + 16.0f32
+  // "a 中!" -> 1B + 1B + 3B + 1B = 6B, 4 code points, each masked as bullet '•' (0x2022)
+  val passwordBytes = x"6120e4b8ad21"
+  val passwordText = String.fromUtf8(passwordBytes.share()) ?: return 40u32
+  val bulletWidth = uiCodepointAdvancePx(0x2022u32, 14.0f32)
+  val _ = stepEditor(runtime, Bytes(), passwordText.share(), bounds, maskCodepoint = 0x2022u32)
+
+  // Click past 2.75 bullets -> after 3rd char ('中', byte offset 5), NOT using wide CJK width
+  val bulletClickFrame = stepEditor(
+    runtime,
+    clickEv(originX + bulletWidth * 2.75f32, centerY),
+    passwordText.share(),
+    bounds,
+    maskCodepoint = 0x2022u32
+  )
+  if (bulletClickFrame.editor.cursor != 5u64 || bulletClickFrame.editor.anchor != 5u64) {
+    return 41u32
+  }
+
+  // Double-click on masked field selects the ENTIRE line (0..6), never leaking word boundaries
+  val doubleClickPressFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerDown(
+      originX + bulletWidth * 0.5f32,
+      centerY,
+      PointerButton.Primary,
+      2u32,
+      0u32
+    )),
+    passwordText.share(),
+    bounds,
+    maskCodepoint = 0x2022u32
+  )
+  if (doubleClickPressFrame.editor.anchor != 0u64 || doubleClickPressFrame.editor.cursor != 6u64) {
+    return 42u32
+  }
+  val doubleClickReleaseFrame = stepEditor(
+    runtime,
+    encodeEv(
+      InputEvent.PointerUp(originX + bulletWidth * 1.5f32, centerY, PointerButton.Primary, 0u32)
+    ),
+    passwordText.share(),
+    bounds,
+    maskCodepoint = 0x2022u32
+  )
+  if (
+    doubleClickReleaseFrame.editor.anchor != 0u64 || doubleClickReleaseFrame.editor.cursor != 6u64
+  ) {
+    return 43u32
+  }
+
+  // Ctrl+C and Ctrl+X on masked password field must NOT copy even if allowClipboardCopy=true
+  val copyAttemptFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32)),
+    passwordText.share(),
+    bounds,
+    maskCodepoint = 0x2022u32,
+    allowClipboardCopy = true
+  )
+  if (
+    clipboardCmdPayload(copyAttemptFrame.commands) != null || runtime.clipboardText.len != 0u64
+  ) {
+    return 44u32
+  }
+  val cutAttemptFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.KeyDown(KEY_X, MOD_CONTROL, 0u32)),
+    passwordText.share(),
+    bounds,
+    maskCodepoint = 0x2022u32,
+    allowClipboardCopy = true
+  )
+  if (
+    clipboardCmdPayload(cutAttemptFrame.commands) != null || runtime.clipboardText.len != 0u64 ||
+      cutAttemptFrame.editor.changed || cutAttemptFrame.editor.text.utf8 != passwordBytes
+  ) {
+    return 45u32
+  }
+  0u32
+}
+
+// 5. Clipboard safety (`allowClipboardCopy` default false vs opt-in true) & read-only copy.
+private fun smokeReadOnlyAndCopy(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 240.0f32, 32.0f32)
+  val originX = bounds.x + 10.0f32
+  val centerY = bounds.y + 16.0f32
+  val textBytes = b"copy me"
+  val secondByteX = xAtByte(textBytes, 2u64, originX)
+
+  // Default allowClipboardCopy = false: Ctrl+C and Ctrl+X are blocked, while Ctrl+V still requests clipboard
+  var defaultRuntime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepEditor(defaultRuntime, Bytes(), "copy me", bounds) }
+  { val _ = stepEditor(defaultRuntime, clickEv(secondByteX, centerY, 2u32), "copy me", bounds) }
+  val blockedCopyFrame = stepEditor(
+    defaultRuntime,
+    encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32)),
+    "copy me",
+    bounds
+  )
+  if (
+    clipboardCmdPayload(blockedCopyFrame.commands) != null ||
+      defaultRuntime.clipboardText.len != 0u64
+  ) {
+    return 46u32
+  }
+  val blockedCutFrame = stepEditor(
+    defaultRuntime,
+    encodeEv(InputEvent.KeyDown(KEY_X, MOD_CONTROL, 0u32)),
+    "copy me",
+    bounds
+  )
+  if (
+    clipboardCmdPayload(blockedCutFrame.commands) != null ||
+      defaultRuntime.clipboardText.len != 0u64 || blockedCutFrame.editor.changed ||
+      blockedCutFrame.editor.text.utf8 != b"copy me"
+  ) {
+    return 47u32
+  }
+  val pasteRequestFrame = stepEditor(
+    defaultRuntime,
+    encodeEv(InputEvent.KeyDown(KEY_V, MOD_CONTROL, 0u32)),
+    "copy me",
+    bounds
+  )
+  if (!hasRequestClipboardCmd(pasteRequestFrame.commands)) { return 48u32 }
+
+  // allowClipboardCopy = true on editable field: Ctrl+X copies and deletes
+  val enabledCutFrame = stepEditor(
+    defaultRuntime,
+    encodeEv(InputEvent.KeyDown(KEY_X, MOD_CONTROL, 0u32)),
+    "copy me",
+    bounds,
+    allowClipboardCopy = true
+  )
+  val cutClipboard = clipboardCmdPayload(enabledCutFrame.commands)
+  if (
+    cutClipboard == null || cutClipboard != b"copy" ||
+      defaultRuntime.clipboardText.utf8 != b"copy" ||
+      !enabledCutFrame.editor.changed || enabledCutFrame.editor.text.utf8 != b" me"
+  ) {
+    return 49u32
+  }
+
+  // Read-only field with allowClipboardCopy = true: allows mouse selection & Ctrl+C copy while rejecting edits
+  {
+    val _ = stepEditor(
+      runtime,
+      Bytes(),
+      "copy me",
+      bounds,
+      readOnly = true,
+      allowClipboardCopy = true
+    )
+  }
+
+  // Double-click "copy" -> anchor=0, cursor=4
+  val doubleClickFrame = stepEditor(
+    runtime,
+    clickEv(secondByteX, centerY, 2u32),
+    "copy me",
+    bounds,
+    readOnly = true,
+    allowClipboardCopy = true
+  )
+  if (doubleClickFrame.editor.anchor != 0u64 || doubleClickFrame.editor.cursor != 4u64) {
+    return 50u32
+  }
+
+  // Ctrl+C copies "copy"
+  val copyFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32)),
+    "copy me",
+    bounds,
+    readOnly = true,
+    allowClipboardCopy = true
+  )
+  val copied = clipboardCmdPayload(copyFrame.commands)
+  if (copied == null || copied != b"copy" || runtime.clipboardText.utf8 != b"copy") {
+    return 51u32
+  }
+
+  // Typing, Backspace, Ctrl+X, and ClipboardData must all be rejected in readOnly mode
+  val rejectedTypeFrame = stepEditor(
+    runtime,
+    encodeEv2(InputEvent.TextInput(b"NO"), InputEvent.KeyDown(KEY_BACKSPACE, 0u32, 0u32)),
+    "copy me",
+    bounds,
+    readOnly = true,
+    allowClipboardCopy = true
+  )
+  if (rejectedTypeFrame.editor.changed || rejectedTypeFrame.editor.text.utf8 != b"copy me") {
+    return 52u32
+  }
+  val rejectedPasteFrame = stepEditor(
+    runtime,
+    encodeEv2(
+      InputEvent.KeyDown(KEY_X, MOD_CONTROL, 0u32),
+      InputEvent.ClipboardData(b"PASTE")
+    ),
+    "copy me",
+    bounds,
+    readOnly = true,
+    allowClipboardCopy = true
+  )
+  if (rejectedPasteFrame.editor.changed || rejectedPasteFrame.editor.text.utf8 != b"copy me") {
+    return 53u32
+  }
+  0u32
+}
+
+// 6. Hover cursor, hitBounds exclusion, disabled guard, PointerCancel & PaintSink native sync.
+private fun smokeHoverHitRectAndCancel(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 200.0f32, 32.0f32)
+  // Trailing 28px excluded for a clear/reveal button
+  val hitBounds = Rect(20.0f32, 40.0f32, 172.0f32, 32.0f32)
+  val centerY = bounds.y + 16.0f32
+
+  // Hover inside hitBounds emits CursorShape.Text
+  val hoverInsideFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(60.0f32, centerY, 0u32)),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (!hasTextCursorCmd(hoverInsideFrame.commands)) { return 60u32 }
+
+  // Hover inside trailing excluded region does NOT emit CursorShape.Text
+  val hoverOutsideFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(205.0f32, centerY, 0u32)),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (hasTextCursorCmd(hoverOutsideFrame.commands)) { return 61u32 }
+
+  // Clicking in trailing excluded region does NOT move caret (still at 5)
+  val clickOutsideFrame = stepEditor(
+    runtime,
+    clickEv(205.0f32, centerY),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (clickOutsideFrame.editor.cursor != 5u64 || clickOutsideFrame.editor.anchor != 5u64) {
+    return 62u32
+  }
+
+  // Disabled editor does NOT emit CursorShape.Text and ignores click
+  val disabledFrame = stepEditor(
+    runtime,
+    encodeEv2(
+      InputEvent.PointerMove(40.0f32, centerY, 0u32),
+      InputEvent.PointerDown(40.0f32, centerY, PointerButton.Primary, 1u32, 0u32)
+    ),
+    "hello",
+    bounds,
+    disabled = true,
+    hitBounds = Some(hitBounds)
+  )
+  if (hasTextCursorCmd(disabledFrame.commands) || disabledFrame.editor.cursor != 5u64) {
+    return 63u32
+  }
+
+  // PointerCancel clears dragging so later PointerMove does not alter selection
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(
+        InputEvent.PointerDown(bounds.x + 2.0f32, centerY, PointerButton.Primary, 1u32, 0u32)
+      ),
+      "hello",
+      bounds,
+      hitBounds = Some(hitBounds)
+    )
+  }
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(InputEvent.PointerCancel),
+      "hello",
+      bounds,
+      hitBounds = Some(hitBounds)
+    )
+  }
+  val afterCancelMoveFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(bounds.x + 150.0f32, centerY, 0u32)),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (afterCancelMoveFrame.editor.cursor != 0u64 || afterCancelMoveFrame.editor.anchor != 0u64) {
+    return 64u32
+  }
+
+  // Non-primary PointerUp during a primary drag does NOT cancel the primary drag
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(
+        InputEvent.PointerDown(bounds.x + 2.0f32, centerY, PointerButton.Primary, 1u32, 0u32)
+      ),
+      "hello",
+      bounds,
+      hitBounds = Some(hitBounds)
+    )
+  }
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(InputEvent.PointerUp(bounds.x + 2.0f32, centerY, PointerButton.Secondary, 0u32)),
+      "hello",
+      bounds,
+      hitBounds = Some(hitBounds)
+    )
+  }
+  val afterNonPrimaryUpMoveFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(bounds.x + 150.0f32, centerY, 0u32)),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (
+    afterNonPrimaryUpMoveFrame.editor.anchor != 0u64 ||
+      afterNonPrimaryUpMoveFrame.editor.cursor != 5u64
+  ) {
+    return 66u32
+  }
+
+  // Missed PointerUp followed by PointerMove + fresh PointerDown outside hitBounds does NOT drag
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(
+        InputEvent.PointerDown(bounds.x + 2.0f32, centerY, PointerButton.Primary, 1u32, 0u32)
+      ),
+      "hello",
+      bounds,
+      hitBounds = Some(hitBounds)
+    )
+  }
+  val afterMissedUpDownFrame = stepEditor(
+    runtime,
+    encodeEv2(
+      InputEvent.PointerMove(bounds.x + 400.0f32, centerY + 100.0f32, 0u32),
+      InputEvent.PointerDown(
+        bounds.x + 400.0f32,
+        centerY + 100.0f32,
+        PointerButton.Primary,
+        1u32,
+        0u32
+      )
+    ),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (
+    afterMissedUpDownFrame.editor.anchor != 0u64 || afterMissedUpDownFrame.editor.cursor != 0u64
+  ) {
+    return 67u32
+  }
+  val afterMissedUpMoveFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerMove(bounds.x + 150.0f32, centerY, 0u32)),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds)
+  )
+  if (
+    afterMissedUpMoveFrame.editor.anchor != 0u64 || afterMissedUpMoveFrame.editor.cursor != 0u64
+  ) {
+    return 68u32
+  }
+
+  // PaintSink mode native Replace + Selection events still apply cleanly
+  val fieldId = afterCancelMoveFrame.editor.nodeId
+  val nativeReplaceFrame = stepEditor(
+    runtime,
+    encodeEv(
+      InputEvent.NativeTextFieldEvent(
+        fieldId,
+        NativeTextEventKind.Replace,
+        1u32,
+        4u32,
+        b"world"
+      )
+    ),
+    "hello",
+    bounds,
+    hitBounds = Some(hitBounds),
+    paintSink = true
+  )
+  if (
+    nativeReplaceFrame.editor.text.utf8 != b"world" || nativeReplaceFrame.editor.anchor != 1u64 ||
+      nativeReplaceFrame.editor.cursor != 4u64
+  ) {
+    return 65u32
+  }
+  0u32
+}
+
+private data TfFrameOut(val text: String, val commands: Bytes)
+
+private fun stepBasicTextField(
+  runtime: &mut UiRuntime,
+  events: &Bytes,
+  initial: String,
+  password: Bool = false,
+  readOnly: Bool = false,
+  fontScale: F32 = 1.0f32
+): TfFrameOut {
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  var text = ""
+  val _ =
+    uiStepFast(runtime, events, RenderMode.GpuScene.discriminant, scene, paint, commands, a11y) {
+      if (fontScale != 1.0f32) { setFontConfig("", "", fontScale) }
+      column(Style(pad = 10.0f32)) {
+        text = textField(
+          "tf",
+          initialText = initial,
+          password = password,
+          readOnly = readOnly,
+          width = 220.0f32,
+          height = 32.0f32
+        )
+      }
+    }
+  TfFrameOut(text, commands)
+}
+
+// 7. `basic.textField` mouse caret positioning, drag selection, multi-click, hover cursor,
+//    read-only copy and password guard.
+private fun smokeBasicTextField(): U32 {
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepBasicTextField(runtime, Bytes(), "hello world") }
+  if (runtime.prevFocusOrder.len == 0u64) { return 70u32 }
+  val textFieldIndex = arenaFindByNodeId(runtime.prevArena, runtime.prevFocusOrder[0u64])
+  if (textFieldIndex == NODE_NONE) { return 71u32 }
+  val bounds = rectFromBits(runtime.prevArena.nodes[textFieldIndex.toU64()].boundsBits)
+  val originX = bounds.x + 8.0f32
+  val centerY = bounds.y + bounds.height * 0.5f32
+  val bodySize = lightTheme().fontSizeBody
+
+  // Hover emits CursorShape.Text
+  val hoverFrame = stepBasicTextField(
+    runtime,
+    encodeEv(InputEvent.PointerMove(originX + 10.0f32, centerY, 0u32)),
+    "hello world"
+  )
+  if (!hasTextCursorCmd(hoverFrame.commands)) { return 72u32 }
+
+  // Click at byte 2 of "hello world" + type "!" -> "he!llo world"
+  val secondByteX = xAtByte(b"hello world", 2u64, originX, bodySize)
+  { val _ = stepBasicTextField(runtime, clickEv(secondByteX, centerY), "hello world") }
+  val insertedFrame =
+    stepBasicTextField(runtime, encodeEv(InputEvent.TextInput(b"!")), "hello world")
+  if (insertedFrame.text.utf8 != b"he!llo world") { return 73u32 }
+
+  // Double-click "world" + type "cuju" -> "he!llo cuju"
+  val worldX = xAtByte(b"he!llo world", 9u64, originX, bodySize)
+  { val _ = stepBasicTextField(runtime, clickEv(worldX, centerY, 2u32), "hello world") }
+  val replacedFrame =
+    stepBasicTextField(runtime, encodeEv(InputEvent.TextInput(b"cuju")), "hello world")
+  if (replacedFrame.text.utf8 != b"he!llo cuju") { return 74u32 }
+
+  // Shift+click from offset 2 to 6 + type "L" -> "heL cuju"
+  {
+    val _ = stepBasicTextField(
+      runtime,
+      clickEv(xAtByte(b"he!llo cuju", 2u64, originX, bodySize), centerY),
+      "hello world"
+    )
+  }
+  {
+    val _ = stepBasicTextField(
+      runtime,
+      clickEv(xAtByte(b"he!llo cuju", 6u64, originX, bodySize), centerY, 1u32, MOD_SHIFT),
+      "hello world"
+    )
+  }
+  val shiftReplacedFrame =
+    stepBasicTextField(runtime, encodeEv(InputEvent.TextInput(b"L")), "hello world")
+  if (shiftReplacedFrame.text.utf8 != b"heL cuju") { return 77u32 }
+
+  // Triple-click selects whole line + type "done" -> "done"
+  {
+    val _ = stepBasicTextField(runtime, clickEv(originX + 4.0f32, centerY, 3u32), "hello world")
+  }
+  val tripleReplacedFrame =
+    stepBasicTextField(runtime, encodeEv(InputEvent.TextInput(b"done")), "hello world")
+  if (tripleReplacedFrame.text.utf8 != b"done") { return 78u32 }
+
+  // Read-only textField: drag-select "read" and Ctrl+C copy while rejecting typing
+  var readOnlyRuntime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepBasicTextField(readOnlyRuntime, Bytes(), "read only", readOnly = true) }
+  val readOnlyDown =
+    encodeEv(InputEvent.PointerDown(originX, centerY, PointerButton.Primary, 1u32, 0u32))
+  val readOnlyUp = encodeEv(
+    InputEvent.PointerUp(
+      xAtByte(b"read only", 4u64, originX, bodySize),
+      centerY,
+      PointerButton.Primary,
+      0u32
+    )
+  )
+  { val _ = stepBasicTextField(readOnlyRuntime, readOnlyDown, "read only", readOnly = true) }
+  { val _ = stepBasicTextField(readOnlyRuntime, readOnlyUp, "read only", readOnly = true) }
+  val readOnlyCopyFrame = stepBasicTextField(
+    readOnlyRuntime,
+    encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32)),
+    "read only",
+    readOnly = true
+  )
+  val readOnlyClipboard = clipboardCmdPayload(readOnlyCopyFrame.commands)
+  if (
+    readOnlyClipboard == null || readOnlyClipboard != b"read" ||
+      readOnlyRuntime.clipboardText.utf8 != b"read"
+  ) {
+    return 75u32
+  }
+  val readOnlyTypeFrame = stepBasicTextField(
+    readOnlyRuntime,
+    encodeEv(InputEvent.TextInput(b"X")),
+    "read only",
+    readOnly = true
+  )
+  if (readOnlyTypeFrame.text.utf8 != b"read only") { return 76u32 }
+
+  // Password textField: painted glyph is bullet '•' (0x2022), click hit-tests at bullet advance,
+  // double-click selects whole line (so typing replaces all) and Ctrl+C is blocked
+  var passwordRuntime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepBasicTextField(passwordRuntime, Bytes(), "sec ret", password = true) }
+  val bulletCodepointBits = f32ToBits(0x2022u32.toF32())
+  var bulletCount = 0u64
+  for (i in 0u64 until passwordRuntime.prevScene.monoSprites.len) {
+    if (passwordRuntime.prevScene.monoSprites[i].sourceX == bulletCodepointBits) {
+      bulletCount = bulletCount +% 1u64
+    }
+  }
+  if (bulletCount != 7u64) { return 81u32 }
+  val bulletWidth = uiCodepointAdvancePx(0x2022u32, bodySize)
+  {
+    val _ = stepBasicTextField(
+      passwordRuntime,
+      clickEv(originX + bulletWidth * 2.0f32, centerY),
+      "sec ret",
+      password = true
+    )
+  }
+  val passwordInsertFrame = stepBasicTextField(
+    passwordRuntime,
+    encodeEv(InputEvent.TextInput(b"X")),
+    "sec ret",
+    password = true
+  )
+  if (passwordInsertFrame.text.utf8 != b"seXc ret") { return 82u32 }
+  {
+    val _ = stepBasicTextField(
+      passwordRuntime,
+      clickEv(originX + 4.0f32, centerY, 2u32),
+      "sec ret",
+      password = true
+    )
+  }
+  val passwordCopyFrame = stepBasicTextField(
+    passwordRuntime,
+    encodeEv(InputEvent.KeyDown(KEY_C, MOD_CONTROL, 0u32)),
+    "sec ret",
+    password = true
+  )
+  if (
+    clipboardCmdPayload(passwordCopyFrame.commands) != null ||
+      passwordRuntime.clipboardText.len != 0u64
+  ) {
+    return 79u32
+  }
+  val passwordReplaceFrame = stepBasicTextField(
+    passwordRuntime,
+    encodeEv(InputEvent.TextInput(b"new")),
+    "sec ret",
+    password = true
+  )
+  if (passwordReplaceFrame.text.utf8 != b"new") { return 80u32 }
+  0u32
+}
+
+// 8. `fontScale = 1.5` hit-testing & caret alignment for `headlessTextEditorWithUndo` and `basic.textField`.
+private fun smokeFontScaleAlignment(): U32 {
+  val scale = 1.5f32
+  var runtime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  val bounds = Rect(20.0f32, 40.0f32, 320.0f32, 36.0f32)
+  val originX = bounds.x + 10.0f32
+  val centerY = bounds.y + 18.0f32
+  val scaledSize = 14.0f32 * scale
+  val textBytes = b"hello world"
+
+  { val _ = stepEditor(runtime, Bytes(), "hello world", bounds, fontScale = scale) }
+  // Click at scaled byte offset 5 ("hello| world"); unscaled 14px would overshoot into "world"
+  val fifthByteX = xAtByte(textBytes, 5u64, originX, scaledSize)
+  val clickFrame =
+    stepEditor(runtime, clickEv(fifthByteX, centerY), "hello world", bounds, fontScale = scale)
+  if (clickFrame.editor.cursor != 5u64 || clickFrame.editor.anchor != 5u64) { return 83u32 }
+
+  // Drag from scaled byte 0 to byte 5 -> anchor=0, cursor=5
+  {
+    val _ = stepEditor(
+      runtime,
+      encodeEv(InputEvent.PointerDown(originX, centerY, PointerButton.Primary, 1u32, 0u32)),
+      "hello world",
+      bounds,
+      fontScale = scale
+    )
+  }
+  val dragReleaseFrame = stepEditor(
+    runtime,
+    encodeEv(InputEvent.PointerUp(fifthByteX, centerY, PointerButton.Primary, 0u32)),
+    "hello world",
+    bounds,
+    fontScale = scale
+  )
+  if (dragReleaseFrame.editor.anchor != 0u64 || dragReleaseFrame.editor.cursor != 5u64) {
+    return 84u32
+  }
+
+  // `basic.textField` at fontScale = 1.5: click at scaled byte 4 + type "!" -> "hell!o world"
+  var textFieldRuntime = uiRuntimeNew(640u32, 320u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepBasicTextField(textFieldRuntime, Bytes(), "hello world", fontScale = scale) }
+  if (textFieldRuntime.prevFocusOrder.len == 0u64) { return 85u32 }
+  val textFieldIndex =
+    arenaFindByNodeId(textFieldRuntime.prevArena, textFieldRuntime.prevFocusOrder[0u64])
+  if (textFieldIndex == NODE_NONE) { return 86u32 }
+  val textFieldBounds =
+    rectFromBits(textFieldRuntime.prevArena.nodes[textFieldIndex.toU64()].boundsBits)
+  val textFieldOriginX = textFieldBounds.x + 8.0f32
+  val textFieldCenterY = textFieldBounds.y + textFieldBounds.height * 0.5f32
+  val textFieldScaledSize = lightTheme().fontSizeBody * scale
+  val fourthByteX = xAtByte(textBytes, 4u64, textFieldOriginX, textFieldScaledSize)
+  {
+    val _ = stepBasicTextField(
+      textFieldRuntime,
+      clickEv(fourthByteX, textFieldCenterY),
+      "hello world",
+      fontScale = scale
+    )
+  }
+  val typedFrame = stepBasicTextField(
+    textFieldRuntime,
+    encodeEv(InputEvent.TextInput(b"!")),
+    "hello world",
+    fontScale = scale
+  )
+  if (typedFrame.text.utf8 != b"hell!o world") { return 87u32 }
+
+  // Painted caret quad X must match scaled prefix width of "hell!" (5 bytes)
+  val expectedCaretX = xAtByte(b"hell!o world", 5u64, textFieldOriginX, textFieldScaledSize)
+  var sawAlignedCaret = false
+  for (i in 0u64 until textFieldRuntime.prevScene.quads.len) {
+    val quad = textFieldRuntime.prevScene.quads[i]
+    val quadWidth = bitsToF32(quad.boundsWidth)
+    val quadX = bitsToF32(quad.boundsX)
+    if (quadWidth > 0.5f32 && quadWidth <= 2.5f32 && (quadX - expectedCaretX).abs() <= 1.5f32) {
+      sawAlignedCaret = true
+      break
+    }
+  }
+  if (!sawAlignedCaret) { return 88u32 }
+  0u32
+}
+
+export fun textInputMouseSmoke(): U32 {
+  val caretResult = smokeCaretPlacement()
+  if (caretResult != 0u32) { return caretResult }
+  val dragResult = smokeDragForwardBackward()
+  if (dragResult != 0u32) { return dragResult }
+  val multipleClickResult = smokeShiftDoubleTripleClick()
+  if (multipleClickResult != 0u32) { return multipleClickResult }
+  val maskedResult = smokeMaskedPassword()
+  if (maskedResult != 0u32) { return maskedResult }
+  val readOnlyResult = smokeReadOnlyAndCopy()
+  if (readOnlyResult != 0u32) { return readOnlyResult }
+  val hoverCancelResult = smokeHoverHitRectAndCancel()
+  if (hoverCancelResult != 0u32) { return hoverCancelResult }
+  val basicFieldResult = smokeBasicTextField()
+  if (basicFieldResult != 0u32) { return basicFieldResult }
+  val fontScaleResult = smokeFontScaleAlignment()
+  if (fontScaleResult != 0u32) { return fontScaleResult }
+  1u32
+}

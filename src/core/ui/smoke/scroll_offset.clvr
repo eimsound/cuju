@@ -1,0 +1,297 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.layout.*
+import self.core.protocol.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+import self.core.ui.*
+import self.core.ui.container.*
+
+// Horizontal scroll offset smoke: placement, hit-testing, accessibility bounds and memoization.
+
+// One app in a window 400 wide: a 120x80 scroll container at (20, 20) with 6px padding, 4px gaps and
+// content wider than it. Right to left, the page is its mirror image and scrolls the other way.
+private data PanRun(val runtime: UiRuntime, val mode: RenderMode, val rtl: Bool, val naive: Bool)
+
+// What the last frame built. `leaf` is the button inside the memo, 0 when the memo was replayed.
+private data PanFrame(
+  val memoHits: U32,
+  val paint: Bytes,
+  val container: U64,
+  val wide: U64,
+  val chip: U64,
+  val nested: U64,
+  val memo: U64,
+  val leaf: U64,
+  val origin: Point,
+  val peeked: Point
+)
+
+private fun panRunNew(mode: RenderMode, rtl: Bool, naive: Bool): PanRun {
+  var runtime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  uiRuntimeSetRtl(runtime, rtl)
+  PanRun(runtime, mode, rtl, naive)
+}
+
+private fun panButton(ui: &mut Ui, id: String, width: F32, height: F32): U64 {
+  val nodeId = ui.childId(id)
+  val rectangle = ui.allocRect(width, height)
+  {
+    val _ = ui.pushArenaNode(
+      nodeId,
+      NodeKind.Button,
+      NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+      nodeId,
+      1u64,
+      rectangle,
+      NODE_NONE
+    )
+  }
+  ui.pushA11yNode(nodeId, A11yRole.Button, A11Y_FLAG_CLICKABLE, rectangle, id, "")
+  val _ = ui.paintQuad(rectangle, 0x3366_ccffu32, 0u32, 0.0f32, 2.0f32)
+  nodeId
+}
+
+private fun panBuild(ui: &mut Ui, offset: Point): PanFrame {
+  var output = PanFrame(
+    0u32,
+    Bytes(),
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    pointZero(),
+    pointZero()
+  )
+  ui.column(Style(pad = 20.0f32)) {
+    val origin = peekNextOriginForWidth(120.0f32)
+    val container = uiBeginContainer(
+      this,
+      "pan",
+      ContainerSpec(
+        kind = ContainerKind.Scroll,
+        gap = 4.0f32,
+        padding = Some(edgesUniform(6.0f32)),
+        width = 120.0f32,
+        height = 80.0f32,
+        clip = true,
+        scrollOffsetY = offset.y,
+        scrollOffsetX = offset.x
+      )
+    )
+    val wide = panButton(this, "wide", 300.0f32, 20.0f32)
+    val chip = panButton(this, "chip", 40.0f32, 20.0f32)
+    var nested = 0u64
+    row(Style(gap = 2.0f32)) {
+      nested = panButton(this, "nested", 30.0f32, 10.0f32)
+    }
+    val memoId = childId("memo")
+    var leaf = 0u64
+    memo("memo", true, 1u64) {
+      leaf = panButton(this, "leaf", 60.0f32, 10.0f32)
+    }
+    output = PanFrame(
+      0u32,
+      Bytes(),
+      container,
+      wide,
+      chip,
+      nested,
+      memoId,
+      leaf,
+      origin,
+      peekNextOrigin()
+    )
+    val _ = uiEndContainer(this, true)
+  }
+  output
+}
+
+private fun panFrame(run: &mut PanRun, offset: Point): PanFrame {
+  var runtime = run.runtime.share()
+  val mode = run.mode.discriminant
+  var scene = Bytes()
+  var paint = Bytes()
+  var platformCommands = Bytes()
+  var a11y = Bytes()
+  var output: PanFrame? = null
+  val result = if (run.naive) {
+    uiStepNaive(runtime, Bytes(), mode, scene, paint, platformCommands, a11y) {
+      output = Some(panBuild(this, offset))
+    }
+  } else {
+    uiStepFast(runtime, Bytes(), mode, scene, paint, platformCommands, a11y) {
+      output = Some(panBuild(this, offset))
+    }
+  }
+  run = run.copy(runtime = runtime)
+  val built = output!!
+  built.copy(memoHits = result.memoHits, paint = paint)
+}
+
+private fun panRect(run: &PanRun, nodeId: U64): Rect =
+  uiSmokeNodeRect(run.runtime, nodeId) ?: rectZero()
+
+private fun panA11yRect(run: &PanRun, nodeId: U64): Rect {
+  val index = a11yFindNode(run.runtime.prevA11y, nodeId)
+  if (index == NODE_NONE) { return rectZero() }
+  rectFromBits(run.runtime.prevA11y.nodes[index.toU64()].boundsBits)
+}
+
+// Left edge of something `width` wide that is at `x` in the left-to-right page.
+private fun panX(run: &PanRun, x: F32, width: F32): F32 =
+  if (run.rtl) { 400.0f32 - x - width } else { x }
+
+// Interactive node under (`x`, `y`) of the left-to-right page, 0 when there is none.
+private fun panHit(run: &PanRun, x: F32, y: F32): U64 {
+  val index = arenaHitTestInteractive(run.runtime.prevArena, panX(run, x, 0.0f32), y)
+  if (index == NODE_NONE) { return 0u64 }
+  run.runtime.prevArena.nodes[index.toU64()].nodeId
+}
+
+private fun rectIs(rectangle: Rect, x: F32, y: F32, width: F32, height: F32): Bool =
+  rectangle.x == x && rectangle.y == y && rectangle.width == width && rectangle.height == height
+
+// The node is at `x`, `y` for pointers and for assistive technology alike.
+private fun panNodeIs(
+  run: &PanRun,
+  nodeId: U64,
+  x: F32,
+  y: F32,
+  width: F32,
+  height: F32
+): Bool =
+  rectIs(panRect(run, nodeId), panX(run, x, width), y, width, height) &&
+  rectIs(panA11yRect(run, nodeId), panX(run, x, width), y, width, height)
+
+// Every node of the container scrolled to (`dx`, `dy`).
+private fun panPlacedAt(run: &PanRun, frame: &PanFrame, leaf: U64, dx: F32, dy: F32): Bool {
+  val x = 26.0f32 - dx
+  frame.origin.x == panX(run, 20.0f32, 120.0f32) && frame.origin.y == 20.0f32 &&
+    frame.peeked.x == panX(run, x, 108.0f32) &&
+    frame.peeked.y == 102.0f32 - dy &&
+    panNodeIs(run, frame.container, 20.0f32, 20.0f32, 120.0f32, 80.0f32) &&
+    panNodeIs(run, frame.wide, x, 26.0f32 - dy, 300.0f32, 20.0f32) &&
+    panNodeIs(run, frame.chip, x, 50.0f32 - dy, 40.0f32, 20.0f32) &&
+    panNodeIs(run, frame.nested, x, 74.0f32 - dy, 30.0f32, 10.0f32) &&
+    panNodeIs(run, frame.memo, x, 88.0f32 - dy, 60.0f32, 10.0f32) &&
+    panNodeIs(run, leaf, x, 88.0f32 - dy, 60.0f32, 10.0f32)
+}
+
+private fun panHitsUnscrolled(run: &PanRun, frame: &PanFrame, leaf: U64): Bool =
+  panHit(run, 130.0f32, 30.0f32) == frame.wide && panHit(run, 150.0f32, 30.0f32) == 0u64 &&
+  panHit(run, 40.0f32, 55.0f32) == frame.chip && panHit(run, 70.0f32, 92.0f32) == leaf
+
+// Scrolled right by 50 and down by 0 or 8: the chip is out on the left, the wide button still runs past the right edge.
+private fun panHitsScrolled(run: &PanRun, frame: &PanFrame, leaf: U64): Bool =
+  panHit(run, 130.0f32, 30.0f32) == frame.wide && panHit(run, 150.0f32, 30.0f32) == 0u64 &&
+  panHit(run, 10.0f32, 30.0f32) == 0u64 && panHit(run, 40.0f32, 55.0f32) == 0u64 &&
+  panHit(run, 0.0f32, 55.0f32) == 0u64 && panHit(run, 30.0f32, 89.0f32) == leaf &&
+  panHit(run, 70.0f32, 89.0f32) == 0u64 && panHit(run, 10.0f32, 89.0f32) == 0u64
+
+// How the paint stream places a node: `found`, reused from the last frame or not, and where.
+private data PanPainted(val found: Bool, val retained: Bool, val x: F32, val y: F32)
+
+private fun panPainted(paint: &Bytes, nodeId: U64): PanPainted {
+  var output = PanPainted(false, false, 0.0f32, 0.0f32)
+  var offset = 0u64
+  while (offset < paint.len) decreases (paint.len - offset) {
+    val decoded = decodePaintOp(paint, offset)
+    if (decoded == null) { break }
+    val operation = decoded.operation.share()
+    when (operation) {
+      is PaintOp.BeginNode -> {
+        if (operation.nodeId == nodeId) {
+          output = PanPainted(true, false, operation.x, operation.y)
+        }
+      }
+      is PaintOp.RetainNode -> {
+        if (operation.nodeId == nodeId) {
+          output = PanPainted(true, true, operation.x, operation.y)
+        }
+      }
+      else -> {}
+    }
+    offset = decoded.nextOffset
+  }
+  output
+}
+
+// The memo's paint node is as wide as the space it was given.
+private fun panMemoPainted(
+  run: &PanRun,
+  frame: &PanFrame,
+  replayed: Bool,
+  dx: F32,
+  dy: F32
+): Bool {
+  val painted = panPainted(frame.paint, frame.memo)
+  painted.found && painted.retained == replayed &&
+    painted.x == panX(run, 26.0f32 - dx, 108.0f32) && painted.y == 88.0f32 - dy
+}
+
+private fun panSameOutput(first: &PanRun, second: &PanRun): Bool {
+  if (
+    !arenasLayoutEq(first.runtime.prevArena, second.runtime.prevArena) ||
+      !scenesPrimitivesEq(first.runtime.prevScene, second.runtime.prevScene) ||
+      first.runtime.prevA11y.nodes.len != second.runtime.prevA11y.nodes.len
+  ) {
+    return false
+  }
+  for (i in 0u64 until first.runtime.prevA11y.nodes.len) {
+    if (!a11yNodeEq(first.runtime.prevA11y.nodes[i], second.runtime.prevA11y.nodes[i])) {
+      return false
+    }
+  }
+  true
+}
+
+// Two frames each unscrolled, scrolled to the end, then also down: a changed offset rebuilds the
+// memo, an unchanged one replays it, and neither differs from a full rebuild. Returns 0 when all holds.
+private fun panCheck(mode: RenderMode, rtl: Bool): U32 {
+  var fast = panRunNew(mode, rtl, false)
+  var naive = panRunNew(mode, rtl, true)
+  var leaf = 0u64
+  for (i in 0u32 until 6u32) {
+    val scrolled = i >= 2u32
+    val replayed = i % 2u32 == 1u32
+    val dx = if (scrolled) { 50.0f32 } else { 0.0f32 }
+    val dy = if (i >= 4u32) { 8.0f32 } else { 0.0f32 }
+    val offset = Point(if (rtl) { -dx } else { dx }, dy)
+    val frame = panFrame(fast, offset)
+    val _ = panFrame(naive, offset)
+    if (replayed != (frame.leaf == 0u64) || (frame.memoHits > 0u32) != replayed) {
+      return i * 5u32 + 1u32
+    }
+    if (!replayed) { leaf = frame.leaf }
+    if (!panPlacedAt(fast, frame, leaf, dx, dy)) { return i * 5u32 + 2u32 }
+    val hits = if (scrolled) {
+      panHitsScrolled(fast, frame, leaf)
+    } else {
+      panHitsUnscrolled(fast, frame, leaf)
+    }
+    if (!hits) { return i * 5u32 + 3u32 }
+    if (!panSameOutput(fast, naive)) { return i * 5u32 + 4u32 }
+    if (mode == RenderMode.PaintSink && !panMemoPainted(fast, frame, replayed, dx, dy)) {
+      return i * 5u32 + 5u32
+    }
+  }
+  0u32
+}
+
+// A scroll container moves its content left by scrollOffsetX and up by scrollOffsetY, and clips it.
+internal fun uiSmokeScrollOffsetX(): U32 {
+  val gpu = panCheck(RenderMode.GpuScene, false)
+  if (gpu != 0u32) { return 1600u32 + gpu }
+  val gpuRtl = panCheck(RenderMode.GpuScene, true)
+  if (gpuRtl != 0u32) { return 1640u32 + gpuRtl }
+  val paint = panCheck(RenderMode.PaintSink, false)
+  if (paint != 0u32) { return 1680u32 + paint }
+  val paintRtl = panCheck(RenderMode.PaintSink, true)
+  if (paintRtl != 0u32) { return 1720u32 + paintRtl }
+  1u32
+}

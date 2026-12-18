@@ -1,0 +1,295 @@
+package cuju
+
+import self.core.*
+
+// Item selection: single / multiple / range SelectionModel and roving tab index.
+
+@derive(Eq, Show)
+enum SelectionMode {
+  Single,
+  Multi,
+  Extended
+}
+
+const INDEX_NONE: U32 = 0xffff_ffffu32
+
+@noabort
+fun rovingTabIndexStep(active: U32, count: U32, direction: I32, wrap: Bool): U32 {
+  if (count == 0u32) { return INDEX_NONE }
+  val last = count -% 1u32
+  if (active >= count) {
+    return if (direction < 0i32) { last } else { 0u32 }
+  }
+  if (direction == 0i32) { return active }
+  if (direction > 0i32) {
+    if (active < last) {
+      active +% 1u32
+    } else if (wrap) {
+      0u32
+    } else {
+      last
+    }
+  } else if (active > 0u32) {
+    active -% 1u32
+  } else if (wrap) {
+    last
+  } else {
+    0u32
+  }
+}
+
+@derive(Eq)
+data SelectionRange(val low: U32, val high: U32, val valid: Bool)
+
+@noabort
+fun selectionRangeBounds(anchor: U32, target: U32, count: U32): SelectionRange {
+  if (count == 0u32) {
+    return SelectionRange(0u32, 0u32, false)
+  }
+  val last = count -% 1u32
+  val clampedAnchor = minU32(anchor, last)
+  val clampedTarget = minU32(target, last)
+  SelectionRange(minU32(clampedAnchor, clampedTarget), maxU32(clampedAnchor, clampedTarget), true)
+}
+
+data SelectionModel(
+  val mode: SelectionMode,
+  val itemCount: U32,
+  val activeIndex: U32,
+  val anchorIndex: U32,
+  val selectedWords: Buf<U64>
+)
+
+private fun selectionWordCount(itemCount: U32): U64 =
+  if (itemCount == 0u32) { 0u64 } else { ((itemCount.toU64() -% 1u64) >> 6u64) +% 1u64 }
+
+private fun selectionSetBit(words: &mut Buf<U64>, index: U32, enabled: Bool) {
+  val wordIndex = (index >> 6u32).toU64()
+  val bit = (index & 63u32).toU64()
+  if (wordIndex >= words.len) { return }
+  val mask = 1u64 << bit
+  val currentWord = words[wordIndex]
+  words[wordIndex] = if (enabled) { currentWord | mask } else { currentWord & (~mask) }
+}
+
+private fun selectionGetBit(words: &Buf<U64>, index: U32): Bool {
+  val wordIndex = (index >> 6u32).toU64()
+  val bit = (index & 63u32).toU64()
+  if (wordIndex >= words.len) { return false }
+  (words[wordIndex] & (1u64 << bit)) != 0u64
+}
+
+fun selectionModelNew(mode: SelectionMode, itemCount: U32): SelectionModel {
+  val wordCount = selectionWordCount(itemCount)
+  var words = Buf<U64>.withCapacity(wordCount)
+  for (_ in 0u64 until wordCount) {
+    words.push(0u64)
+  }
+  val initialIndex = if (itemCount > 0u32) { 0u32 } else { INDEX_NONE }
+  SelectionModel(mode, itemCount, initialIndex, initialIndex, words)
+}
+
+fun selectionModelIsSelected(model: &SelectionModel, index: U32): Bool {
+  if (index >= model.itemCount) { return false }
+  selectionGetBit(model.selectedWords, index)
+}
+
+fun selectionModelCount(model: &SelectionModel): U32 {
+  var total = 0u32
+  for (i in 0u32 until model.itemCount) {
+    if (selectionGetBit(model.selectedWords, i)) {
+      total = total +% 1u32
+    }
+  }
+  total
+}
+
+fun selectionModelClear(model: &mut SelectionModel) {
+  var words = model.selectedWords.share()
+  for (i in 0u64 until words.len) {
+    words[i] = 0u64
+  }
+  model = SelectionModel(model.mode, model.itemCount, model.activeIndex, model.anchorIndex, words)
+}
+
+fun selectionModelSelectIndex(
+  model: &mut SelectionModel,
+  index: U32,
+  toggle: Bool,
+  extendRange: Bool
+) {
+  if (model.itemCount == 0u32 || index >= model.itemCount) { return }
+  var words = model.selectedWords.share()
+  var nextAnchor = model.anchorIndex
+  if (model.mode == SelectionMode.Single) {
+    for (i in 0u64 until words.len) {
+      words[i] = 0u64
+    }
+    selectionSetBit(words, index, true)
+    nextAnchor = index
+  } else if (model.mode == SelectionMode.Multi) {
+    val currentSelected = selectionGetBit(words, index)
+    val nextSelected = if (toggle) { !currentSelected } else { true }
+    selectionSetBit(words, index, nextSelected)
+    nextAnchor = index
+  } else if (extendRange) {
+    val anchor = if (model.anchorIndex < model.itemCount) { model.anchorIndex } else { index }
+    val range = selectionRangeBounds(anchor, index, model.itemCount)
+    for (i in 0u64 until words.len) {
+      words[i] = 0u64
+    }
+    if (range.valid) {
+      var currentIndex = range.low
+      while (currentIndex <= range.high) decreases (range.high -% currentIndex) {
+        selectionSetBit(words, currentIndex, true)
+        if (currentIndex == range.high) { break }
+        currentIndex = currentIndex +% 1u32
+      }
+    }
+    nextAnchor = anchor
+  } else if (toggle) {
+    val currentSelected = selectionGetBit(words, index)
+    selectionSetBit(words, index, !currentSelected)
+    nextAnchor = index
+  } else {
+    for (i in 0u64 until words.len) {
+      words[i] = 0u64
+    }
+    selectionSetBit(words, index, true)
+    nextAnchor = index
+  }
+  model = SelectionModel(model.mode, model.itemCount, index, nextAnchor, words)
+}
+
+/// Click or Space on item `index` with `modifiers` held. It toggles an item of a `Multi` selection. In an `Extended` one,
+/// Ctrl toggles and Shift selects a range.
+fun selectionModelPress(model: &mut SelectionModel, index: U32, modifiers: U32) {
+  val toggle = model.mode == SelectionMode.Multi || (modifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  selectionModelSelectIndex(model, index, toggle, (modifiers & MOD_SHIFT) != 0u32)
+}
+
+/// Arrow key or typing that reaches item `index` with `modifiers` held. It selects the item, with Shift the range up to
+/// it. With Ctrl, and in a `Multi` selection, it only makes the item active. Returns whether it selected.
+fun selectionModelReach(model: &mut SelectionModel, index: U32, modifiers: U32): Bool {
+  val controlHeld = (modifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  val extend = (modifiers & MOD_SHIFT) != 0u32
+  if (!extend && (controlHeld || model.mode == SelectionMode.Multi)) {
+    model =
+      SelectionModel(
+        model.mode,
+        model.itemCount,
+        index,
+        model.anchorIndex,
+        model.selectedWords.share()
+      )
+    return false
+  }
+  selectionModelSelectIndex(model, index, controlHeld, extend)
+  true
+}
+
+fun selectionModelSelectAll(model: &mut SelectionModel) {
+  if (model.itemCount == 0u32) { return }
+  if (model.mode == SelectionMode.Single) {
+    selectionModelSelectIndex(model, 0u32, false, false)
+    return
+  }
+  var words = model.selectedWords.share()
+  for (i in 0u32 until model.itemCount) {
+    selectionSetBit(words, i, true)
+  }
+  model = SelectionModel(model.mode, model.itemCount, model.activeIndex, model.anchorIndex, words)
+}
+
+fun selectionModelMoveActive(
+  model: &mut SelectionModel,
+  direction: I32,
+  wrap: Bool,
+  selectMoved: Bool,
+  extendRange: Bool
+) {
+  if (model.itemCount == 0u32) { return }
+  val nextIndex = rovingTabIndexStep(model.activeIndex, model.itemCount, direction, wrap)
+  if (nextIndex >= model.itemCount) { return }
+  if (selectMoved) {
+    selectionModelSelectIndex(model, nextIndex, false, extendRange)
+  } else {
+    model = SelectionModel(
+      model.mode,
+      model.itemCount,
+      nextIndex,
+      model.anchorIndex,
+      model.selectedWords.share()
+    )
+  }
+}
+
+fun selectionModelResize(model: &mut SelectionModel, newCount: U32) {
+  if (newCount == model.itemCount) { return }
+  val wordCount = selectionWordCount(newCount)
+  var newWords = Buf<U64>.withCapacity(wordCount)
+  val copyWords =
+    if (model.selectedWords.len < wordCount) { model.selectedWords.len } else { wordCount }
+  for (i in 0u64 until copyWords) {
+    newWords.push(model.selectedWords[i])
+  }
+  for (_ in copyWords until wordCount) {
+    newWords.push(0u64)
+  }
+  if (newCount > 0u32 && newCount < model.itemCount && wordCount > 0u64) {
+    val remainingBits = (newCount & 63u32).toU64()
+    if (remainingBits != 0u64) {
+      val lastWordIndex = wordCount -% 1u64
+      val mask = (1u64 << remainingBits) -% 1u64
+      newWords[lastWordIndex] = newWords[lastWordIndex] & mask
+    }
+  }
+  val nextActive = if (newCount == 0u32) {
+    INDEX_NONE
+  } else if (model.activeIndex < newCount) {
+    model.activeIndex
+  } else if (model.activeIndex == INDEX_NONE) {
+    0u32
+  } else {
+    newCount -% 1u32
+  }
+  val nextAnchor = if (newCount == 0u32) {
+    INDEX_NONE
+  } else if (model.anchorIndex < newCount) {
+    model.anchorIndex
+  } else if (model.anchorIndex == INDEX_NONE) {
+    0u32
+  } else {
+    newCount -% 1u32
+  }
+  model = SelectionModel(model.mode, newCount, nextActive, nextAnchor, newWords)
+}
+
+law rovingTabIndexStep_empty(active: U32, direction: I32, wrap: Bool):
+  rovingTabIndexStep(active, 0u32, direction, wrap) == INDEX_NONE
+  proof by simp
+
+law rovingTabIndexStep_bounds(active: U32, count: U32, direction: I32, wrap: Bool):
+  count == 0u32 || rovingTabIndexStep(active, count, direction, wrap) < count
+  proof by
+    simp
+    bv
+
+law rovingTabIndexStep_wrap_symmetry(active: U32, count: U32):
+  count == 0u32 || active >= count ||
+  (
+    rovingTabIndexStep(rovingTabIndexStep(active, count, 1i32, true), count, -1i32, true) ==
+      active &&
+      rovingTabIndexStep(rovingTabIndexStep(active, count, -1i32, true), count, 1i32, true) ==
+      active
+  )
+  proof by
+    simp
+    bv
+
+law selectionRangeBounds_valid(anchor: U32, target: U32, count: U32):
+  {
+    val result = selectionRangeBounds(anchor, target, count)
+    count == 0u32 || (result.valid && result.low <= result.high && result.high < count)
+  }
+  proof by simp

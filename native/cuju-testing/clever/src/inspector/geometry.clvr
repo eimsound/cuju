@@ -1,0 +1,787 @@
+package cuju.testing.clever
+
+// Clip rectangle algebra, deepest-first paint-order hit testing, pre-order traversal,
+// and exact vertical-strip-sweep union damage area ratio.
+
+@noabort
+internal fun inRectContains(
+  boundsX: F32,
+  boundsY: F32,
+  boundsWidth: F32,
+  boundsHeight: F32,
+  x: F32,
+  y: F32
+): Bool {
+  if (
+    !inF32IsFinite(x) ||
+      !inF32IsFinite(y) ||
+      !inF32IsFinite(boundsX) ||
+      !inF32IsFinite(boundsY) ||
+      !inF32IsFinite(boundsWidth) ||
+      !inF32IsFinite(boundsHeight)
+  ) {
+    return false
+  }
+  if (boundsWidth <= 0.0f32 || boundsHeight <= 0.0f32) {
+    return false
+  }
+  x >= boundsX && x <= boundsX + boundsWidth && y >= boundsY && y <= boundsY + boundsHeight
+}
+
+@noabort
+internal fun inSanitizeClipRect(
+  rectangleX: F32,
+  rectangleY: F32,
+  rectangleWidth: F32,
+  rectangleHeight: F32
+): (F32, F32, F32, F32) {
+  if (
+    inF32IsFinite(rectangleX) &&
+      inF32IsFinite(rectangleY) &&
+      inF32IsFinite(rectangleWidth) &&
+      inF32IsFinite(rectangleHeight)
+  ) {
+    (rectangleX, rectangleY, inF32Max(rectangleWidth, 0.0f32), inF32Max(rectangleHeight, 0.0f32))
+  } else {
+    (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+}
+
+@noabort
+internal fun inIntersectRect(
+  firstX: F32,
+  firstY: F32,
+  firstWidth: F32,
+  firstHeight: F32,
+  secondX: F32,
+  secondY: F32,
+  secondWidth: F32,
+  secondHeight: F32
+): (F32, F32, F32, F32) {
+  if (
+    !inF32IsFinite(firstX) ||
+      !inF32IsFinite(firstY) ||
+      !inF32IsFinite(firstWidth) ||
+      !inF32IsFinite(firstHeight) ||
+      !inF32IsFinite(secondX) ||
+      !inF32IsFinite(secondY) ||
+      !inF32IsFinite(secondWidth) ||
+      !inF32IsFinite(secondHeight)
+  ) {
+    return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+  val left = inF32Max(firstX, secondX)
+  val top = inF32Max(firstY, secondY)
+  val right =
+    inF32Min(firstX + inF32Max(firstWidth, 0.0f32), secondX + inF32Max(secondWidth, 0.0f32))
+  val bottom =
+    inF32Min(firstY + inF32Max(firstHeight, 0.0f32), secondY + inF32Max(secondHeight, 0.0f32))
+  (left, top, inF32Max(right - left, 0.0f32), inF32Max(bottom - top, 0.0f32))
+}
+
+@noabort
+internal fun inCombineClips(
+  hasFirst: Bool,
+  firstX: F32,
+  firstY: F32,
+  firstWidth: F32,
+  firstHeight: F32,
+  hasSecond: Bool,
+  secondX: F32,
+  secondY: F32,
+  secondWidth: F32,
+  secondHeight: F32
+): (Bool, F32, F32, F32, F32) {
+  if (hasFirst && hasSecond) {
+    val (resultX, resultY, resultWidth, resultHeight) = inIntersectRect(
+      firstX,
+      firstY,
+      firstWidth,
+      firstHeight,
+      secondX,
+      secondY,
+      secondWidth,
+      secondHeight
+    )
+    (true, resultX, resultY, resultWidth, resultHeight)
+  } else if (hasFirst) {
+    (true, firstX, firstY, firstWidth, firstHeight)
+  } else if (hasSecond) {
+    (true, secondX, secondY, secondWidth, secondHeight)
+  } else {
+    (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+  }
+}
+
+const IN_MAX_TRAVERSAL_STEPS: U64 = 16_000_000u64
+
+@noabort
+internal fun inSatAddCap(left: U64, right: U64, limit: U64): U64 {
+  val sum = left +% right
+  if (sum < left || sum > limit) { limit } else { sum }
+}
+
+@noabort
+private fun inSetU64(buffer: &mut Buf<U64>, index: U64, value: U64) {
+  if (index < buffer.len) {
+    buffer[index] = value
+  }
+}
+
+/// Computes the exact iterative DFS expansion step count per node slot in O(|V| + |E|) via
+/// Kahn's reverse-topological pass (saturating at `limit`, and falling back to `limit` on cycles).
+/// Exact for `inWriteNodeTextTree`, `inWriteNodeJsonTree`, `inCollectPaintOrder`, and `inHitTestTree`.
+@noabort
+internal fun inComputeExpansionSteps(
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  limit: U64
+): Buf<U64> {
+  val nodeCount = nodes.len
+  var steps = Buf<U64>()
+  var outDegree = Buf<U64>()
+  var reverseHead = Buf<U32>()
+  for (_index in 0u64 until nodeCount) {
+    steps.push(2u64)
+    outDegree.push(0u64)
+    reverseHead.push(IN_NONE)
+  }
+  var reverseParent = Buf<U32>()
+  var reverseNext = Buf<U32>()
+
+  for (nodeSlot in 0u64 until nodeCount) {
+    val node = inNodeAt(nodes, nodeSlot)
+    val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+    var degree: U64 = 0u64
+    var baseSteps: U64 = 2u64
+    for (childIndex in 0u64 until children.len) {
+      val childId = inU64At(children, childIndex)
+      val maybeChildSlot = nodeIndex.get(childId)
+      if (maybeChildSlot == null) {
+        baseSteps = inSatAddCap(baseSteps, 1u64, limit)
+      } else {
+        val childSlot = maybeChildSlot
+        val edgeIndex = reverseParent.len.truncU32()
+        reverseParent.push(nodeSlot.truncU32())
+        reverseNext.push(inU32At(reverseHead, childSlot))
+        inSetU32(reverseHead, childSlot, edgeIndex)
+        degree = degree +% 1u64
+      }
+    }
+    inSetU64(steps, nodeSlot, baseSteps)
+    inSetU64(outDegree, nodeSlot, degree)
+  }
+
+  var queue = Buf<U64>()
+  for (nodeSlot in 0u64 until nodeCount) {
+    if (inU64At(outDegree, nodeSlot) == 0u64) {
+      queue.push(nodeSlot)
+    }
+  }
+
+  var queueHead: U64 = 0u64
+  for (_step in 0u64 until nodeCount) {
+    if (queueHead >= queue.len) { break }
+    val nodeSlot = inU64At(queue, queueHead)
+    queueHead = queueHead +% 1u64
+    val nodeSteps = inU64At(steps, nodeSlot)
+    var current = inU32At(reverseHead, nodeSlot)
+    for (_edge in 0u64 until reverseParent.len) {
+      if (current == IN_NONE) { break }
+      val currentU64 = current.toU64()
+      if (currentU64 >= reverseParent.len) { break }
+      val parentSlot = inU32At(reverseParent, currentU64).toU64()
+      val nextSteps = inSatAddCap(inU64At(steps, parentSlot), nodeSteps, limit)
+      inSetU64(steps, parentSlot, nextSteps)
+      val degree = inU64At(outDegree, parentSlot)
+      if (degree > 0u64) {
+        val nextDegree = degree -% 1u64
+        inSetU64(outDegree, parentSlot, nextDegree)
+        if (nextDegree == 0u64) {
+          queue.push(parentSlot)
+        }
+      }
+      current = inU32At(reverseNext, currentU64)
+    }
+  }
+
+  for (nodeSlot in 0u64 until nodeCount) {
+    if (inU64At(outDegree, nodeSlot) > 0u64) {
+      inSetU64(steps, nodeSlot, limit)
+    }
+  }
+  steps
+}
+
+/// Iterative cycle-guarded deepest-first hit test matching `hit_test_tree`.
+/// Returns `(completed, hitPath)` where `completed == false` only if `IN_MAX_TRAVERSAL_STEPS` was exceeded.
+@noabort
+internal fun inHitTestTree(
+  rootChildren: &Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  x: F32,
+  y: F32
+): (Bool, Buf<U64>) {
+  if (!inF32IsFinite(x) || !inF32IsFinite(y)) {
+    return (true, Buf<U64>())
+  }
+  val stepBounds = inComputeExpansionSteps(
+    nodeIndex,
+    nodes,
+    u64Values,
+    u64NextLinks,
+    IN_MAX_TRAVERSAL_STEPS
+  )
+  // Explicit DFS call stack:
+  // Using an explicit recursive-style frame stack with child cursors so the first hit child
+  // short-circuits siblings and unwinds collecting enclosing ancestors whose bounds contain (x, y).
+  var rootIndex = rootChildren.len
+  for (_rootStep in 0u64 until rootChildren.len) {
+    if (rootIndex == 0u64) { break }
+    rootIndex = rootIndex -% 1u64
+    val rootId = inU64At(rootChildren, rootIndex)
+
+    var frameIds = Buf<U64>()
+    var frameNextChildIndex = Buf<U64>()
+    var frameChildCount = Buf<U64>()
+    var frameChildBase = Buf<U64>()
+    var childPool = Buf<U64>()
+    var visited = Set<U64>()
+    var outputPath = Buf<U64>()
+    var found = false
+
+    // Try pushing root frame
+    val maybeRootSlot = nodeIndex.get(rootId)
+    val rootSteps = if (maybeRootSlot != null) {
+      inU64At(stepBounds, maybeRootSlot)
+    } else {
+      1u64
+    }
+    if (maybeRootSlot != null) {
+      val rootNode = inNodeAt(nodes, maybeRootSlot)
+      val clipOk = if (rootNode.hasClip) {
+        inRectContains(
+          F32.fromBits(rootNode.clipXBits),
+          F32.fromBits(rootNode.clipYBits),
+          F32.fromBits(rootNode.clipWidthBits),
+          F32.fromBits(rootNode.clipHeightBits),
+          x,
+          y
+        )
+      } else {
+        true
+      }
+      if (clipOk) {
+        visited.add(rootId)
+        val children = inU64ListToBuf(u64Values, u64NextLinks, rootNode.childHead)
+        val base = childPool.len
+        // Store children in reverse order (topmost paint order first)
+        var childIndex = children.len
+        for (_childStep in 0u64 until children.len) {
+          if (childIndex == 0u64) { break }
+          childIndex = childIndex -% 1u64
+          childPool.push(inU64At(children, childIndex))
+        }
+        frameIds.push(rootId)
+        frameNextChildIndex.push(0u64)
+        frameChildCount.push(children.len)
+        frameChildBase.push(base)
+      }
+    }
+
+    val budget = inSatAddCap(rootSteps, 1u64, IN_MAX_TRAVERSAL_STEPS)
+    for (_step in 0u64 until budget) {
+      if (frameIds.len == 0u64) { break }
+      val topIndex = frameIds.len -% 1u64
+      val currentId = inU64At(frameIds, topIndex)
+      val nextIndex = inU64At(frameNextChildIndex, topIndex)
+      val childCount = inU64At(frameChildCount, topIndex)
+      val childBase = inU64At(frameChildBase, topIndex)
+
+      if (found || nextIndex >= childCount) {
+        // Unwind frame
+        val _poppedId = frameIds.pop()
+        val _poppedNext = frameNextChildIndex.pop()
+        val _poppedCount = frameChildCount.pop()
+        val _poppedBase = frameChildBase.pop()
+        visited.remove(currentId)
+        val maybeSlot = nodeIndex.get(currentId)
+        val hitSelf = if (maybeSlot != null) {
+          val node = inNodeAt(nodes, maybeSlot)
+          inRectContains(
+            F32.fromBits(node.boundsXBits),
+            F32.fromBits(node.boundsYBits),
+            F32.fromBits(node.boundsWidthBits),
+            F32.fromBits(node.boundsHeightBits),
+            x,
+            y
+          )
+        } else {
+          false
+        }
+        if (found) {
+          if (hitSelf) {
+            outputPath.push(currentId)
+          }
+        } else if (hitSelf) {
+          outputPath.push(currentId)
+          found = true
+        }
+      } else {
+        // Advance child cursor and descend into next child
+        if (topIndex < frameNextChildIndex.len) {
+          frameNextChildIndex[topIndex] = nextIndex +% 1u64
+        }
+        val childId = inU64At(childPool, childBase +% nextIndex)
+        if (!visited.contains(childId)) {
+          val maybeChildSlot = nodeIndex.get(childId)
+          if (maybeChildSlot != null) {
+            val childNode = inNodeAt(nodes, maybeChildSlot)
+            val clipOk = if (childNode.hasClip) {
+              inRectContains(
+                F32.fromBits(childNode.clipXBits),
+                F32.fromBits(childNode.clipYBits),
+                F32.fromBits(childNode.clipWidthBits),
+                F32.fromBits(childNode.clipHeightBits),
+                x,
+                y
+              )
+            } else {
+              true
+            }
+            if (clipOk) {
+              visited.add(childId)
+              val grandchildren = inU64ListToBuf(u64Values, u64NextLinks, childNode.childHead)
+              val grandchildBase = childPool.len
+              var grandchildIndex = grandchildren.len
+              for (_grandchildStep in 0u64 until grandchildren.len) {
+                if (grandchildIndex == 0u64) { break }
+                grandchildIndex = grandchildIndex -% 1u64
+                childPool.push(inU64At(grandchildren, grandchildIndex))
+              }
+              frameIds.push(childId)
+              frameNextChildIndex.push(0u64)
+              frameChildCount.push(grandchildren.len)
+              frameChildBase.push(grandchildBase)
+            }
+          }
+        }
+      }
+    }
+
+    if (frameIds.len > 0u64) {
+      return (false, Buf<U64>())
+    }
+    if (found) {
+      return (true, outputPath)
+    }
+  }
+  (true, Buf<U64>())
+}
+
+/// Iterative cycle-guarded pre-order paint traversal matching `collect_paint_order`.
+@noabort
+internal fun inCollectPaintOrder(
+  rootChildren: &Buf<U64>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<InNode>,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>
+): Buf<U64> {
+  val stepBounds = inComputeExpansionSteps(
+    nodeIndex,
+    nodes,
+    u64Values,
+    u64NextLinks,
+    IN_MAX_TRAVERSAL_STEPS
+  )
+  var output = Buf<U64>()
+  var stackId = Buf<U64>()
+  var stackExit = Bytes()
+  var active = Set<U64>()
+
+  var totalSteps: U64 = 1u64
+  var rootIndex = rootChildren.len
+  for (_rootStep in 0u64 until rootChildren.len) {
+    if (rootIndex == 0u64) { break }
+    rootIndex = rootIndex -% 1u64
+    val rootId = inU64At(rootChildren, rootIndex)
+    val maybeSlot = nodeIndex.get(rootId)
+    val rootSteps = if (maybeSlot != null) { inU64At(stepBounds, maybeSlot) } else { 1u64 }
+    totalSteps = inSatAddCap(totalSteps, rootSteps, IN_MAX_TRAVERSAL_STEPS)
+    stackId.push(rootId)
+    stackExit.push(0u8)
+  }
+
+  for (_step in 0u64 until totalSteps) {
+    val maybeId = stackId.pop()
+    val maybeExit = stackExit.pop()
+    if (maybeId == null || maybeExit == null) { break }
+    val nodeId = maybeId
+    val isExit = maybeExit
+    if (isExit != 0u8) {
+      active.remove(nodeId)
+    } else if (!active.contains(nodeId)) {
+      val maybeSlot = nodeIndex.get(nodeId)
+      if (maybeSlot != null) {
+        val node = inNodeAt(nodes, maybeSlot)
+        active.add(nodeId)
+        output.push(nodeId)
+        stackId.push(nodeId)
+        stackExit.push(1u8)
+        val children = inU64ListToBuf(u64Values, u64NextLinks, node.childHead)
+        var childIndex = children.len
+        for (_childStep in 0u64 until children.len) {
+          if (childIndex == 0u64) { break }
+          childIndex = childIndex -% 1u64
+          stackId.push(inU64At(children, childIndex))
+          stackExit.push(0u8)
+        }
+      }
+    }
+  }
+  output
+}
+
+@noabort
+private fun inClampI64(value: I64, lower: I64, upper: I64): I64 {
+  val clampedLower = if (value < lower) { lower } else { value }
+  if (clampedLower > upper) { upper } else { clampedLower }
+}
+
+@noabort
+private fun inI64At(buffer: &Buf<I64>, index: U64): I64 =
+  if (index < buffer.len) { buffer[index] } else { 0i64 }
+
+@noabort
+private fun inSetI64(buffer: &mut Buf<I64>, index: U64, value: I64) {
+  if (index < buffer.len) {
+    buffer[index] = value
+  }
+}
+
+@noabort
+private fun inSortI64(buffer: &mut Buf<I64>) {
+  for (i in 1u64 until buffer.len) {
+    val key = inI64At(buffer, i)
+    var j = i
+    for (_shift in 0u64 until i) {
+      if (j == 0u64) { break }
+      val previous = inI64At(buffer, j -% 1u64)
+      if (previous > key) {
+        inSetI64(buffer, j, previous)
+        j = j -% 1u64
+      } else {
+        break
+      }
+    }
+    inSetI64(buffer, j, key)
+  }
+}
+
+@noabort
+private fun inSortIntervals(starts: &mut Buf<I64>, ends: &mut Buf<I64>) {
+  for (i in 1u64 until starts.len) {
+    val keyStart = inI64At(starts, i)
+    val keyEnd = inI64At(ends, i)
+    var j = i
+    for (_shift in 0u64 until i) {
+      if (j == 0u64) { break }
+      val previousStart = inI64At(starts, j -% 1u64)
+      val previousEnd = inI64At(ends, j -% 1u64)
+      if (previousStart > keyStart || (previousStart == keyStart && previousEnd > keyEnd)) {
+        inSetI64(starts, j, previousStart)
+        inSetI64(ends, j, previousEnd)
+        j = j -% 1u64
+      } else {
+        break
+      }
+    }
+    inSetI64(starts, j, keyStart)
+    inSetI64(ends, j, keyEnd)
+  }
+}
+
+/// Exact union area ratio via vertical strip sweep (matches `compute_damage_area_ratio`).
+@noabort
+internal fun inComputeDamageAreaRatio(
+  damageRectangles: &Buf<InDamageRect>,
+  viewportWidth: U32,
+  viewportHeight: U32
+): F32 {
+  if (viewportWidth == 0u32 || viewportHeight == 0u32 || damageRectangles.len == 0u64) {
+    return 0.0f32
+  }
+  val widthLimit = viewportWidth.toU64().truncI64()
+  val heightLimit = viewportHeight.toU64().truncI64()
+
+  var rectangleLefts = Buf<I64>()
+  var rectangleTops = Buf<I64>()
+  var rectangleRights = Buf<I64>()
+  var rectangleBottoms = Buf<I64>()
+  var xCoordinates = Buf<I64>()
+
+  for (i in 0u64 until damageRectangles.len) {
+    val rectangle = inDmgAt(damageRectangles, i)
+    val rectangleX = rectangle.x.toI64()
+    val rectangleY = rectangle.y.toI64()
+    val rectangleWidth = rectangle.width.toU64().truncI64()
+    val rectangleHeight = rectangle.height.toU64().truncI64()
+    val left = inClampI64(rectangleX, 0i64, widthLimit)
+    val top = inClampI64(rectangleY, 0i64, heightLimit)
+    val right = inClampI64(rectangleX +% rectangleWidth, 0i64, widthLimit)
+    val bottom = inClampI64(rectangleY +% rectangleHeight, 0i64, heightLimit)
+    if (right > left && bottom > top) {
+      rectangleLefts.push(left)
+      rectangleTops.push(top)
+      rectangleRights.push(right)
+      rectangleBottoms.push(bottom)
+      xCoordinates.push(left)
+      xCoordinates.push(right)
+    }
+  }
+  if (rectangleLefts.len == 0u64) {
+    return 0.0f32
+  }
+
+  inSortI64(xCoordinates)
+  var uniqueXCoordinates = Buf<I64>()
+  for (i in 0u64 until xCoordinates.len) {
+    val value = inI64At(xCoordinates, i)
+    if (
+      uniqueXCoordinates.len == 0u64 ||
+        inI64At(uniqueXCoordinates, uniqueXCoordinates.len -% 1u64) != value
+    ) {
+      uniqueXCoordinates.push(value)
+    }
+  }
+
+  var unionArea: U128 = 0u128
+  if (uniqueXCoordinates.len >= 2u64) {
+    for (stripIndex in 0u64 until (uniqueXCoordinates.len -% 1u64)) {
+      val stripLeft = inI64At(uniqueXCoordinates, stripIndex)
+      val stripRight = inI64At(uniqueXCoordinates, stripIndex +% 1u64)
+      if (stripRight > stripLeft) {
+        var intervalStarts = Buf<I64>()
+        var intervalEnds = Buf<I64>()
+        for (k in 0u64 until rectangleLefts.len) {
+          if (
+            inI64At(rectangleLefts, k) <= stripLeft && inI64At(rectangleRights, k) >= stripRight
+          ) {
+            intervalStarts.push(inI64At(rectangleTops, k))
+            intervalEnds.push(inI64At(rectangleBottoms, k))
+          }
+        }
+        if (intervalStarts.len > 0u64) {
+          inSortIntervals(intervalStarts, intervalEnds)
+          var currentStart = inI64At(intervalStarts, 0u64)
+          var currentEnd = inI64At(intervalEnds, 0u64)
+          var coveredHeight: I64 = 0i64
+          for (k in 1u64 until intervalStarts.len) {
+            val nextStart = inI64At(intervalStarts, k)
+            val nextEnd = inI64At(intervalEnds, k)
+            if (nextStart <= currentEnd) {
+              if (nextEnd > currentEnd) { currentEnd = nextEnd }
+            } else {
+              coveredHeight = coveredHeight +% (currentEnd -% currentStart)
+              currentStart = nextStart
+              currentEnd = nextEnd
+            }
+          }
+          coveredHeight = coveredHeight +% (currentEnd -% currentStart)
+          val stripWidth = (stripRight -% stripLeft).truncU64().toU128()
+          val stripHeight = coveredHeight.truncU64().toU128()
+          unionArea = unionArea +% stripWidth *% stripHeight
+        }
+      }
+    }
+  }
+
+  val totalArea = widthLimit.truncU64().toU128() *% heightLimit.truncU64().toU128()
+  if (totalArea == 0u128) {
+    0.0f32
+  } else {
+    // Both totalArea <= (2^32)^2 = 2^64, and unionArea <= totalArea, so both fit safely in U64 -> F64
+    val unionAreaU64 = unionArea.truncU64()
+    val totalAreaU64 = totalArea.truncU64()
+    val ratio = unionAreaU64.toF64() / totalAreaU64.toF64()
+    val clamped = if (ratio < 0.0f64) {
+      0.0f64
+    } else if (ratio > 1.0f64) {
+      1.0f64
+    } else {
+      ratio
+    }
+    clamped.toF32()
+  }
+}
+
+/// Standalone hit-test export taking compact tree wire `(rootChildren, nodes[id, bounds, clip, children])`.
+@noabort
+fun hitTestImpl(treeWire: &Slice<U8>, xBits: U32, yBits: U32): Bytes {
+  var position: U64 = 0u64
+  val (rootChildrenCountOk, rootChildrenCount) = inReadU32(treeWire, position)
+  if (
+    !rootChildrenCountOk ||
+      position > treeWire.len ||
+      (treeWire.len -% position) < rootChildrenCount.toU64() *% 8u64
+  ) {
+    var error = Bytes()
+    error.push(1u8)
+    var message = Bytes()
+    inPushAscii(message, "malformed inspector hit-test tree wire")
+    inPushLpBytes(error, message)
+    return error
+  }
+  var rootChildren = Buf<U64>()
+  for (_index in 0u64 until rootChildrenCount.toU64()) {
+    val (childOk, id) = inReadU64(treeWire, position)
+    if (childOk) { rootChildren.push(id) }
+  }
+
+  val (nodeCountOk, nodeCount) = inReadU32(treeWire, position)
+  if (!nodeCountOk) {
+    var error = Bytes()
+    error.push(1u8)
+    var message = Bytes()
+    inPushAscii(message, "malformed inspector hit-test node count")
+    inPushLpBytes(error, message)
+    return error
+  }
+  var nodeIndex = Map<U64, U64>()
+  var nodes = Buf<InNode>()
+  var u64Values = Buf<U64>()
+  var u64NextLinks = Buf<U32>()
+  val baseNode = inEmptyNode()
+  for (_index in 0u64 until nodeCount.toU64()) {
+    val (nodeIdOk, nodeId) = inReadU64(treeWire, position)
+    val (boundsXOk, boundsX) = inReadU32(treeWire, position)
+    val (boundsYOk, boundsY) = inReadU32(treeWire, position)
+    val (boundsWidthOk, boundsWidth) = inReadU32(treeWire, position)
+    val (boundsHeightOk, boundsHeight) = inReadU32(treeWire, position)
+    val (hasClipOk, hasClipByte) = inReadU8(treeWire, position)
+    val (clipXOk, clipX) = inReadU32(treeWire, position)
+    val (clipYOk, clipY) = inReadU32(treeWire, position)
+    val (clipWidthOk, clipWidth) = inReadU32(treeWire, position)
+    val (clipHeightOk, clipHeight) = inReadU32(treeWire, position)
+    val (childCountOk, childCount) = inReadU32(treeWire, position)
+    if (
+      !nodeIdOk ||
+        !boundsXOk ||
+        !boundsYOk ||
+        !boundsWidthOk ||
+        !boundsHeightOk ||
+        !hasClipOk ||
+        !clipXOk ||
+        !clipYOk ||
+        !clipWidthOk ||
+        !clipHeightOk ||
+        !childCountOk ||
+        position > treeWire.len ||
+        (treeWire.len -% position) < childCount.toU64() *% 8u64
+    ) {
+      break
+    }
+    var childHead = IN_NONE
+    var childTail = IN_NONE
+    for (_childIndex in 0u64 until childCount.toU64()) {
+      val (childOk, childId) = inReadU64(treeWire, position)
+      if (childOk) {
+        val (nextHead, nextTail) =
+          inU64ListPush(u64Values, u64NextLinks, childHead, childTail, childId)
+        childHead = nextHead
+        childTail = nextTail
+      }
+    }
+    val slot = nodes.len
+    nodes.push(
+      baseNode.copy(
+        nodeId = nodeId,
+        boundsXBits = boundsX,
+        boundsYBits = boundsY,
+        boundsWidthBits = boundsWidth,
+        boundsHeightBits = boundsHeight,
+        hasClip = hasClipByte != 0u8,
+        clipXBits = clipX,
+        clipYBits = clipY,
+        clipWidthBits = clipWidth,
+        clipHeightBits = clipHeight,
+        childHead = childHead,
+        childTail = childTail
+      )
+    )
+    nodeIndex.set(nodeId, slot)
+  }
+
+  val (completed, hits) = inHitTestTree(
+    rootChildren,
+    nodeIndex,
+    nodes,
+    u64Values,
+    u64NextLinks,
+    F32.fromBits(xBits),
+    F32.fromBits(yBits)
+  )
+  if (!completed) {
+    var error = Bytes()
+    error.push(1u8)
+    var message = Bytes()
+    inPushAscii(message, "UiInspector::hit_test exceeded traversal step limit")
+    inPushLpBytes(error, message)
+    return error
+  }
+  var output = Bytes()
+  output.push(0u8) // status = OK
+  inPushU64List(output, hits)
+  output
+}
+
+@noabort
+fun rectContainsPointImpl(
+  boundsXBits: U32,
+  boundsYBits: U32,
+  boundsWidthBits: U32,
+  boundsHeightBits: U32,
+  hasClip: U32,
+  clipXBits: U32,
+  clipYBits: U32,
+  clipWidthBits: U32,
+  clipHeightBits: U32,
+  xBits: U32,
+  yBits: U32
+): U32 {
+  val x = F32.fromBits(xBits)
+  val y = F32.fromBits(yBits)
+  if (
+    !inRectContains(
+      F32.fromBits(boundsXBits),
+      F32.fromBits(boundsYBits),
+      F32.fromBits(boundsWidthBits),
+      F32.fromBits(boundsHeightBits),
+      x,
+      y
+    )
+  ) {
+    return 0u32
+  }
+  if (hasClip != 0u32) {
+    if (
+      !inRectContains(
+        F32.fromBits(clipXBits),
+        F32.fromBits(clipYBits),
+        F32.fromBits(clipWidthBits),
+        F32.fromBits(clipHeightBits),
+        x,
+        y
+      )
+    ) {
+      return 0u32
+    }
+  }
+  1u32
+}

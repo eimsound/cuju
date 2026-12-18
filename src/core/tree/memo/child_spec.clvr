@@ -1,0 +1,194 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.tree.arena.*
+
+// Declarative child/frame specs and their props/appearance hashes.
+
+data RetainedChildSpec(
+  val nodeId: U64,
+  val kind: NodeKind,
+  val flags: U32,
+  val testId: Bytes,
+  val size: Size,
+  val background: ColorF32,
+  val borderColor: ColorF32,
+  val borderWidths: Edges,
+  val radii: CornerRadii,
+  val hasUnderline: Bool,
+  val underlineOffsetX: F32,
+  val underlineOffsetY: F32,
+  val underlineWidth: F32,
+  val underlineThickness: F32,
+  val underlineColor: ColorF32,
+  val underlineWavy: U32,
+  val hasShadow: Bool,
+  val shadowSigma: F32,
+  val shadowColor: ColorF32,
+  val propertiesHash: U64,
+  val appearanceHash: U64
+)
+
+data RetainedFrameSpec(
+  val rootId: U64,
+  val environment: FrameEnv,
+  val renderMode: U32,
+  val clearColorRgba8: U32,
+  val padding: Edges,
+  val gap: F32,
+  val rootBackground: ColorF32,
+  val rootBorderColor: ColorF32,
+  val children: Buf<RetainedChildSpec>
+)
+
+internal fun hashColorF32(seed: U64, color: ColorF32): U64 {
+  val mixed =
+    widgetIdMixU64(seed, f32ToBits(color.r).toU64() | (f32ToBits(color.g).toU64() << 32u64))
+  widgetIdMixU64(mixed, f32ToBits(color.b).toU64() | (f32ToBits(color.a).toU64() << 32u64))
+}
+
+private fun hashEdges(seed: U64, edges: Edges): U64 {
+  val mixed =
+    widgetIdMixU64(seed, f32ToBits(edges.left).toU64() | (f32ToBits(edges.top).toU64() << 32u64))
+  widgetIdMixU64(mixed, f32ToBits(edges.right).toU64() | (f32ToBits(edges.bottom).toU64() << 32u64))
+}
+
+private fun hashRadii(seed: U64, radii: CornerRadii): U64 {
+  val mixed = widgetIdMixU64(
+    seed,
+    f32ToBits(radii.topLeft).toU64() | (f32ToBits(radii.topRight).toU64() << 32u64)
+  )
+  widgetIdMixU64(
+    mixed,
+    f32ToBits(radii.bottomRight).toU64() | (f32ToBits(radii.bottomLeft).toU64() << 32u64)
+  )
+}
+
+fun computeChildPropsHash(
+  nodeId: U64,
+  kind: NodeKind,
+  flags: U32,
+  testId: &Bytes,
+  size: Size,
+  hasUnderline: Bool,
+  hasShadow: Bool,
+  shadowSigma: F32,
+  shadowColor: ColorF32
+): U64 {
+  var hash = widgetIdMixU64(nodeId, kind.discriminant.toU64() | (flags.toU64() << 32u64))
+  hash = widgetIdMixBytes(hash, testId)
+  hash = widgetIdMixU64(
+    hash,
+    f32ToBits(size.width).toU64() | (f32ToBits(size.height).toU64() << 32u64)
+  )
+  val topologyBits =
+    (if (hasUnderline) { 1u64 } else { 0u64 }) | (if (hasShadow) { 2u64 } else { 0u64 })
+  hash = widgetIdMixU64(hash, topologyBits)
+  if (hasShadow) {
+    hash = widgetIdMixU64(hash, f32ToBits(shadowSigma).toU64())
+    hash = hashColorF32(hash, shadowColor)
+  }
+  hash
+}
+
+fun computeChildAppearanceHash(
+  background: ColorF32,
+  borderColor: ColorF32,
+  borderWidths: Edges,
+  radii: CornerRadii,
+  hasUnderline: Bool,
+  underlineOffsetX: F32,
+  underlineOffsetY: F32,
+  underlineWidth: F32,
+  underlineThickness: F32,
+  underlineColor: ColorF32,
+  underlineWavy: U32
+): U64 {
+  var hash = hashColorF32(FNV1A_OFFSET_64, background)
+  hash = hashColorF32(hash, borderColor)
+  hash = hashEdges(hash, borderWidths)
+  hash = hashRadii(hash, radii)
+  if (hasUnderline) {
+    hash = widgetIdMixU64(
+      hash,
+      f32ToBits(underlineOffsetX).toU64() | (f32ToBits(underlineOffsetY).toU64() << 32u64)
+    )
+    hash = widgetIdMixU64(
+      hash,
+      f32ToBits(underlineWidth).toU64() | (f32ToBits(underlineThickness).toU64() << 32u64)
+    )
+    hash = hashColorF32(hash, underlineColor)
+    hash = widgetIdMixU64(hash, underlineWavy.toU64())
+  }
+  hash
+}
+
+fun retainedChildSpecNew(
+  nodeId: U64,
+  kind: NodeKind,
+  flags: U32,
+  testId: Bytes,
+  size: Size,
+  background: ColorF32,
+  borderColor: ColorF32,
+  borderWidths: Edges,
+  radii: CornerRadii,
+  hasUnderline: Bool,
+  underlineOffsetX: F32,
+  underlineOffsetY: F32,
+  underlineWidth: F32,
+  underlineThickness: F32,
+  underlineColor: ColorF32,
+  underlineWavy: U32,
+  hasShadow: Bool,
+  shadowSigma: F32,
+  shadowColor: ColorF32
+): RetainedChildSpec {
+  val propertiesHash = computeChildPropsHash(
+    nodeId,
+    kind,
+    flags,
+    testId,
+    size,
+    hasUnderline,
+    hasShadow,
+    shadowSigma,
+    shadowColor
+  )
+  val appearanceHash = computeChildAppearanceHash(
+    background,
+    borderColor,
+    borderWidths,
+    radii,
+    hasUnderline,
+    underlineOffsetX,
+    underlineOffsetY,
+    underlineWidth,
+    underlineThickness,
+    underlineColor,
+    underlineWavy
+  )
+  RetainedChildSpec(
+    nodeId,
+    kind,
+    flags,
+    testId,
+    size,
+    background,
+    borderColor,
+    borderWidths,
+    radii,
+    hasUnderline,
+    underlineOffsetX,
+    underlineOffsetY,
+    underlineWidth,
+    underlineThickness,
+    underlineColor,
+    underlineWavy,
+    hasShadow,
+    shadowSigma,
+    shadowColor,
+    propertiesHash,
+    appearanceHash
+  )
+}

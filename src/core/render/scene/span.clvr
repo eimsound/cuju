@@ -1,0 +1,85 @@
+package cuju
+
+// Recording which primitives a node emitted.
+
+fun sceneBeginSpan(scene: &GpuScene): PrimitiveSpan = PrimitiveSpan(
+  clipStart = scene.clips.len.truncU32(),
+  clipEnd = scene.clips.len.truncU32(),
+  quadStart = scene.quads.len.truncU32(),
+  quadEnd = scene.quads.len.truncU32(),
+  shadowStart = scene.shadows.len.truncU32(),
+  shadowEnd = scene.shadows.len.truncU32(),
+  underlineStart = scene.underlines.len.truncU32(),
+  underlineEnd = scene.underlines.len.truncU32(),
+  monoStart = scene.monoSprites.len.truncU32(),
+  monoEnd = scene.monoSprites.len.truncU32(),
+  polyStart = scene.polySprites.len.truncU32(),
+  polyEnd = scene.polySprites.len.truncU32(),
+  layerStart = scene.layers.len.truncU32(),
+  layerEnd = scene.layers.len.truncU32(),
+  pathFillStart = scene.pathFills.len.truncU32(),
+  pathFillEnd = scene.pathFills.len.truncU32(),
+  pathVertStart = scene.pathVertices.len.truncU32(),
+  pathVertEnd = scene.pathVertices.len.truncU32()
+)
+
+fun sceneEndSpan(scene: &GpuScene, start: PrimitiveSpan): PrimitiveSpan = PrimitiveSpan(
+  clipStart = start.clipStart,
+  clipEnd = scene.clips.len.truncU32(),
+  quadStart = start.quadStart,
+  quadEnd = scene.quads.len.truncU32(),
+  shadowStart = start.shadowStart,
+  shadowEnd = scene.shadows.len.truncU32(),
+  underlineStart = start.underlineStart,
+  underlineEnd = scene.underlines.len.truncU32(),
+  monoStart = start.monoStart,
+  monoEnd = scene.monoSprites.len.truncU32(),
+  polyStart = start.polyStart,
+  polyEnd = scene.polySprites.len.truncU32(),
+  layerStart = start.layerStart,
+  layerEnd = scene.layers.len.truncU32(),
+  pathFillStart = start.pathFillStart,
+  pathFillEnd = scene.pathFills.len.truncU32(),
+  pathVertStart = start.pathVertStart,
+  pathVertEnd = scene.pathVertices.len.truncU32()
+)
+
+/// Whether `outer` completely encloses every primitive range of `inner`.
+@noabort
+fun sceneSpanContains(outer: PrimitiveSpan, inner: PrimitiveSpan): Bool =
+  inner.clipStart >= outer.clipStart && inner.clipEnd <= outer.clipEnd &&
+  inner.quadStart >= outer.quadStart && inner.quadEnd <= outer.quadEnd &&
+  inner.shadowStart >= outer.shadowStart && inner.shadowEnd <= outer.shadowEnd &&
+  inner.underlineStart >= outer.underlineStart && inner.underlineEnd <= outer.underlineEnd &&
+  inner.monoStart >= outer.monoStart && inner.monoEnd <= outer.monoEnd &&
+  inner.polyStart >= outer.polyStart && inner.polyEnd <= outer.polyEnd &&
+  inner.layerStart >= outer.layerStart && inner.layerEnd <= outer.layerEnd &&
+  inner.pathFillStart >= outer.pathFillStart && inner.pathFillEnd <= outer.pathFillEnd &&
+  inner.pathVertStart >= outer.pathVertStart && inner.pathVertEnd <= outer.pathVertEnd
+
+/// Remaps an `inner` span recorded inside `oldOuter` to its position inside a replayed `newOuter`.
+@noabort
+fun sceneRemapSpan(
+  oldOuter: PrimitiveSpan,
+  newOuter: PrimitiveSpan,
+  inner: PrimitiveSpan
+): PrimitiveSpan = PrimitiveSpan(
+  clipStart = newOuter.clipStart +% (inner.clipStart -% oldOuter.clipStart),
+  clipEnd = newOuter.clipStart +% (inner.clipEnd -% oldOuter.clipStart),
+  quadStart = newOuter.quadStart +% (inner.quadStart -% oldOuter.quadStart),
+  quadEnd = newOuter.quadStart +% (inner.quadEnd -% oldOuter.quadStart),
+  shadowStart = newOuter.shadowStart +% (inner.shadowStart -% oldOuter.shadowStart),
+  shadowEnd = newOuter.shadowStart +% (inner.shadowEnd -% oldOuter.shadowStart),
+  underlineStart = newOuter.underlineStart +% (inner.underlineStart -% oldOuter.underlineStart),
+  underlineEnd = newOuter.underlineStart +% (inner.underlineEnd -% oldOuter.underlineStart),
+  monoStart = newOuter.monoStart +% (inner.monoStart -% oldOuter.monoStart),
+  monoEnd = newOuter.monoStart +% (inner.monoEnd -% oldOuter.monoStart),
+  polyStart = newOuter.polyStart +% (inner.polyStart -% oldOuter.polyStart),
+  polyEnd = newOuter.polyStart +% (inner.polyEnd -% oldOuter.polyStart),
+  layerStart = newOuter.layerStart +% (inner.layerStart -% oldOuter.layerStart),
+  layerEnd = newOuter.layerStart +% (inner.layerEnd -% oldOuter.layerStart),
+  pathFillStart = newOuter.pathFillStart +% (inner.pathFillStart -% oldOuter.pathFillStart),
+  pathFillEnd = newOuter.pathFillStart +% (inner.pathFillEnd -% oldOuter.pathFillStart),
+  pathVertStart = newOuter.pathVertStart +% (inner.pathVertStart -% oldOuter.pathVertStart),
+  pathVertEnd = newOuter.pathVertStart +% (inner.pathVertEnd -% oldOuter.pathVertStart)
+)

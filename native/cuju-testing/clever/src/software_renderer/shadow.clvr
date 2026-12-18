@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this file contains Clever translations of functions of `shaders/wgsl/cuju.wgsl`:
+// `erf_approx`, `band_coverage`, `row_coverage`, `blurred_rounded_rect`, `map_shadow` and the
+// per-pixel work of `shadow_fragment`. That WGSL file is derived from Fuju's
+// `shaders/wgsl/Fuju.wgsl` (https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju /
+// Copyright 2026 Tryanks") and is under the Apache License, Version 2.0
+// (`LICENSES/Apache-2.0.txt`). The translated portions are modified (translated from WGSL to
+// Clever and adapted to a CPU renderer by the Cuju contributors) and remain under Apache-2.0.
+// Other code in this file is offered under the MIT License. See `NOTICE` and section 1.1 of
+// `THIRD-PARTY-NOTICES.md`.
+
+package cuju.testing.clever
+
+// Analytic Gaussian drop and inset shadows.
+
+const SHADOW_STRIDE: U64 = 28u64
+
+data ShadowData(
+  val clip: U32,
+  val inset: U32,
+  val boundsX: F32,
+  val boundsY: F32,
+  val boundsWidth: F32,
+  val boundsHeight: F32,
+  val topLeftRadius: F32,
+  val topRightRadius: F32,
+  val bottomRightRadius: F32,
+  val bottomLeftRadius: F32,
+  val shapeBoundsX: F32,
+  val shapeBoundsY: F32,
+  val shapeBoundsWidth: F32,
+  val shapeBoundsHeight: F32,
+  val shapeTopLeftRadius: F32,
+  val shapeTopRightRadius: F32,
+  val shapeBottomRightRadius: F32,
+  val shapeBottomLeftRadius: F32,
+  val colorRed: F32,
+  val colorGreen: F32,
+  val colorBlue: F32,
+  val colorAlpha: F32,
+  val sigma: F32
+)
+
+@noabort
+internal fun loadShadow(shadows: &Slice<U32>, index: U64): ShadowData {
+  val base = index *% SHADOW_STRIDE
+  ShadowData(
+    sliceU32(shadows, base +% 1u64),
+    sliceU32(shadows, base +% 3u64),
+    sliceF32(shadows, base +% 4u64),
+    sliceF32(shadows, base +% 5u64),
+    sliceF32(shadows, base +% 6u64),
+    sliceF32(shadows, base +% 7u64),
+    sliceF32(shadows, base +% 8u64),
+    sliceF32(shadows, base +% 9u64),
+    sliceF32(shadows, base +% 10u64),
+    sliceF32(shadows, base +% 11u64),
+    sliceF32(shadows, base +% 12u64),
+    sliceF32(shadows, base +% 13u64),
+    sliceF32(shadows, base +% 14u64),
+    sliceF32(shadows, base +% 15u64),
+    sliceF32(shadows, base +% 16u64),
+    sliceF32(shadows, base +% 17u64),
+    sliceF32(shadows, base +% 18u64),
+    sliceF32(shadows, base +% 19u64),
+    sliceF32(shadows, base +% 20u64),
+    sliceF32(shadows, base +% 21u64),
+    sliceF32(shadows, base +% 22u64),
+    sliceF32(shadows, base +% 23u64),
+    sliceF32(shadows, base +% 24u64)
+  )
+}
+
+@noabort
+internal fun mapShadow(shadow: ShadowData, scale: F32, offsetX: F32, offsetY: F32): ShadowData {
+  if (isIdentityTransform(scale, offsetX, offsetY)) { return shadow }
+  shadow.copy(
+    boundsX = shadow.boundsX * scale + offsetX,
+    boundsY = shadow.boundsY * scale + offsetY,
+    boundsWidth = shadow.boundsWidth * scale,
+    boundsHeight = shadow.boundsHeight * scale,
+    topLeftRadius = shadow.topLeftRadius * scale,
+    topRightRadius = shadow.topRightRadius * scale,
+    bottomRightRadius = shadow.bottomRightRadius * scale,
+    bottomLeftRadius = shadow.bottomLeftRadius * scale,
+    shapeBoundsX = shadow.shapeBoundsX * scale + offsetX,
+    shapeBoundsY = shadow.shapeBoundsY * scale + offsetY,
+    shapeBoundsWidth = shadow.shapeBoundsWidth * scale,
+    shapeBoundsHeight = shadow.shapeBoundsHeight * scale,
+    shapeTopLeftRadius = shadow.shapeTopLeftRadius * scale,
+    shapeTopRightRadius = shadow.shapeTopRightRadius * scale,
+    shapeBottomRightRadius = shadow.shapeBottomRightRadius * scale,
+    shapeBottomLeftRadius = shadow.shapeBottomLeftRadius * scale,
+    sigma = shadow.sigma * scale
+  )
+}
+
+@noabort
+internal fun erfApprox(x: F32): F32 {
+  val magnitude = x.abs()
+  val t = 1.0f32 / (1.0f32 + 0.3275911f32 * magnitude)
+  val polynomial =
+    ((((1.061405429f32 * t - 1.453152027f32) * t + 1.421413741f32) * t - 0.284496736f32) * t +
+        0.254829592f32) * t
+  val result = 1.0f32 - polynomial * f32ExpNeg(-magnitude * magnitude)
+  if (x < 0.0f32) { -result } else { result }
+}
+
+@noabort
+internal fun rowCoverage(startX: F32, endX: F32, pointX: F32, inverseScale: F32): F32 {
+  if (endX <= startX) { return 0.0f32 }
+  0.5f32 * (erfApprox((endX - pointX) * inverseScale) - erfApprox((startX - pointX) * inverseScale))
+}
+
+@noabort
+internal fun bandCoverage(
+  pointX: F32,
+  pointY: F32,
+  bandStart: F32,
+  bandEnd: F32,
+  centreY: F32,
+  radius: F32,
+  startX: F32,
+  endX: F32,
+  sigma: F32,
+  inverseScale: F32
+): F32 {
+  val lower = f32Max(bandStart, pointY - 3.0f32 * sigma)
+  val upper = f32Min(bandEnd, pointY + 3.0f32 * sigma)
+  if (upper <= lower || radius <= 0.0f32) { return 0.0f32 }
+
+  val side = if (bandStart < centreY) { -1.0f32 } else { 1.0f32 }
+  val startAngle = f32AcosUnit(f32Min((lower - centreY).abs() / radius, 1.0f32))
+  val endAngle = f32AcosUnit(f32Min((upper - centreY).abs() / radius, 1.0f32))
+  val stepAngle = (endAngle - startAngle) / 6.0f32
+  var previousY = lower
+  var previous = erfApprox((lower - pointY) * inverseScale)
+  var total = 0.0f32
+  for (i in 1u32 until 7u32) {
+    val y = if (i == 6u32) {
+      upper
+    } else {
+      centreY + side * radius * f32Cos(startAngle + stepAngle * i.toF32())
+    }
+    val next = erfApprox((y - pointY) * inverseScale)
+    val dy = (0.5f32 * (previousY + y) - centreY).abs()
+    val inset = radius - f32Max(radius * radius - dy * dy, 0.0f32).sqrt()
+    total =
+      total + 0.5f32 * (next - previous).abs() *
+      rowCoverage(startX + inset, endX - inset, pointX, inverseScale)
+    previous = next
+    previousY = y
+  }
+  total
+}
+
+@noabort
+internal fun blurredRoundedRect(
+  pointX: F32,
+  pointY: F32,
+  rectangleX: F32,
+  rectangleY: F32,
+  rectangleWidth: F32,
+  rectangleHeight: F32,
+  topLeftRadius: F32,
+  topRightRadius: F32,
+  bottomRightRadius: F32,
+  bottomLeftRadius: F32,
+  sigma: F32
+): F32 {
+  val startX = rectangleX
+  val startY = rectangleY
+  val endX = rectangleX + rectangleWidth
+  val endY = rectangleY + rectangleHeight
+  if (rectangleWidth <= 0.0f32 || rectangleHeight <= 0.0f32) { return 0.0f32 }
+
+  val inverseScale = 1.0f32 / (sigma * F32_SQRT_2)
+  val isLeft = pointX < startX + rectangleWidth * 0.5f32
+  val limit = 0.5f32 * f32Min(rectangleWidth, rectangleHeight)
+  val topRadius = f32Min(if (isLeft) { topLeftRadius } else { topRightRadius }, limit)
+  val bottomRadius = f32Min(if (isLeft) { bottomLeftRadius } else { bottomRightRadius }, limit)
+
+  val middle = rowCoverage(startX, endX, pointX, inverseScale) * 0.5f32 *
+    (erfApprox((endY - bottomRadius - pointY) * inverseScale) -
+        erfApprox((startY + topRadius - pointY) * inverseScale))
+  val top = bandCoverage(
+    pointX,
+    pointY,
+    startY,
+    startY + topRadius,
+    startY + topRadius,
+    topRadius,
+    startX,
+    endX,
+    sigma,
+    inverseScale
+  )
+  val bottom = bandCoverage(
+    pointX,
+    pointY,
+    endY - bottomRadius,
+    endY,
+    endY - bottomRadius,
+    bottomRadius,
+    startX,
+    endX,
+    sigma,
+    inverseScale
+  )
+  saturateF32(middle + top + bottom)
+}
+
+@noabort
+internal fun drawSingleShadow(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  source: ShadowData,
+  clips: &Slice<U32>,
+  totalClips: U64
+) {
+  val clipIndex = checkedClipIdx(source.clip, totalClips)
+  val clip = loadClip(clips, clipIndex)
+  if (!clipIsFinite(clip) ||
+      !allFinite4(source.boundsX, source.boundsY, source.boundsWidth, source.boundsHeight) ||
+      !allFinite4(
+        source.shapeBoundsX,
+        source.shapeBoundsY,
+        source.shapeBoundsWidth,
+        source.shapeBoundsHeight
+      ) ||
+      !f32IsFinite(source.sigma)) {
+        return
+      }
+  val shadow = mapShadow(source, clip.transformScale, clip.transformOffsetX, clip.transformOffsetY)
+  if (!allFinite4(shadow.boundsX, shadow.boundsY, shadow.boundsWidth, shadow.boundsHeight) ||
+      !allFinite4(
+        shadow.shapeBoundsX,
+        shadow.shapeBoundsY,
+        shadow.shapeBoundsWidth,
+        shadow.shapeBoundsHeight
+      ) ||
+      !f32IsFinite(shadow.sigma)) {
+        return
+      }
+
+  val margin = 3.0f32 * f32Max(shadow.sigma, 0.0f32) + 1.0f32
+  val minX =
+    if (shadow.inset != 0u32) { shadow.boundsX - 1.0f32 } else { shadow.shapeBoundsX - margin }
+  val minY =
+    if (shadow.inset != 0u32) { shadow.boundsY - 1.0f32 } else { shadow.shapeBoundsY - margin }
+  val maxX = if (shadow.inset != 0u32) {
+    shadow.boundsX + shadow.boundsWidth + 1.0f32
+  } else {
+    shadow.shapeBoundsX + shadow.shapeBoundsWidth + margin
+  }
+  val maxY = if (shadow.inset != 0u32) {
+    shadow.boundsY + shadow.boundsHeight + 1.0f32
+  } else {
+    shadow.shapeBoundsY + shadow.shapeBoundsHeight + margin
+  }
+
+  val span = coverSpan(
+    pass,
+    minX,
+    minY,
+    maxX,
+    maxY,
+    clip.boundsX,
+    clip.boundsY,
+    clip.boundsWidth,
+    clip.boundsHeight
+  )
+  if (!span.valid) { return }
+
+  val roundedClip = clipIndex != 0u64 &&
+    hasRadii(
+      clip.topLeftRadius,
+      clip.topRightRadius,
+      clip.bottomRightRadius,
+      clip.bottomLeftRadius
+    )
+  for (y in span.startY until span.endY) {
+    val pointY = pass.originY + y.toF32() + 0.5f32
+    for (x in span.startX until span.endX) {
+      val pointX = pass.originX + x.toF32() + 0.5f32
+      val boxCoverage = saturateF32(
+        ANTIALIAS_THRESHOLD -
+          roundedRectSdf(
+            pointX,
+            pointY,
+            shadow.boundsX,
+            shadow.boundsY,
+            shadow.boundsWidth,
+            shadow.boundsHeight,
+            shadow.topLeftRadius,
+            shadow.topRightRadius,
+            shadow.bottomRightRadius,
+            shadow.bottomLeftRadius
+          )
+      )
+      val shape = if (shadow.sigma > 0.0f32) {
+        blurredRoundedRect(
+          pointX,
+          pointY,
+          shadow.shapeBoundsX,
+          shadow.shapeBoundsY,
+          shadow.shapeBoundsWidth,
+          shadow.shapeBoundsHeight,
+          shadow.shapeTopLeftRadius,
+          shadow.shapeTopRightRadius,
+          shadow.shapeBottomRightRadius,
+          shadow.shapeBottomLeftRadius,
+          shadow.sigma
+        )
+      } else if (shadow.shapeBoundsWidth > 0.0f32 && shadow.shapeBoundsHeight > 0.0f32) {
+        saturateF32(
+          ANTIALIAS_THRESHOLD -
+            roundedRectSdf(
+              pointX,
+              pointY,
+              shadow.shapeBoundsX,
+              shadow.shapeBoundsY,
+              shadow.shapeBoundsWidth,
+              shadow.shapeBoundsHeight,
+              shadow.shapeTopLeftRadius,
+              shadow.shapeTopRightRadius,
+              shadow.shapeBottomRightRadius,
+              shadow.shapeBottomLeftRadius
+            )
+        )
+      } else {
+        0.0f32
+      }
+
+      var alpha = if (shadow.inset != 0u32) {
+        (1.0f32 - shape) * boxCoverage
+      } else {
+        shape * (1.0f32 - boxCoverage)
+      }
+      alpha = alpha * shadow.colorAlpha
+      if (roundedClip) {
+        alpha = alpha * clipCoverage(pointX, pointY, clip)
+      }
+      targetBlendPixel(
+        destination,
+        pass.width,
+        x,
+        y,
+        Rgba(shadow.colorRed * alpha, shadow.colorGreen * alpha, shadow.colorBlue * alpha, alpha)
+      )
+    }
+  }
+}
+
+@noabort
+fun drawShadowBatchImpl(
+  destination: &mut Slice<U8>,
+  pass: PassInfo,
+  shadows: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>
+) {
+  val shadowCount = shadows.len / SHADOW_STRIDE
+  val totalClips = clipCount(clips)
+  if (totalClips == 0u64) { return }
+  val start = first.toU64()
+  val end = minU64(start +% count.toU64(), shadowCount)
+  for (i in start until end) {
+    drawSingleShadow(destination, pass, loadShadow(shadows, i), clips, totalClips)
+  }
+}
+
+test "shadow erfApprox and blurredRoundedRect symmetry" {
+  check(erfApprox(0.0f32).abs() < 1e-6f32)
+  check((erfApprox(1.0f32) - 0.8427008f32).abs() < 2e-6f32)
+  check((erfApprox(-1.0f32) + 0.8427008f32).abs() < 2e-6f32)
+  val centerCoverage = blurredRoundedRect(
+    10.0f32,
+    10.0f32,
+    0.0f32,
+    0.0f32,
+    20.0f32,
+    20.0f32,
+    4.0f32,
+    4.0f32,
+    4.0f32,
+    4.0f32,
+    2.0f32
+  )
+  check(centerCoverage > 0.99f32 && centerCoverage <= 1.0f32)
+  val farCoverage = blurredRoundedRect(
+    100.0f32,
+    100.0f32,
+    0.0f32,
+    0.0f32,
+    20.0f32,
+    20.0f32,
+    4.0f32,
+    4.0f32,
+    4.0f32,
+    4.0f32,
+    2.0f32
+  )
+  check(farCoverage < 1e-5f32)
+}

@@ -1,0 +1,252 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.render.paint_sink.*
+import self.core.render.scene.*
+import self.core.text.unicode.*
+import self.core.tree.a11y.*
+import self.core.tree.arena.*
+import self.core.tree.memo.*
+
+// Hot-reload codec of UiRuntime.
+
+// UiRuntime hot-reload codec magic & version
+const UI_RUNTIME_MAGIC: U32 = 0x5549_5254u32
+
+const UI_RUNTIME_VERSION: U32 = 7u32
+
+/// Saves `runtime` for `decodeUiRuntime`. Images are left out, so the restored app loads them again;
+/// `sameHost` keeps them for a state that only goes to the next frame of the running app.
+fun encodeUiRuntime(output: &mut Buf<U8>, runtime: &UiRuntime, sameHost: Bool = false) {
+  writeU32Le(output, UI_RUNTIME_MAGIC)
+  writeU32Le(output, UI_RUNTIME_VERSION)
+  writeU32Le(output, runtime.widthPx)
+  writeU32Le(output, runtime.heightPx)
+  writeU32Le(output, runtime.scaleBits)
+  writeU32Le(output, runtime.themeMode.discriminant)
+  writeU32Le(output, runtime.themeEpoch)
+  writeU32Le(output, runtime.accentRgba8)
+  writeU32Le(output, runtime.localeVersion)
+  val flags =
+    (if (runtime.isRtl) { 1u32 } else { 0u32 }) |
+    (if (runtime.reducedMotion) { 2u32 } else { 0u32 }) |
+    (if (runtime.windowFocused) { 4u32 } else { 0u32 }) |
+    (if (runtime.prevImeActive) { 8u32 } else { 0u32 }) |
+    (if (runtime.focusVisible) { 16u32 } else { 0u32 }) |
+    (if (runtime.lastInputWasKeyboard) { 32u32 } else { 0u32 }) |
+    (if (runtime.scrollBarMode == ScrollBarMode.AlwaysShown) { 64u32 } else { 0u32 }) |
+    (if (runtime.systemReducedMotion) { 128u32 } else { 0u32 }) |
+    ((runtime.lastCursorShape.discriminant & 0xffu32) << 8u32)
+  writeU32Le(output, flags)
+  writeU64Le(output, runtime.focusedId)
+  writeU64Le(output, runtime.openPopupId)
+  writeU64Le(output, runtime.nextFrameId)
+  writeF32Bits(output, runtime.prevImeRect.x)
+  writeF32Bits(output, runtime.prevImeRect.y)
+  writeF32Bits(output, runtime.prevImeRect.width)
+  writeF32Bits(output, runtime.prevImeRect.height)
+  val clipboardUtf8 = runtime.clipboardText.utf8
+  writeBytesPrefixed(output, clipboardUtf8)
+  var slotBytes = Bytes()
+  val slots =
+    if (sameHost) { runtime.slotTable.share() } else { slotTableWithoutImages(runtime.slotTable) }
+  encodeSlotTable(slotBytes, slots)
+  writeBytesPrefixed(output, slotBytes)
+  writeU32Le(output, runtime.fontScaleBits)
+  writeU32Le(output, runtime.fontEpoch)
+  val fontFamilyUtf8 = runtime.fontFamily.utf8
+  writeBytesPrefixed(output, fontFamilyUtf8)
+  val monospaceFamilyUtf8 = runtime.monoFontFamily.utf8
+  writeBytesPrefixed(output, monospaceFamilyUtf8)
+  writeU32Le(output, runtime.userScaleBits)
+  writeU32Le(output, runtime.monoAdvances.regular)
+  writeU32Le(output, runtime.monoAdvances.regularWide)
+  writeU32Le(output, runtime.monoAdvances.bold)
+  writeU32Le(output, runtime.monoAdvances.boldWide)
+  writeU32Le(output, runtime.monoAdvances.emoji)
+  writeU32Le(output, runtime.systemAccentRgba8)
+  writeU32Le(output, runtime.boldAdvances.len.truncU32())
+  val boldAdvances = runtime.boldAdvances.share()
+  for (advanceThousandth in boldAdvances) {
+    writeU32Le(output, advanceThousandth)
+  }
+  writeU32Le(output, runtime.regularAdvances.len.truncU32())
+  val regularAdvances = runtime.regularAdvances.share()
+  for (advanceThousandth in regularAdvances) {
+    writeU32Le(output, advanceThousandth)
+  }
+}
+
+private fun readMonoAdvances(bytes: &Bytes, offset: U64): MonoAdvances? {
+  if (offset > bytes.len || 20u64 > bytes.len - offset) { return null }
+  val cells = MonoAdvances(
+    regular = readU32Le(bytes, offset) ?: return null,
+    regularWide = readU32Le(bytes, offset +% 4u64) ?: return null,
+    bold = readU32Le(bytes, offset +% 8u64) ?: return null,
+    boldWide = readU32Le(bytes, offset +% 12u64) ?: return null,
+    emoji = readU32Le(bytes, offset +% 16u64) ?: return null
+  )
+  if (monoAdvancesValid(cells)) { cells } else { monoAdvancesDefault() }
+}
+
+private data DecodedProportionalAdvances(val advances: Buf<U32>, val nextOffset: U64)
+
+private fun readProportionalAdvances(
+  bytes: &Bytes,
+  offset: U64
+): DecodedProportionalAdvances? {
+  var advances = Buf<U32>()
+  val count = (readU32Le(bytes, offset) ?: return null).toU64()
+  if (count != 0u64 && count != BOLD_ADVANCE_COUNT) { return null }
+  for (i in 0u64 until count) {
+    advances.push(readU32Le(bytes, offset +% 4u64 +% i *% 4u64) ?: return null)
+  }
+  val nextOffset = offset +% 4u64 +% count *% 4u64
+  val valid = if (boldAdvancesValid(advances)) { advances } else { Buf<U32>() }
+  Some(DecodedProportionalAdvances(valid, nextOffset))
+}
+
+fun decodeUiRuntime(bytes: &Bytes, offset: U64): UiRuntime? {
+  if (offset > bytes.len || 80u64 > bytes.len - offset) { return null }
+  val magic = readU32Le(bytes, offset) ?: return null
+  val version = readU32Le(bytes, offset + 4u64) ?: return null
+  if (magic != UI_RUNTIME_MAGIC || version < 1u32 || version > UI_RUNTIME_VERSION) {
+    return null
+  }
+  val widthPixels = readU32Le(bytes, offset + 8u64) ?: return null
+  val heightPixels = readU32Le(bytes, offset + 12u64) ?: return null
+  val scaleBits = readU32Le(bytes, offset + 16u64) ?: return null
+  val rawThemeMode = readU32Le(bytes, offset + 20u64) ?: return null
+  val themeMode = ThemeMode.fromDiscriminant(rawThemeMode) ?: return null
+  val themeEpoch = readU32Le(bytes, offset + 24u64) ?: return null
+  val accentRgba8 = readU32Le(bytes, offset + 28u64) ?: return null
+  val localeVersion = readU32Le(bytes, offset + 32u64) ?: return null
+  val flags = readU32Le(bytes, offset + 36u64) ?: return null
+  val focusedId = readU64Le(bytes, offset + 40u64) ?: return null
+  val openPopupId = readU64Le(bytes, offset + 48u64) ?: return null
+  val nextFrameId = readU64Le(bytes, offset + 56u64) ?: return null
+  val imeX = readF32Bits(bytes, offset + 64u64) ?: return null
+  val imeY = readF32Bits(bytes, offset + 68u64) ?: return null
+  val imeWidth = readF32Bits(bytes, offset + 72u64) ?: return null
+  val imeHeight = readF32Bits(bytes, offset + 76u64) ?: return null
+  val clipboardSpan = readBytesPrefixed(bytes, offset + 80u64) ?: return null
+  val clipboardBytes = sliceBytes(bytes, clipboardSpan)
+  val clipboardText = String.fromUtf8(clipboardBytes) ?: ""
+  val slotOffset = clipboardSpan.offset + clipboardSpan.length
+  val slotSpan = readBytesPrefixed(bytes, slotOffset) ?: return null
+  val slotBytes = sliceBytes(bytes, slotSpan)
+  val slots = decodeSlotTable(slotBytes, 0u64) ?: return null
+  var fontScaleBits = f32ToBits(1.0f32)
+  var fontEpoch = 0u32
+  var fontFamily = ""
+  var monospaceFontFamily = ""
+  var userScaleBits = f32ToBits(1.0f32)
+  var monospaceAdvances = monoAdvancesDefault()
+  var systemAccentRgba8 = 0u32
+  var boldAdvances = Buf<U32>()
+  var regularAdvances = Buf<U32>()
+  if (version >= 2u32) {
+    val tailOffset = slotSpan.offset +% slotSpan.length
+    if (tailOffset > bytes.len || 8u64 > bytes.len - tailOffset) { return null }
+    val rawFontScaleBits = readU32Le(bytes, tailOffset) ?: return null
+    fontScaleBits = f32ToBits(validFontScale(bitsToF32(rawFontScaleBits)))
+    fontEpoch = readU32Le(bytes, tailOffset +% 4u64) ?: return null
+    val familySpan = readBytesPrefixed(bytes, tailOffset +% 8u64) ?: return null
+    val familyBytes = sliceBytes(bytes, familySpan)
+    fontFamily = String.fromUtf8(familyBytes) ?: ""
+    val monospaceSpan =
+      readBytesPrefixed(bytes, familySpan.offset +% familySpan.length) ?: return null
+    val monospaceBytes = sliceBytes(bytes, monospaceSpan)
+    monospaceFontFamily = String.fromUtf8(monospaceBytes) ?: ""
+    if (version >= 3u32) {
+      val userScaleOffset = monospaceSpan.offset +% monospaceSpan.length
+      if (userScaleOffset > bytes.len || 4u64 > bytes.len - userScaleOffset) { return null }
+      val rawUserScaleBits = readU32Le(bytes, userScaleOffset) ?: return null
+      userScaleBits = f32ToBits(validUserScale(bitsToF32(rawUserScaleBits)))
+      if (version >= 4u32) {
+        monospaceAdvances = readMonoAdvances(bytes, userScaleOffset +% 4u64) ?: return null
+        if (version == 5u32) {
+          val decodedBold =
+            readProportionalAdvances(bytes, userScaleOffset +% 24u64) ?: return null
+          boldAdvances = decodedBold.advances.share()
+        } else if (version >= 6u32) {
+          systemAccentRgba8 = readU32Le(bytes, userScaleOffset +% 24u64) ?: return null
+          val decodedBold =
+            readProportionalAdvances(bytes, userScaleOffset +% 28u64) ?: return null
+          boldAdvances = decodedBold.advances.share()
+          if (version >= 7u32) {
+            val decodedRegular =
+              readProportionalAdvances(bytes, decodedBold.nextOffset) ?: return null
+            regularAdvances = decodedRegular.advances.share()
+          }
+        }
+      }
+    }
+  }
+  val safeScale = validScale(bitsToF32(scaleBits))
+  val userScale = validUserScale(bitsToF32(userScaleBits))
+  val effectiveScale = validScale(safeScale * userScale)
+  val scrollBarMode =
+    if ((flags & 64u32) != 0u32) { ScrollBarMode.AlwaysShown } else { ScrollBarMode.AutoHide }
+  val lastCursorShape =
+    CursorShape.fromDiscriminant((flags >> 8u32) & 0xffu32) ?: CursorShape.Default
+  val initialPointer = pointerAway()
+  Some(
+    UiRuntime(
+      slotTable = slots,
+      memoTable = memoTableNew(),
+      memoSnaps = Buf<UiMemoSnap>(),
+      prevArena = arenaNew(),
+      prevScene = sceneNewPhysical(widthPixels, heightPixels, effectiveScale),
+      prevPaintSink = paintSinkNew(),
+      prevA11y = a11yTreeNew(),
+      prevEnv = frameEnvZero(),
+      envEpoch = 0u64,
+      prevRenderMode = RenderMode.GpuScene.discriminant,
+      hoveredId = 0u64,
+      activeId = 0u64,
+      focusedId = focusedId,
+      focusVisible = (flags & 16u32) != 0u32,
+      lastInputWasKeyboard = (flags & 32u32) != 0u32,
+      prevTimestampMs = 0u64,
+      pointerX = initialPointer.x,
+      pointerY = initialPointer.y,
+      pointerButtons = 0u32,
+      prevFocusOrder = Buf<U64>(),
+      themeMode = themeMode,
+      themeEpoch = themeEpoch,
+      accentRgba8 = accentRgba8,
+      reducedMotion = (flags & 2u32) != 0u32,
+      localeVersion = localeVersion,
+      prevLocaleVersion = localeVersion,
+      isRtl = (flags & 1u32) != 0u32,
+      prevRtl = (flags & 1u32) != 0u32,
+      prevImeActive = (flags & 8u32) != 0u32,
+      prevImeRect = Rect(imeX, imeY, imeWidth, imeHeight),
+      clipboardText = clipboardText,
+      openPopupId = openPopupId,
+      windowFocused = (flags & 4u32) != 0u32,
+      nextFrameId = if (nextFrameId == 0u64) { 1u64 } else { nextFrameId },
+      widthPx = widthPixels,
+      heightPx = heightPixels,
+      scaleBits = f32ToBits(safeScale),
+      userScaleBits = userScaleBits,
+      prevUserScaleBits = userScaleBits,
+      scrollBarMode = scrollBarMode,
+      prevScrollBarMode = scrollBarMode,
+      fontFamily = fontFamily.share(),
+      monoFontFamily = monospaceFontFamily.share(),
+      fontScaleBits = fontScaleBits,
+      fontEpoch = fontEpoch,
+      prevFontEpoch = fontEpoch,
+      fontConfigSynced = fontFamily.len == 0u64 && monospaceFontFamily.len == 0u64,
+      systemAccentRgba8 = systemAccentRgba8,
+      systemReducedMotion = (flags & 128u32) != 0u32,
+      monoAdvances = monospaceAdvances,
+      boldAdvances = boldAdvances,
+      regularAdvances = regularAdvances,
+      lastCursorShape = lastCursorShape
+    )
+  )
+}

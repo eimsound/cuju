@@ -1,0 +1,376 @@
+package cuju
+
+import self.core.*
+
+// Drag-and-drop widgets: `Ui.dragSource` and `Ui.dropTarget`.
+
+@derive(Eq, Show)
+enum DropTargetEventKind: U8 {
+  None = 0,
+  Enter = 1,
+  Over = 2,
+  Leave = 3,
+  Drop = 4
+}
+
+internal fun dskDisableMemoThisFrame(ui: &mut Ui) {
+  ui.forceFullRebuildThisFrame()
+}
+
+@derive(Eq)
+data DragSourceResult(
+  val isDragging: Bool,
+  val completed: Bool,
+  val effect: U32,
+  val cancelled: Bool
+)
+
+data DropTargetResult(
+  val event: DropTargetEventKind,
+  val isDragOver: Bool,
+  val accepted: Bool,
+  val resolvedEffect: U32,
+  val localX: F32,
+  val localY: F32,
+  val droppedPayload: DragDropPayload?
+)
+
+data DropTargetStyle(
+  val normalBackground: U32 = 0u32,
+  val normalBorder: U32 = 0u32,
+  val dragOverBackground: U32 = 0u32,
+  val dragOverBorder: U32 = 0u32,
+  val refusedBorder: U32 = 0u32,
+  val borderWidth: F32 = 1.0f32,
+  val radius: F32 = 8.0f32,
+  val padding: F32 = 12.0f32,
+  val width: F32 = 0.0f32,
+  val height: F32 = 0.0f32
+)
+
+// Where the region was laid out last frame, or where it will be on its first one (`previousIndex` is then
+// `NODE_NONE`).
+private data DndRegion(val nodeId: U64, val previousIndex: U32, val bounds: Rect)
+
+private fun dndRegion(
+  ui: &Ui,
+  id: &String,
+  width: F32,
+  height: F32,
+  defaultHeight: F32
+): DndRegion {
+  val nodeId = ui.childId(id)
+  val origin = ui.peekNextOriginForWidth(width)
+  val previousIndex = arenaFindByNodeId(ui.previousArena, nodeId)
+  val bounds =
+    if (previousIndex != NODE_NONE && previousIndex.toU64() < ui.previousArena.nodes.len) {
+      rectFromBits(ui.previousArena.nodes[previousIndex.toU64()].boundsBits)
+    } else {
+      Rect(
+        origin.x,
+        origin.y,
+        if (width > 0.0f32) { width } else { ui.availableWidth() },
+        if (height > 0.0f32) { height } else { defaultHeight }
+      )
+    }
+  DndRegion(nodeId, previousIndex, bounds)
+}
+
+private fun dndOverlayBlocked(ui: &Ui): Bool =
+  ui.st.openPopupId != 0u64 && ui.st.overlayDepth == 0u32
+
+private fun dndAccentColor(ui: &Ui): U32 =
+  if (ui.st.accentRgba8 != 0u32) {
+    ui.st.accentRgba8
+  } else if (ui.st.themeMode == ThemeMode.Dark) {
+    0x60cd_ffffu32
+  } else {
+    0x005f_b8ffu32
+  }
+
+// Topmost hit at (x, y) is the source itself or something inside it.
+private fun dragSourceHitAt(ui: &Ui, region: DndRegion, x: F32, y: F32): Bool =
+  if (dndOverlayBlocked(ui)) {
+    false
+  } else if (region.previousIndex != NODE_NONE) {
+    val hitIndex = arenaHitTest(ui.previousArena, x, y)
+    dskArenaIsSelfOrDescendant(ui.previousArena, region.previousIndex, hitIndex)
+  } else {
+    rectContains(region.bounds, x, y)
+  }
+
+// A pressed source waits for the pointer to cross the drag threshold before the drag starts.
+private fun dragPendingState(
+  ui: &Ui,
+  sourceId: U64,
+  allowedEffects: U32,
+  payload: DragDropPayload
+): DragDropState =
+  DragDropState(
+    phase = DragPhase.PendingThreshold,
+    sourceId = sourceId,
+    allowedEffects =
+      if (allowedEffects == DRAG_EFFECT_NONE) { DRAG_EFFECT_COPY } else { allowedEffects },
+    activeEffect = DRAG_EFFECT_NONE,
+    pressX = ui.input.pointerX,
+    pressY = ui.input.pointerY,
+    pointerX = ui.input.pointerX,
+    pointerY = ui.input.pointerY,
+    payload = Some(payload),
+    previousHoveredTargetId = 0u64,
+    hoveredTargetId = 0u64,
+    dropRequestedThisFrame = false,
+    dropConsumedThisFrame = false,
+    completedSourceId = 0u64,
+    completedEffect = DRAG_EFFECT_NONE,
+    completedCancelled = false,
+    completedPending = false,
+    externalFilesPending = false
+  )
+
+private fun dragSourceCursor(ui: &mut Ui, region: DndRegion, dragging: Bool) {
+  if (dragging) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grabbing))
+  } else if (
+    !ui.input.pointerLeave && !ui.input.pointerCancel &&
+      dragSourceHitAt(ui, region, ui.st.pointerX, ui.st.pointerY)
+  ) {
+    ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
+  }
+}
+
+// The pointer is over this target and no nested target is closer to it.
+private fun dropTargetPointerOver(ui: &Ui, region: DndRegion, state: &DragDropState): Bool {
+  if (
+    dndOverlayBlocked(ui) ||
+      (!state.externalFilesPending && (ui.input.pointerLeave || ui.input.pointerCancel))
+  ) {
+    return false
+  }
+  if (region.previousIndex == NODE_NONE) {
+    return rectContains(region.bounds, state.pointerX, state.pointerY)
+  }
+  val hitIndex = arenaHitTest(ui.previousArena, state.pointerX, state.pointerY)
+  dskArenaIsSelfOrDescendant(ui.previousArena, region.previousIndex, hitIndex) &&
+    dskArenaFindDeepestDropTarget(ui.previousArena, hitIndex) == region.previousIndex
+}
+
+// What a target takes: effects, payload kinds and, for custom payloads, a MIME type.
+private data DropFilter(val effects: U32, val kindsMask: U32, val customMime: String)
+
+private fun dropTargetNoHit(region: DndRegion, state: &DragDropState): DropTargetResult {
+  val wasOver = state.previousHoveredTargetId == region.nodeId
+  DropTargetResult(
+    event = if (wasOver) { DropTargetEventKind.Leave } else { DropTargetEventKind.None },
+    isDragOver = false,
+    accepted = false,
+    resolvedEffect = DRAG_EFFECT_NONE,
+    localX = state.pointerX - region.bounds.x,
+    localY = state.pointerY - region.bounds.y,
+    droppedPayload = null
+  )
+}
+
+// Claims an active drag hovering the target: enter / over, or the drop itself on release.
+private fun dropTargetResolve(
+  ui: &Ui,
+  region: DndRegion,
+  filter: &DropFilter,
+  pointerOver: Bool,
+  state: &mut DragDropState
+): DropTargetResult {
+  val idle = dropTargetNoHit(region, state)
+  if (state.phase != DragPhase.Dragging || !pointerOver) { return idle }
+  val payload = dragDropCopyPayloadOpt(state.payload)
+  if (payload == null) { return idle }
+
+  val wasOver = state.previousHoveredTargetId == region.nodeId
+  val kindMatches = dragPayloadMatchesFilter(payload, filter.kindsMask, filter.customMime)
+  val effect = if (kindMatches) {
+    dragResolveEffect(state.allowedEffects, filter.effects, ui.input.pointerModifiers)
+  } else {
+    DRAG_EFFECT_NONE
+  }
+  val accepted = kindMatches && effect != DRAG_EFFECT_NONE
+
+  if (state.dropRequestedThisFrame && !state.dropConsumedThisFrame) {
+    if (!accepted) { return idle.copy(resolvedEffect = effect, droppedPayload = null) }
+    state = state.copy(
+      activeEffect = effect,
+      payload = dragDropCopyPayloadOpt(state.payload),
+      hoveredTargetId = region.nodeId,
+      dropConsumedThisFrame = true
+    )
+    return idle.copy(
+      event = DropTargetEventKind.Drop,
+      accepted = true,
+      resolvedEffect = effect,
+      droppedPayload = Some(dragPayloadCopy(payload))
+    )
+  }
+  state = state.copy(
+    activeEffect = effect,
+    payload = dragDropCopyPayloadOpt(state.payload),
+    hoveredTargetId = region.nodeId
+  )
+  idle.copy(
+    event = if (wasOver) { DropTargetEventKind.Over } else { DropTargetEventKind.Enter },
+    isDragOver = accepted,
+    accepted = accepted,
+    resolvedEffect = effect,
+    droppedPayload = null
+  )
+}
+
+// Box style of the target: accented while it would take the drop, red while it refuses one.
+private fun dropTargetBoxStyle(
+  ui: &Ui,
+  style: &DropTargetStyle,
+  isDragOver: Bool,
+  refusing: Bool
+): Style {
+  val dark = ui.st.themeMode == ThemeMode.Dark
+  val background = if (isDragOver) {
+    if (style.dragOverBackground != 0u32) {
+      style.dragOverBackground
+    } else if (dark) {
+      0x60cd_ff28u32
+    } else {
+      0x005f_b822u32
+    }
+  } else if (style.normalBackground != 0u32) {
+    style.normalBackground
+  } else if (dark) {
+    0xffff_ff0au32
+  } else {
+    0x0000_0008u32
+  }
+  val border = if (isDragOver) {
+    if (style.dragOverBorder != 0u32) { style.dragOverBorder } else { dndAccentColor(ui) }
+  } else if (refusing) {
+    if (style.refusedBorder != 0u32) {
+      style.refusedBorder
+    } else if (dark) {
+      0xff99_a4ffu32
+    } else {
+      0xc42b_1cffu32
+    }
+  } else if (style.normalBorder != 0u32) {
+    style.normalBorder
+  } else if (dark) {
+    0xffff_ff33u32
+  } else {
+    0x0000_0033u32
+  }
+  Style(
+    pad = style.padding,
+    width = style.width,
+    height = style.height,
+    bg = background,
+    border = border,
+    borderWidth =
+      if (isDragOver) { f32Max(2.0f32, style.borderWidth) } else { style.borderWidth },
+    radius = style.radius,
+    clip = true
+  )
+}
+
+impl Ui {
+  /// Makes its child region a draggable source with a `4px` drag threshold and typed `DragDropPayload`.
+  fun dragSource(
+    &mut this,
+    id: String,
+    state: &mut DragDropState,
+    allowedEffects: U32,
+    makePayload: once() -> DragDropPayload,
+    width: F32 = 0.0f32,
+    height: F32 = 0.0f32,
+    body: (&mut Ui, Bool) -> Unit
+  ): DragSourceResult {
+    val region = dndRegion(this, id, width, height, 36.0f32)
+    val nodeId = region.nodeId
+    // Read before a new press on this source resets the state
+    val completed = state.completedSourceId == nodeId && state.completedSourceId != 0u64
+    val effect = if (completed) { state.completedEffect } else { DRAG_EFFECT_NONE }
+    val cancelled = if (completed) { state.completedCancelled } else { false }
+    if (
+      state.phase == DragPhase.Idle && !this.st.pointerConsumed && this.input.pointerDown &&
+        this.input.pointerButton == PointerButton.Primary &&
+        dragSourceHitAt(this, region, this.input.pointerX, this.input.pointerY)
+    ) {
+      state = dragPendingState(this, nodeId, allowedEffects, makePayload())
+      markPointerConsumed()
+    }
+    val dragging = state.phase == DragPhase.Dragging && state.sourceId == nodeId
+    dragSourceCursor(this, region, dragging)
+
+    box(
+      id,
+      Style(
+        width = width,
+        height = height,
+        border = if (dragging) { dndAccentColor(this) } else { 0u32 },
+        borderWidth = if (dragging) { 1.5f32 } else { 0.0f32 },
+        radius = 4.0f32
+      )
+    ) {
+      body(this, dragging)
+      markCurrentContainerInteractive(DSK_DRAG_SOURCE_NODE_TAG)
+    }
+    DragSourceResult(
+      isDragging = dragging,
+      completed = completed,
+      effect = effect,
+      cancelled = cancelled
+    )
+  }
+
+  /// Renders a drop target surface passing `&mut DragDropState` into `body`,
+  /// enabling nested `dropTarget` / `dragSource` regions under Clever's borrow rules.
+  /// Deepest child targets are evaluated and claimed before outer parent targets.
+  fun dropTargetScope(
+    &mut this,
+    id: String,
+    state: &mut DragDropState,
+    acceptedEffects: U32,
+    acceptedKindsMask: U32,
+    requiredCustomMime: String = "",
+    style: DropTargetStyle? = null,
+    body: (&mut Ui, &mut DragDropState, Bool) -> Unit
+  ): DropTargetResult {
+    val resolvedStyle = style ?: DropTargetStyle()
+    val region = dndRegion(this, id, resolvedStyle.width, resolvedStyle.height, 120.0f32)
+    val pointerOver = dropTargetPointerOver(this, region, state)
+    val filter = DropFilter(acceptedEffects, acceptedKindsMask, requiredCustomMime)
+    val result = dropTargetResolve(this, region, filter, pointerOver, state)
+    val refusing = state.phase == DragPhase.Dragging && pointerOver && !result.accepted
+    val isDragOver = result.isDragOver
+
+    box(id, dropTargetBoxStyle(this, resolvedStyle, isDragOver, refusing)) {
+      body(this, state, isDragOver)
+      markCurrentContainerInteractive(DSK_DROP_TARGET_NODE_TAG)
+    }
+    result
+  }
+
+  /// Renders a drop target surface with `DragOver` hover styling, accepted-kind filtering,
+  /// enter/over/leave/drop event returns, and automatic external `FilesDropped` bridging.
+  fun dropTarget(
+    &mut this,
+    id: String,
+    state: &mut DragDropState,
+    acceptedEffects: U32,
+    acceptedKindsMask: U32,
+    requiredCustomMime: String = "",
+    style: DropTargetStyle? = null,
+    body: (&mut Ui, Bool) -> Unit
+  ): DropTargetResult =
+    dropTargetScope(
+      id,
+      state,
+      acceptedEffects,
+      acceptedKindsMask,
+      requiredCustomMime,
+      style
+    ) { targetUi, dragState, isDragOver -> body(targetUi, isDragOver) }
+}

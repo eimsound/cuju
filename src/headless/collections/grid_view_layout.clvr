@@ -1,0 +1,248 @@
+package cuju
+
+import self.core.*
+import self.headless.primitives.*
+
+// GridView layout kernels: column / row counts, visible ranges and 2D keyboard navigation.
+
+/// Responsive GridView column count: `max(1, floor((availableWidth + spacing) / (itemWidth + spacing)))`.
+@noabort
+fun gridViewColumnCount(
+  availableWidthPixels: U32,
+  itemWidthPixels: U32,
+  spacingPixels: U32
+): U32 {
+  if (itemWidthPixels == 0u32 || availableWidthPixels < itemWidthPixels) { return 1u32 }
+  val stride = itemWidthPixels.toU64() +% spacingPixels.toU64()
+  if (stride == 0u64) { return 1u32 }
+  val numerator = availableWidthPixels.toU64() +% spacingPixels.toU64()
+  val columns = numerator / stride
+  if (columns < 1u64) {
+    1u32
+  } else if (columns > 0xffff_ffffu64) {
+    0xffff_ffffu32
+  } else {
+    columns.truncU32()
+  }
+}
+
+/// Number of rows needed to lay out `itemCount` tiles in `columns` columns.
+@noabort
+fun gridViewRowCount(itemCount: U32, columns: U32): U32 {
+  if (itemCount == 0u32) { return 0u32 }
+  val effectiveColumns = if (columns == 0u32) { 1u32 } else { columns }
+  val rows = ((itemCount.toU64() -% 1u64) / effectiveColumns.toU64()) +% 1u64
+  if (rows < 1u64) {
+    1u32
+  } else if (rows > 0xffff_ffffu64) {
+    0xffff_ffffu32
+  } else {
+    rows.truncU32()
+  }
+}
+
+/// Virtualized visible row window `[startIndex, endIndex)` for a uniform-height GridView.
+@noabort
+fun gridViewVisibleRowRange(
+  rowCount: U32,
+  itemHeightPixels: U32,
+  spacingPixels: U32,
+  scrollYPixels: U32,
+  viewportHeightPixels: U32,
+  overscanRows: U32
+): VisibleRange {
+  if (rowCount == 0u32 || itemHeightPixels == 0u32) {
+    return VisibleRange(0u32, 0u32)
+  }
+  val strideU64 = itemHeightPixels.toU64() +% spacingPixels.toU64()
+  if (strideU64 == 0u64) { return VisibleRange(0u32, 0u32) }
+  val firstVisibleU64 = scrollYPixels.toU64() / strideU64
+  val firstVisible =
+    if (firstVisibleU64 > rowCount.toU64()) { rowCount } else { firstVisibleU64.truncU32() }
+  val rawStart = if (firstVisible > overscanRows) { firstVisible -% overscanRows } else { 0u32 }
+  val visibleRowsU64 = (viewportHeightPixels.toU64() +% strideU64 -% 1u64) / strideU64 +% 1u64
+  val rawEndU64 = firstVisible.toU64() +% visibleRowsU64 +% overscanRows.toU64()
+  val rawEnd = if (rawEndU64 < rowCount.toU64()) { rawEndU64.truncU32() } else { rowCount }
+  clampVisibleRange(rawStart, rawEnd, rowCount)
+}
+
+/// Maps a visible row range `[startRow, endRow)` to the visible item index range `[startItem, endItem)`.
+@noabort
+fun gridViewVisibleItemRange(
+  itemCount: U32,
+  columns: U32,
+  rowRange: VisibleRange
+): VisibleRange {
+  if (itemCount == 0u32 || rowRange.startIndex >= rowRange.endIndex) {
+    return VisibleRange(0u32, 0u32)
+  }
+  val effectiveColumns = if (columns == 0u32) { 1u64 } else { columns.toU64() }
+  val startU64 = rowRange.startIndex.toU64() *% effectiveColumns
+  val endU64 = rowRange.endIndex.toU64() *% effectiveColumns
+  val startIndex = if (startU64 > itemCount.toU64()) { itemCount } else { startU64.truncU32() }
+  val endIndex = if (endU64 > itemCount.toU64()) { itemCount } else { endU64.truncU32() }
+  clampVisibleRange(startIndex, endIndex, itemCount)
+}
+
+@noabort
+private fun gridViewNavStepRaw(
+  activeIndex: U32,
+  itemCount: U32,
+  columns: U32,
+  pageRows: U32,
+  keyCode: U32,
+  isRtl: Bool
+): U32 {
+  val last = itemCount -% 1u32
+  val currentIndex = if (activeIndex < itemCount) { activeIndex } else { 0u32 }
+  val effectiveColumns = if (columns == 0u32) { 1u32 } else { columns }
+  val effectivePageRows = if (pageRows == 0u32) { 1u32 } else { pageRows }
+
+  if (keyCode == KEY_HOME) {
+    0u32
+  } else if (keyCode == KEY_END) {
+    last
+  } else if (keyCode == KEY_ARROW_RIGHT) {
+    if (isRtl) {
+      if (currentIndex > 0u32) { currentIndex -% 1u32 } else { 0u32 }
+    } else if (currentIndex < last) {
+      currentIndex +% 1u32
+    } else {
+      last
+    }
+  } else if (keyCode == KEY_ARROW_LEFT) {
+    if (isRtl) {
+      if (currentIndex < last) { currentIndex +% 1u32 } else { last }
+    } else if (currentIndex > 0u32) {
+      currentIndex -% 1u32
+    } else {
+      0u32
+    }
+  } else if (keyCode == KEY_ARROW_UP) {
+    if (currentIndex >= effectiveColumns) { currentIndex -% effectiveColumns } else { currentIndex }
+  } else if (keyCode == KEY_ARROW_DOWN) {
+    val nextU64 = currentIndex.toU64() +% effectiveColumns.toU64()
+    if (nextU64 > last.toU64()) { last } else { nextU64.truncU32() }
+  } else if (keyCode == KEY_PAGE_UP) {
+    val column = currentIndex % effectiveColumns
+    val row = currentIndex / effectiveColumns
+    val nextRow = if (row > effectivePageRows) { row -% effectivePageRows } else { 0u32 }
+    val candidateU64 = nextRow.toU64() *% effectiveColumns.toU64() +% column.toU64()
+    if (candidateU64 > last.toU64()) { last } else { candidateU64.truncU32() }
+  } else if (keyCode == KEY_PAGE_DOWN) {
+    val column = currentIndex % effectiveColumns
+    val row = currentIndex / effectiveColumns
+    val lastRow = last / effectiveColumns
+    val rawNextRowU64 = row.toU64() +% effectivePageRows.toU64()
+    val nextRow =
+      if (rawNextRowU64 > lastRow.toU64()) { lastRow } else { rawNextRowU64.truncU32() }
+    val candidateU64 = nextRow.toU64() *% effectiveColumns.toU64() +% column.toU64()
+    if (candidateU64 > last.toU64()) { last } else { candidateU64.truncU32() }
+  } else {
+    currentIndex
+  }
+}
+
+/// Pure 2D GridView keyboard navigation kernel (Fuju `GridView.OnKey` parity with RTL mirroring).
+@noabort
+fun gridViewNavStep(
+  activeIndex: U32,
+  itemCount: U32,
+  columns: U32,
+  pageRows: U32,
+  keyCode: U32,
+  isRtl: Bool = false
+): U32 {
+  if (itemCount == 0u32) { return INDEX_NONE }
+  val last = itemCount -% 1u32
+  minU32(gridViewNavStepRaw(activeIndex, itemCount, columns, pageRows, keyCode, isRtl), last)
+}
+
+internal fun gridViewSanitizeDim(value: F32, fallback: F32): F32 =
+  if (f32IsFinite(value) && value > 0.0f32) { value } else { fallback }
+
+internal fun gridViewSanitizeSpacing(value: F32): F32 =
+  if (f32IsFinite(value) && value >= 0.0f32) { value } else { 0.0f32 }
+
+fun gridViewColumnCountF32(availableWidth: F32, itemWidth: F32, spacing: F32): U32 {
+  val sanitizedItemWidth = gridViewSanitizeDim(itemWidth, GRID_VIEW_DEFAULT_ITEM_WIDTH)
+  val sanitizedSpacing = gridViewSanitizeSpacing(spacing)
+  if (!f32IsFinite(availableWidth) || availableWidth <= 0.0f32) { return 1u32 }
+  val stride = sanitizedItemWidth + sanitizedSpacing
+  if (!(stride > 0.0f32)) { return 1u32 }
+  val raw = f32Floor((availableWidth + sanitizedSpacing + 0.001f32) / stride)
+  if (!(raw >= 1.0f32)) { 1u32 } else { raw.truncU32() }
+}
+
+law gridViewColumnCount_at_least_one(availableWidth: U32, itemWidth: U32, spacing: U32):
+  gridViewColumnCount(availableWidth, itemWidth, spacing) >= 1u32
+  proof by simp
+
+law gridViewColumnCount_narrow_is_one(availableWidth: U32, itemWidth: U32, spacing: U32):
+  itemWidth == 0u32 || availableWidth >= itemWidth ||
+  gridViewColumnCount(availableWidth, itemWidth, spacing) == 1u32
+  proof by simp
+
+law gridViewRowCount_empty(columns: U32):
+  gridViewRowCount(0u32, columns) == 0u32
+  proof by simp
+
+law gridViewRowCount_nonempty_positive(itemCount: U32, columns: U32):
+  itemCount == 0u32 || gridViewRowCount(itemCount, columns) >= 1u32
+  proof by simp
+
+law gridViewVisibleRowRange_bounds(
+  rowCount: U32,
+  itemHeight: U32,
+  spacing: U32,
+  scrollY: U32,
+  viewportHeight: U32,
+  overscan: U32
+):
+  {
+    val range =
+      gridViewVisibleRowRange(rowCount, itemHeight, spacing, scrollY, viewportHeight, overscan)
+    range.startIndex <= range.endIndex && range.endIndex <= rowCount
+  }
+  proof by simp
+
+law gridViewVisibleItemRange_bounds(itemCount: U32, columns: U32, rawStart: U32, rawEnd: U32):
+  {
+    val range = gridViewVisibleItemRange(itemCount, columns, VisibleRange(rawStart, rawEnd))
+    range.startIndex <= range.endIndex && range.endIndex <= itemCount
+  }
+  proof by simp
+
+law gridViewNavStep_empty(active: U32, columns: U32, pageRows: U32, keyCode: U32, isRtl: Bool):
+  gridViewNavStep(active, 0u32, columns, pageRows, keyCode, isRtl) == INDEX_NONE
+  proof by simp
+
+law gridViewNavStep_in_bounds(
+  active: U32,
+  itemCount: U32,
+  columns: U32,
+  pageRows: U32,
+  keyCode: U32,
+  isRtl: Bool
+):
+  itemCount == 0u32 ||
+  gridViewNavStep(active, itemCount, columns, pageRows, keyCode, isRtl) < itemCount
+  proof by simp
+
+law gridViewNavStep_home_end(active: U32, itemCount: U32, columns: U32, pageRows: U32, isRtl: Bool):
+  itemCount == 0u32 ||
+  (gridViewNavStep(active, itemCount, columns, pageRows, KEY_HOME, isRtl) == 0u32 &&
+      gridViewNavStep(active, itemCount, columns, pageRows, KEY_END, isRtl) == itemCount -% 1u32)
+  proof by simp
+
+law gridViewNavStep_rtl_mirrors_horizontal(
+  active: U32,
+  itemCount: U32,
+  columns: U32,
+  pageRows: U32
+):
+  gridViewNavStep(active, itemCount, columns, pageRows, KEY_ARROW_RIGHT, true) ==
+  gridViewNavStep(active, itemCount, columns, pageRows, KEY_ARROW_LEFT, false) &&
+  gridViewNavStep(active, itemCount, columns, pageRows, KEY_ARROW_LEFT, true) ==
+  gridViewNavStep(active, itemCount, columns, pageRows, KEY_ARROW_RIGHT, false)
+  proof by simp

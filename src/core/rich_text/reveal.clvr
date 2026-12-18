@@ -1,0 +1,532 @@
+package cuju
+
+import self.core.foundation.*
+import self.core.protocol.*
+import self.core.text.edit.*
+import self.core.text.unicode.*
+import self.core.tree.arena.*
+import self.core.ui.*
+
+// Grapheme/word/line reveal animation.
+
+@derive(Eq, Show)
+enum TextRevealMode: U8 {
+  Fade = 0,
+  FadeRise = 1,
+  WaveSlide = 2
+}
+
+@derive(Eq, Show)
+enum TextRevealUnit: U8 {
+  Grapheme = 0,
+  Word = 1,
+  Line = 2
+}
+
+data TextRevealUnitStyle(val opacity: F32, val offsetX: F32, val offsetY: F32)
+
+data TextRevealState(
+  val lastText: Bytes,
+  val unitStartBytes: Buf<U64>,
+  val unitEndBytes: Buf<U64>,
+  val unitArrivalMilliseconds: Buf<U64>,
+  val startMilliseconds: U64,
+  val active: Bool
+)
+
+fun textRevealStateNew(): TextRevealState = TextRevealState(
+  lastText = Bytes(),
+  unitStartBytes = Buf<U64>(),
+  unitEndBytes = Buf<U64>(),
+  unitArrivalMilliseconds = Buf<U64>(),
+  startMilliseconds = 0u64,
+  active = false
+)
+
+fun textRevealReset(state: &mut TextRevealState, nowMilliseconds: U64) {
+  state = TextRevealState(
+    lastText = Bytes(),
+    unitStartBytes = Buf<U64>(),
+    unitEndBytes = Buf<U64>(),
+    unitArrivalMilliseconds = Buf<U64>(),
+    startMilliseconds = nowMilliseconds,
+    active = true
+  )
+}
+
+private fun revealGraphemeUnits(utf8: &Bytes): Buf<ByteSpan> {
+  var spans = Buf<ByteSpan>()
+  val boundaries = graphemeFindBoundaries(utf8)
+  if (boundaries.len < 2u64) { return spans }
+  var i = 0u64
+  while (i +% 1u64 < boundaries.len) decreases (boundaries.len -% i) {
+    val start = boundaries[i]
+    val end = boundaries[i +% 1u64]
+    if (end > start && end <= utf8.len) {
+      spans.push(ByteSpan(start, end -% start))
+    }
+    i = i +% 1u64
+  }
+  spans
+}
+
+// Index into `boundaries` of the end of the word that starts at cluster `startIndex`.
+private fun revealWordEnd(utf8: &Bytes, boundaries: &Buf<U64>, startIndex: U64): U64 {
+  val clusterCount = boundaries.len -% 1u64
+  val wordStart = boundaries[startIndex]
+  var index = startIndex
+  val firstDecoded = unicodeDecodeUtf8At(utf8, wordStart)
+  if (unicodeIsCjkOrIdeograph(firstDecoded.codepoint)) {
+    // Single CJK ideograph cluster plus any immediate trailing spaces
+    index = index +% 1u64
+    while (index < clusterCount) decreases (clusterCount -% index) {
+      val clusterStart = boundaries[index]
+      if (clusterStart < utf8.len && (utf8[clusterStart] == 32u8 || utf8[clusterStart] == 9u8)) {
+        index = index +% 1u64
+      } else {
+        break
+      }
+    }
+    return index
+  }
+  // Advance through non-whitespace clusters
+  while (index < clusterCount) decreases (clusterCount -% index) {
+    val clusterStart = boundaries[index]
+    val decoded = unicodeDecodeUtf8At(utf8, clusterStart)
+    if (decoded.codepoint == 32u32 || decoded.codepoint == 9u32 || decoded.codepoint == 10u32) {
+      break
+    }
+    if (clusterStart > wordStart && unicodeIsCjkOrIdeograph(decoded.codepoint)) {
+      break
+    }
+    index = index +% 1u64
+  }
+  // Attach trailing whitespace (or consume newline as terminator)
+  while (index < clusterCount) decreases (clusterCount -% index) {
+    val clusterStart = boundaries[index]
+    if (
+      clusterStart < utf8.len &&
+        (utf8[clusterStart] == 32u8 || utf8[clusterStart] == 9u8 || utf8[clusterStart] == 10u8)
+    ) {
+      val isNewline = utf8[clusterStart] == 10u8
+      index = index +% 1u64
+      if (isNewline) { break }
+    } else {
+      break
+    }
+  }
+  index
+}
+
+// Group grapheme clusters into words with trailing punctuation & whitespace (Fuju parity)
+private fun revealWordUnits(utf8: &Bytes): Buf<ByteSpan> {
+  var spans = Buf<ByteSpan>()
+  val boundaries = graphemeFindBoundaries(utf8)
+  if (boundaries.len < 2u64) { return spans }
+  var index = 0u64
+  val clusterCount = boundaries.len -% 1u64
+  while (index < clusterCount) decreases (clusterCount -% index) {
+    val wordStart = boundaries[index]
+    index = revealWordEnd(utf8, boundaries, index)
+    val wordEnd = boundaries[index]
+    if (wordEnd > wordStart) {
+      spans.push(ByteSpan(wordStart, wordEnd -% wordStart))
+    }
+  }
+  spans
+}
+
+// Split by explicit '\n' then soft-wrap each paragraph at maxWidth
+private fun revealLineUnits(utf8: &Bytes, maxWidth: F32, fontSize: F32): Buf<ByteSpan> {
+  var spans = Buf<ByteSpan>()
+  val resolvedFontSize = if (fontSize > 0.0f32) { fontSize } else { DEFAULT_FONT_SIZE }
+  val effectiveWidth = if (maxWidth > 1.0f32) { maxWidth } else { 1_000_000.0f32 }
+  var lineStart = 0u64
+  var i = 0u64
+  while (i <= utf8.len) decreases ((utf8.len -% i) +% 1u64) {
+    val atEnd = i == utf8.len
+    val isNewline = !atEnd && utf8[i] == 10u8
+    if (atEnd || isNewline) {
+      val paragraphLength = i -% lineStart
+      if (paragraphLength == 0u64) {
+        if (isNewline) {
+          spans.push(ByteSpan(lineStart, 1u64))
+        }
+      } else {
+        val paragraphBytes = sliceBytes(utf8, ByteSpan(lineStart, paragraphLength))
+        val wrapped = textDocWrapLine(paragraphBytes, effectiveWidth, resolvedFontSize)
+        for (rowIndex in 0u64 until wrapped.len) {
+          val rowSpan = wrapped[rowIndex]
+          val extraNewline =
+            if (isNewline && rowIndex +% 1u64 == wrapped.len) { 1u64 } else { 0u64 }
+          spans.push(ByteSpan(lineStart +% rowSpan.offset, rowSpan.length +% extraNewline))
+        }
+      }
+      lineStart = i +% 1u64
+    }
+    i = i +% 1u64
+  }
+  spans
+}
+
+/// Segments UTF-8 bytes into reveal units using `graphemeFindBoundaries` for
+/// emoji/ZWJ/flag/combining-mark safety.
+fun textRevealSegmentUnits(
+  utf8: &Bytes,
+  unit: TextRevealUnit,
+  maxWidth: F32 = 0.0f32,
+  fontSize: F32 = 14.0f32
+): Buf<ByteSpan> {
+  if (utf8.len == 0u64) { return Buf<ByteSpan>() }
+  when (unit) {
+    TextRevealUnit.Grapheme -> revealGraphemeUnits(utf8)
+    TextRevealUnit.Word -> revealWordUnits(utf8)
+    TextRevealUnit.Line -> revealLineUnits(utf8, maxWidth, fontSize)
+  }
+}
+
+/// Syncs `TextRevealState` with `text`, preserving arrival timestamps for matching prefix units
+/// and staggering newly arrived units by `staggerMilliseconds`.
+fun textRevealSync(
+  state: &mut TextRevealState,
+  text: &String,
+  unit: TextRevealUnit,
+  nowMilliseconds: U64,
+  staggerMilliseconds: U64,
+  maxWidth: F32 = 0.0f32,
+  fontSize: F32 = 14.0f32
+) {
+  val utf8 = text.utf8
+  val segments = textRevealSegmentUnits(utf8, unit, maxWidth, fontSize)
+  // Find common prefix of unchanged units
+  var commonBytes = 0u64
+  val minLength = if (utf8.len < state.lastText.len) { utf8.len } else { state.lastText.len }
+  while (commonBytes < minLength && utf8[commonBytes] == state.lastText[commonBytes]) decreases (minLength -% commonBytes) {
+    commonBytes = commonBytes +% 1u64
+  }
+
+  var nextStarts = Buf<U64>.withCapacity(segments.len)
+  var nextEnds = Buf<U64>.withCapacity(segments.len)
+  var nextArrivals = Buf<U64>.withCapacity(segments.len)
+  var newBatchIndex = 0u64
+
+  for (i in 0u64 until segments.len) {
+    val segment = segments[i]
+    val start = segment.offset
+    val end = segment.offset +% segment.length
+    nextStarts.push(start)
+    nextEnds.push(end)
+    val preserved =
+      i < state.unitStartBytes.len && i < state.unitEndBytes.len &&
+      i < state.unitArrivalMilliseconds.len &&
+      state.unitStartBytes[i] == start && state.unitEndBytes[i] == end && end <= commonBytes
+    if (preserved) {
+      nextArrivals.push(state.unitArrivalMilliseconds[i])
+    } else {
+      nextArrivals.push(nowMilliseconds +% (newBatchIndex *% staggerMilliseconds))
+      newBatchIndex = newBatchIndex +% 1u64
+    }
+  }
+
+  var saved = Bytes.withCapacity(utf8.len)
+  if (utf8.len > 0u64) {
+    saved.append(utf8)
+  }
+  val startTime =
+    if (state.lastText.len == 0u64 && utf8.len > 0u64) { nowMilliseconds } else { state.startMilliseconds }
+  state = TextRevealState(
+    lastText = saved,
+    unitStartBytes = nextStarts,
+    unitEndBytes = nextEnds,
+    unitArrivalMilliseconds = nextArrivals,
+    startMilliseconds = startTime,
+    active = segments.len > 0u64
+  )
+}
+
+/// Pure evaluation of a reveal unit's opacity & (offsetX, offsetY) at `elapsedMilliseconds`.
+/// Snaps immediately to final appearance when `reducedMotion` is true.
+fun textRevealEvalUnit(
+  mode: TextRevealMode,
+  elapsedMilliseconds: U64,
+  durationMilliseconds: U64,
+  riseDistance: F32,
+  reducedMotion: Bool
+): TextRevealUnitStyle {
+  if (reducedMotion || durationMilliseconds == 0u64 || elapsedMilliseconds >= durationMilliseconds) {
+    return TextRevealUnitStyle(1.0f32, 0.0f32, 0.0f32)
+  }
+  val rawProgress =
+    clampF32(elapsedMilliseconds.toF32() / durationMilliseconds.toF32(), 0.0f32, 1.0f32)
+  val progress = evalEase(EaseCurve.FastOutSlowIn, rawProgress)
+  val inverse = 1.0f32 - progress
+  when (mode) {
+    TextRevealMode.Fade -> TextRevealUnitStyle(progress, 0.0f32, 0.0f32)
+    TextRevealMode.FadeRise -> TextRevealUnitStyle(progress, 0.0f32, riseDistance * inverse)
+    TextRevealMode.WaveSlide -> TextRevealUnitStyle(
+      progress,
+      riseDistance * 0.5f32 * inverse,
+      riseDistance * inverse * (1.0f32 - 0.5f32 * progress)
+    )
+  }
+}
+
+// Animation parameters and text style of one paint pass
+private data RevealLook(
+  val mode: TextRevealMode,
+  val nowMilliseconds: U64,
+  val durationMilliseconds: U64,
+  val riseDistance: F32,
+  val fontSize: F32,
+  val color: U32
+)
+
+// A single-direction run of bytes painted at height `y`
+private data RevealRun(val low: U64, val high: U64, val rtl: Bool, val y: F32)
+
+// Paint the part of a reveal unit that lies in `run` and move `currentX` past it. Returns whether
+// the unit is still waiting or animating.
+private fun revealPaintUnit(
+  ui: &mut Ui,
+  utf8: &Bytes,
+  state: &TextRevealState,
+  unitIndex: U64,
+  run: RevealRun,
+  look: RevealLook,
+  currentX: &mut F32
+): Bool {
+  val unitStart = state.unitStartBytes[unitIndex]
+  val unitEnd = state.unitEndBytes[unitIndex]
+  if (unitEnd <= run.low || unitStart >= run.high) { return false }
+  val segmentLow = if (unitStart > run.low) { unitStart } else { run.low }
+  val segmentHigh = if (unitEnd < run.high) { unitEnd } else { run.high }
+  val x = currentX
+  currentX = currentX + textDocMeasureSliceWidth(utf8, segmentLow, segmentHigh, look.fontSize)
+  val arrival =
+    if (unitIndex < state.unitArrivalMilliseconds.len) {
+      state.unitArrivalMilliseconds[unitIndex]
+    } else {
+      look.nowMilliseconds
+    }
+  if (look.nowMilliseconds < arrival) { return true }
+  val elapsed = look.nowMilliseconds -% arrival
+  val effect =
+    textRevealEvalUnit(look.mode, elapsed, look.durationMilliseconds, look.riseDistance, false)
+  if (effect.opacity > 0.001f32 && segmentHigh > segmentLow) {
+    val segmentText = if (run.rtl) {
+      rtReverseGraphemes(utf8, segmentLow, segmentHigh)
+    } else {
+      String.fromUtf8(sliceBytes(utf8, ByteSpan(segmentLow, segmentHigh -% segmentLow))) ?: ""
+    }
+    val color = rtScaleAlpha(look.color, effect.opacity)
+    val textX = if (run.rtl) { x - effect.offsetX } else { x + effect.offsetX }
+    uiPaintTextAtSize(ui, textX, run.y + effect.offsetY, segmentText, look.fontSize, color, false)
+  }
+  elapsed < look.durationMilliseconds
+}
+
+// Paint a run's units in visual order.
+private fun revealPaintRun(
+  ui: &mut Ui,
+  utf8: &Bytes,
+  state: &TextRevealState,
+  run: RevealRun,
+  look: RevealLook,
+  currentX: &mut F32
+): Bool {
+  val unitCount = state.unitStartBytes.len
+  var animating = false
+  for (i in 0u64 until unitCount) {
+    val unitIndex = if (run.rtl) { unitCount -% 1u64 -% i } else { i }
+    if (revealPaintUnit(ui, utf8, state, unitIndex, run, look, currentX)) { animating = true }
+  }
+  animating
+}
+
+// Position of the wrapped lines: `boxWidth` is the width lines are right-aligned in.
+private data RevealBox(
+  val x: F32,
+  val y: F32,
+  val boxWidth: F32,
+  val lineHeight: F32,
+  val baseDirection: BidiDirection
+)
+
+private fun revealLineY(box: RevealBox, lineIndex: U64, fontSize: F32): F32 =
+  box.y + lineIndex.toF32() * box.lineHeight + (box.lineHeight - fontSize) * 0.5f32
+
+// Left edge of a line; right-to-left lines are right-aligned in the box.
+private fun revealLineX(box: RevealBox, lineWidth: F32): F32 =
+  if (box.baseDirection == BidiDirection.Rtl) { box.x + f32Max(
+    0.0f32,
+    box.boxWidth - lineWidth
+  ) } else { box.x }
+
+private fun revealPaintAnimated(
+  ui: &mut Ui,
+  utf8: &Bytes,
+  lines: &Buf<ByteSpan>,
+  state: &TextRevealState,
+  box: RevealBox,
+  look: RevealLook
+): Bool {
+  var animating = false
+  for (lineIndex in 0u64 until lines.len) {
+    val lineSpan = lines[lineIndex]
+    val lineStart = lineSpan.offset
+    val lineEnd = lineSpan.offset +% lineSpan.length
+    val baseY = revealLineY(box, lineIndex, look.fontSize)
+    val lineBytes = sliceBytes(utf8, lineSpan)
+    if (box.baseDirection != BidiDirection.Rtl && !rtHasNonAsciiOrBidi(lineBytes)) {
+      var currentX = box.x
+      val run = RevealRun(lineStart, lineEnd, false, baseY)
+      if (revealPaintRun(ui, utf8, state, run, look, currentX)) { animating = true }
+    } else {
+      val lineWidth = textDocMeasureSliceWidth(utf8, lineStart, lineEnd, look.fontSize)
+      var currentX = revealLineX(box, lineWidth)
+      val runs = bidiReorderRuns(lineBytes, box.baseDirection)
+      for (runIndex in 0u64 until runs.len) {
+        val bidiRun = runs[runIndex]
+        val run = RevealRun(
+          lineStart +% bidiRun.startByte,
+          lineStart +% bidiRun.endByte,
+          isRtlLevel(bidiRun.level),
+          baseY
+        )
+        if (revealPaintRun(ui, utf8, state, run, look, currentX)) { animating = true }
+      }
+    }
+  }
+  animating
+}
+
+// Reduced motion: snap immediately to final look at full opacity and zero offset
+private fun revealPaintStatic(
+  ui: &mut Ui,
+  utf8: &Bytes,
+  lines: &Buf<ByteSpan>,
+  box: RevealBox,
+  fontSize: F32,
+  color: U32
+) {
+  for (lineIndex in 0u64 until lines.len) {
+    val lineSpan = lines[lineIndex]
+    if (lineSpan.length > 0u64) {
+      val rowWidth = textDocMeasureSliceWidth(
+        utf8,
+        lineSpan.offset,
+        lineSpan.offset +% lineSpan.length,
+        fontSize
+      )
+      val rowText = String.fromUtf8(sliceBytes(utf8, lineSpan)) ?: ""
+      val textY = revealLineY(box, lineIndex, fontSize)
+      rtPaintBidiText(
+        ui,
+        revealLineX(box, rowWidth),
+        textY,
+        rowText,
+        fontSize,
+        color,
+        false,
+        box.baseDirection
+      )
+    }
+  }
+}
+
+impl Ui {
+  /// Renders text with a per-grapheme, per-word, or per-line staggered reveal animation
+  /// (`Fade`, `FadeRise`, `WaveSlide`). Uses `graphemeFindBoundaries` for emoji/cluster safety,
+  /// snaps immediately when `ui.reducedMotion()` is enabled, and returns `true` while animating.
+  fun revealingText(
+    &mut this,
+    id: String,
+    text: &String,
+    state: &mut TextRevealState,
+    mode: TextRevealMode? = null,
+    unit: TextRevealUnit? = null,
+    durationMilliseconds: U64 = 320u64,
+    staggerMilliseconds: U64 = 16u64,
+    riseDistance: F32 = 8.0f32,
+    maxWidth: F32 = 0.0f32,
+    fontSize: F32 = 14.0f32,
+    textColor: U32 = 0u32,
+    lineHeightRatio: F32 = 1.4f32
+  ): Bool {
+    val nodeId = childId(id)
+    val resolvedFontSize = scaledFontSize(fontSize)
+    val ratio = if (lineHeightRatio >= 1.0f32) { lineHeightRatio } else { 1.4f32 }
+    val lineHeight = f32Max(resolvedFontSize, resolvedFontSize * ratio)
+    val effectiveMaxWidth =
+      if (maxWidth > 0.0f32) { maxWidth } else { f32Max(32.0f32, availableWidth()) }
+    val effectiveMode = mode ?: TextRevealMode.FadeRise
+    val effectiveUnit = unit ?: TextRevealUnit.Grapheme
+    val nowMilliseconds = timestampMs()
+    val reduced = reducedMotion()
+
+    textRevealSync(
+      state,
+      text,
+      effectiveUnit,
+      nowMilliseconds,
+      staggerMilliseconds,
+      effectiveMaxWidth,
+      resolvedFontSize
+    )
+
+    val utf8 = text.utf8
+    val baseDirection = rtResolveDir(this.st.isRtl, utf8)
+    val isRtlLine = baseDirection == BidiDirection.Rtl
+
+    val lineSpans = selWrapParagraphLines(utf8, effectiveMaxWidth, resolvedFontSize)
+    val maxLineWidth = selWidestRow(utf8, lineSpans, resolvedFontSize)
+    val boxWidth = rtTextBoxWidth(isRtlLine, effectiveMaxWidth, maxLineWidth)
+    val boxHeight = f32Max(lineHeight, lineSpans.len.toF32() * lineHeight)
+    val bounds = allocRect(boxWidth, boxHeight)
+    val colors = rtResolveThemeColors(this, textColor, 0u32)
+
+    val spanStart = beginSceneSpan()
+    val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
+
+    val box = RevealBox(bounds.x, bounds.y, boxWidth, lineHeight, baseDirection)
+    val anyAnimating = if (reduced) {
+      revealPaintStatic(this, utf8, lineSpans, box, resolvedFontSize, colors.textPrimary)
+      false
+    } else {
+      val look = RevealLook(
+        effectiveMode,
+        nowMilliseconds,
+        durationMilliseconds,
+        riseDistance,
+        resolvedFontSize,
+        colors.textPrimary
+      )
+      revealPaintAnimated(this, utf8, lineSpans, state, box, look)
+    }
+
+    if (anyAnimating) {
+      requestAnimationFrame()
+    }
+    state = state.copy(active = anyAnimating)
+
+    if (paintOpened) { endPaintNode() }
+    val span = endSceneSpan(spanStart)
+    val propertiesHash =
+      widgetIdMixBytes(nodeId, utf8) ^ (if (anyAnimating) { nowMilliseconds } else { 0u64 }) ^
+      (if (reduced) { 1u64 } else { 0u64 }) ^
+      (if (isRtlLine) { 0x5254_4cu64 } else { 0u64 })
+    val appearanceHash = colors.textPrimary.toU64()
+    val arenaIndex = pushArenaNode(
+      nodeId,
+      NodeKind.Text,
+      NODE_FLAG_VISIBLE,
+      propertiesHash,
+      appearanceHash,
+      bounds,
+      span.quadStart
+    )
+    recordChildMeta(arenaIndex, span)
+    pushA11yNode(nodeId, A11yRole.Label, 0u32, bounds, id, text.share())
+    anyAnimating
+  }
+}

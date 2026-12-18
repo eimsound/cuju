@@ -1,0 +1,1061 @@
+package cuju.testing.clever
+
+// Package FFI root for `cuju-testing`'s pure CleverLang algorithms.
+// Submodules live under `src/software_renderer/`, `src/imaging.clvr`, `src/paint_sink_recorder/`,
+// `src/inspector/`, `src/headless/`, and `src/ui_dsl/`.
+// All FFI `data` records are declared locally in this root file with plain scalar fields (zero
+// padding) so `clever rust --trap=return` emits unqualified `pub struct ...` definitions.
+// `software_renderer`, `imaging`, and `headless` pass all pixel buffers, textures, primitives,
+// text slices, and scratch slices zero-copy via `&Slice` / `&mut Slice` (0 bytes of Clever heap);
+// `paint_sink_recorder`, `inspector`, and `ui_dsl` exchange bounded binary wire buffers (`Bytes`).
+
+import self.headless.{
+  PopupReq,
+  popupSurfaceSizeImpl,
+  resolvePopupPlacementImpl,
+  tfApplyReplaceImpl,
+  tfClampSelectionImpl,
+  tfFocusEventKindImpl,
+  tfPlanReplaceImpl,
+  tfSnapCharBoundaryImpl,
+  tsAdvanceForImpl,
+  tsFontMetricsImpl,
+  tsPlanGlyphImpl,
+  tsRasterizeGlyphImpl,
+  tsResolveFontImpl,
+  tsShapeRunImpl
+}
+import self.inspector.{
+  composeOverlayQuadsImpl,
+  formatTreeTextImpl,
+  heatmapRecordFrameImpl,
+  heatmapSanitizeParamsImpl,
+  hitTestImpl,
+  ingestFrameImpl,
+  nextSceneOrderImpl,
+  rectContainsPointImpl,
+  toJsonSummaryImpl
+}
+import self.paint_sink_recorder.{applyBatchImpl, describeRecorderImpl}
+import self.software_renderer.{
+  BackdropBlurPlan,
+  DamagePlanRes,
+  PassInfo,
+  PathLayoutRes,
+  PxRect,
+  blurTargetImpl,
+  buildBatchesImpl,
+  compositeLayerImpl,
+  computeBlurTapsImpl,
+  downsampleTargetImpl,
+  drawMonoSpriteBatchImpl,
+  drawPathBatchImpl,
+  drawPolySpriteBatchImpl,
+  drawQuadBatchImpl,
+  drawShadowBatchImpl,
+  drawUnderlineBatchImpl,
+  layoutPathsImpl,
+  normalizeClipsImpl,
+  planBackdropBlurImpl,
+  planDamageRectsImpl,
+  planLayerRectsImpl,
+  rasterizePathDrawImpl,
+  roundUpGranularityImpl,
+  stableSortRecordsImpl,
+  targetClearAllImpl,
+  targetClearRectImpl,
+  textureUploadPremulImpl
+}
+import self.ui_dsl.{uiQueryImpl}
+
+/// Zero-padding FFI pass descriptor matching Rust `PassInfoBits`.
+@derive(Eq)
+data SwPassInfo(
+  val originXBits: U32,
+  val originYBits: U32,
+  val width: U32,
+  val height: U32,
+  val boundsX: I32,
+  val boundsY: I32,
+  val boundsWidth: I32,
+  val boundsHeight: I32,
+  val scissorX: I32,
+  val scissorY: I32,
+  val scissorWidth: I32,
+  val scissorHeight: I32
+)
+
+/// Zero-padding FFI result for `cuju_testing_sw_plan_damage_rects`.
+@derive(Eq)
+data SwDamagePlanResult(val isPartial: U32, val rectangleCount: U32)
+
+/// Zero-padding FFI result for `cuju_testing_sw_layout_paths`.
+@derive(Eq)
+data SwPathLayoutResult(
+  val textureWidth: U32,
+  val textureHeight: U32,
+  val textureLayers: U32,
+  val outputVertexCount: U32,
+  val outputDrawCount: U32
+)
+
+/// Zero-padding FFI result for `cuju_testing_sw_plan_backdrop_blur`.
+@derive(Eq)
+data SwBackdropBlurPlan(
+  val visible: U32,
+  val valid: U32,
+  val factor: I32,
+  val reducedSigmaBits: U32,
+  val width: U32,
+  val height: U32,
+  val extentX: I32,
+  val extentY: I32,
+  val offsetXBits: U32,
+  val offsetYBits: U32
+)
+
+/// Zero-padding FFI result for `cuju_testing_img_plan_ppm`.
+data ImgPpmPlan(
+  val status: U32,
+  val headerLength: U32,
+  val rgbaLength: U64,
+  val totalLength: U64
+)
+
+/// Zero-padding FFI result for `cuju_testing_img_parse_ppm_header`.
+data ImgPpmHeader(
+  val status: U32,
+  val width: U32,
+  val height: U32,
+  val maximumValue: U32,
+  val dataOffset: U64,
+  val rgbaLength: U64
+)
+
+/// Zero-padding FFI result for `cuju_testing_insp_heatmap_sanitize`.
+data InspHeatmapParams(val decayBits: U32, val stepBits: U32)
+
+/// Zero-padding FFI result for `cuju_testing_img_compare_rgba`.
+data ImgCompareResult(
+  val maxChannelDifference: U32,
+  val hasFirstMismatch: U32,
+  val firstX: U32,
+  val firstY: U32,
+  val firstExpectedRgba: U32,
+  val firstActualRgba: U32,
+  val firstChannelDifference: U32,
+  val status: U32,
+  val mismatchedPixels: U64
+)
+
+/// Zero-padding FFI result for `cuju_testing_hl_ts_font_metrics`.
+data HlTextMetrics(
+  val valid: U32,
+  val ascentBits: U32,
+  val descentBits: U32,
+  val lineGapBits: U32,
+  val xHeightBits: U32,
+  val capHeightBits: U32,
+  val unitsPerEm: U32
+)
+
+/// Zero-padding FFI result for `cuju_testing_hl_ts_shape_run`.
+data HlShapeResult(val valid: U32, val glyphCount: U32, val totalWidthBits: U32)
+
+/// Zero-padding FFI result for `cuju_testing_hl_ts_plan_glyph`.
+data HlGlyphPlan(
+  val status: U32,
+  val width: U32,
+  val height: U32,
+  val left: I32,
+  val top: I32,
+  val stride: U32,
+  val byteLength: U64
+)
+
+/// Zero-padding FFI result for `cuju_testing_hl_tf_plan_replace` / `cuju_testing_hl_tf_apply_replace`.
+data HlTextEditPlan(
+  val start: U64,
+  val end: U64,
+  val newLength: U64,
+  val newCaret: U32,
+  val kind: U32
+)
+
+/// Zero-padding FFI result for `cuju_testing_hl_tf_clamp_selection`.
+data HlTextSelection(val start: U32, val end: U32, val kind: U32)
+
+/// Zero-padding FFI input for `cuju_testing_hl_resolve_popup_placement`.
+data HlPopupRequest(
+  val anchorXBits: U32,
+  val anchorYBits: U32,
+  val anchorWidthBits: U32,
+  val anchorHeightBits: U32,
+  val sizeWidthBits: U32,
+  val sizeHeightBits: U32,
+  val side: U32,
+  val alignment: U32,
+  val gapBits: U32,
+  val offsetXBits: U32,
+  val offsetYBits: U32,
+  val adjustments: U32,
+  val workXBits: U32,
+  val workYBits: U32,
+  val workWidthBits: U32,
+  val workHeightBits: U32
+)
+
+/// Zero-padding FFI result for `cuju_testing_hl_resolve_popup_placement`.
+data HlPopupPlacement(
+  val xBits: U32,
+  val yBits: U32,
+  val widthBits: U32,
+  val heightBits: U32,
+  val side: U32
+)
+
+/// Zero-padding FFI result for `cuju_testing_hl_popup_surface_size`.
+data HlPopupSurfaceSize(val width: U32, val height: U32)
+
+@noabort
+private fun toPassInfo(pass: SwPassInfo): PassInfo =
+  PassInfo(
+    F32.fromBits(pass.originXBits),
+    F32.fromBits(pass.originYBits),
+    pass.width,
+    pass.height,
+    PxRect(pass.boundsX, pass.boundsY, pass.boundsWidth, pass.boundsHeight),
+    PxRect(pass.scissorX, pass.scissorY, pass.scissorWidth, pass.scissorHeight)
+  )
+
+// ---- Geometry & Target & Texture Upload exports --------------------------------------------
+
+@noabort
+export fun cuju_testing_sw_round_up_granularity(value: U32, granularity: U32): U32 =
+  roundUpGranularityImpl(value, granularity)
+
+@noabort
+export fun cuju_testing_sw_target_clear_all(
+  destination: &mut Slice<U8>,
+  width: U32,
+  height: U32,
+  redBits: U32,
+  greenBits: U32,
+  blueBits: U32,
+  alphaBits: U32
+): U32 {
+  targetClearAllImpl(destination, width, height, redBits, greenBits, blueBits, alphaBits)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_target_clear_rect(
+  destination: &mut Slice<U8>,
+  width: U32,
+  height: U32,
+  rectangleX: I32,
+  rectangleY: I32,
+  rectangleWidth: I32,
+  rectangleHeight: I32,
+  redBits: U32,
+  greenBits: U32,
+  blueBits: U32,
+  alphaBits: U32
+): U32 {
+  targetClearRectImpl(
+    destination,
+    width,
+    height,
+    rectangleX,
+    rectangleY,
+    rectangleWidth,
+    rectangleHeight,
+    redBits,
+    greenBits,
+    blueBits,
+    alphaBits
+  )
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_texture_upload_premul(
+  source: &Slice<U8>,
+  destination: &mut Slice<U8>,
+  destinationWidth: U32,
+  x: U32,
+  y: U32,
+  width: U32,
+  height: U32
+): U32 {
+  textureUploadPremulImpl(source, destination, destinationWidth, x, y, width, height)
+  0u32
+}
+
+// ---- Damage & Scene Planning exports -------------------------------------------------------
+
+@noabort
+export fun cuju_testing_sw_plan_damage_rects(
+  rawDamage: &Slice<U32>,
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  layers: &Slice<U32>,
+  outputRectangles: &mut Slice<U32>
+): SwDamagePlanResult {
+  val result =
+    planDamageRectsImpl(rawDamage, surfaceWidth, surfaceHeight, layers, outputRectangles)
+  SwDamagePlanResult(result.isPartial, result.rectangleCount)
+}
+
+@noabort
+export fun cuju_testing_sw_normalize_clips(clips: &mut Slice<U32>, wasEmpty: U32): U32 {
+  normalizeClipsImpl(clips, wasEmpty)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_stable_sort_records(
+  source: &Slice<U32>,
+  destination: &mut Slice<U32>,
+  scratch: &mut Slice<U32>,
+  count: U32,
+  stride: U32,
+  layerOffset: U32,
+  orderOffset: U32
+): U32 {
+  stableSortRecordsImpl(source, destination, scratch, count, stride, layerOffset, orderOffset)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_plan_layer_rects(
+  layers: &Slice<U32>,
+  clips: &Slice<U32>,
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  layerCount: U32,
+  outputLayerPlans: &mut Slice<U32>
+): U32 {
+  planLayerRectsImpl(layers, clips, surfaceWidth, surfaceHeight, layerCount, outputLayerPlans)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_build_batches(
+  quads: &Slice<U32>,
+  monochromeSprites: &Slice<U32>,
+  shadows: &Slice<U32>,
+  underlines: &Slice<U32>,
+  polychromeSprites: &Slice<U32>,
+  layers: &Slice<U32>,
+  pathFills: &Slice<U32>,
+  layerCount: U32,
+  layerPlans: &mut Slice<U32>,
+  outputBatches: &mut Slice<U32>
+): U32 =
+  buildBatchesImpl(
+    quads,
+    monochromeSprites,
+    shadows,
+    underlines,
+    polychromeSprites,
+    layers,
+    pathFills,
+    layerCount,
+    layerPlans,
+    outputBatches
+  )
+
+@noabort
+export fun cuju_testing_sw_layout_paths(
+  wirePathFills: &Slice<U32>,
+  outputGpuPathFills: &mut Slice<U32>,
+  pathVerticesInput: &Slice<U32>,
+  clips: &Slice<U32>,
+  layerPlans: &Slice<U32>,
+  surfaceWidth: U32,
+  surfaceHeight: U32,
+  maxTextureSize: U32,
+  outputVerticesXy: &mut Slice<U32>,
+  outputDraws: &mut Slice<U32>
+): SwPathLayoutResult {
+  val result = layoutPathsImpl(
+    wirePathFills,
+    outputGpuPathFills,
+    pathVerticesInput,
+    clips,
+    layerPlans,
+    surfaceWidth,
+    surfaceHeight,
+    maxTextureSize,
+    outputVerticesXy,
+    outputDraws
+  )
+  SwPathLayoutResult(
+    result.textureWidth,
+    result.textureHeight,
+    result.textureLayers,
+    result.outputVertexCount,
+    result.outputDrawCount
+  )
+}
+
+// ---- Primitive Rasterization exports -------------------------------------------------------
+
+@noabort
+export fun cuju_testing_sw_draw_quad_batch(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  quads: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>
+): U32 {
+  drawQuadBatchImpl(destination, toPassInfo(pass), quads, first, count, clips)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_draw_shadow_batch(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  shadows: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>
+): U32 {
+  drawShadowBatchImpl(destination, toPassInfo(pass), shadows, first, count, clips)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_draw_underline_batch(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  underlines: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>
+): U32 {
+  drawUnderlineBatchImpl(destination, toPassInfo(pass), underlines, first, count, clips)
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_draw_mono_sprite_batch(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  sprites: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>,
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32
+): U32 {
+  drawMonoSpriteBatchImpl(
+    destination,
+    toPassInfo(pass),
+    sprites,
+    first,
+    count,
+    clips,
+    texture,
+    textureWidth,
+    textureHeight,
+    bytesPerPixel
+  )
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_draw_poly_sprite_batch(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  sprites: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>,
+  texture: &Slice<U8>,
+  textureWidth: U32,
+  textureHeight: U32,
+  bytesPerPixel: U32
+): U32 {
+  drawPolySpriteBatchImpl(
+    destination,
+    toPassInfo(pass),
+    sprites,
+    first,
+    count,
+    clips,
+    texture,
+    textureWidth,
+    textureHeight,
+    bytesPerPixel
+  )
+  0u32
+}
+
+// ---- Path 4x MSAA & Composite & Backdrop Blur exports --------------------------------------
+
+@noabort
+export fun cuju_testing_sw_rasterize_path_draw(
+  coverage: &mut Slice<U8>,
+  coverageWidth: U32,
+  coverageHeight: U32,
+  coverageLayers: U32,
+  winding: &mut Slice<U32>,
+  verticesXy: &Slice<U32>,
+  scissorX: I32,
+  scissorY: I32,
+  scissorWidth: I32,
+  scissorHeight: I32,
+  layer: U32,
+  vertexStart: U32,
+  vertexCount: U32,
+  evenOdd: U32
+): U32 {
+  rasterizePathDrawImpl(
+    coverage,
+    coverageWidth,
+    coverageHeight,
+    coverageLayers,
+    winding,
+    verticesXy,
+    scissorX,
+    scissorY,
+    scissorWidth,
+    scissorHeight,
+    layer,
+    vertexStart,
+    vertexCount,
+    evenOdd
+  )
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_draw_path_batch(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  paths: &Slice<U32>,
+  first: U32,
+  count: U32,
+  clips: &Slice<U32>,
+  coverageBuffer: &Slice<U8>,
+  coverageWidth: U32,
+  coverageHeight: U32,
+  coverageLayers: U32
+): U32 {
+  drawPathBatchImpl(
+    destination,
+    toPassInfo(pass),
+    paths,
+    first,
+    count,
+    clips,
+    coverageBuffer,
+    coverageWidth,
+    coverageHeight,
+    coverageLayers
+  )
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_plan_backdrop_blur(
+  compositeBoundsXBits: U32,
+  compositeBoundsYBits: U32,
+  compositeBoundsWidthBits: U32,
+  compositeBoundsHeightBits: U32,
+  compositeFlags: U32,
+  clipBoundsXBits: U32,
+  clipBoundsYBits: U32,
+  clipBoundsWidthBits: U32,
+  clipBoundsHeightBits: U32,
+  pass: SwPassInfo,
+  sigmaBits: U32,
+  maxTextureSize: U32
+): SwBackdropBlurPlan {
+  val result = planBackdropBlurImpl(
+    compositeBoundsXBits,
+    compositeBoundsYBits,
+    compositeBoundsWidthBits,
+    compositeBoundsHeightBits,
+    compositeFlags,
+    clipBoundsXBits,
+    clipBoundsYBits,
+    clipBoundsWidthBits,
+    clipBoundsHeightBits,
+    toPassInfo(pass),
+    sigmaBits,
+    maxTextureSize
+  )
+  SwBackdropBlurPlan(
+    result.visible,
+    result.valid,
+    result.factor,
+    result.reducedSigmaBits,
+    result.width,
+    result.height,
+    result.extentX,
+    result.extentY,
+    result.offsetXBits,
+    result.offsetYBits
+  )
+}
+
+@noabort
+export fun cuju_testing_sw_compute_blur_taps(sigmaBits: U32, outputTaps: &mut Slice<U32>): U32 =
+  computeBlurTapsImpl(sigmaBits, outputTaps)
+
+@noabort
+export fun cuju_testing_sw_downsample_target(
+  destination: &mut Slice<U8>,
+  destinationWidth: U32,
+  destinationHeight: U32,
+  source: &Slice<U8>,
+  sourceWidth: U32,
+  sourceHeight: U32,
+  offsetXBits: U32,
+  offsetYBits: U32,
+  scaleBits: U32,
+  tapCount: U32
+): U32 {
+  downsampleTargetImpl(
+    destination,
+    destinationWidth,
+    destinationHeight,
+    source,
+    sourceWidth,
+    sourceHeight,
+    offsetXBits,
+    offsetYBits,
+    scaleBits,
+    tapCount
+  )
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_blur_target(
+  destination: &mut Slice<U8>,
+  destinationWidth: U32,
+  destinationHeight: U32,
+  source: &Slice<U8>,
+  sourceWidth: U32,
+  sourceHeight: U32,
+  offsetXBits: U32,
+  offsetYBits: U32,
+  directionXBits: U32,
+  directionYBits: U32,
+  taps: &Slice<U32>,
+  tapCount: U32
+): U32 {
+  blurTargetImpl(
+    destination,
+    destinationWidth,
+    destinationHeight,
+    source,
+    sourceWidth,
+    sourceHeight,
+    offsetXBits,
+    offsetYBits,
+    directionXBits,
+    directionYBits,
+    taps,
+    tapCount
+  )
+  0u32
+}
+
+@noabort
+export fun cuju_testing_sw_composite_layer(
+  destination: &mut Slice<U8>,
+  pass: SwPassInfo,
+  layers: &Slice<U32>,
+  compositeIndex: U32,
+  clips: &Slice<U32>,
+  hasFront: U32,
+  frontData: &Slice<U8>,
+  frontWidth: U32,
+  frontHeight: U32,
+  contentX: I32,
+  contentY: I32,
+  contentWidth: I32,
+  contentHeight: I32,
+  hasBack: U32,
+  backData: &Slice<U8>,
+  backWidth: U32,
+  backHeight: U32,
+  backOriginXBits: U32,
+  backOriginYBits: U32,
+  backScaleBits: U32
+): U32 {
+  compositeLayerImpl(
+    destination,
+    toPassInfo(pass),
+    layers,
+    compositeIndex,
+    clips,
+    hasFront,
+    frontData,
+    frontWidth,
+    frontHeight,
+    PxRect(contentX, contentY, contentWidth, contentHeight),
+    hasBack,
+    backData,
+    backWidth,
+    backHeight,
+    backOriginXBits,
+    backOriginYBits,
+    backScaleBits
+  )
+  0u32
+}
+
+// ---- Imaging (Zero-Copy PPM P6 & Pixel Comparison) exports ---------------------------------
+
+@noabort
+export fun cuju_testing_img_plan_ppm(width: U32, height: U32, rgbaLength: U64): ImgPpmPlan =
+  imgPlanPpmImpl(width, height, rgbaLength)
+
+@noabort
+export fun cuju_testing_img_encode_ppm(
+  width: U32,
+  height: U32,
+  rgba: &Slice<U8>,
+  outputPpm: &mut Slice<U8>
+): U64 =
+  imgEncodePpmImpl(width, height, rgba, outputPpm)
+
+@noabort
+export fun cuju_testing_img_parse_ppm_header(ppm: &Slice<U8>): ImgPpmHeader =
+  imgParsePpmHeaderImpl(ppm)
+
+@noabort
+export fun cuju_testing_img_decode_ppm(ppm: &Slice<U8>, outputRgba: &mut Slice<U8>): U32 =
+  imgDecodePpmImpl(ppm, outputRgba)
+
+@noabort
+export fun cuju_testing_img_build_diff_rgba(
+  expected: &Slice<U8>,
+  actual: &Slice<U8>,
+  outputDifference: &mut Slice<U8>,
+  width: U32,
+  height: U32,
+  tolerance: U32
+): U32 =
+  imgBuildDiffRgbaImpl(expected, actual, outputDifference, width, height, tolerance)
+
+@noabort
+export fun cuju_testing_img_compare_rgba(
+  expected: &Slice<U8>,
+  actual: &Slice<U8>,
+  width: U32,
+  height: U32,
+  tolerance: U32
+): ImgCompareResult =
+  imgCompareRgbaImpl(expected, actual, width, height, tolerance)
+
+// ---- PaintSinkRecorder exports -------------------------------------------------------------
+
+@noabort
+export fun cuju_testing_ps_apply_batch(stateWire: &Slice<U8>, batchWire: &Slice<U8>): Bytes =
+  applyBatchImpl(stateWire, batchWire)
+
+@noabort
+export fun cuju_testing_ps_describe(stateWire: &Slice<U8>): Bytes =
+  describeRecorderImpl(stateWire)
+
+// ---- UiInspector exports -------------------------------------------------------------------
+
+@noabort
+export fun cuju_testing_insp_heatmap_sanitize(decayBits: U32, stepBits: U32): InspHeatmapParams {
+  val (sanitizedDecay, sanitizedStep) = heatmapSanitizeParamsImpl(decayBits, stepBits)
+  InspHeatmapParams(sanitizedDecay, sanitizedStep)
+}
+
+@noabort
+export fun cuju_testing_insp_heatmap_record(
+  decayBits: U32,
+  stepBits: U32,
+  minimumHeatBits: U32,
+  maximumEntries: U32,
+  frameId: U64,
+  entriesWire: &Slice<U8>,
+  damageWire: &Slice<U8>
+): Bytes =
+  heatmapRecordFrameImpl(
+    decayBits,
+    stepBits,
+    minimumHeatBits,
+    maximumEntries,
+    frameId,
+    entriesWire,
+    damageWire
+  )
+
+@noabort
+export fun cuju_testing_insp_rect_contains_point(
+  boundsXBits: U32,
+  boundsYBits: U32,
+  boundsWidthBits: U32,
+  boundsHeightBits: U32,
+  hasClip: U32,
+  clipXBits: U32,
+  clipYBits: U32,
+  clipWidthBits: U32,
+  clipHeightBits: U32,
+  xBits: U32,
+  yBits: U32
+): U32 =
+  rectContainsPointImpl(
+    boundsXBits,
+    boundsYBits,
+    boundsWidthBits,
+    boundsHeightBits,
+    hasClip,
+    clipXBits,
+    clipYBits,
+    clipWidthBits,
+    clipHeightBits,
+    xBits,
+    yBits
+  )
+
+@noabort
+export fun cuju_testing_insp_hit_test(treeWire: &Slice<U8>, xBits: U32, yBits: U32): Bytes =
+  hitTestImpl(treeWire, xBits, yBits)
+
+@noabort
+export fun cuju_testing_insp_ingest_frame(stateWire: &Slice<U8>, frameWire: &Slice<U8>): Bytes =
+  ingestFrameImpl(stateWire, frameWire)
+
+@noabort
+export fun cuju_testing_insp_format_tree_text(stateWire: &Slice<U8>, preEscapedDebug: U32): Bytes =
+  formatTreeTextImpl(stateWire, preEscapedDebug)
+
+@noabort
+export fun cuju_testing_insp_to_json_summary(stateWire: &Slice<U8>): Bytes =
+  toJsonSummaryImpl(stateWire)
+
+@noabort
+export fun cuju_testing_insp_next_scene_order(
+  quads: &Slice<U32>,
+  shadows: &Slice<U32>,
+  underlines: &Slice<U32>,
+  monochromeSprites: &Slice<U32>,
+  polychromeSprites: &Slice<U32>,
+  layers: &Slice<U32>,
+  pathFills: &Slice<U32>
+): U32 =
+  nextSceneOrderImpl(
+    quads,
+    shadows,
+    underlines,
+    monochromeSprites,
+    polychromeSprites,
+    layers,
+    pathFills
+  )
+
+@noabort
+export fun cuju_testing_insp_compose_overlay(
+  snapshotWire: &Slice<U8>,
+  hasSelected: U32,
+  selectedId: U64,
+  showBounds: U32,
+  showHeatmap: U32,
+  scaleBits: U32,
+  clipIndex: U32,
+  startOrder: U32,
+  outputQuads: &mut Slice<U32>
+): U32 =
+  composeOverlayQuadsImpl(
+    snapshotWire,
+    hasSelected,
+    selectedId,
+    showBounds,
+    showHeatmap,
+    scaleBits,
+    clipIndex,
+    startOrder,
+    outputQuads
+  )
+
+// ---- Headless TextSystem exports -----------------------------------------------------------
+
+@noabort
+export fun cuju_testing_hl_ts_resolve_font(family: &Slice<U8>, weight: U32, italic: U32): U32 =
+  tsResolveFontImpl(family, weight, italic)
+
+@noabort
+export fun cuju_testing_hl_ts_font_metrics(fontId: U32, sizePixelsBits: U32): HlTextMetrics {
+  val result = tsFontMetricsImpl(fontId, sizePixelsBits)
+  HlTextMetrics(
+    result.valid,
+    result.ascentBits,
+    result.descentBits,
+    result.lineGapBits,
+    result.xHeightBits,
+    result.capHeightBits,
+    result.unitsPerEm
+  )
+}
+
+@noabort
+export fun cuju_testing_hl_ts_shape_run(
+  fontId: U32,
+  sizePixelsBits: U32,
+  text: &Slice<U8>,
+  outputGlyphs: &mut Slice<U32>
+): HlShapeResult {
+  val result = tsShapeRunImpl(fontId, sizePixelsBits, text, outputGlyphs)
+  HlShapeResult(result.valid, result.glyphCount, result.totalWidthBits)
+}
+
+@noabort
+export fun cuju_testing_hl_ts_plan_glyph(
+  fontId: U32,
+  sizePixelsBits: U32,
+  glyphId: U32
+): HlGlyphPlan {
+  val result = tsPlanGlyphImpl(fontId, sizePixelsBits, glyphId)
+  HlGlyphPlan(
+    result.status,
+    result.width,
+    result.height,
+    result.left,
+    result.top,
+    result.stride,
+    result.byteLength
+  )
+}
+
+@noabort
+export fun cuju_testing_hl_ts_rasterize_glyph(
+  glyphId: U32,
+  width: U32,
+  height: U32,
+  outputPixels: &mut Slice<U8>
+): U32 =
+  tsRasterizeGlyphImpl(glyphId, width, height, outputPixels)
+
+// ---- Headless TextField exports ------------------------------------------------------------
+
+@noabort
+export fun cuju_testing_hl_tf_snap_char_boundary(text: &Slice<U8>, rawIndex: U64): U64 =
+  tfSnapCharBoundaryImpl(text, rawIndex)
+
+@noabort
+export fun cuju_testing_hl_tf_plan_replace(
+  text: &Slice<U8>,
+  selectionStart: U32,
+  selectionEnd: U32,
+  inputLength: U64
+): HlTextEditPlan {
+  val result = tfPlanReplaceImpl(text, selectionStart, selectionEnd, inputLength)
+  HlTextEditPlan(result.start, result.end, result.newLength, result.newCaret, result.kind)
+}
+
+@noabort
+export fun cuju_testing_hl_tf_apply_replace(
+  text: &Slice<U8>,
+  input: &Slice<U8>,
+  selectionStart: U32,
+  selectionEnd: U32,
+  outputBuffer: &mut Slice<U8>
+): HlTextEditPlan {
+  val result = tfApplyReplaceImpl(text, input, selectionStart, selectionEnd, outputBuffer)
+  HlTextEditPlan(result.start, result.end, result.newLength, result.newCaret, result.kind)
+}
+
+@noabort
+export fun cuju_testing_hl_tf_clamp_selection(
+  textLength: U64,
+  start: U32,
+  end: U32
+): HlTextSelection {
+  val result = tfClampSelectionImpl(textLength, start, end)
+  HlTextSelection(result.start, result.end, result.kind)
+}
+
+@noabort
+export fun cuju_testing_hl_tf_focus_event_kind(focused: U32): U32 = tfFocusEventKindImpl(focused)
+
+// ---- Headless Popup exports ----------------------------------------------------------------
+
+@noabort
+export fun cuju_testing_hl_resolve_popup_placement(request: HlPopupRequest): HlPopupPlacement {
+  val result = resolvePopupPlacementImpl(
+    PopupReq(
+      request.anchorXBits,
+      request.anchorYBits,
+      request.anchorWidthBits,
+      request.anchorHeightBits,
+      request.sizeWidthBits,
+      request.sizeHeightBits,
+      request.side,
+      request.alignment,
+      request.gapBits,
+      request.offsetXBits,
+      request.offsetYBits,
+      request.adjustments,
+      request.workXBits,
+      request.workYBits,
+      request.workWidthBits,
+      request.workHeightBits
+    )
+  )
+  HlPopupPlacement(result.xBits, result.yBits, result.widthBits, result.heightBits, result.side)
+}
+
+@noabort
+export fun cuju_testing_hl_popup_surface_size(
+  widthBits: U32,
+  heightBits: U32,
+  marginBits: U32,
+  scaleBits: U32
+): HlPopupSurfaceSize {
+  val result = popupSurfaceSizeImpl(widthBits, heightBits, marginBits, scaleBits)
+  HlPopupSurfaceSize(result.width, result.height)
+}
+
+// ---- UI DSL Query exports ------------------------------------------------------------------
+
+@noabort
+export fun cuju_testing_ui_query(
+  snapshotWire: &Slice<U8>,
+  queryKind: U32,
+  roleParameter: U32,
+  needle: &Slice<U8>
+): Bytes =
+  uiQueryImpl(snapshotWire, queryKind, roleParameter, needle)
+
+test "cuju-testing software renderer FFI root exports smoke" {
+  check(cuju_testing_sw_round_up_granularity(65u32, 64u32) == 128u32)
+  var framebuffer = Bytes.zeros(16u64)
+  check(
+    cuju_testing_sw_target_clear_all(
+      framebuffer.sub(0u64, 16u64),
+      2u32,
+      2u32,
+      (1.0f32).toBits(),
+      (0.0f32).toBits(),
+      (0.5f32).toBits(),
+      (1.0f32).toBits()
+    ) == 0u32
+  )
+  check(
+    framebuffer[0u64] == 255u8 &&
+      framebuffer[1u64] == 0u8 &&
+      framebuffer[2u64] == 128u8 &&
+      framebuffer[3u64] == 255u8
+  )
+  var taps = Buf<U32>()
+  for (_index in 0u64 until 64u64) { taps.push(0u32) }
+  val tapCount = cuju_testing_sw_compute_blur_taps((2.0f32).toBits(), taps.sub(0u64, 64u64))
+  check(tapCount >= 1u32 && tapCount <= 32u32)
+}

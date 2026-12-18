@@ -1,0 +1,100 @@
+package cuju
+
+import self.core.foundation.*
+
+// Viewbox scale and offset computation.
+
+@derive(Eq, Show)
+enum StretchMode: U8 { None = 0, Uniform = 1, UniformToFill = 2 }
+
+@derive(Eq, Show)
+enum StretchDirection: U8 { Both = 0, UpOnly = 1, DownOnly = 2 }
+
+data ViewboxTransform(
+  val scale: F32,
+  val offsetX: F32,
+  val offsetY: F32,
+  val boxWidth: F32,
+  val boxHeight: F32
+)
+
+/// Computes uniform scale, offset, and final container box dimensions for `Ui.viewbox`.
+/// Guards NaN/Inf/zero/negative inputs safely.
+fun computeViewboxTransform(
+  availableWidth: F32,
+  availableHeight: F32,
+  childWidth: F32,
+  childHeight: F32,
+  stretch: StretchMode,
+  direction: StretchDirection,
+  alignX: F32,
+  alignY: F32
+): ViewboxTransform {
+  val widthUnbounded = !f32IsFinite(availableWidth) && availableWidth > 0.0f32
+  val heightUnbounded = !f32IsFinite(availableHeight) && availableHeight > 0.0f32
+  val widthBounded = !widthUnbounded
+  val heightBounded = !heightUnbounded
+  val safeAvailableWidth =
+    if (f32IsFinite(availableWidth) && availableWidth > 0.0f32) { availableWidth } else { 0.0f32 }
+  val safeAvailableHeight =
+    if (f32IsFinite(availableHeight) && availableHeight > 0.0f32) {
+      availableHeight
+    } else {
+      0.0f32
+    }
+  val safeChildWidth =
+    if (f32IsFinite(childWidth) && childWidth > 0.0f32) { childWidth } else { 0.0f32 }
+  val safeChildHeight =
+    if (f32IsFinite(childHeight) && childHeight > 0.0f32) { childHeight } else { 0.0f32 }
+  val clampedAlignX =
+    if (f32IsFinite(alignX)) { clampF32(alignX, 0.0f32, 1.0f32) } else { 0.5f32 }
+  val clampedAlignY =
+    if (f32IsFinite(alignY)) { clampF32(alignY, 0.0f32, 1.0f32) } else { 0.5f32 }
+
+  if (safeChildWidth <= 0.0f32 || safeChildHeight <= 0.0f32) {
+    val boxWidth = if (widthBounded) { safeAvailableWidth } else { 0.0f32 }
+    val boxHeight = if (heightBounded) { safeAvailableHeight } else { 0.0f32 }
+    return ViewboxTransform(1.0f32, 0.0f32, 0.0f32, boxWidth, boxHeight)
+  }
+
+  val rawScale = when (stretch) {
+    StretchMode.None -> 1.0f32
+    StretchMode.Uniform -> {
+      if (widthBounded && heightBounded) {
+        f32Min(safeAvailableWidth / safeChildWidth, safeAvailableHeight / safeChildHeight)
+      } else if (widthBounded) {
+        safeAvailableWidth / safeChildWidth
+      } else if (heightBounded) {
+        safeAvailableHeight / safeChildHeight
+      } else {
+        1.0f32
+      }
+    }
+    StretchMode.UniformToFill -> {
+      if (widthBounded && heightBounded) {
+        f32Max(safeAvailableWidth / safeChildWidth, safeAvailableHeight / safeChildHeight)
+      } else if (widthBounded) {
+        safeAvailableWidth / safeChildWidth
+      } else if (heightBounded) {
+        safeAvailableHeight / safeChildHeight
+      } else {
+        1.0f32
+      }
+    }
+  }
+
+  val directionScale = when (direction) {
+    StretchDirection.UpOnly -> f32Max(1.0f32, rawScale)
+    StretchDirection.DownOnly -> f32Min(1.0f32, rawScale)
+    StretchDirection.Both -> rawScale
+  }
+  val scale =
+    if (f32IsFinite(directionScale) && directionScale > 0.0f32) { directionScale } else { 0.0f32 }
+  val scaledWidth = safeChildWidth * scale
+  val scaledHeight = safeChildHeight * scale
+  val boxWidth = if (widthBounded) { safeAvailableWidth } else { scaledWidth }
+  val boxHeight = if (heightBounded) { safeAvailableHeight } else { scaledHeight }
+  val offsetX = if (widthBounded) { (boxWidth - scaledWidth) * clampedAlignX } else { 0.0f32 }
+  val offsetY = if (heightBounded) { (boxHeight - scaledHeight) * clampedAlignY } else { 0.0f32 }
+  ViewboxTransform(scale, offsetX, offsetY, boxWidth, boxHeight)
+}

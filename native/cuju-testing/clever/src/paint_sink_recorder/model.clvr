@@ -1,0 +1,514 @@
+package cuju.testing.clever
+
+// Internal data model, arena-backed U64/U32 lists, and wire codecs for `PaintSinkRecorder`.
+
+const PS_NONE: U32 = 0xFFFF_FFFFu32
+
+const PS_OP_RESET: U8 = 0u8
+const PS_OP_FRAME_CLEAR: U8 = 1u8
+const PS_OP_BEGIN_NODE: U8 = 2u8
+const PS_OP_END_NODE: U8 = 3u8
+const PS_OP_RETAIN_NODE: U8 = 4u8
+const PS_OP_DROP_NODE: U8 = 5u8
+const PS_OP_PUSH_CLIP: U8 = 6u8
+const PS_OP_POP_CLIP: U8 = 7u8
+const PS_OP_PUSH_LAYER: U8 = 8u8
+const PS_OP_POP_LAYER: U8 = 9u8
+const PS_OP_PUSH_TRANSFORM: U8 = 10u8
+const PS_OP_POP_TRANSFORM: U8 = 11u8
+const PS_OP_OTHER: U8 = 12u8
+
+const PS_SCOPE_NODE: U8 = 0u8
+const PS_SCOPE_CLIP: U8 = 1u8
+const PS_SCOPE_LAYER: U8 = 2u8
+const PS_SCOPE_TRANSFORM: U8 = 3u8
+
+data PsClear(
+  val rgba8: U32,
+  val scaleBits: U32,
+  val widthPixels: U32,
+  val heightPixels: U32
+)
+
+data PsHeader(
+  val frameCount: U64,
+  val resetCount: U64,
+  val beginNodeCount: U64,
+  val retainNodeCount: U64,
+  val dropNodeCount: U64,
+  val totalBeginCount: U64,
+  val totalRetainCount: U64,
+  val totalDropCount: U64,
+  val hasLastClear: Bool,
+  val lastClear: PsClear
+)
+
+/// Plain-scalar per-node record stored in `Buf<PsNode>`.
+/// Variable-length strings and child/operation lists live in flat arenas.
+data PsNode(
+  val nodeId: U64,
+  val testIdOffset: U32,
+  val testIdLength: U32,
+  val xBits: U32,
+  val yBits: U32,
+  val widthBits: U32,
+  val heightBits: U32,
+  val alive: Bool,
+  val lastVisitedFrame: U64,
+  val beginCount: U64,
+  val retainCount: U64,
+  val operationCount: U32,
+  val operationsReplaced: Bool,
+  val operationHead: U32,
+  val operationTail: U32,
+  val childHead: U32,
+  val childTail: U32,
+  val previousHead: U32,
+  val previousTail: U32
+)
+
+@noabort
+internal fun psScopeLabel(tag: U8): String =
+  if (tag == PS_SCOPE_NODE) {
+    "BeginNode"
+  } else if (tag == PS_SCOPE_CLIP) {
+    "PushClip"
+  } else if (tag == PS_SCOPE_LAYER) {
+    "PushLayer"
+  } else {
+    "PushTransform"
+  }
+
+@noabort
+internal fun psEmptyHeader(): PsHeader =
+  PsHeader(
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    false,
+    PsClear(0u32, 0u32, 0u32, 0u32)
+  )
+
+@noabort
+internal fun psNodeAt(nodes: &Buf<PsNode>, slot: U64): PsNode =
+  if (slot < nodes.len) {
+    nodes[slot]
+  } else {
+    PsNode(
+      0u64,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      0u32,
+      false,
+      0u64,
+      0u64,
+      0u64,
+      0u32,
+      false,
+      PS_NONE,
+      PS_NONE,
+      PS_NONE,
+      PS_NONE,
+      PS_NONE,
+      PS_NONE
+    )
+  }
+
+@noabort
+internal fun psSetNode(nodes: &mut Buf<PsNode>, slot: U64, node: PsNode) {
+  if (slot < nodes.len) {
+    nodes[slot] = node
+  }
+}
+
+@noabort
+internal fun psU64ValAt(buffer: &Buf<U64>, index: U64): U64 =
+  if (index < buffer.len) { buffer[index] } else { 0u64 }
+
+@noabort
+internal fun psU32ValAt(buffer: &Buf<U32>, index: U64): U32 =
+  if (index < buffer.len) { buffer[index] } else { PS_NONE }
+
+@noabort
+internal fun psSetU32(buffer: &mut Buf<U32>, index: U64, value: U32) {
+  if (index < buffer.len) {
+    buffer[index] = value
+  }
+}
+
+@noabort
+internal fun psListU64Push(
+  values: &mut Buf<U64>,
+  nextLinks: &mut Buf<U32>,
+  head: U32,
+  tail: U32,
+  value: U64
+): (U32, U32) {
+  val index = values.len.truncU32()
+  values.push(value)
+  nextLinks.push(PS_NONE)
+  if (head == PS_NONE) {
+    (index, index)
+  } else {
+    psSetU32(nextLinks, tail.toU64(), index)
+    (head, index)
+  }
+}
+
+@noabort
+internal fun psListU32Push(
+  values: &mut Buf<U32>,
+  nextLinks: &mut Buf<U32>,
+  head: U32,
+  tail: U32,
+  value: U32
+): (U32, U32) {
+  val index = values.len.truncU32()
+  values.push(value)
+  nextLinks.push(PS_NONE)
+  if (head == PS_NONE) {
+    (index, index)
+  } else {
+    psSetU32(nextLinks, tail.toU64(), index)
+    (head, index)
+  }
+}
+
+@noabort
+internal fun psListU64ToBuf(values: &Buf<U64>, nextLinks: &Buf<U32>, head: U32): Buf<U64> {
+  var output = Buf<U64>()
+  var current = head
+  for (_step in 0u64 until values.len) {
+    if (current == PS_NONE) { break }
+    val currentU64 = current.toU64()
+    if (currentU64 >= values.len) { break }
+    output.push(psU64ValAt(values, currentU64))
+    current = psU32ValAt(nextLinks, currentU64)
+  }
+  output
+}
+
+@noabort
+internal fun psListU32ToBuf(values: &Buf<U32>, nextLinks: &Buf<U32>, head: U32): Buf<U32> {
+  var output = Buf<U32>()
+  var current = head
+  for (_step in 0u64 until values.len) {
+    if (current == PS_NONE) { break }
+    val currentU64 = current.toU64()
+    if (currentU64 >= values.len) { break }
+    output.push(psU32ValAt(values, currentU64))
+    current = psU32ValAt(nextLinks, currentU64)
+  }
+  output
+}
+
+@noabort
+internal fun psListU64RetainNeq(
+  values: &Buf<U64>,
+  nextLinks: &mut Buf<U32>,
+  head: U32,
+  dropId: U64
+): (U32, U32) {
+  var newHead = PS_NONE
+  var newTail = PS_NONE
+  var current = head
+  for (_step in 0u64 until values.len) {
+    if (current == PS_NONE) { break }
+    val currentU64 = current.toU64()
+    if (currentU64 >= values.len) { break }
+    val next = psU32ValAt(nextLinks, currentU64)
+    val value = psU64ValAt(values, currentU64)
+    if (value != dropId) {
+      psSetU32(nextLinks, currentU64, PS_NONE)
+      if (newHead == PS_NONE) {
+        newHead = current
+        newTail = current
+      } else {
+        psSetU32(nextLinks, newTail.toU64(), current)
+        newTail = current
+      }
+    }
+    current = next
+  }
+  (newHead, newTail)
+}
+
+@noabort
+internal fun psReadStrIntoPool(
+  slice: &Slice<U8>,
+  position: &mut U64,
+  pool: &mut Buf<U8>
+): (Bool, U32, U32) {
+  val (lengthOk, rawLength) = psReadU32(slice, position)
+  if (!lengthOk) { return (false, 0u32, 0u32) }
+  val length = rawLength.toU64()
+  if (position > slice.len || (slice.len -% position) < length) { return (false, 0u32, 0u32) }
+  val offset = pool.len.truncU32()
+  for (i in 0u64 until length) {
+    pool.push(psSliceU8(slice, position +% i))
+  }
+  position = position +% length
+  (true, offset, rawLength)
+}
+
+@noabort
+internal fun psReadU64ListIntoArena(
+  slice: &Slice<U8>,
+  position: &mut U64,
+  values: &mut Buf<U64>,
+  nextLinks: &mut Buf<U32>
+): (Bool, U32, U32) {
+  val (countOk, rawCount) = psReadU32(slice, position)
+  if (!countOk) { return (false, PS_NONE, PS_NONE) }
+  val count = rawCount.toU64()
+  if (position > slice.len || (slice.len -% position) < count *% 8u64) {
+    return (false, PS_NONE, PS_NONE)
+  }
+  var head = PS_NONE
+  var tail = PS_NONE
+  for (_index in 0u64 until count) {
+    val (itemOk, value) = psReadU64(slice, position)
+    if (!itemOk) { return (false, PS_NONE, PS_NONE) }
+    val (nextHead, nextTail) = psListU64Push(values, nextLinks, head, tail, value)
+    head = nextHead
+    tail = nextTail
+  }
+  (true, head, tail)
+}
+
+@noabort
+internal fun psPushPoolSpan(output: &mut Buf<U8>, pool: &Bytes, offset: U32, length: U32) {
+  val start = offset.toU64()
+  val end = start +% length.toU64()
+  for (i in start until end) {
+    output.push(psBytesU8(pool, i))
+  }
+}
+
+@noabort
+internal fun psPushLpPoolSpan(output: &mut Buf<U8>, pool: &Bytes, offset: U32, length: U32) {
+  psPushLe32(output, length)
+  psPushPoolSpan(output, pool, offset, length)
+}
+
+@noabort
+internal fun psDecodeState(
+  wire: &Slice<U8>,
+  rootChildren: &mut Buf<U64>,
+  rootPreviousChildren: &mut Buf<U64>,
+  nodeIndex: &mut Map<U64, U64>,
+  nodes: &mut Buf<PsNode>,
+  stringPool: &mut Buf<U8>,
+  u64Values: &mut Buf<U64>,
+  u64NextLinks: &mut Buf<U32>
+): (Bool, PsHeader) {
+  var position: U64 = 0u64
+  val (frameCountOk, frameCount) = psReadU64(wire, position)
+  if (!frameCountOk) { return (false, psEmptyHeader()) }
+  val (resetCountOk, resetCount) = psReadU64(wire, position)
+  if (!resetCountOk) { return (false, psEmptyHeader()) }
+  val (totalBeginOk, totalBegin) = psReadU64(wire, position)
+  if (!totalBeginOk) { return (false, psEmptyHeader()) }
+  val (totalRetainOk, totalRetain) = psReadU64(wire, position)
+  if (!totalRetainOk) { return (false, psEmptyHeader()) }
+  val (totalDropOk, totalDrop) = psReadU64(wire, position)
+  if (!totalDropOk) { return (false, psEmptyHeader()) }
+
+  val (hasClearOk, hasClearByte) = psReadU8(wire, position)
+  if (!hasClearOk) { return (false, psEmptyHeader()) }
+  val hasLastClear = hasClearByte != 0u8
+  var lastClear = PsClear(0u32, 0u32, 0u32, 0u32)
+  if (hasLastClear) {
+    val (rgba8Ok, rgba8) = psReadU32(wire, position)
+    val (scaleOk, scaleBits) = psReadU32(wire, position)
+    val (widthOk, widthPixels) = psReadU32(wire, position)
+    val (heightOk, heightPixels) = psReadU32(wire, position)
+    if (!rgba8Ok || !scaleOk || !widthOk || !heightOk) { return (false, psEmptyHeader()) }
+    lastClear = PsClear(rgba8, scaleBits, widthPixels, heightPixels)
+  }
+
+  val (rootChildrenCountOk, rootChildrenCount) = psReadU32(wire, position)
+  if (!rootChildrenCountOk) { return (false, psEmptyHeader()) }
+  if (position > wire.len || (wire.len -% position) < rootChildrenCount.toU64() *% 8u64) {
+    return (false, psEmptyHeader())
+  }
+  for (_index in 0u64 until rootChildrenCount.toU64()) {
+    val (childOk, id) = psReadU64(wire, position)
+    if (!childOk) { return (false, psEmptyHeader()) }
+    rootChildren.push(id)
+  }
+
+  val (rootPreviousCountOk, rootPreviousCount) = psReadU32(wire, position)
+  if (!rootPreviousCountOk) { return (false, psEmptyHeader()) }
+  if (position > wire.len || (wire.len -% position) < rootPreviousCount.toU64() *% 8u64) {
+    return (false, psEmptyHeader())
+  }
+  for (_index in 0u64 until rootPreviousCount.toU64()) {
+    val (childOk, id) = psReadU64(wire, position)
+    if (!childOk) { return (false, psEmptyHeader()) }
+    rootPreviousChildren.push(id)
+  }
+
+  val (nodeCountOk, nodeCount) = psReadU32(wire, position)
+  if (!nodeCountOk) { return (false, psEmptyHeader()) }
+
+  for (_index in 0u64 until nodeCount.toU64()) {
+    val (nodeIdOk, nodeId) = psReadU64(wire, position)
+    val (testIdOk, testIdOffset, testIdLength) = psReadStrIntoPool(wire, position, stringPool)
+    val (xOk, xBits) = psReadU32(wire, position)
+    val (yOk, yBits) = psReadU32(wire, position)
+    val (widthOk, widthBits) = psReadU32(wire, position)
+    val (heightOk, heightBits) = psReadU32(wire, position)
+    val (aliveOk, aliveByte) = psReadU8(wire, position)
+    val (lastVisitedOk, lastVisited) = psReadU64(wire, position)
+    val (beginCountOk, beginCount) = psReadU64(wire, position)
+    val (retainCountOk, retainCount) = psReadU64(wire, position)
+    val (operationCountOk, operationCount) = psReadU32(wire, position)
+    val (childrenOk, childHead, childTail) =
+      psReadU64ListIntoArena(wire, position, u64Values, u64NextLinks)
+    val (previousOk, previousHead, previousTail) =
+      psReadU64ListIntoArena(wire, position, u64Values, u64NextLinks)
+    if (
+      !nodeIdOk ||
+        !testIdOk ||
+        !xOk ||
+        !yOk ||
+        !widthOk ||
+        !heightOk ||
+        !aliveOk ||
+        !lastVisitedOk ||
+        !beginCountOk ||
+        !retainCountOk ||
+        !operationCountOk ||
+        !childrenOk ||
+        !previousOk
+    ) {
+      return (false, psEmptyHeader())
+    }
+    val slot = nodes.len
+    nodes.push(
+      PsNode(
+        nodeId,
+        testIdOffset,
+        testIdLength,
+        xBits,
+        yBits,
+        widthBits,
+        heightBits,
+        aliveByte != 0u8,
+        lastVisited,
+        beginCount,
+        retainCount,
+        operationCount,
+        false,
+        PS_NONE,
+        PS_NONE,
+        childHead,
+        childTail,
+        previousHead,
+        previousTail
+      )
+    )
+    nodeIndex.set(nodeId, slot)
+  }
+
+  (
+    true,
+    PsHeader(
+      frameCount,
+      resetCount,
+      0u64,
+      0u64,
+      0u64,
+      totalBegin,
+      totalRetain,
+      totalDrop,
+      hasLastClear,
+      lastClear
+    )
+  )
+}
+
+@noabort
+internal fun psEncodeOkResult(
+  header: &PsHeader,
+  hasResetInBatch: Bool,
+  lastResetOperationIndex: U32,
+  rootChildren: &Buf<U64>,
+  rootPreviousChildren: &Buf<U64>,
+  rootOperationIndices: &Buf<U32>,
+  nodeIndex: &Map<U64, U64>,
+  nodes: &Buf<PsNode>,
+  stringPool: &Bytes,
+  u64Values: &Buf<U64>,
+  u64NextLinks: &Buf<U32>,
+  u32Values: &Buf<U32>,
+  u32NextLinks: &Buf<U32>
+): Bytes {
+  var output = Bytes()
+  output.push(0u8) // status = OK
+  psPushLe64(output, header.frameCount)
+  psPushLe64(output, header.resetCount)
+  psPushLe64(output, header.beginNodeCount)
+  psPushLe64(output, header.retainNodeCount)
+  psPushLe64(output, header.dropNodeCount)
+  psPushLe64(output, header.totalBeginCount)
+  psPushLe64(output, header.totalRetainCount)
+  psPushLe64(output, header.totalDropCount)
+  if (header.hasLastClear) {
+    output.push(1u8)
+    psPushLe32(output, header.lastClear.rgba8)
+    psPushLe32(output, header.lastClear.scaleBits)
+    psPushLe32(output, header.lastClear.widthPixels)
+    psPushLe32(output, header.lastClear.heightPixels)
+  } else {
+    output.push(0u8)
+  }
+  if (hasResetInBatch) {
+    output.push(1u8)
+    psPushLe32(output, lastResetOperationIndex)
+  } else {
+    output.push(0u8)
+  }
+  psPushU64List(output, rootChildren)
+  psPushU64List(output, rootPreviousChildren)
+  psPushU32List(output, rootOperationIndices)
+  psPushLe32(output, nodeIndex.len.truncU32())
+  for ((_key, slot) in nodeIndex) {
+    val node = psNodeAt(nodes, slot)
+    psPushLe64(output, node.nodeId)
+    psPushLpPoolSpan(output, stringPool, node.testIdOffset, node.testIdLength)
+    psPushLe32(output, node.xBits)
+    psPushLe32(output, node.yBits)
+    psPushLe32(output, node.widthBits)
+    psPushLe32(output, node.heightBits)
+    output.push(if (node.alive) { 1u8 } else { 0u8 })
+    psPushLe64(output, node.lastVisitedFrame)
+    psPushLe64(output, node.beginCount)
+    psPushLe64(output, node.retainCount)
+    output.push(if (node.operationsReplaced) { 1u8 } else { 0u8 })
+    val operationList = psListU32ToBuf(u32Values, u32NextLinks, node.operationHead)
+    psPushU32List(output, operationList)
+    val childList = psListU64ToBuf(u64Values, u64NextLinks, node.childHead)
+    psPushU64List(output, childList)
+    val previousList = psListU64ToBuf(u64Values, u64NextLinks, node.previousHead)
+    psPushU64List(output, previousList)
+  }
+  output
+}
+
+@noabort
+internal fun psEncodeError(message: &Bytes): Bytes {
+  var output = Bytes()
+  output.push(1u8) // status = Error
+  psPushLpBytes(output, message)
+  output
+}

@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "cuju-host-bridge"
+version = "0.1.0"
+edition = "2024"
+# Its own `[workspace]`, so nothing is inherited from `native/Cargo.toml`: keep these three in
+# step with that file's `[workspace.package]`.
+rust-version = "1.95.0"
+license = "MIT"
+publish = false
+description = "Minimal #![no_std] dynamic-loading staticlib bridge for Clever-entry Cuju apps across Linux, Windows, macOS, Android, and iOS"
+
+[lib]
+name = "cuju_host_bridge"
+crate-type = ["staticlib"]
+
+[dependencies]
+cuju-host-abi = { path = "../cuju-host-abi" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"
