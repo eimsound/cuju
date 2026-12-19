@@ -2,9 +2,9 @@
 
 > **状态（2026-12-18）**：本路线图写于 2026-12-06，§3 中的 Phase 0–6 均已实施完成（执行记录见 [STATUS.md](STATUS.md)），因此 §3 是历史计划；§1–§2 的原则与 §4 的 ADR 仍是现行设计依据，被后续事实改变的地方已在原处标注。
 >
-> - Phase 2/3 的 macOS、Windows、Android、iOS 平台壳最初按 `ADR-010` 只提交在 `platform/*` 分支，2026-12-16 已移植合入 `main`（`36855fa`、`bf5e030`、`6508003`、`a3f30d6`），`ADR-010` 的分支隔离策略随之结束。这四个平台目前标为 Experimental，Linux 与 Web 标为 Supported，见 [docs/release-verification.md](../../docs/release-verification.md)。
+> - Phase 2/3 的 macOS、Windows、Android、iOS 平台壳最初按 `ADR-010` 只提交在 `platform/*` 分支，2026-12-16 已移植合入 `main`（`36855fa`、`bf5e030`、`6508003`、`a3f30d6`），`ADR-010` 的分支隔离策略随之结束。这四个平台目前标为 Experimental，Linux 与 Web 标为 Supported，见 [release-verification.md](release-verification.md)。
 > - 当前代码结构见 [docs/architecture.md](../../docs/architecture.md)。
-> - Fuju 引用是设计参考来源（Apache-2.0，见 `docs/release-distribution.md` A6），路径相对于 Fuju 仓库根目录；`../cuju-fluent`、`../clever-i18n` 指与本仓库同级检出的独立仓库。
+> - Fuju 引用是设计参考来源（Apache-2.0，见 `.agents/docs/release-distribution.md` A6），路径相对于 Fuju 仓库根目录；`../cuju-fluent`、`../clever-i18n` 指与本仓库同级检出的独立仓库。
 
 ## 1. 项目定位与核心原则
 
@@ -229,7 +229,7 @@ Phase 0 (架构地基与双接缝) [main] ✅ DONE
   - 浮点密集的布局与保留树采用「整数/定点核心不变量证明 + `clever test` 随机性质测试 + `stepNaive == stepFast` 差分等价测试 + 黄金布局样例 + `SoftwareRenderer` vs `cuju-vulkan` 像素比对」组合门禁。
 
 ### ADR-010：缺乏本机运行验证环境的原生平台采用独立分支隔离（已结束）
-- **状态**：已被后续事实取代。四个平台壳于 2026-12-16 移植并现代化到 `main`（Windows `e87d13d` / 合并 `36855fa`，macOS `4ef6fcc` / 合并 `bf5e030`，Android `5389a1d` / 合并 `6508003`，iOS `a3f30d6`），之后在 `main` 上继续修复（如真机问题 `ada7114`、Windows `c32b8a8`）。`main` 上不再要求「只合入本机可实测的模块」；替代做法是按平台标注成熟度（Supported / Experimental）并写明证据，见 [docs/release-verification.md](../../docs/release-verification.md)。以下为当时的决策原文。
+- **状态**：已被后续事实取代。四个平台壳于 2026-12-16 移植并现代化到 `main`（Windows `e87d13d` / 合并 `36855fa`，macOS `4ef6fcc` / 合并 `bf5e030`，Android `5389a1d` / 合并 `6508003`，iOS `a3f30d6`），之后在 `main` 上继续修复（如真机问题 `ada7114`、Windows `c32b8a8`）。`main` 上不再要求「只合入本机可实测的模块」；替代做法是按平台标注成熟度（Supported / Experimental）并写明证据，见 [release-verification.md](release-verification.md)。以下为当时的决策原文。
 - **背景**：当时的开发宿主机为 Linux x64（具备真实 Wayland 合成器、`llvmpipe` Vulkan、无头 Chromium 与完整 Clever/Rust 工具链），可直接对 Linux 原生壳、Web 原生 DOM、核心引擎与设计系统库执行真实运行验收；而 macOS / Windows / Android / iOS 原生壳在 Linux 上缺乏目标系统 SDK 与真机运行环境。
 - **决策**：
   - 凡缺乏本机实机验证手段的平台原生壳一律在独立分支开发与独立审查：`platform/macos`、`platform/windows`、`platform/android`、`platform/ios`；

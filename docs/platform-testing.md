@@ -1,8 +1,8 @@
 # Platform Testing: Windows, macOS, Android, iOS
 
-This is the written device smoke procedure that `docs/release-verification.md` **S3** requires for the four experimental platforms. It was written against `b3e3e2d`. It records **no results**: each run fills in the §7 template, kept with that release's record.
+This is the written device smoke procedure that `.agents/docs/release-verification.md` **S3** requires for the four experimental platforms. It was written against `b3e3e2d`. It records **no results**: each run fills in the §7 template, kept with that release's record.
 
-Windows, macOS, Android and iOS are **experimental** in the first preview. Under S3, a platform becomes "supported" only after two consecutive releases pass on real devices. Linux and Web are covered by `docs/release-verification.md` §5.1.
+Windows, macOS, Android and iOS are **experimental** in the first preview. Under S3, a platform becomes "supported" only after two consecutive releases pass on real devices. Linux and Web are covered by `.agents/docs/release-verification.md` §5.1.
 
 ## 1. Evidence levels
 
@@ -21,7 +21,7 @@ In §3–§6, `cuju doctor` should list the target as `[ready]` before you build
 
 ### Cross-checks from Linux (C1, C2)
 
-Run from the repo root. This needs the P3 core-job prerequisites from `docs/release-verification.md` §5.1. The Android check also needs `cargo-ndk`, an NDK (`ANDROID_NDK_HOME`), and `rustup target add aarch64-linux-android x86_64-linux-android`.
+Run from the repo root. This needs the P3 core-job prerequisites from `.agents/docs/release-verification.md` §5.1. The Android check also needs `cargo-ndk`, an NDK (`ANDROID_NDK_HOME`), and `rustup target add aarch64-linux-android x86_64-linux-android`.
 
 ```bash
 set -euo pipefail
@@ -240,7 +240,7 @@ open "$SMOKE/dist/ios/cuju-smoke.xcodeproj"
 
 A platform **passes** a release only at level **D**, with every step `PASS` or a justified `N/A` on at least one listed device. A §2.3 baseline clip is not a failure. Anything else is `FAIL`. If a prerequisite cannot be met, the result is `BLOCKED`, which is not a pass.
 
-Copy this block once per platform, device and level, and file it with that release's verification record. `docs/release-verification.md` is the assessment of `d45ac77`. Its §6 is the record for that first preview tag, so later releases start their own record. Attach the evidence. Do not edit past records.
+Copy this block once per platform, device and level, and file it with that release's verification record. `.agents/docs/release-verification.md` is the assessment of `d45ac77`. Its §6 is the record for that first preview tag, so later releases start their own record. Attach the evidence. Do not edit past records.
 
 ```text
 Platform / level:   <windows|macos|android|ios> / <D|E|N|C1|C2|C3>
