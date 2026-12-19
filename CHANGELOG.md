@@ -12,7 +12,7 @@ Cuju has not been released: there are no tags, version numbers or packages. Ever
 
 ### Added
 
-- [README.md](README.md): project status, a platform table, an English and a Chinese Linux quickstart that needs no other repositories, and the optional components. The former Chinese README content moved to [docs/native-build.zh-CN.md](docs/native-build.zh-CN.md).
+- [README.md](README.md): project status, a platform table, an English and a Chinese Linux quickstart that needs no other repositories, and the optional components. The former Chinese README content moved to [docs/native-build.md](docs/native-build.md) ([中文](docs/zh/native-build.md)).
 - `scripts/install-clever.sh` installs the Clever version pinned in `clever-toolchain` (Linux x86_64 and arm64) and checks its SHA-256 and size. `scripts/verify.sh` runs the Linux core checks (`scripts/verify.sh --list` names them), and `scripts/smoke.sh` runs the Clever smokes. A GitHub Actions workflow runs `scripts/verify.sh`. This changelog records no CI results.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [docs/architecture.md](docs/architecture.md) and [docs/platform-testing.md](docs/platform-testing.md).
 
@@ -41,4 +41,4 @@ Cuju has not been released: there are no tags, version numbers or packages. Ever
   A `CUJU_HOT_RELOAD_BIN` that names a missing file is still an error. The fallback to a checkout under `$HOME/dev/cl` is gone: set `CUJU_HOT_RELOAD_BIN`, build the tool in a sibling `../clever-hot-reload` checkout, or put it on `PATH`.
 - **`cuju doctor` output.** Scripts that read `[WARN]` lines for optional components should also read `[OPT]`.
 - **Android input fix needs a regenerated package and a rebuilt native library.** An existing `dist/android` project keeps the old activity, and the new activity calls a JNI entry point that only the rebuilt host library provides. Rebuild the `cuju` CLI from this tree, run `cuju build <app> --target android` again to regenerate the package, then run `dist/android/build_android.sh` to rebuild `libcuju_host.so` and the APK ([docs/platform-testing.md](docs/platform-testing.md#5-android-vulkan)).
-- **README content moved.** The single-binary link strategy and the build-profile measurements are now in [docs/native-build.zh-CN.md](docs/native-build.zh-CN.md) (Chinese only).
+- **README content moved.** The single-binary link strategy and the build-profile measurements are now in [docs/native-build.md](docs/native-build.md) and [docs/zh/native-build.md](docs/zh/native-build.md).

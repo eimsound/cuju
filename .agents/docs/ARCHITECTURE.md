@@ -339,7 +339,7 @@ export fun cuju_step(
 
 > 现状（与上文规划的差异）：
 > - `cuju new` 生成的应用入口是 `fun main(io: Io, host: &mut CujuHost)` 加 `appInit` / `appView` / `appEncodeState` / `appDecodeState`（`native/cuju-cli/src/codegen/starter.rs`），通过 `src/app/host.clvr` 的 `cap class CujuHost` 调用宿主库 `cuju-host`；直接导出 `cuju_init` / `cuju_step` 的入口（如 Gallery）仍受支持，由 `cuju-runner` / `cuju-abi` 加载。
-> - Linux 上 `cuju build` 与非热重载的 `cuju dev` 用 `clever c --exe --split-units --caps=host` 把应用与静态 `libcuju_host.a` 链成单个可执行文件；交互式 `cuju dev` 的热重载由外部工具 `clever-hot-reload` 驱动，每次编辑只重链接 `libcuju_host_bridge.a`，运行时加载 `libcuju_host.so`。Windows / macOS / Android / iOS 平台包仍使用动态宿主库。细节见 [docs/native-build.zh-CN.md](../../docs/native-build.zh-CN.md)「原生构建策略：单二进制优先」。
+> - Linux 上 `cuju build` 与非热重载的 `cuju dev` 用 `clever c --exe --split-units --caps=host` 把应用与静态 `libcuju_host.a` 链成单个可执行文件；交互式 `cuju dev` 的热重载由外部工具 `clever-hot-reload` 驱动，每次编辑只重链接 `libcuju_host_bridge.a`，运行时加载 `libcuju_host.so`。Windows / macOS / Android / iOS 平台包仍使用动态宿主库。细节见 [docs/zh/native-build.md](../../docs/zh/native-build.md)「原生构建策略：单二进制优先」。
 
 ---
 
