@@ -332,13 +332,15 @@ data UiFrameResult(
   val quitRequested: Bool
 )
 
-/// Input of a part of the frame. `pointer` is `ui.st`'s; `event` and `wheel` are `ui.input`'s.
+/// Input of a part of the frame. `pointer` and `hoveredId` are `ui.st`'s; `event` and `wheel` are
+/// `ui.input`'s.
 data InputScope(
   val reach: InputReach,
   val pointer: Point,
   val buttons: U32,
   val event: Point,
-  val wheel: Point
+  val wheel: Point,
+  val hoveredId: U64
 )
 
 // Pure value state (zero heap fields -> fast `.copy(...)` everywhere)

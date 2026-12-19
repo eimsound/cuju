@@ -262,8 +262,7 @@ impl Ui {
     val nodeId = childId(id)
     val slotId = hlSlotKey(nodeId, 0x1002u64)
     registerFocusable(nodeId, disabled)
-    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
-    val hovered = !disabled && (isHovered(nodeId) || pointerInBounds)
+    val hovered = !disabled && isPointerOver(nodeId, bounds)
     val focused = !disabled && isFocused(nodeId)
     val previous = hlDecodeRepeat(rememberBytesById(slotId, Bytes()))
     val pointerDown =

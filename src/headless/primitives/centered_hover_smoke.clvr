@@ -1,0 +1,386 @@
+package cuju
+
+import self.core.*
+
+// Regression smoke: zero-gap adjacent `headlessClickable` tabs inside a centered (`Justify.Center`
+// + `Align.Center`) container at HiDPI scale = 2.0, plus `beginWindowChrome()` under an open modal.
+// Verifies stale provisional bounds never cause dual-hover, hover transitions clear the previous
+// leaf, and `uiStepFast` matches `uiStepNaive` in both GpuScene and PaintSink modes.
+
+private data CenteredTabFrameResult(
+  val hoverMask: U32 = 0u32,
+  val clickMask: U32 = 0u32,
+  val tab0Id: U64 = 0u64,
+  val tab1Id: U64 = 0u64,
+  val tab2Id: U64 = 0u64,
+  val tab3Id: U64 = 0u64
+)
+
+private fun renderCenteredTab(
+  ui: &mut Ui,
+  index: U32,
+  id: String,
+  label: String,
+  result: &mut CenteredTabFrameResult
+) {
+  val bounds = ui.allocRect(44.0f32, 32.0f32)
+  val idBytes = id.utf8
+  val click = ui.headlessClickable(id.share(), bounds, false, A11yRole.Tab, label.share())
+  val arenaIndex = ui.lastArenaIndex()
+  val hovered = click.state == InteractionState.Hovered
+  val pressed = click.state == InteractionState.Pressed
+  val background = if (pressed) {
+    0xd8d8_d8ffu32
+  } else if (hovered) {
+    0xeaea_eaffu32
+  } else {
+    0x0000_0000u32
+  }
+  val labelColor = if (hovered || pressed) { 0x1919_19ffu32 } else { 0x5c5c_5cffu32 }
+  val propertiesHash = widgetIdMixU64(click.nodeId, click.state.discriminant.toU64())
+  val appearanceHash = widgetIdMixU64(background.toU64(), labelColor.toU64())
+  val span = ui.paintLeaf(click.nodeId, propertiesHash, appearanceHash, bounds, idBytes) {
+    if (rgbaA(background) != 0u8) {
+      val _ = paintQuad(bounds, background, 0u32, 0.0f32, 4.0f32)
+    }
+    paintText(bounds.x + 8.0f32, bounds.y + 8.0f32, label, 14.0f32, labelColor, false)
+  }
+  ui.recordChildMeta(arenaIndex, span)
+
+  val bit = 1u32 << index
+  val nextHover = if (click.hovered) { result.hoverMask | bit } else { result.hoverMask }
+  val nextClick = if (click.clicked) { result.clickMask | bit } else { result.clickMask }
+  result = if (index == 0u32) {
+    result.copy(hoverMask = nextHover, clickMask = nextClick, tab0Id = click.nodeId)
+  } else if (index == 1u32) {
+    result.copy(hoverMask = nextHover, clickMask = nextClick, tab1Id = click.nodeId)
+  } else if (index == 2u32) {
+    result.copy(hoverMask = nextHover, clickMask = nextClick, tab2Id = click.nodeId)
+  } else {
+    result.copy(hoverMask = nextHover, clickMask = nextClick, tab3Id = click.nodeId)
+  }
+}
+
+private fun renderCenteredTabBar(ui: &mut Ui, result: &mut CenteredTabFrameResult) {
+  // 360px centered slot containing 4x44px tabs (176px) + 6px gap + 90px trailing area (272px):
+  // `Justify.Center` shifts the row right by +44px, so tab 3's provisional rect overlaps tab 2's
+  // final arranged rect 1:1.
+  ui.row(
+    Style(
+      id = "centered.slot",
+      width = 360.0f32,
+      height = 40.0f32,
+      align = Align.Center,
+      justify = Justify.Center,
+      clip = true
+    )
+  ) {
+    row(Style(id = "centered.row", gap = 6.0f32, align = Align.Center)) {
+      row(Style(id = "centered.tabs", gap = 0.0f32, align = Align.Center)) {
+        renderCenteredTab(this, 0u32, "tab.0", "Tab0", result)
+        renderCenteredTab(this, 1u32, "tab.1", "Tab1", result)
+        renderCenteredTab(this, 2u32, "tab.2", "Tab2", result)
+        renderCenteredTab(this, 3u32, "tab.3", "Tab3", result)
+      }
+      val _ = allocRect(90.0f32, 22.0f32)
+    }
+  }
+}
+
+private fun encodeMoveEvent(x: F32, y: F32): Bytes {
+  var bytes = Bytes()
+  encodeInputEvent(bytes, InputEvent.PointerMove(x, y, 0u32))
+  bytes
+}
+
+private fun stepCenteredTabsParity(
+  fastRuntime: &mut UiRuntime,
+  naiveRuntime: &mut UiRuntime,
+  renderMode: U32,
+  inputBytes: &Bytes,
+  fastOut: &mut CenteredTabFrameResult,
+  naiveOut: &mut CenteredTabFrameResult
+): Bool {
+  var fastScene = Bytes()
+  var fastPaint = Bytes()
+  var fastCommands = Bytes()
+  var fastA11y = Bytes()
+  var naiveScene = Bytes()
+  var naivePaint = Bytes()
+  var naiveCommands = Bytes()
+  var naiveA11y = Bytes()
+  {
+    val _ = uiStepFast(
+      fastRuntime,
+      inputBytes,
+      renderMode,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      renderCenteredTabBar(this, fastOut)
+    }
+  }
+  {
+    val _ = uiStepNaive(
+      naiveRuntime,
+      inputBytes,
+      renderMode,
+      naiveScene,
+      naivePaint,
+      naiveCommands,
+      naiveA11y
+    ) {
+      renderCenteredTabBar(this, naiveOut)
+    }
+  }
+  if (
+    fastOut.hoverMask != naiveOut.hoverMask || fastOut.clickMask != naiveOut.clickMask ||
+      fastRuntime.hoveredId != naiveRuntime.hoveredId ||
+      !arenasLayoutEq(fastRuntime.prevArena, naiveRuntime.prevArena)
+  ) {
+    return false
+  }
+  if (renderMode == RenderMode.GpuScene.discriminant) {
+    return scenesPrimitivesEq(fastRuntime.prevScene, naiveRuntime.prevScene)
+  }
+  psIsBalanced(fastRuntime.prevPaintSink) && psIsBalanced(naiveRuntime.prevPaintSink)
+}
+
+private fun verifyCenteredTabsForMode(renderMode: U32): U32 {
+  var fastRuntime = uiRuntimeNew(800u32, 200u32, 2.0f32, ThemeMode.Light)
+  var naiveRuntime = uiRuntimeNew(800u32, 200u32, 2.0f32, ThemeMode.Light)
+
+  // Frame 0: initial layout settles centered final bounds.
+  var fastOut = CenteredTabFrameResult()
+  var naiveOut = CenteredTabFrameResult()
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, Bytes(), fastOut, naiveOut) ||
+      fastOut.hoverMask != 0u32
+  ) {
+    return 1u32
+  }
+
+  val tab0Index = arenaFindByNodeId(fastRuntime.prevArena, fastOut.tab0Id)
+  val tab1Index = arenaFindByNodeId(fastRuntime.prevArena, fastOut.tab1Id)
+  val tab2Index = arenaFindByNodeId(fastRuntime.prevArena, fastOut.tab2Id)
+  val tab3Index = arenaFindByNodeId(fastRuntime.prevArena, fastOut.tab3Id)
+  if (
+    tab0Index == NODE_NONE || tab1Index == NODE_NONE || tab2Index == NODE_NONE ||
+      tab3Index == NODE_NONE
+  ) {
+    return 2u32
+  }
+  val tab0Bounds = rectFromBits(fastRuntime.prevArena.nodes[tab0Index.toU64()].boundsBits)
+  val tab1Bounds = rectFromBits(fastRuntime.prevArena.nodes[tab1Index.toU64()].boundsBits)
+  val tab2Bounds = rectFromBits(fastRuntime.prevArena.nodes[tab2Index.toU64()].boundsBits)
+  val tab3Bounds = rectFromBits(fastRuntime.prevArena.nodes[tab3Index.toU64()].boundsBits)
+  // Confirm centering actually shifted tab 0 right by ~44px in GpuScene mode.
+  if (renderMode == RenderMode.GpuScene.discriminant && tab0Bounds.x < 30.0f32) { return 3u32 }
+  val centerY = tab2Bounds.y + tab2Bounds.height * 0.5f32
+
+  // Step 1: hover tab 3 (Setting) -> only tab 3 hovered.
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  val moveTab3 = encodeMoveEvent(tab3Bounds.x + tab3Bounds.width * 0.5f32, centerY)
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, moveTab3, fastOut, naiveOut) ||
+      fastOut.hoverMask != 8u32
+  ) {
+    return 4u32
+  }
+
+  // Step 2: move from tab 3 to tab 2 (Calibration) — overlaps tab 3's provisional rect!
+  // Must hover ONLY tab 2 (mask == 4) and clear tab 3.
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  val moveTab2 = encodeMoveEvent(tab2Bounds.x + tab2Bounds.width * 0.5f32, centerY)
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, moveTab2, fastOut, naiveOut) ||
+      fastOut.hoverMask != 4u32
+  ) {
+    return 5u32
+  }
+
+  // Step 3: hover exact zero-gap seam `x == tab3Bounds.x` -> strictly tab 3 only (mask == 8).
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  val moveSeam = encodeMoveEvent(tab3Bounds.x, centerY)
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, moveSeam, fastOut, naiveOut) ||
+      fastOut.hoverMask != 8u32
+  ) {
+    return 6u32
+  }
+
+  // Step 4: hover tab 1 and tab 0 -> strictly one tab hovered each time.
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  val moveTab1 = encodeMoveEvent(tab1Bounds.x + tab1Bounds.width * 0.5f32, centerY)
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, moveTab1, fastOut, naiveOut) ||
+      fastOut.hoverMask != 2u32
+  ) {
+    return 7u32
+  }
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  val moveTab0 = encodeMoveEvent(tab0Bounds.x + tab0Bounds.width * 0.5f32, centerY)
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, moveTab0, fastOut, naiveOut) ||
+      fastOut.hoverMask != 1u32
+  ) {
+    return 8u32
+  }
+
+  // Step 5: hover empty left margin (inside tab 0's provisional [0, 44) rect) -> zero hover.
+  if (tab0Bounds.x >= 30.0f32) {
+    fastOut = CenteredTabFrameResult()
+    naiveOut = CenteredTabFrameResult()
+    val moveLeftMargin = encodeMoveEvent(12.0f32, centerY)
+    if (
+      !stepCenteredTabsParity(
+        fastRuntime,
+        naiveRuntime,
+        renderMode,
+        moveLeftMargin,
+        fastOut,
+        naiveOut
+      ) || fastOut.hoverMask != 0u32
+    ) {
+      return 9u32
+    }
+  }
+
+  // Step 6: click tab 2 -> fires only tab 2 click (mask == 4), never tab 3.
+  val tab2CenterX = tab2Bounds.x + tab2Bounds.width * 0.5f32
+  var downBytes = Bytes()
+  encodeInputEvent(
+    downBytes,
+    InputEvent.PointerDown(tab2CenterX, centerY, PointerButton.Primary, 1u32, 0u32)
+  )
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, downBytes, fastOut, naiveOut) ||
+      fastOut.hoverMask != 4u32 || fastOut.clickMask != 0u32
+  ) {
+    return 10u32
+  }
+  var upBytes = Bytes()
+  encodeInputEvent(
+    upBytes,
+    InputEvent.PointerUp(tab2CenterX, centerY, PointerButton.Primary, 0u32)
+  )
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, upBytes, fastOut, naiveOut) ||
+      fastOut.hoverMask != 4u32 || fastOut.clickMask != 4u32
+  ) {
+    return 11u32
+  }
+
+  // Step 7: PointerLeave clears all hover.
+  var leaveBytes = Bytes()
+  encodeInputEvent(leaveBytes, InputEvent.PointerLeave)
+  fastOut = CenteredTabFrameResult()
+  naiveOut = CenteredTabFrameResult()
+  if (
+    !stepCenteredTabsParity(fastRuntime, naiveRuntime, renderMode, leaveBytes, fastOut, naiveOut) ||
+      fastOut.hoverMask != 0u32
+  ) {
+    return 12u32
+  }
+  0u32
+}
+
+private data ChromeModalObserved(
+  val maxHovered: Bool = false,
+  val closeHovered: Bool = false,
+  val closeClicked: Bool = false
+)
+
+private fun stepChromeUnderModal(
+  runtime: &mut UiRuntime,
+  inputBytes: &Bytes,
+  wideModal: Bool
+): ChromeModalObserved {
+  var observed = ChromeModalObserved()
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+  val _ = uiStepFast(
+    runtime,
+    inputBytes,
+    RenderMode.GpuScene.discriminant,
+    scene,
+    paint,
+    commands,
+    a11y
+  ) {
+    beginWindowChrome()
+    val maxButton = headlessClickable("chrome.max", Rect(708.0f32, 0.0f32, 46.0f32, 32.0f32))
+    val closeButton = headlessClickable("chrome.close", Rect(754.0f32, 0.0f32, 46.0f32, 32.0f32))
+    endWindowChrome()
+    beginOverlay()
+    val modalBounds = if (wideModal) {
+      Rect(0.0f32, 0.0f32, 800.0f32, 300.0f32)
+    } else {
+      Rect(100.0f32, 100.0f32, 200.0f32, 120.0f32)
+    }
+    val _ = pushArenaNode(
+      99u64,
+      NodeKind.Popup,
+      NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE | NODE_FLAG_MODAL,
+      99u64,
+      0u64,
+      modalBounds,
+      NODE_NONE
+    )
+    endOverlay()
+    observed = ChromeModalObserved(maxButton.hovered, closeButton.hovered, closeButton.clicked)
+  }
+  observed
+}
+
+private fun verifyChromeHoverUnderModal(): U32 {
+  var runtime = uiRuntimeNew(800u32, 300u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepChromeUnderModal(runtime, Bytes(), false) }
+  { val _ = stepChromeUnderModal(runtime, Bytes(), false) }
+
+  // Uncovered close button hovers and clicks cleanly while modal is open.
+  val moved = stepChromeUnderModal(runtime, encodeMoveEvent(770.0f32, 16.0f32), false)
+  if (moved.maxHovered || !moved.closeHovered) { return 1u32 }
+  var down = Bytes()
+  encodeInputEvent(
+    down,
+    InputEvent.PointerDown(770.0f32, 16.0f32, PointerButton.Primary, 1u32, 0u32)
+  )
+  val pressed = stepChromeUnderModal(runtime, down, false)
+  if (pressed.maxHovered || !pressed.closeHovered) { return 2u32 }
+  var up = Bytes()
+  encodeInputEvent(up, InputEvent.PointerUp(770.0f32, 16.0f32, PointerButton.Primary, 0u32))
+  val released = stepChromeUnderModal(runtime, up, false)
+  if (!released.closeClicked) { return 3u32 }
+
+  // Wide modal covering the close button suppresses chrome hover and clicks.
+  var coveredRuntime = uiRuntimeNew(800u32, 300u32, 1.0f32, ThemeMode.Light)
+  { val _ = stepChromeUnderModal(coveredRuntime, Bytes(), true) }
+  { val _ = stepChromeUnderModal(coveredRuntime, Bytes(), true) }
+  val covered = stepChromeUnderModal(coveredRuntime, encodeMoveEvent(770.0f32, 16.0f32), true)
+  if (covered.maxHovered || covered.closeHovered) { return 4u32 }
+  0u32
+}
+
+internal fun hlSmokeCenteredHover(): U32 {
+  val gpuResult = verifyCenteredTabsForMode(RenderMode.GpuScene.discriminant)
+  if (gpuResult != 0u32) { return 450u32 + gpuResult }
+  val paintSinkResult = verifyCenteredTabsForMode(RenderMode.PaintSink.discriminant)
+  if (paintSinkResult != 0u32) { return 470u32 + paintSinkResult }
+  val chromeResult = verifyChromeHoverUnderModal()
+  if (chromeResult != 0u32) { return 490u32 + chromeResult }
+  1u32
+}

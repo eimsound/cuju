@@ -324,8 +324,7 @@ impl Ui {
     val nodeId = childId(id)
     val dragSlot = hlSlotKey(nodeId, 0x1003u64)
     registerFocusable(nodeId, disabled)
-    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
-    val hovered = !disabled && (isHovered(nodeId) || pointerInBounds)
+    val hovered = !disabled && isPointerOver(nodeId, bounds)
     val focused = !disabled && isFocused(nodeId)
     val wasDragging = rememberBoolById(dragSlot, false)
     val pointerDown =
