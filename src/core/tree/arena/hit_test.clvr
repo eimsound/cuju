@@ -155,11 +155,19 @@ private fun pushUnvisitedChildren(
   }
 }
 
-private fun arenaHitTestImpl(arena: &UiArena, x: F32, y: F32, requireInteractive: Bool): U32 {
+private fun arenaHitTestImpl(
+  arena: &UiArena,
+  x: F32,
+  y: F32,
+  requireInteractive: Bool,
+  skipOverlays: Bool
+): U32 {
   val total = arena.nodes.len
   if (total == 0u64 || arena.root == NODE_NONE || arena.root.toU64() >= total) { return NODE_NONE }
-  val overlayHit = hitTestOverlays(arena, x, y, requireInteractive)
-  if (overlayHit != NODE_NONE) { return overlayHit }
+  if (!skipOverlays) {
+    val overlayHit = hitTestOverlays(arena, x, y, requireInteractive)
+    if (overlayHit != NODE_NONE) { return overlayHit }
+  }
 
   var visited = Buf<Bool>.withCapacity(total)
   for (_ in 0u64 until total) {
@@ -176,10 +184,12 @@ private fun arenaHitTestImpl(arena: &UiArena, x: F32, y: F32, requireInteractive
     stack.truncate(stack.len - 1u64)
     if (current.node.toU64() < total) {
       val node = arena.nodes[current.node.toU64()]
-      val step = visitNode(node, current, requireInteractive)
-      if (step.hit) { hit = current.node }
-      if (step.descend) {
-        pushUnvisitedChildren(arena, node.firstChild, step.child, visited, children, stack)
+      if (!skipOverlays || (node.flags & NODE_FLAG_OVERLAY) == 0u32) {
+        val step = visitNode(node, current, requireInteractive)
+        if (step.hit) { hit = current.node }
+        if (step.descend) {
+          pushUnvisitedChildren(arena, node.firstChild, step.child, visited, children, stack)
+        }
       }
     }
     remaining = remaining - 1u64
@@ -187,7 +197,10 @@ private fun arenaHitTestImpl(arena: &UiArena, x: F32, y: F32, requireInteractive
   hit
 }
 
-fun arenaHitTest(arena: &UiArena, x: F32, y: F32): U32 = arenaHitTestImpl(arena, x, y, false)
+fun arenaHitTest(arena: &UiArena, x: F32, y: F32): U32 = arenaHitTestImpl(arena, x, y, false, false)
 
 fun arenaHitTestInteractive(arena: &UiArena, x: F32, y: F32): U32 =
-  arenaHitTestImpl(arena, x, y, true)
+  arenaHitTestImpl(arena, x, y, true, false)
+
+fun arenaHitTestBaseInteractive(arena: &UiArena, x: F32, y: F32): U32 =
+  arenaHitTestImpl(arena, x, y, true, true)

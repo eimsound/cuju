@@ -326,6 +326,17 @@ private fun stepChromeUnderModal(
     val closeButton = headlessClickable("chrome.close", Rect(754.0f32, 0.0f32, 46.0f32, 32.0f32))
     endWindowChrome()
     beginOverlay()
+    {
+      val _ = pushArenaNode(
+        98u64,
+        NodeKind.Box,
+        NODE_FLAG_VISIBLE | NODE_FLAG_INTERACTIVE,
+        98u64,
+        0u64,
+        Rect(0.0f32, 0.0f32, 800.0f32, 300.0f32),
+        NODE_NONE
+      )
+    }
     val modalBounds = if (wideModal) {
       Rect(0.0f32, 0.0f32, 800.0f32, 300.0f32)
     } else {
@@ -375,6 +386,92 @@ private fun verifyChromeHoverUnderModal(): U32 {
   0u32
 }
 
+private fun verifyDisabledToEnabledTransition(): U32 {
+  var runtime = uiRuntimeNew(400u32, 120u32, 1.0f32, ThemeMode.Light)
+  var buttonId = 0u64
+  var clicked = false
+  var scene = Bytes()
+  var paint = Bytes()
+  var commands = Bytes()
+  var a11y = Bytes()
+
+  // Frame 0: centered button starts disabled (final bounds shifted right into center of 400px).
+  {
+    val _ = uiStepFast(
+      runtime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      row(Style(id = "de.slot", width = 400.0f32, height = 40.0f32, justify = Justify.Center)) {
+        val bounds = allocRect(80.0f32, 32.0f32)
+        val click = headlessClickable("de.btn", bounds, true)
+        buttonId = click.nodeId
+        recordChildMeta(lastArenaIndex(), primitiveSpanEmpty())
+      }
+    }
+  }
+  val buttonIndex = arenaFindByNodeId(runtime.prevArena, buttonId)
+  if (buttonIndex == NODE_NONE) { return 1u32 }
+  val finalBounds = rectFromBits(runtime.prevArena.nodes[buttonIndex.toU64()].boundsBits)
+  if (finalBounds.x < 100.0f32) { return 2u32 }
+
+  // Frame 1: button becomes enabled on the same frame as PointerDown at its final centered rect.
+  var down = Bytes()
+  val centerX = finalBounds.x + finalBounds.width * 0.5f32
+  val centerY = finalBounds.y + finalBounds.height * 0.5f32
+  encodeInputEvent(down, InputEvent.PointerMove(centerX, centerY, 0u32))
+  encodeInputEvent(
+    down,
+    InputEvent.PointerDown(centerX, centerY, PointerButton.Primary, 1u32, 0u32)
+  )
+  {
+    val _ = uiStepFast(
+      runtime,
+      down,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      row(Style(id = "de.slot", width = 400.0f32, height = 40.0f32, justify = Justify.Center)) {
+        val bounds = allocRect(80.0f32, 32.0f32)
+        val click = headlessClickable("de.btn", bounds, false)
+        recordChildMeta(lastArenaIndex(), primitiveSpanEmpty())
+        if (!click.pressed) { clicked = false }
+      }
+    }
+  }
+
+  // Frame 2: PointerUp fires click cleanly.
+  var up = Bytes()
+  encodeInputEvent(up, InputEvent.PointerUp(centerX, centerY, PointerButton.Primary, 0u32))
+  {
+    val _ = uiStepFast(
+      runtime,
+      up,
+      RenderMode.GpuScene.discriminant,
+      scene,
+      paint,
+      commands,
+      a11y
+    ) {
+      row(Style(id = "de.slot", width = 400.0f32, height = 40.0f32, justify = Justify.Center)) {
+        val bounds = allocRect(80.0f32, 32.0f32)
+        val click = headlessClickable("de.btn", bounds, false)
+        recordChildMeta(lastArenaIndex(), primitiveSpanEmpty())
+        clicked = click.clicked
+      }
+    }
+  }
+  if (!clicked) { return 3u32 }
+  0u32
+}
+
 internal fun hlSmokeCenteredHover(): U32 {
   val gpuResult = verifyCenteredTabsForMode(RenderMode.GpuScene.discriminant)
   if (gpuResult != 0u32) { return 450u32 + gpuResult }
@@ -382,5 +479,7 @@ internal fun hlSmokeCenteredHover(): U32 {
   if (paintSinkResult != 0u32) { return 470u32 + paintSinkResult }
   val chromeResult = verifyChromeHoverUnderModal()
   if (chromeResult != 0u32) { return 490u32 + chromeResult }
+  val transitionResult = verifyDisabledToEnabledTransition()
+  if (transitionResult != 0u32) { return 500u32 + transitionResult }
   1u32
 }
