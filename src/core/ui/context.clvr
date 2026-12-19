@@ -182,13 +182,27 @@ impl Ui {
   fun isHovered(&this, nodeId: U64): Bool = this.st.hoveredId == nodeId
 
   /// Whether the pointer currently targets `nodeId`. Uses the previous frame's authoritative
-  /// hit-test (`hoveredId`) whenever `nodeId` already existed in `previousArena`, so provisional
-  /// pre-arrange bounds inside centered/aligned/RTL/transformed containers cannot falsely match.
-  /// Falls back to `rectContains(bounds, ...)` only on a node's mount frame (`!hasPrevNode`).
+  /// hit-test (`hoveredId`) whenever `nodeId` was an enabled interactive candidate in
+  /// `previousArena`, so provisional pre-arrange bounds inside centered/aligned/RTL/transformed
+  /// containers cannot falsely match. Falls back to `rectContains(..., pointerX, pointerY)` only
+  /// when `nodeId` was not yet eligible in `previousArena` (mount frame or `disabled -> enabled`
+  /// transition, using its previous final bounds when available).
   fun isPointerOver(&this, nodeId: U64, bounds: Rect): Bool {
     if (this.input.pointerLeave || this.input.pointerCancel) { return false }
     if (this.st.hoveredId == nodeId) { return true }
-    if (hasPrevNode(nodeId)) { return false }
+    val previousIndex = arenaFindByNodeId(this.previousArena, nodeId)
+    if (previousIndex != NODE_NONE && previousIndex.toU64() < this.previousArena.nodes.len) {
+      val previousNode = this.previousArena.nodes[previousIndex.toU64()]
+      val wasHitCandidate =
+        (previousNode.flags & NODE_FLAG_INTERACTIVE) != 0u32 &&
+        (previousNode.flags & NODE_FLAG_DISABLED) == 0u32
+      if (wasHitCandidate) { return false }
+      return rectContains(
+        rectFromBits(previousNode.boundsBits),
+        this.st.pointerX,
+        this.st.pointerY
+      )
+    }
     rectContains(bounds, this.st.pointerX, this.st.pointerY)
   }
 

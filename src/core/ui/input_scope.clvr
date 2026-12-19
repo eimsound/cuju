@@ -271,12 +271,22 @@ impl Ui {
     val covered =
       modal != NODE_NONE && hit != NODE_NONE && isInFrontOfModal(this.previousArena, modal, hit)
     val pointerHidden = this.wholeInput[0u64].pointerLeave || this.wholeInput[0u64].pointerCancel
-    val chromeHoveredId =
+    val chromeHit =
       if (
         !covered && !pointerHidden && hit != NODE_NONE &&
-          hit.toU64() < this.previousArena.nodes.len
+          hit.toU64() < this.previousArena.nodes.len &&
+          (this.previousArena.nodes[hit.toU64()].flags & NODE_FLAG_OVERLAY) != 0u32
       ) {
-        this.previousArena.nodes[hit.toU64()].nodeId
+        arenaHitTestBaseInteractive(this.previousArena, window.pointer.x, window.pointer.y)
+      } else {
+        hit
+      }
+    val chromeHoveredId =
+      if (
+        !covered && !pointerHidden && chromeHit != NODE_NONE &&
+          chromeHit.toU64() < this.previousArena.nodes.len
+      ) {
+        this.previousArena.nodes[chromeHit.toU64()].nodeId
       } else {
         0u64
       }
