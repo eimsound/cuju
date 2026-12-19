@@ -10,7 +10,7 @@
 #   fmt      clever fmt --check on every tracked .clvr file
 #   check    clever check, one file per process, on .clvr files under src tests examples native
 #            (cuju-i18n needs a sibling clever-i18n and web/tests/a11y_app.clvr needs a staged
-#            package, so both are left to the opt-in external job in docs/release-verification.md)
+#            package, so both are left to the opt-in external job in .agents/docs/release-verification.md)
 #   smoke    scripts/smoke.sh (every smoke must exit 0 and print exactly 1)
 #   deps     dependency guard over the workspace and the cuju-host-bridge manifest
 #   clippy   cargo clippy --locked, workspace, all targets, -D warnings

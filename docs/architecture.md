@@ -125,7 +125,7 @@ Retained updates fall back in three tiers. If a subtree's inputs are unchanged, 
 | Android | `cuju-android` (SurfaceView, Vulkan) | Experimental |
 | iOS | `cuju-ios` (UIKit, Metal, Core Text) | Experimental |
 
-Status follows [`docs/release-verification.md`](release-verification.md), which lists the evidence for each label as of `d45ac77`. The four experimental shells were developed on separate branches and merged into `main` on 2026-12-16. On Linux, only their OS-independent unit tests run. The real-device procedure for them is in [`platform-testing.md`](platform-testing.md).
+Status follows [`.agents/docs/release-verification.md`](../.agents/docs/release-verification.md), which lists the evidence for each label as of `d45ac77`. The four experimental shells were developed on separate branches and merged into `main` on 2026-12-16. On Linux, only their OS-independent unit tests run. The real-device procedure for them is in [`platform-testing.md`](platform-testing.md).
 
 ## 8. Building and testing
 
@@ -145,7 +145,7 @@ Practical notes:
 
 - Wayland and headless-surface tests print `SKIPPED` and pass when the environment is missing. In a direct `cargo test` run, set `CUJU_REQUIRE_WAYLAND=1 CUJU_REQUIRE_HEADLESS_SURFACE=1` to make them fail instead. With `CUJU_VERIFY_STRICT=1`, `scripts/verify.sh` exports both inside its `test` step, together with `CUJU_REQUIRE_HOT_RELOAD=1` for the CLI end-to-end hot-reload step, which needs the external `clever-hot-reload`. Its `prereqs` step requires `WAYLAND_DISPLAY` and `dbus-daemon`, and its `test` step fails on any skip notice, the D-Bus ones included. Nothing needs to be exported by hand for this.
 - Files that import `cuju` pull in many transitive `law`s. Do not run a bare `clever test <file>` on them: by default each law runs 100 rounds in the interpreter, which can take hours. Use `--law "<name>"` or `--n 1`, and always add a `timeout`.
-- `scripts/verify.sh` runs the Linux core checks (format, check, smokes, dependency guard, clippy, bridge tests, workspace tests, Web). It needs no sibling repository. `.github/workflows/ci.yml` runs the same steps. Opt-in checks are in [`CONTRIBUTING.md`](../CONTRIBUTING.md), and the release checklist is in [`release-verification.md`](release-verification.md#7-current-release-checklist) §7.
+- `scripts/verify.sh` runs the Linux core checks (format, check, smokes, dependency guard, clippy, bridge tests, workspace tests, Web). It needs no sibling repository. `.github/workflows/ci.yml` runs the same steps. Opt-in checks are in [`CONTRIBUTING.md`](../CONTRIBUTING.md), and the release checklist is in [`release-verification.md`](../.agents/docs/release-verification.md#7-current-release-checklist) §7.
 
 ## 9. Design history
 
@@ -155,4 +155,4 @@ The `.agents/docs/` folder keeps the design record from the first implementation
 - [`ROADMAP.md`](../.agents/docs/ROADMAP.md) holds the principles, non-goals, phase plan and ADR-001 to ADR-014 (why no `winit`/`wgpu`, the FFI rules, the dual presentation path, the retained-update tiers, the i18n split and others).
 - [`PLAN-PHASE0-1.md`](../.agents/docs/PLAN-PHASE0-1.md) and [`STATUS.md`](../.agents/docs/STATUS.md) are the historical task plan and ledger, with review findings and commit hashes.
 
-[`docs/axiomatic-design.md`](axiomatic-design.md) records the functional requirements, constraints and layer boundaries that code review checks against.
+[`.agents/docs/axiomatic-design.md`](../.agents/docs/axiomatic-design.md) records the functional requirements, constraints and layer boundaries that code review checks against.

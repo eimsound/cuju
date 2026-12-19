@@ -20,7 +20,7 @@ Cuju has not been released: there are no tags, version numbers or packages. Ever
 
 - `cuju dev` without a hot-reload flag uses hot reload when it finds `clever-hot-reload` and otherwise prints a notice and runs the app directly. It looks in `CUJU_HOT_RELOAD_BIN`, then `../clever-hot-reload/build/clever-hot-reload` next to the Cuju checkout, then `PATH`.
 - `cuju doctor` tags a missing optional component `[OPT]` instead of `[WARN]`, with the workflow that needs it.
-- `docs/release-distribution.md` and `docs/release-verification.md` are marked as dated assessments; the latter ends with a current release checklist for maintainers.
+- `.agents/docs/release-distribution.md` and `.agents/docs/release-verification.md` are marked as dated assessments; the latter ends with a current release checklist for maintainers.
 
 ### Fixed
 

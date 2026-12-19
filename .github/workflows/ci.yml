@@ -1,4 +1,4 @@
-# Linux core verification (docs/release-verification.md P2 + P3 core job).
+# Linux core verification (.agents/docs/release-verification.md P2 + P3 core job).
 # A clean clone with no sibling repositories, no Wayland session and no GPU: live Wayland and
 # VK_EXT_headless_surface tests, and the CLI end-to-end hot reload step (no clever-hot-reload),
 # skip with a notice that the test step counts and reports. The zero-skip strict run

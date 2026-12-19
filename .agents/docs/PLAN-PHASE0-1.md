@@ -22,7 +22,7 @@
 > | `core/ui.clvr` | `src/core/ui/` |
 > | `core/controls.clvr` | `src/basic/`（一个控件一个文件） |
 > | `examples/gallery/main.clvr` | `examples/gallery/src/main.clvr`（自测入口 `src/gallery_smoke.clvr`） |
-> | `tools/verify_all.sh` | 已删除（`122ff40`）；验证命令见 `docs/release-verification.md` |
+> | `tools/verify_all.sh` | 已删除（`122ff40`）；验证命令见 `.agents/docs/release-verification.md` |
 
 本计划将 **Phase 0（地基与双呈现接缝）** 与 **Phase 1（Linux Wayland + 原生 Vulkan，零 `winit`/零 `wgpu`/零 X11）** 拆解为 **10 个高内聚、文件所有权严格隔离的任务包（`T00`–`T09`）**，以便按 Wave 并行开发并由独立审查验收。
 

@@ -1,6 +1,6 @@
 # Cuju 开发进度台账（STATUS）
 
-> **历史台账。** 本文记录 2026-12-06 至 2026-12-07 按 [ROADMAP.md](ROADMAP.md) 实施 Phase 0–6 时的任务拆解、审查结论与提交快照，保留作设计与验证的出处证据，不再作为待办清单维护。当前代码结构见 [docs/architecture.md](../../docs/architecture.md)，当前各平台的验证结论见 [docs/release-verification.md](../../docs/release-verification.md)。
+> **历史台账。** 本文记录 2026-12-06 至 2026-12-07 按 [ROADMAP.md](ROADMAP.md) 实施 Phase 0–6 时的任务拆解、审查结论与提交快照，保留作设计与验证的出处证据，不再作为待办清单维护。当前代码结构见 [docs/architecture.md](../../docs/architecture.md)，当前各平台的验证结论见 [release-verification.md](release-verification.md)。
 >
 > 当时的执行流程：每个任务拆成独立的开发（Dev）与审查（Review）两轮，最多循环 **3 轮**；审查给出 `MUST_FIX` / `NIT` 清单，未通过则开新一轮修复，第 3 轮仍未通过即暂停上报。下文表格与日志中的「轮次」「Review 结论」即指这一流程；日志里「」括起的英文短语是当时各轮任务的标题，保留以说明每轮修了什么。日志中出现的 `core/*.clvr`、`examples/gallery/main.clvr` 等是 `T10` 迁移到 `src/` 目录模块布局之前的旧路径，对应关系见 [PLAN-PHASE0-1.md](PLAN-PHASE0-1.md) 开头的路径对照表。
 
@@ -8,8 +8,8 @@
 
 - 路线图 Phase 0–6 的全部任务均已完成；本台账之后的开发（大量控件、文本、无障碍、Effect、桌面集成与性能工作）直接在 `main` 上以合并提交推进，没有再回写本台账。
 - **平台分支已合入 `main`**：Phase 2/3 的四个平台壳最初按 `ADR-010` 只提交在 `platform/macos`（`1295221`）、`platform/windows`（`e03d2f4`）、`platform/android`（`6257d9e`）、`platform/ios`（`3d526df`）独立分支上。2026-12-16 它们被移植并现代化到 `main`：Windows `e87d13d`（合并 `36855fa`）、macOS `4ef6fcc`（合并 `bf5e030`）、Android `5389a1d`（合并 `6508003`）、iOS `a3f30d6`。原分支提交不是 `main` 的祖先，这些 `platform/*` 分支也不再是开发位置；下文 §4、§5、§7 中的「目标分支」一列仅记录当时的提交位置。
-- 合入 `main` 并不等于完成真机验证：截至 [docs/release-verification.md](../../docs/release-verification.md)（`d45ac77`），Linux（Wayland + Vulkan）与 Web（DOM）标为 Supported，Windows、macOS、Android、iOS 标为 Experimental。
-- 下文提到的 `tools/verify_all.sh` 已在 `122ff40` 删除；现行验证入口是 `scripts/verify.sh`，见 [CONTRIBUTING.md](../../CONTRIBUTING.md) 与 [docs/release-verification.md](../../docs/release-verification.md) §7 的发布清单。
+- 合入 `main` 并不等于完成真机验证：截至 [release-verification.md](release-verification.md)（`d45ac77`），Linux（Wayland + Vulkan）与 Web（DOM）标为 Supported，Windows、macOS、Android、iOS 标为 Experimental。
+- 下文提到的 `tools/verify_all.sh` 已在 `122ff40` 删除；现行验证入口是 `scripts/verify.sh`，见 [CONTRIBUTING.md](../../CONTRIBUTING.md) 与 [release-verification.md](release-verification.md) §7 的发布清单。
 
 ## 1. Phase 0 & Phase 1 任务清单（Linux Wayland + 原生 Vulkan，零 winit/wgpu/X11）
 

@@ -218,7 +218,7 @@ Outside the workspace: `native/cuju-host-bridge`, a `#![no_std]` static library 
   It also covers the architecture overview, the directory layout, light and dark themes and common commands. None of it is needed for the quickstart.
 - [docs/platform-testing.md](docs/platform-testing.md): how each platform is tested.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
-- [docs/release-distribution.md](docs/release-distribution.md) and [docs/release-verification.md](docs/release-verification.md) are dated maintainer assessments (the latter ends with the maintainers' current release checklist), and [docs/axiomatic-design.md](docs/axiomatic-design.md) holds the design rules that code review applies. None of them is setup instructions.
+- [.agents/docs/release-distribution.md](.agents/docs/release-distribution.md) and [.agents/docs/release-verification.md](.agents/docs/release-verification.md) are dated maintainer assessments (the latter ends with the maintainers' current release checklist), and [.agents/docs/axiomatic-design.md](.agents/docs/axiomatic-design.md) holds the design rules that code review applies. None of them is setup instructions.
 
 ## License
 

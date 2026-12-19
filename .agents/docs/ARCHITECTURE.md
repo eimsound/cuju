@@ -347,7 +347,7 @@ export fun cuju_step(
 
 Cuju 对 GUI 层的形式化验证与测试采用明确分层策略：
 
-> 现状：下表是 Phase 0–1 制定的门禁设计。证明表一列的模块名沿用当时的扁平文件名（如 `text_edit`、`controls`，现分别位于 `src/core/text/edit/` 与 `src/basic/`）。Phase 1 的 `tools/verify_all.sh` 已在 `122ff40` 删除；现行的 Linux 核心门禁是 `scripts/verify.sh`（CI 工作流 `.github/workflows/ci.yml` 运行同样的步骤），用法见 [CONTRIBUTING.md](../../CONTRIBUTING.md)，发布清单见 [docs/release-verification.md](../../docs/release-verification.md) §7；该文 §1–§6 是 `d45ac77` 的历史结论。对传递导入大量 `law` 的文件，不要直接运行不带范围的 `clever test <file>`，应使用 `--law "<test 名>"` 或 `--n 1` 并加超时。
+> 现状：下表是 Phase 0–1 制定的门禁设计。证明表一列的模块名沿用当时的扁平文件名（如 `text_edit`、`controls`，现分别位于 `src/core/text/edit/` 与 `src/basic/`）。Phase 1 的 `tools/verify_all.sh` 已在 `122ff40` 删除；现行的 Linux 核心门禁是 `scripts/verify.sh`（CI 工作流 `.github/workflows/ci.yml` 运行同样的步骤），用法见 [CONTRIBUTING.md](../../CONTRIBUTING.md)，发布清单见 [release-verification.md](release-verification.md) §7；该文 §1–§6 是 `d45ac77` 的历史结论。对传递导入大量 `law` 的文件，不要直接运行不带范围的 `clever test <file>`，应使用 `--law "<test 名>"` 或 `--n 1` 并加超时。
 
 - **整数与结构不变量 → `clever prove` + `requires`/`ensures` + `@noabort`**（替代底层防御性边界单测）：覆盖 Arena 索引安全与遍历终止、`PaintSink` 括号平衡（`BeginNode`/`EndNode`、`PushClip`/`PopClip` 等）、Shelf 图集分配不重叠且不越界、脏区合并覆盖全部变更矩形、UTF-8 光标单调性、控件交互状态机合法转移等；
 - **含大量 `F32` 的布局与保留树 → 不硬写高成本浮点 Lean 证明**，改为「整数/定点核心不变量证明 + `clever test` 随机性质测试 + `stepNaive == stepFast` 差分等价测试 + 少量黄金布局样例 + `SoftwareRenderer` vs `cuju-vulkan` 像素比对」。
