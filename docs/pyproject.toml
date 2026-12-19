@@ -1,0 +1,12 @@
+[project]
+name = "cuju-docs"
+version = "0.0.0"
+description = "Documentation site build tooling for Cuju."
+requires-python = ">=3.13"
+dependencies = [
+    "zensical==0.1.6",
+]
+
+[tool.uv]
+package = false
+exclude-newer = "7 days"

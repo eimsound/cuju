@@ -40,8 +40,8 @@ license = "MIT"
 # checkout, so the crates cannot be built from a registry package.
 publish = false
 
-# Build profiles. The measurements behind them are in docs/native-build.zh-CN.md
-# ("构建 profile 与构建速度").
+# Build profiles. The measurements behind them are in docs/native-build.md
+# ("Build profiles and build speed"; Chinese: docs/zh/native-build.md).
 #
 # Dev: line tables keep file:line in panics and backtraces (workspace and dependencies) while
 # halving the dev `libcuju_host.a` (685 MB -> 353 MB), which every `cuju dev` / `cuju build`
@@ -54,7 +54,7 @@ debug = "line-tables-only"
 # for every crate except the short list below, which are shown to be off every per-frame,
 # per-input-event, text, image-decode and engine path. Listing cold crates (instead of hot ones on
 # top of an `"s"` default) means a crate nobody thought of stays fast: an omission only costs some
-# bytes. The measurements are in docs/native-build.zh-CN.md ("构建 profile 与构建速度").
+# bytes. The measurements are in docs/native-build.md ("Build profiles and build speed").
 #
 # Thin LTO optimises and generates the code of every module at the opt-level of the crate that
 # produces the artifact (`cuju-host` for the `.a` / `.so`, here 3); the `"s"` of a listed crate

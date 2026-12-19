@@ -4,7 +4,7 @@ Cuju is a UI framework whose declarative, retained UI core is written in [Clever
 
 **Status: public source preview.** There is no release, no package on crates.io or npm, and no API stability: anything can change between commits. You build Cuju from this source tree and your apps depend on it by path.
 
-[中文快速上手](#中文快速上手) · [Quickstart](#quickstart) · [Architecture](docs/architecture.md) · [Platform testing](docs/platform-testing.md) · [Contributing](CONTRIBUTING.md)
+[中文快速上手](#中文快速上手) · [Quickstart](#quickstart) · [Documentation](https://eimsound.github.io/cuju/) · [Architecture](docs/architecture.md) · [Platform testing](docs/platform-testing.md) · [Contributing](CONTRIBUTING.md)
 
 ## Platforms
 
@@ -74,7 +74,7 @@ export PATH="$CUJU_ROOT/native/target/release:$PATH"
 cuju --version
 ```
 
-The first build takes a while. Keep the two commands separate: `-p cuju-host` alone keeps the example app out of the host library (explained, in Chinese, in [构建 profile 与构建速度](docs/native-build.zh-CN.md#构建-profile-与构建速度)). The second command produces both `libcuju_host.a` (linked into executables) and `libcuju_host.so` (used by hot reload) in `native/target/release`. The CLI finds them next to its own binary or under the checkout's `native/target`.
+The first build takes a while. Keep the two commands separate: `-p cuju-host` alone keeps the example app out of the host library (explained in [Build profiles and build speed](docs/native-build.md#build-profiles-and-build-speed)). The second command produces both `libcuju_host.a` (linked into executables) and `libcuju_host.so` (used by hot reload) in `native/target/release`. The CLI finds them next to its own binary or under the checkout's `native/target`.
 
 The `export` lines of steps 2 to 4 last only for the current shell. In a new shell, run them again from the checkout root:
 
@@ -208,15 +208,25 @@ Outside the workspace: `native/cuju-host-bridge`, a `#![no_std]` static library 
 - The crates are not published. Their build scripts read files elsewhere in the checkout (shaders, `clever-toolchain`, the example app), so they build only inside a full source tree.
 - Apps depend on a checkout by path; there is no package registry.
 
-## More documentation
+## Documentation
 
-- [docs/architecture.md](docs/architecture.md): how the engine, protocol, renderers and platforms fit together.
-- [docs/native-build.zh-CN.md](docs/native-build.zh-CN.md) (Chinese only): the Chinese reference that used to be this README, including its two build sections:
-  - [原生构建策略：单二进制优先](docs/native-build.zh-CN.md#原生构建策略单二进制优先): how `cuju build` on Linux links one self-contained executable, and the hot-reload exception. The other platforms' packages still use the dynamic host library and are experimental.
-  - [构建 profile 与构建速度](docs/native-build.zh-CN.md#构建-profile-与构建速度): the release-profile choices and the build-time and size measurements behind them. These are historical figures from one maintainer machine, not re-measured for this preview.
+The bilingual user documentation site is published at <https://eimsound.github.io/cuju/> (English source in [docs/index.md](docs/index.md), Simplified Chinese source in [docs/zh/index.md](docs/zh/index.md)).
 
-  It also covers the architecture overview, the directory layout, light and dark themes and common commands. None of it is needed for the quickstart.
-- [docs/platform-testing.md](docs/platform-testing.md): how each platform is tested.
+To build the static site locally into `site/` (requires [uv](https://docs.astral.sh/uv/)):
+
+```sh
+bash scripts/build-docs.sh
+```
+
+See [scripts/build-docs.sh](./scripts/build-docs.sh) for the Zensical build invocations.
+
+Key pages and repository documents:
+
+- [docs/quickstart.md](docs/quickstart.md) ([中文](docs/zh/quickstart.md)): toolchain setup, `cuju new`, running examples and smokes, and the Web target.
+- [docs/widgets-and-layout.md](docs/widgets-and-layout.md) ([中文](docs/zh/widgets-and-layout.md)): `impl Ui`, core `cuju.basic` widgets, layout containers, `SlotTable` state, focus, accessibility, `cuju.i18n`, and memoization.
+- [docs/architecture.md](docs/architecture.md) ([中文](docs/zh/architecture.md)): how the engine, protocol, renderers, and platforms fit together.
+- [docs/native-build.md](docs/native-build.md) ([中文](docs/zh/native-build.md)): native host architecture, single-binary Linux linking ([Native build strategy: single binary first](docs/native-build.md#native-build-strategy-single-binary-first)), light and dark themes, common commands, and the historical release/dev profile measurements ([Build profiles and build speed](docs/native-build.md#build-profiles-and-build-speed)).
+- [docs/platform-testing.md](docs/platform-testing.md) ([中文](docs/zh/platform-testing.md)): real-device test procedure for Windows, macOS, Android, and iOS.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 - [.agents/docs/release-distribution.md](.agents/docs/release-distribution.md) and [.agents/docs/release-verification.md](.agents/docs/release-verification.md) are dated maintainer assessments (the latter ends with the maintainers' current release checklist), and [.agents/docs/axiomatic-design.md](.agents/docs/axiomatic-design.md) holds the design rules that code review applies. None of them is setup instructions.
 
@@ -321,11 +331,11 @@ export PATH="$CUJU_ROOT/native/target/release:$PATH"
 - **国际化**：新应用的 `cuju.toml` 默认 `[i18n] enabled = false`。启用后每次 `cuju build` / `dev` / `test` 都会运行 `clever-i18n` 生成器。CLI 依次查找：`[i18n].generator` 或 `CUJU_I18N_BIN`；然后递归遍历应用 `clever.toml` 的路径依赖，经由 `cuju.i18n` 依赖找到 `clever-i18n` 仓库，使用其中预构建的二进制，或从源码构建到 `~/.cache/cuju/tools`；最后是 `PATH`。`cuju-i18n/` 包依赖放在 Cuju 仓库旁边的 `clever-i18n` 仓库（`../clever-i18n`）。`clever-i18n` 是独立项目，不属于本次预览。
 - **Fluent 设计系统与图标**：`cuju.fluent` 与 `cuju.icons.fluent` 是独立的 Clever 包，不在本仓库，也不属于本次预览。浏览器 E2E 的 `fluent` 套件需要它们：它构建 Cuju 仓库旁边 `cuju-fluent` 仓库（`../cuju-fluent`）中的 `examples/fluent_gallery`，或 `CUJU_FLUENT_GALLERY_DIR` 指定的目录，所以上面的命令跳过了它。
 
-原 README 的中文参考内容已移到 [docs/native-build.zh-CN.md](docs/native-build.zh-CN.md)（目前只有中文），快速上手不需要其中任何内容。其中两节构建说明：
+中英双语文档站发布在 <https://eimsound.github.io/cuju/zh/>（英文源见 [docs/index.md](docs/index.md)，简体中文源见 [docs/zh/index.md](docs/zh/index.md)）；本地可通过 [scripts/build-docs.sh](./scripts/build-docs.sh) 构建静态站点（需要安装 [uv](https://docs.astral.sh/uv/)）。原生构建参考已整理为双语页面 [docs/zh/native-build.md](docs/zh/native-build.md)（英文见 [docs/native-build.md](docs/native-build.md)），快速上手不需要其中任何内容。其中两节构建说明：
 
-- [原生构建策略：单二进制优先](docs/native-build.zh-CN.md#原生构建策略单二进制优先)：Linux 上 `cuju build` 如何链接成单个自包含可执行文件，以及热重载例外；其他平台的包仍使用动态宿主库，且为实验性。
-- [构建 profile 与构建速度](docs/native-build.zh-CN.md#构建-profile-与构建速度)：release profile 的取舍及其构建时间与体积测量；这些是维护者在一台机器上记录的历史数据，本次预览未重新测量。
+- [原生构建策略：单二进制优先](docs/zh/native-build.md#原生构建策略单二进制优先)：Linux 上 `cuju build` 如何链接成单个自包含可执行文件，以及热重载例外；其他平台的包仍使用动态宿主库，且为实验性。
+- [构建 profile 与构建速度](docs/zh/native-build.md#构建-profile-与构建速度)：release profile 的取舍及其构建时间与体积测量；这些是维护者在一台机器上记录的历史数据，本次预览未重新测量。
 
-该文档还包括架构概览、目录结构、明暗主题与常用命令。架构见 [docs/architecture.md](docs/architecture.md)。
+该文档还包括架构概览、目录结构、明暗主题与常用命令。架构见 [docs/zh/architecture.md](docs/zh/architecture.md)。
 
 许可：Cuju 自身代码采用 MIT 许可（[LICENSE](LICENSE)），第三方材料保留各自的许可。`shaders/wgsl/` 中源自 Fuju 的 WGSL 着色器、由其生成的着色器代码、CPU 参考渲染器中对其函数的 Clever 翻译，以及渲染器/平台 crate 和核心 Clever 模块中自 Fuju 移植的 Rust 与 Clever 函数（包括即使不包含 GPU 着色器也可能编译进应用的 `src/core/layout/relative.clvr` 与 `src/core/text/edit/{document_edit,line_bytes}.clvr`）仍采用 Apache License 2.0（见 [NOTICE](NOTICE)）。[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 列出了这些以及本仓库中的其他第三方材料（如 Wayland 协议描述、Unicode 字符数据、WinUI 设计值）及其许可，还有编译进用 Cuju 构建的二进制的第三方代码（如 Rust crate、Rust 标准库、生成的 Wayland 协议代码、Clever 标准库与运行时）。

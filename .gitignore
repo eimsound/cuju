@@ -15,3 +15,10 @@ out/
 *.ppm
 *.tmp
 *.bak
+
+# Documentation site build artifacts
+/site/
+docs/.venv/
+docs/.cache/
+docs/site/
+docs/uv.lock
