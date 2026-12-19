@@ -360,8 +360,9 @@ private fun textFieldPaintContent(
   if (focused && textEditHasSelection(edit)) {
     textFieldPaintSelection(ui, palette, bounds, originX, edit, password, face)
   }
+  val hasPreedit = focused && !password && preeditText.len > 0u64
   val displayText = if (edit.text.len == 0u64) {
-    placeholder.share()
+    if (hasPreedit) { "" } else { placeholder.share() }
   } else if (password) {
     ctrlMaskPassword(edit.text)
   } else {

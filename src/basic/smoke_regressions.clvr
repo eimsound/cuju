@@ -2014,5 +2014,176 @@ internal fun ctrlCheckTextFieldImeAndPasswordSafety(): U32 {
     }
   }
   if (!passwordA11yValid) { return 189u32 }
+
+  // Empty textField with placeholder must hide placeholder while IME preedit is active
+  var emptyFastRuntime = uiRuntimeNew(400u32, 200u32, 1.0f32, ThemeMode.Light)
+  var emptyNaiveRuntime = uiRuntimeNew(400u32, 200u32, 1.0f32, ThemeMode.Light)
+  var emptyFieldId = 0u64
+  {
+    val _ = uiStepFast(
+      emptyFastRuntime,
+      Bytes(),
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(pad = 12.0f32)) {
+        emptyFieldId = childId("tf_ime_placeholder")
+        val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        emptyNaiveRuntime,
+        Bytes(),
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(pad = 12.0f32)) {
+          val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+        }
+      }
+    }
+  }
+  if (
+    emptyFastRuntime.prevScene.monoSprites.len != 3u64 ||
+      emptyFastRuntime.prevScene.underlines.len != 0u64 ||
+      (bitsToF32(emptyFastRuntime.prevScene.monoSprites[0u64].sourceX) - 65.0f32).abs() > 0.5f32 ||
+      !scenesPrimitivesEq(emptyFastRuntime.prevScene, emptyNaiveRuntime.prevScene)
+  ) {
+    return 190u32
+  }
+
+  var emptyPreeditEvents = Bytes()
+  encodeInputEvent(
+    emptyPreeditEvents,
+    InputEvent.A11yAction(emptyFieldId, A11yAction.Focus, Bytes())
+  )
+  encodeInputEvent(emptyPreeditEvents, InputEvent.ImePreedit(0u32, 2u32, b"xy"))
+  {
+    val _ = uiStepFast(
+      emptyFastRuntime,
+      emptyPreeditEvents,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(pad = 12.0f32)) {
+        val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        emptyNaiveRuntime,
+        emptyPreeditEvents,
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(pad = 12.0f32)) {
+          val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+        }
+      }
+    }
+  }
+  if (
+    emptyFastRuntime.prevScene.underlines.len != 1u64 ||
+      emptyFastRuntime.prevScene.monoSprites.len != 2u64 ||
+      (bitsToF32(emptyFastRuntime.prevScene.monoSprites[0u64].sourceX) - 120.0f32).abs() > 0.5f32 ||
+      (bitsToF32(emptyFastRuntime.prevScene.monoSprites[1u64].sourceX) - 121.0f32).abs() > 0.5f32 ||
+      !scenesPrimitivesEq(emptyFastRuntime.prevScene, emptyNaiveRuntime.prevScene)
+  ) {
+    return 191u32
+  }
+
+  // Idle Tick frame keeps preedit visible and placeholder hidden
+  {
+    val _ = uiStepFast(
+      emptyFastRuntime,
+      tickEvent,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(pad = 12.0f32)) {
+        val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        emptyNaiveRuntime,
+        tickEvent,
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(pad = 12.0f32)) {
+          val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+        }
+      }
+    }
+  }
+  if (
+    emptyFastRuntime.prevScene.underlines.len != 1u64 ||
+      emptyFastRuntime.prevScene.monoSprites.len != 2u64 ||
+      !scenesPrimitivesEq(emptyFastRuntime.prevScene, emptyNaiveRuntime.prevScene)
+  ) {
+    return 192u32
+  }
+
+  // Cancelling IME preedit restores placeholder "ABC" cleanly
+  var emptyCancelEvents = Bytes()
+  encodeInputEvent(emptyCancelEvents, InputEvent.ImePreedit(0u32, 0u32, Bytes()))
+  {
+    val _ = uiStepFast(
+      emptyFastRuntime,
+      emptyCancelEvents,
+      RenderMode.GpuScene.discriminant,
+      fastScene,
+      fastPaint,
+      fastCommands,
+      fastA11y
+    ) {
+      column(Style(pad = 12.0f32)) {
+        val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+      }
+    }
+    {
+      val _ = uiStepNaive(
+        emptyNaiveRuntime,
+        emptyCancelEvents,
+        RenderMode.GpuScene.discriminant,
+        naiveScene,
+        naivePaint,
+        naiveCommands,
+        naiveA11y
+      ) {
+        column(Style(pad = 12.0f32)) {
+          val _ = textField("tf_ime_placeholder", "", placeholder = "ABC", width = 180.0f32)
+        }
+      }
+    }
+  }
+  if (
+    emptyFastRuntime.prevScene.underlines.len != 0u64 ||
+      emptyFastRuntime.prevScene.monoSprites.len != 3u64 ||
+      (bitsToF32(emptyFastRuntime.prevScene.monoSprites[0u64].sourceX) - 65.0f32).abs() > 0.5f32 ||
+      !scenesPrimitivesEq(emptyFastRuntime.prevScene, emptyNaiveRuntime.prevScene)
+  ) {
+    return 193u32
+  }
   0u32
 }
