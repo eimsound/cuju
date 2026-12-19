@@ -54,12 +54,13 @@ private fun currentScope(ui: &Ui): InputScope =
     Point(ui.st.pointerX, ui.st.pointerY),
     ui.st.pointerButtons,
     Point(ui.input.pointerX, ui.input.pointerY),
-    Point(ui.input.scrollX, ui.input.scrollY)
+    Point(ui.input.scrollX, ui.input.scrollY),
+    ui.st.hoveredId
   )
 
-private fun hiddenScope(reach: InputReach, buttons: U32): InputScope {
+private fun hiddenScope(reach: InputReach, buttons: U32, hoveredId: U64): InputScope {
   val away = pointerAway()
-  InputScope(reach, away, buttons, away, away)
+  InputScope(reach, away, buttons, away, away, hoveredId)
 }
 
 internal fun isPointerAway(ui: &Ui): Bool = ui.st.pointerX <= pointerAway().x
@@ -74,7 +75,7 @@ internal fun isWheelAway(ui: &Ui): Bool = ui.input.scrollX <= pointerAway().x
 // The whole window's scope, narrowed to `reach`.
 private fun windowScope(ui: &Ui, reach: InputReach): InputScope =
   if (reach == InputReach.None) {
-    hiddenScope(reach, 0u32)
+    hiddenScope(reach, 0u32, ui.inputScopes[0u64].hoveredId)
   } else {
     ui.inputScopes[0u64].copy(reach = reach)
   }
@@ -94,8 +95,13 @@ internal fun uiInputMark(ui: &Ui): U32 =
   (if (ui.st.scrollConsumed || isWheelAway(ui)) { 0x400u32 } else { 0u32 })
 
 // In place, see `fields.clvr`.
-private fun putPointer(state: &mut UiState, position: Point, buttons: U32) {
-  state = state.copy(pointerX = position.x, pointerY = position.y, pointerButtons = buttons)
+private fun putPointer(state: &mut UiState, position: Point, buttons: U32, hoveredId: U64) {
+  state = state.copy(
+    pointerX = position.x,
+    pointerY = position.y,
+    pointerButtons = buttons,
+    hoveredId = hoveredId
+  )
 }
 
 private fun putPointerMaskState(
@@ -139,7 +145,7 @@ private fun applyScope(ui: &mut Ui, scope: InputScope) {
     uiPut(ui.input, input)
     uiPut(ui.inputReach, scope.reach)
   }
-  putPointer(ui.st, scope.pointer, scope.buttons)
+  putPointer(ui.st, scope.pointer, scope.buttons, scope.hoveredId)
   putEvents(ui.input, scope.event, scope.wheel)
 }
 
@@ -204,7 +210,7 @@ internal fun beginClippedInput(ui: &mut Ui, nodeId: U64, hint: U32) {
   if (isPointerAway(ui)) { return }
   val bounds = lastBounds(ui, nodeId, hint)
   if (!clipShowsPointer(ui, nodeId, bounds)) {
-    applyScope(ui, hiddenScope(ui.inputReach, ui.st.pointerButtons))
+    applyScope(ui, hiddenScope(ui.inputReach, ui.st.pointerButtons, ui.st.hoveredId))
   }
 }
 
@@ -264,9 +270,23 @@ impl Ui {
     val hit = arenaHitTestInteractive(this.previousArena, window.pointer.x, window.pointer.y)
     val covered =
       modal != NODE_NONE && hit != NODE_NONE && isInFrontOfModal(this.previousArena, modal, hit)
+    val pointerHidden = this.wholeInput[0u64].pointerLeave || this.wholeInput[0u64].pointerCancel
+    val chromeHoveredId =
+      if (
+        !covered && !pointerHidden && hit != NODE_NONE &&
+          hit.toU64() < this.previousArena.nodes.len
+      ) {
+        this.previousArena.nodes[hit.toU64()].nodeId
+      } else {
+        0u64
+      }
     applyScope(
       this,
-      if (covered) { hiddenScope(InputReach.Chrome, window.buttons) } else { window }
+      if (covered) {
+      hiddenScope(InputReach.Chrome, window.buttons, 0u64)
+    } else {
+      window.copy(hoveredId = chromeHoveredId)
+    }
     )
   }
 

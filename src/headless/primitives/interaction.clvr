@@ -178,9 +178,8 @@ impl Ui {
     val effectiveRole = a11yRole ?: A11yRole.Button
     val nodeId = childId(id)
     if (tabStop) { registerFocusable(nodeId, disabled) }
-    val pointerInBounds = rectContains(bounds, this.st.pointerX, this.st.pointerY)
     val canceled = this.input.pointerCancel
-    val pointerOver = !disabled && !canceled && (isHovered(nodeId) || pointerInBounds)
+    val pointerOver = !disabled && !canceled && isPointerOver(nodeId, bounds)
     val focused = !disabled && isFocused(nodeId)
     val wasPressed =
       this.st.activeId == nodeId || rememberBoolById(hlSlotKey(nodeId, 0x1001u64), false)

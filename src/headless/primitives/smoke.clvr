@@ -1244,6 +1244,8 @@ export fun headlessPrimitivesSmoke(): U32 {
   if (covered != 1u32) { return covered }
   val outsidePress = hlSmokeOutsidePress()
   if (outsidePress != 1u32) { return outsidePress }
+  val centeredHover = hlSmokeCenteredHover()
+  if (centeredHover != 1u32) { return centeredHover }
   val activationKeys = hlSmokeActivationKeys()
   if (activationKeys != 1u32) { return activationKeys }
   val originResult = hlSmokeEditorTextOriginX()
