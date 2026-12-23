@@ -34,13 +34,20 @@ impl Ui {
       val _ =
         toggleSwitch("switch", false, "Switch", enabled = !disabled) { _ -> note(log, "switch") }
     }
-    if (headlessClickable("clickable", actionRect(), disabled, a11yLabel = "Clickable").clicked) {
+    val clickableBounds = actionRect()
+    if (headlessClickable(
+      "clickable",
+      clickableBounds,
+      disabled,
+      a11yLabel = "Clickable"
+    ).clicked) {
       note(log, "clickable")
     }
+    val checkableBounds = actionRect()
     val box =
       headlessCheckable(
         "checkable",
-        actionRect(),
+        checkableBounds,
         CheckState.Unchecked,
         disabled = disabled,
         a11yLabel = "Checkable"
@@ -52,10 +59,11 @@ impl Ui {
         headlessRadioOption("radio$i", bounds, 0u32, i, 2u32, disabled, a11yLabel = "Radio $i")
       if (radioResult.changed) { note(log, "radio ${radioResult.selectedIndex}") }
     }
+    val repeatBounds = actionRect()
     val repeat =
       headlessRepeatButton(
         "repeat",
-        actionRect(),
+        repeatBounds,
         16u32,
         disabled = disabled,
         a11yLabel = "Repeat"
@@ -66,10 +74,11 @@ impl Ui {
   fun actionValues(&mut this, log: &mut String, disabled: Bool) {
     val level = slider("slider", 50.0f32, enabled = !disabled)
     if (level != 50.0f32) { note(log, "slider ${level.truncI32()}") }
+    val adjustableBounds = actionRect()
     val amount =
       headlessAdjustable(
         "adjustable",
-        actionRect(),
+        adjustableBounds,
         50i32,
         0i32,
         100i32,
@@ -77,18 +86,20 @@ impl Ui {
         a11yLabel = "Adjustable"
       )
     if (amount.changed) { note(log, "adjustable ${amount.value}") }
+    val splitBounds = actionRect()
     val split =
-      headlessSplitPanel("split", actionRect(), 500u32, 20u32, 20u32, 8u32, disabled = disabled)
+      headlessSplitPanel("split", splitBounds, 500u32, 20u32, 20u32, 8u32, disabled = disabled)
     if (split.changed) { note(log, "split ${split.ratioPermille}") }
   }
 
   fun actionTexts(&mut this, log: &mut String, disabled: Bool) {
     note(log, textField("field", initialText = "a", enabled = !disabled))
     note(log, textField("secret", initialText = "b", password = true, enabled = !disabled))
+    val editorBounds = actionRect()
     val editor =
       headlessTextEditorWithUndo(
         "editor",
-        actionRect(),
+        editorBounds,
         "c",
         disabled = disabled,
         a11yLabel = "Editor"

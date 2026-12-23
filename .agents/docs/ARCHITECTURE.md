@@ -12,14 +12,14 @@
 
 ## 1. 仓库目录结构规划
 
-遵循 **Clever `0.3.0+`（`clever-toolchain = 0.3.0`，含 `#32` 固有 `impl` 块与 `#33` Receiver Lambdas）标准目录模块布局与工具链约定**（根目录锁定 `clever-toolchain` 与 `clever.toml`，`std` 由工具链内置，**零硬编码 `../cleverlang/lib/std` 路径依赖**）：
+遵循 **Clever `0.4.2+`（`clever-toolchain = 0.4.2`，含 `#32` 固有 `impl` 块与 `#33` Receiver Lambdas）标准目录模块布局与工具链约定**（根目录锁定 `clever-toolchain` 与 `clever.toml`，`std` 由工具链内置，**零硬编码 `../cleverlang/lib/std` 路径依赖**）：
 
 ```text
 cuju/
 ├── .agents/
 │   └── docs/                     # 历史规划、架构决策、Phase 0–1 拆解与进度台账
 ├── docs/                         # 面向贡献者与发布的文档（architecture.md、release-*.md 等）
-├── clever-toolchain              # 锁定 Clever 工具链版本 ("0.3.0"，含 #32 固有 impl 与 #33 Receiver Lambdas)
+├── clever-toolchain              # 锁定 Clever 工具链版本 ("0.4.2"，含 #32 固有 impl 与 #33 Receiver Lambdas)
 ├── clever.toml                   # 根包清单 ([package] name = "cuju"，无需声明内置 std 依赖)
 ├── protocol/
 │   └── schema.toml               # 跨语言线格式、操作码、枚举与 GPU 图元布局的单一真源
@@ -105,7 +105,7 @@ cuju/
 
 ### 2.1 为何采用「Arena 保留树 + `impl Ui` + Receiver Lambda 声明式 DSL」
 
-CleverLang 拥有以下语言特性与限制（已对照 CleverLang 编译器源码核实，当前锁定 `0.3.0`）：
+CleverLang 拥有以下语言特性与限制（已对照 CleverLang 编译器源码核实，当前锁定 `0.4.2`）：
 - **优势**：`&mut` 借用直接编译为 C11 `restrict` 指针零拷贝修改、固有 `impl Type { ... }` 块（`#32`）、纯前端编译期全单态化的 **Receiver Lambdas（`once (&mut Ui).() -> Unit` / `(&mut Ui).(U32) -> Unit`）与无限定 `this` 方法调用**（`#28`/`#33`，支持 `&` 与 `&mut` 捕获外部变量，零堆闭包分配，最内层单 `this` 防别名冲突，0 参数接收者 Lambda 保留外层 `it`）、值不可变 `data` + `.copy(...)` + 字段默认值、CoW `Buf<T>`/`String`/`Map`/`Set`、具名与默认参数、`@derive(Eq, Hash, Codec<Scale>)`、`clever prove`。
 - **限制**：无类继承、无 `dyn Trait` 对象、禁止将 `&T`/`&mut T` 存入 `data`/`Buf` 或返回、无 `..` 区间语法（必须写 `lo until hi`）、无 `continue`、可存储闭包不可捕获堆值或 `&mut` 引用。
 

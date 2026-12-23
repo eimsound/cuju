@@ -358,7 +358,7 @@ fn scaffold_pure_demo(app_directory: &Path) {
         fs::read_to_string(app_directory.join("clever-toolchain"))
             .unwrap()
             .trim(),
-        "0.3.0"
+        "0.4.2"
     );
 
     fs::create_dir_all(app_directory.join("assets/icons")).unwrap();

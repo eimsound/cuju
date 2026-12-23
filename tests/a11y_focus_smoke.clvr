@@ -32,9 +32,10 @@ private fun step(runtime: &mut UiRuntime, lists: &mut Lists, input: &Bytes) {
     column(Style(id = "page", pad = 8.0f32, gap = 4.0f32)) {
       { val _ = gridView("grid", 4u32, 400.0f32, 260.0f32, tiles) { index, bounds, selected -> } }
       { val _ = hierarchyList("tree", nodes, 240.0f32, 160.0f32, rows) { entry, bounds -> } }
+      val bounds = allocRect(200.0f32, 24.0f32)
       val adjustable = headlessAdjustable(
         "amount",
-        allocRect(200.0f32, 24.0f32),
+        bounds,
         amount,
         0i32,
         100i32,

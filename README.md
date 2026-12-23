@@ -53,7 +53,7 @@ rustc --version                  # rustc 1.99.1 ...
 
 `RUSTUP_TOOLCHAIN` selects the toolchain for the current shell only, so export it again in every new shell (see the end of step 4). If your default toolchain already reports 1.95.0 or newer, you can use it and leave `RUSTUP_TOOLCHAIN` unset. Run `rustup default 1.99.1` instead only if you want to change the toolchain for every shell. `clippy` is needed only for `scripts/verify.sh`; to add it to a toolchain that is already installed, run `rustup component add clippy --toolchain 1.99.1` (or `--toolchain` with the one you use).
 
-### 3. Clever 0.3.0
+### 3. Clever 0.4.2
 
 The `clever-toolchain` file pins the exact Clever version. `scripts/install-clever.sh` downloads that release from GitHub, checks its SHA-256 and size, unpacks it under `~/.cache/cuju/clever` (or a directory you pass), and prints its `bin` directory. It does not touch your shell profile, so export `PATH` in every new shell (rerunning the script only rechecks the installed version). Linux x86_64 and arm64 only.
 
@@ -62,7 +62,7 @@ cd /path/to/cuju            # this checkout or archive root
 CUJU_ROOT=$(pwd -P)
 bin_dir=$(scripts/install-clever.sh)
 export PATH="$bin_dir:$PATH"
-clever --version            # clever 0.3.0 ...
+clever --version            # clever 0.4.2 ...
 ```
 
 ### 4. Build the `cuju` CLI and the host library
@@ -260,7 +260,7 @@ rustup toolchain install 1.99.1 --profile minimal --component clippy
 export RUSTUP_TOOLCHAIN=1.99.1      # 只作用于当前 shell，不改 rustup 的全局默认
 rustc --version
 
-# 3. Clever 0.3.0：版本由 clever-toolchain 锁定；脚本校验 SHA-256 后解压到 ~/.cache/cuju/clever，
+# 3. Clever 0.4.2：版本由 clever-toolchain 锁定；脚本校验 SHA-256 后解压到 ~/.cache/cuju/clever，
 #    只打印 bin 目录，不改 shell 配置，每个新 shell 都要重新 export PATH
 cd /path/to/cuju
 CUJU_ROOT=$(pwd -P)

@@ -7,7 +7,7 @@ use crate::error::CliError;
 use crate::manifest::CleverManifest;
 
 /// Pinned CleverLang toolchain version for scaffolded Cuju apps (`ADR-008`).
-pub const CLEVER_TOOLCHAIN_VERSION: &str = "0.3.0";
+pub const CLEVER_TOOLCHAIN_VERSION: &str = "0.4.2";
 
 /// Attempts to locate the local Cuju repository root when `cuju-cli` is built/run inside the Cuju
 /// workspace checkout.

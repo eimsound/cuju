@@ -36,7 +36,7 @@ rustc --version
 
 `RUSTUP_TOOLCHAIN` applies only to the current shell and leaves your default toolchain unchanged. If your default toolchain already reports 1.95.0 or newer, you may leave `RUSTUP_TOOLCHAIN` unset. Run `rustup default 1.99.1` only if you want to switch every shell. `clippy` is required only for `scripts/verify.sh`.
 
-### 3. Clever 0.3.0
+### 3. Clever 0.4.2
 
 The root `clever-toolchain` file pins the exact Clever compiler version. On Linux x86_64 and arm64, `scripts/install-clever.sh` downloads that release from GitHub, verifies its SHA-256 digest and byte size, extracts it under `~/.cache/cuju/clever` (or a directory passed as an argument), and prints its `bin` directory on stdout. It does not edit your shell profile.
 
@@ -142,7 +142,7 @@ cd "$HOME/cuju-apps/hello"
     network = false     # true: the web app may fetch from other sites
     ```
 
-3. `src/main.clvr`, a Clever 0.3.0 app with state serialization, an `impl Ui` view, and a `main` entry point:
+3. `src/main.clvr`, a Clever 0.4.2 app with state serialization, an `impl Ui` view, and a `main` entry point:
 
     ```clever
     package hello

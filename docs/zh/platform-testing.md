@@ -96,7 +96,7 @@ done)
 
 **设备要求。** 支持 D3D11 GPU 的 `x86_64` Windows 10 或 11 机器（与生成清单的 `supportedOS` 一致）。测试 Z2 需连接另一台不同缩放比例的显示器；触控或手写笔（`WM_POINTER*`）为可选项。
 
-**前置条件。** 安装带“使用 C++ 的桌面开发”工作负载的 Visual Studio Build Tools 与 Windows SDK（提供 `cl` 与 `fxc.exe`）。若 `fxc.exe` 无法启动，`cuju-windows` 构建脚本会静默回退到运行期着色器编译而不打印警告（只有 `fxc` 执行失败时才会警告），因此需记录 `PATH` 上是否存在 `fxc.exe`。同时需备好 Rust（`x86_64-pc-windows-msvc`）与 `clever 0.3.0`（可用 `CUJU_CLEVER_BIN` 覆盖）；若 Windows 上缺少 `clever`，结果记为 **BLOCKED**。在 Visual Studio x64 Native Tools PowerShell 中于仓库根目录执行：
+**前置条件。** 安装带“使用 C++ 的桌面开发”工作负载的 Visual Studio Build Tools 与 Windows SDK（提供 `cl` 与 `fxc.exe`）。若 `fxc.exe` 无法启动，`cuju-windows` 构建脚本会静默回退到运行期着色器编译而不打印警告（只有 `fxc` 执行失败时才会警告），因此需记录 `PATH` 上是否存在 `fxc.exe`。同时需备好 Rust（`x86_64-pc-windows-msvc`）与 `clever 0.4.2`（可用 `CUJU_CLEVER_BIN` 覆盖）；若 Windows 上缺少 `clever`，结果记为 **BLOCKED**。在 Visual Studio x64 Native Tools PowerShell 中于仓库根目录执行：
 
 ```powershell
 $Cuju = (Get-Location).Path
@@ -123,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File (Join-Path $Smoke 'dist\windows\build_w
 
 **设备要求。** 运行 macOS 12 及以上的 Mac（与生成的 `LSMinimumSystemVersion` 一致）。默认目标为 Apple Silicon（`aarch64-apple-darwin`）；Intel Mac 需设置 `MACOS_RUST_TARGET=x86_64-apple-darwin` 并安装对应 Rust 目标。测试 Z2 时尽量准备 Retina 与非 Retina 双屏。
 
-**前置条件。** Xcode 或 Command Line Tools（`xcrun`、`install_name_tool`、`codesign`）、含 `aarch64-apple-darwin` 的 Rust，以及 `PATH` 上的 `clever 0.3.0`。检测到 `xcrun metal` 时会在构建期预编译 Metal 着色器库。在仓库根目录执行：
+**前置条件。** Xcode 或 Command Line Tools（`xcrun`、`install_name_tool`、`codesign`）、含 `aarch64-apple-darwin` 的 Rust，以及 `PATH` 上的 `clever 0.4.2`。检测到 `xcrun metal` 时会在构建期预编译 Metal 着色器库。在仓库根目录执行：
 
 ```bash
 CUJU="$PWD"; SMOKE="$HOME/cuju-smoke"
@@ -156,7 +156,7 @@ open "$SMOKE/dist/macos/cuju-smoke.app"
 - JDK 17。
 - 与 Android Gradle Plugin 8.7.2 兼容的 `gradle`（不生成 `gradlew`，也可用 Android Studio 打开）。
 - `cargo install cargo-ndk` 与 `rustup target add aarch64-linux-android x86_64-linux-android`。
-- `clever 0.3.0` 与 `adb`。
+- `clever 0.4.2` 与 `adb`。
 
 先运行第 1 节的 `cargo ndk` 检查，再在仓库根目录执行：
 
@@ -202,7 +202,7 @@ adb logcat --pid="$(adb shell pidof -s org.example.cujusmoke)"
 - 安装有 Xcode 的 Mac。
 - `PATH` 上已安装 [XcodeGen](https://github.com/yonaskolb/XcodeGen)。
 - `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`。
-- `clever 0.3.0`。
+- `clever 0.4.2`。
 - 用于真机签名的 Apple Developer 团队账号。
 
 可选 C2 检查：`cargo check --locked --manifest-path native/Cargo.toml --target aarch64-apple-ios -p cuju-host`。然后在仓库根目录执行：

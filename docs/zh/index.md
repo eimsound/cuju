@@ -81,7 +81,7 @@ flowchart LR
 
 | 文档 | 内容范围 |
 | --- | --- |
-| [快速上手](quickstart.md) | 安装系统包、Rust 与 Clever 0.3.0，构建 `cuju-cli` 与 `cuju-host`，用 `cuju new` 创建应用、跑 smoke 并构建 Web 目标 |
+| [快速上手](quickstart.md) | 安装系统包、Rust 与 Clever 0.4.2，构建 `cuju-cli` 与 `cuju-host`，用 `cuju new` 创建应用、跑 smoke 并构建 Web 目标 |
 | [控件与布局](widgets-and-layout.md) | 使用 `impl Ui` 编写界面、`cuju.basic` 核心控件、无样式集合、布局引擎、`SlotTable` 状态、焦点、无障碍、`cuju.i18n`、绘制与三级 memo 复用 |
 | [架构](architecture.md) | 仓库目录地图、单向依赖图、Clever 引擎模块、帧协议、双路径渲染器与验证分层 |
 | [原生构建](native-build.md) | Linux 单二进制静态链接策略、热重载桥接例外、明暗主题、常用构建校验命令，以及 release / dev profile 测量数据 |

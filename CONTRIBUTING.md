@@ -8,7 +8,7 @@ For security problems, do not use a public issue, pull request, discussion or co
 
 Follow [README.md](README.md) for toolchains, system packages and build commands. [docs/architecture.md](docs/architecture.md) maps the code. Two points matter for every change:
 
-- Clever is pinned to **0.3.0** by `clever-toolchain`. Put that toolchain's `bin` directory on `PATH` and check `clever --version`. On Linux x86_64 or arm64, `bin_dir=$(scripts/install-clever.sh) && export PATH="$bin_dir:$PATH"` downloads the pinned release and checks its SHA-256. Do not rely on `clever +0.3.0 ...`: only the toolchain multiplexer understands `+VERSION`, and the release's `clever` binary rejects it. Do not bump the pin in an unrelated change.
+- Clever is pinned to **0.4.2** by `clever-toolchain`. Put that toolchain's `bin` directory on `PATH` and check `clever --version`. On Linux x86_64 or arm64, `bin_dir=$(scripts/install-clever.sh) && export PATH="$bin_dir:$PATH"` downloads the pinned release and checks its SHA-256. Do not rely on `clever +0.4.2 ...`: only the toolchain multiplexer understands `+VERSION`, and the release's `clever` binary rejects it. Do not bump the pin in an unrelated change.
 - Run every command below from the repository root.
 
 ## Where things live

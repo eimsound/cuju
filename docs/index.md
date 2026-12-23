@@ -81,7 +81,7 @@ flowchart LR
 
 | Guide | What it covers |
 | --- | --- |
-| [Quickstart](quickstart.md) | Install system packages, Rust, and Clever 0.3.0, build `cuju-cli` and `cuju-host`, create an app with `cuju new`, run smokes, and target Web |
+| [Quickstart](quickstart.md) | Install system packages, Rust, and Clever 0.4.2, build `cuju-cli` and `cuju-host`, create an app with `cuju new`, run smokes, and target Web |
 | [Widgets and layout](widgets-and-layout.md) | Author UIs with `impl Ui`, core `cuju.basic` widgets, headless collections, layout containers, `SlotTable` state, focus, accessibility, `cuju.i18n`, painting, and memoization |
 | [Architecture](architecture.md) | Repository map, one-way dependency graph, Clever engine modules, frame protocol, dual renderers, and verification layers |
 | [Native build](native-build.md) | Single-binary Linux linking, hot-reload bridge exception, app light and dark themes, common build commands, and release and dev profile measurements |

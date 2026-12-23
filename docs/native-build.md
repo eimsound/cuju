@@ -8,7 +8,7 @@ The build-time and binary-size tables below are historical measurements recorded
 
 Cuju pairs a declarative, retained UI engine written in CleverLang with thin native Rust platform shells and renderers. On Linux, it talks directly to Wayland and Vulkan with zero `winit`, zero `wgpu`, and zero X11 or XCB in its normal dependency graph.
 
-- **UI core (`src/`, package `cuju` / module `cuju.core`).** Pure CleverLang `0.3.0+` directory modules (`clever-toolchain = 0.3.0`, built-in `std`, inherent `impl` blocks, and receiver lambdas with zero OS dependencies). It covers binary protocol codecs, layout solvers, themes, text editing, arena and memo retained trees, `impl Ui` declarative widgets, GPU scene assembly, and the semantic PaintSink stream.
+- **UI core (`src/`, package `cuju` / module `cuju.core`).** Pure CleverLang `0.4.2+` directory modules (`clever-toolchain = 0.4.2`, built-in `std`, inherent `impl` blocks, and receiver lambdas with zero OS dependencies). It covers binary protocol codecs, layout solvers, themes, text editing, arena and memo retained trees, `impl Ui` declarative widgets, GPU scene assembly, and the semantic PaintSink stream.
 - **Native host layer (`native/`).** A 15-member Rust workspace with one-way dependencies. Pure logic inside seven crates is written in CleverLang, compiled at build time, and linked statically:
     - `cuju-clever-build` compiles crate-local CleverLang modules in build scripts (build-dependency only).
     - `cuju-host-abi` is the `#![no_std]` single source of truth for host C ABI symbol names, sentinels, host library filenames, and override environment variables.
@@ -28,7 +28,7 @@ Cuju pairs a declarative, retained UI engine written in CleverLang with thin nat
 
 ```text
 cuju/
-├── clever-toolchain       # Pinned Clever toolchain (0.3.0)
+├── clever-toolchain       # Pinned Clever toolchain (0.4.2)
 ├── clever.toml            # Root package manifest (package cuju)
 ├── src/                   # CleverLang source tree; each subdirectory is a module
 │   ├── lib.clvr           # Root facade: import cuju.* = core + headless + app

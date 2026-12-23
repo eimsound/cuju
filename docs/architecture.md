@@ -12,7 +12,7 @@ The core engine step transforms retained state and a batch of input events into 
 
 | Path | What lives there |
 | --- | --- |
-| `clever-toolchain`, `clever.toml` | Pinned Clever toolchain (`0.3.0`) and the root package `cuju` |
+| `clever-toolchain`, `clever.toml` | Pinned Clever toolchain (`0.4.2`) and the root package `cuju` |
 | `src/` | Clever UI engine where each directory is a module (see §4) |
 | `tests/` | Standalone Clever smoke programs, one topic per file; files do not import each other |
 | `examples/gallery/` | Interactive Gallery app (`cuju.gallery`) that exercises most of the engine |

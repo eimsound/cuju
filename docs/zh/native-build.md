@@ -8,7 +8,7 @@
 
 Cuju 以 CleverLang 编写声明式保留树 UI 核心，以薄原生 Rust 平台壳承担窗口与 GPU 渲染。Linux 上直接对接原生 Wayland 客户端与原生 Vulkan 渲染器，正常依赖图中不含 `winit`、`wgpu` 与 X11/XCB。
 
-- **UI 核心（`src/`，包 `cuju` / 模块 `cuju.core`）。** 纯 CleverLang `0.3.0+` 标准目录模块实现（`clever-toolchain = 0.3.0`，内置 `std`、支持固有 `impl` 块与 receiver lambda，零 OS 依赖），涵盖协议编解码、布局、主题、文本编辑、Arena/Memo 保留树、`impl Ui` + `Style(...)` 声明式界面、GPU 场景编排与语义 PaintSink 流。
+- **UI 核心（`src/`，包 `cuju` / 模块 `cuju.core`）。** 纯 CleverLang `0.4.2+` 标准目录模块实现（`clever-toolchain = 0.4.2`，内置 `std`、支持固有 `impl` 块与 receiver lambda，零 OS 依赖），涵盖协议编解码、布局、主题、文本编辑、Arena/Memo 保留树、`impl Ui` + `Style(...)` 声明式界面、GPU 场景编排与语义 PaintSink 流。
 - **原生宿主层（`native/`）。** 15 个成员的 Rust 工作区，依赖严格单向；其中七个 crate 的纯逻辑同样用 CleverLang 编写，构建期编译后静态链接：
     - `cuju-clever-build`：在构建脚本里编译上述 CleverLang 模块（仅限 `build-dependencies`）。
     - `cuju-host-abi`：宿主 C ABI 符号、哨兵以及三种宿主产物文件名与覆盖环境变量的单一真源（`#![no_std]`）。
@@ -28,7 +28,7 @@ Cuju 以 CleverLang 编写声明式保留树 UI 核心，以薄原生 Rust 平�
 
 ```text
 cuju/
-├── clever-toolchain       # 锁定 Clever 工具链 (0.3.0)
+├── clever-toolchain       # 锁定 Clever 工具链 (0.4.2)
 ├── clever.toml            # 根包清单 (package cuju)
 ├── src/                   # CleverLang 源码树；每个子目录是一个模块
 │   ├── lib.clvr           # 根门面：import cuju.* = core + headless + app

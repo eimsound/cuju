@@ -12,7 +12,7 @@ Cuju 是一个跨平台 UI 框架。UI 引擎用 CleverLang（`.clvr`）编写�
 
 | 路径 | 内容 |
 | --- | --- |
-| `clever-toolchain`、`clever.toml` | 锁定的 Clever 工具链（`0.3.0`）与根包 `cuju` |
+| `clever-toolchain`、`clever.toml` | 锁定的 Clever 工具链（`0.4.2`）与根包 `cuju` |
 | `src/` | Clever UI 引擎，每个目录对应一个模块（见第 4 节） |
 | `tests/` | 独立入口的 Clever smoke 程序，一文件一主题，互相不可导入 |
 | `examples/gallery/` | 交互式 Gallery 示例应用（`cuju.gallery`），覆盖引擎大部分能力 |

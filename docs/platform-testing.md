@@ -96,7 +96,7 @@ Keep starter layout limits separate from backend results:
 
 **Devices.** An `x86_64` Windows 10 or 11 machine (`supportedOS` in the generated manifest) with a D3D11 GPU. A second monitor with a different scale factor is needed for Z2. Touch or pen input (`WM_POINTER*`) is optional.
 
-**Prerequisites.** Visual Studio Build Tools with *Desktop development with C++* and the Windows SDK (`cl` and `fxc.exe`). If `fxc.exe` cannot start, `cuju-windows`'s build script falls back to runtime shader compilation without printing a warning (a warning prints only if `fxc` runs and fails), so record whether `fxc.exe` was on `PATH`. You also need Rust (`x86_64-pc-windows-msvc`) and `clever 0.3.0` on `PATH` (overridable with `CUJU_CLEVER_BIN`). If `clever` is unavailable on Windows, record **BLOCKED**. Run the commands below in a Visual Studio x64 Native Tools PowerShell prompt from the Cuju checkout root:
+**Prerequisites.** Visual Studio Build Tools with *Desktop development with C++* and the Windows SDK (`cl` and `fxc.exe`). If `fxc.exe` cannot start, `cuju-windows`'s build script falls back to runtime shader compilation without printing a warning (a warning prints only if `fxc` runs and fails), so record whether `fxc.exe` was on `PATH`. You also need Rust (`x86_64-pc-windows-msvc`) and `clever 0.4.2` on `PATH` (overridable with `CUJU_CLEVER_BIN`). If `clever` is unavailable on Windows, record **BLOCKED**. Run the commands below in a Visual Studio x64 Native Tools PowerShell prompt from the Cuju checkout root:
 
 ```powershell
 $Cuju = (Get-Location).Path
@@ -123,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File (Join-Path $Smoke 'dist\windows\build_w
 
 **Devices.** A Mac running macOS 12 or later (`LSMinimumSystemVersion`). Apple silicon (`aarch64-apple-darwin`) is the default target. For an Intel Mac, set `MACOS_RUST_TARGET=x86_64-apple-darwin` and add that Rust target. Test both a Retina and a non-Retina display for Z2 if available.
 
-**Prerequisites.** Xcode or Command Line Tools (`xcrun`, `install_name_tool`, `codesign`), Rust with `aarch64-apple-darwin`, and `clever 0.3.0` on `PATH`. Metal shaders precompile when `xcrun metal` is available. From the checkout root:
+**Prerequisites.** Xcode or Command Line Tools (`xcrun`, `install_name_tool`, `codesign`), Rust with `aarch64-apple-darwin`, and `clever 0.4.2` on `PATH`. Metal shaders precompile when `xcrun metal` is available. From the checkout root:
 
 ```bash
 CUJU="$PWD"; SMOKE="$HOME/cuju-smoke"
@@ -156,7 +156,7 @@ open "$SMOKE/dist/macos/cuju-smoke.app"
 - JDK 17.
 - `gradle` on `PATH` compatible with Android Gradle Plugin 8.7.2 (no `gradlew` is generated; opening the project in Android Studio also works).
 - `cargo install cargo-ndk` and `rustup target add aarch64-linux-android x86_64-linux-android`.
-- `clever 0.3.0` and `adb`.
+- `clever 0.4.2` and `adb`.
 
 Run the §1 `cargo ndk` checks first, then run from the checkout root:
 
@@ -202,7 +202,7 @@ adb logcat --pid="$(adb shell pidof -s org.example.cujusmoke)"
 - A Mac with Xcode.
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) on `PATH`.
 - `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
-- `clever 0.3.0`.
+- `clever 0.4.2`.
 - An Apple Developer team for on-device signing.
 
 Optional C2 check: `cargo check --locked --manifest-path native/Cargo.toml --target aarch64-apple-ios -p cuju-host`. Then run from the checkout root:

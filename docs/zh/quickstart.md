@@ -34,7 +34,7 @@ rustc --version
 
 `RUSTUP_TOOLCHAIN` 只影响当前 shell，不会修改 rustup 的全局默认工具链。如果你的默认工具链已达到 1.95.0 或更新，可以不设该变量。只有在需要切换全部 shell 的工具链时才执行 `rustup default 1.99.1`。`clippy` 仅在运行 `scripts/verify.sh` 时需要。
 
-### 3. 安装 Clever 0.3.0
+### 3. 安装 Clever 0.4.2
 
 仓库根目录的 `clever-toolchain` 锁定了精确的 Clever 版本。在 Linux x86_64 与 arm64 上，`scripts/install-clever.sh` 会从 GitHub 下载对应版本，校验 SHA-256 与文件大小，解压到 `~/.cache/cuju/clever`（或传入的目标目录），并在标准输出打印其 `bin` 目录。脚本不会修改你的 shell 配置文件。
 
@@ -140,7 +140,7 @@ cd "$HOME/cuju-apps/hello"
     network = false     # true: the web app may fetch from other sites
     ```
 
-3. `src/main.clvr`，包含状态编解码、`impl Ui` 视图与 `main` 入口的 Clever 0.3.0 应用：
+3. `src/main.clvr`，包含状态编解码、`impl Ui` 视图与 `main` 入口的 Clever 0.4.2 应用：
 
     ```clever
     package hello
