@@ -9,7 +9,14 @@ import self.core.render.scene.*
 // draw-order indices and clip-table indices) in true global `(layer, order)` draw order into 64x64
 // physical pixel tiles, then diffs against the previous frame's tile hashes.
 
-data SceneTileGrid(val columns: I32, val rows: I32, val hashes: Buf<U64>)
+data BackdropBlurRegion(val clippedBounds: IntRect, val sampleReach: IntRect)
+
+data SceneTileGrid(
+  val columns: I32,
+  val rows: I32,
+  val hashes: Buf<U64>,
+  val backdropRegions: Buf<BackdropBlurRegion> = Buf<BackdropBlurRegion>()
+)
 
 @noabort
 private fun sdMixU64(hash: U64, value: U64): U64 = damageMixHash(hash, value)
@@ -135,6 +142,104 @@ private fun sdMappedClippedRectFast(
   }
 }
 
+private fun sdPhysicalClippedRectFast(
+  cache: &Buf<CachedClip>,
+  clipId: U32,
+  physicalBounds: Rect,
+  paddingPixels: I32,
+  widthPixels: I32,
+  heightPixels: I32
+): IntRect {
+  if (
+    !rectIsFinite(physicalBounds) || physicalBounds.width <= 0.0f32 ||
+      physicalBounds.height <= 0.0f32
+  ) {
+    return IntRect(0i32, 0i32, 0i32, 0i32)
+  }
+  val clipIndex = clipId.toU64()
+  if (clipIndex < cache.len) {
+    val cachedClip = cache[clipIndex]
+    if (!cachedClip.valid || intRectIsEmpty(cachedClip.clipRectangle)) {
+      return IntRect(0i32, 0i32, 0i32, 0i32)
+    }
+    val inflated = damageRectInflate(sdRectToIntRect(physicalBounds), paddingPixels)
+    intRectIntersect(inflated, cachedClip.clipRectangle)
+  } else {
+    damageRectInflateClipped(
+      sdRectToIntRect(physicalBounds),
+      paddingPixels,
+      widthPixels,
+      heightPixels
+    )
+  }
+}
+
+private fun sdBackdropBlurMargin(sigma: F32): I32 {
+  val factor = if (sigma <= 8.0f32) {
+    1i32
+  } else if (sigma <= 16.0f32) {
+    2i32
+  } else if (sigma <= 32.0f32) {
+    4i32
+  } else {
+    8i32
+  }
+  damageBlurPadPx(sigma) +% factor +% 2i32
+}
+
+private fun sdAnyDirtyTileInRect(
+  dirty: &Buf<U8>,
+  columns: I32,
+  rows: I32,
+  rectangle: IntRect
+): Bool {
+  if (columns <= 0i32 || rows <= 0i32 || intRectIsEmpty(rectangle)) { return false }
+  val startTileX = damageTileIndex(rectangle.x, columns)
+  val startTileY = damageTileIndex(rectangle.y, rows)
+  val endTileX = damageTileIndex(rectangle.x +% rectangle.width -% 1i32, columns)
+  val endTileY = damageTileIndex(rectangle.y +% rectangle.height -% 1i32, rows)
+  val columnsU64 = columns.toI64().truncU64()
+  var tileY = startTileY
+  while (tileY <= endTileY) decreases ((endTileY.toI64() -% tileY.toI64() +% 1i64).truncU64()) {
+    val rowBase = tileY.toI64().truncU64() *% columnsU64
+    var tileX = startTileX
+    while (tileX <= endTileX) decreases ((endTileX.toI64() -% tileX.toI64() +% 1i64).truncU64()) {
+      val index = rowBase +% tileX.toI64().truncU64()
+      if (index < dirty.len && dirty[index] != 0u8) { return true }
+      tileX = tileX +% 1i32
+    }
+    tileY = tileY +% 1i32
+  }
+  false
+}
+
+private fun sdMarkTilesDirty(
+  dirty: &mut Buf<U8>,
+  columns: I32,
+  rows: I32,
+  rectangle: IntRect
+) {
+  if (columns <= 0i32 || rows <= 0i32 || intRectIsEmpty(rectangle)) { return }
+  val startTileX = damageTileIndex(rectangle.x, columns)
+  val startTileY = damageTileIndex(rectangle.y, rows)
+  val endTileX = damageTileIndex(rectangle.x +% rectangle.width -% 1i32, columns)
+  val endTileY = damageTileIndex(rectangle.y +% rectangle.height -% 1i32, rows)
+  val columnsU64 = columns.toI64().truncU64()
+  var tileY = startTileY
+  while (tileY <= endTileY) decreases ((endTileY.toI64() -% tileY.toI64() +% 1i64).truncU64()) {
+    val rowBase = tileY.toI64().truncU64() *% columnsU64
+    var tileX = startTileX
+    while (tileX <= endTileX) decreases ((endTileX.toI64() -% tileX.toI64() +% 1i64).truncU64()) {
+      val index = rowBase +% tileX.toI64().truncU64()
+      if (index < dirty.len) {
+        dirty[index] = 1u8
+      }
+      tileX = tileX +% 1i32
+    }
+    tileY = tileY +% 1i32
+  }
+}
+
 private fun sdRectToIntRect(rectangle: Rect): IntRect {
   if (!rectIsFinite(rectangle) || rectangle.width <= 0.0f32 || rectangle.height <= 0.0f32) {
     return IntRect(0i32, 0i32, 0i32, 0i32)
@@ -251,7 +356,7 @@ private fun sdHashLayer(layer: &LayerCmd, clipHash: U64, sourceContentHash: U64)
   var hash = sdMixU64(0x4c41_5952_0000_0006u64, clipHash)
   hash = sdMixU64(hash, sourceContentHash)
   hash = sdMixU32x2(hash, layer.flags, layer.opacity)
-  hash = sdMixU32x2(hash, layer.backdropSigma, layer.source)
+  hash = sdMixU32(hash, layer.backdropSigma)
   hash = sdMixU32x2(hash, layer.boundsX, layer.boundsY)
   hash = sdMixU32x2(hash, layer.boundsWidth, layer.boundsHeight)
   hash = sdMixU32x2(hash, layer.radiusTopLeft, layer.radiusTopRight)
@@ -614,6 +719,7 @@ fun sceneComputeTileHashes(scene: &GpuScene, widthPixels: I32, heightPixels: I32
   }
 
   val clipCache = sdBuildClipCache(scene, width, height)
+  var backdropRegions = Buf<BackdropBlurRegion>()
 
   // Prefix lengths of layer-0 primitives in each already-sorted buffer.
   var quadEnd = 0u64
@@ -814,10 +920,12 @@ fun sceneComputeTileHashes(scene: &GpuScene, widthPixels: I32, heightPixels: I32
     } else if (bestKind == 4u32 && monochromeIndex < monochromeEnd) {
       val monochromeSprite = scene.monoSprites[monochromeIndex]
       monochromeIndex = monochromeIndex +% 1u64
+      val rawX = bitsToF32(monochromeSprite.boundsX)
+      val rawWidth = bitsToF32(monochromeSprite.boundsWidth)
       val rectangle = Rect(
-        bitsToF32(monochromeSprite.boundsX),
+        if (rawWidth == 0.0f32) { rawX - 0.5f32 } else { rawX },
         bitsToF32(monochromeSprite.boundsY),
-        bitsToF32(monochromeSprite.boundsWidth),
+        if (rawWidth == 0.0f32) { 1.0f32 } else { rawWidth },
         bitsToF32(monochromeSprite.boundsHeight)
       )
       val scale = sdCachedClipScale(clipCache, scene.scale, monochromeSprite.clip)
@@ -875,17 +983,21 @@ fun sceneComputeTileHashes(scene: &GpuScene, widthPixels: I32, heightPixels: I32
         bitsToF32(layer.boundsWidth),
         bitsToF32(layer.boundsHeight)
       )
-      val scale = sdCachedClipScale(clipCache, scene.scale, layer.clip)
-      val padding = damageBlurPadPx(bitsToF32(layer.backdropSigma) * scale) +% 2i32
-      val physicalBounds = sdMappedClippedRectFast(
-        clipCache,
-        scene.scale,
-        layer.clip,
-        rectangle,
-        padding,
-        width,
-        height
-      )
+      val sigma = bitsToF32(layer.backdropSigma)
+      val padding = damageBlurPadPx(sigma) +% 2i32
+      val physicalBounds =
+        sdPhysicalClippedRectFast(clipCache, layer.clip, rectangle, padding, width, height)
+      if (f32IsFinite(sigma) && sigma > 0.0f32) {
+        val clippedBounds =
+          sdPhysicalClippedRectFast(clipCache, layer.clip, rectangle, 1i32, width, height)
+        if (!intRectIsEmpty(clippedBounds)) {
+          val sampleReach =
+            damageRectInflateClipped(clippedBounds, sdBackdropBlurMargin(sigma), width, height)
+          if (!intRectIsEmpty(sampleReach)) {
+            backdropRegions.push(BackdropBlurRegion(clippedBounds, sampleReach))
+          }
+        }
+      }
       if (!intRectIsEmpty(physicalBounds)) {
         val sourceHash =
           if (layer.source.toU64() < layerHashes.len) {
@@ -934,7 +1046,7 @@ fun sceneComputeTileHashes(scene: &GpuScene, widthPixels: I32, heightPixels: I32
     remaining = remaining - 1u64
   }
 
-  SceneTileGrid(columns, rows, hashes)
+  SceneTileGrid(columns, rows, hashes, backdropRegions)
 }
 
 /// Diffs `previousHashes` and `currentGrid` into `DamageKind.None`, `Partial` (<= 16 disjoint rects,
@@ -971,6 +1083,31 @@ fun sceneDiffTileHashes(
   }
   if (!anyDirty) {
     return DamageResult(DamageKind.None, Buf<IntRect>())
+  }
+  val regionCount = currentGrid.backdropRegions.len
+  if (regionCount > 0u64) {
+    var activated = Buf<Bool>.withCapacity(regionCount)
+    for (_ in 0u64 until regionCount) {
+      activated.push(false)
+    }
+    var pass = 0u64
+    while (pass < regionCount) decreases (regionCount - pass) {
+      var progressed = false
+      for (i in 0u64 until regionCount) {
+        if (!activated[i]) {
+          val region = currentGrid.backdropRegions[i]
+          if (
+            sdAnyDirtyTileInRect(dirty, currentGrid.columns, currentGrid.rows, region.sampleReach)
+          ) {
+            sdMarkTilesDirty(dirty, currentGrid.columns, currentGrid.rows, region.sampleReach)
+            activated[i] = true
+            progressed = true
+          }
+        }
+      }
+      if (!progressed) { break }
+      pass = pass +% 1u64
+    }
   }
   tilesToDamageResult(dirty, currentGrid.columns, currentGrid.rows, widthPixels, heightPixels)
 }

@@ -497,16 +497,16 @@ fn set_nonblocking(fd: RawFd) {
     }
 }
 
-fn read_pipe_bounded(fd: RawFd, timeout: Duration) -> Result<Option<String>, PlatformError> {
+pub(crate) fn read_pipe_bounded(
+    fd: RawFd,
+    timeout: Duration,
+) -> Result<Option<String>, PlatformError> {
     let deadline = Instant::now() + timeout;
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
         let timeout_milliseconds = remaining.as_millis().min(i32::MAX as u128) as i32;
         let mut poll_fd = libc::pollfd {
             fd,
@@ -518,6 +518,9 @@ fn read_pipe_bounded(fd: RawFd, timeout: Duration) -> Result<Option<String>, Pla
         if poll_result < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::EINTR) {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
                 continue;
             }
             return Err(PlatformError::Backend(format!(
@@ -525,8 +528,9 @@ fn read_pipe_bounded(fd: RawFd, timeout: Duration) -> Result<Option<String>, Pla
             )));
         }
         if poll_result == 0 {
-            // Timed out waiting for slow/hung selection owner.
-            break;
+            // Timed out waiting for slow/hung selection owner without reaching EOF: discard any
+            // truncated partial bytes instead of returning incomplete clipboard text.
+            return Ok(None);
         }
 
         loop {
@@ -557,11 +561,12 @@ fn read_pipe_bounded(fd: RawFd, timeout: Duration) -> Result<Option<String>, Pla
             match error.raw_os_error() {
                 Some(libc::EINTR) => continue,
                 Some(libc::EAGAIN) => {
-                    if (poll_fd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-                        if data.is_empty() {
-                            return Ok(None);
-                        }
-                        return Ok(Some(String::from_utf8_lossy(&data).into_owned()));
+                    if (poll_fd.revents & libc::POLLERR) != 0 {
+                        return Ok(None);
+                    }
+                    if Instant::now() >= deadline {
+                        // Selection owner still holds pipe open past deadline without EOF.
+                        return Ok(None);
                     }
                     break;
                 }
@@ -572,11 +577,5 @@ fn read_pipe_bounded(fd: RawFd, timeout: Duration) -> Result<Option<String>, Pla
                 }
             }
         }
-    }
-
-    if data.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(String::from_utf8_lossy(&data).into_owned()))
     }
 }

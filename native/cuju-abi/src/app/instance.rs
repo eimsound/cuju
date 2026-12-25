@@ -1,6 +1,5 @@
 //! Lock-held instance state: reusable Clever buffers, stepping, trap recovery, and teardown.
 
-use std::path::Path;
 use std::ptr;
 
 use super::backend::{AbiBackend, AbiVtable, DynamicBackend};
@@ -226,7 +225,8 @@ impl AppInner {
     }
 
     /// Drops all still-live old `ClvBlock`s using the old backend's `clv_drop`, then unloads the
-    /// old `.so`; must run before the replacement is `dlopen`ed.
+    /// old `.so`. Called strictly after the replacement `DynamicBackend` has been `dlopen`ed and
+    /// ABI-validated so a broken/missing-symbol `.so` leaves the old backend running untouched.
     pub(super) fn unload_backend_locked(&mut self, generations: &RuntimeGenerations) {
         if let AbiBackend::Dynamic(old) = &self.backend {
             let current_generation = current_gen_locked(generations, old.vtable.clever_reset);
@@ -241,16 +241,17 @@ impl AppInner {
         self.backend = AbiBackend::Unloaded;
     }
 
-    /// Loads the replacement `.so`, allocates fresh buffers, and restores `saved_state`.
+    /// Allocates fresh buffers on the already-validated replacement `DynamicBackend`, installs it,
+    /// and restores `saved_state`.
     ///
-    /// Once the library itself loads, it stays installed even if restoring the state fails.
-    pub(super) fn load_replacement_locked(
+    /// Once the library itself loads and passes ABI validation, it stays installed even if
+    /// restoring the state fails.
+    pub(super) fn install_replacement_locked(
         &mut self,
-        new_shared_library_path: &Path,
+        new_backend: DynamicBackend,
         saved_state: &[u8],
         generations: &mut RuntimeGenerations,
     ) -> Result<(), AbiError> {
-        let new_backend = DynamicBackend::load(new_shared_library_path, generations)?;
         let new_vtable = new_backend.vtable;
         let mut new_buffers = ClvBuffers::alloc(&new_vtable);
         let new_buffers_generation = current_gen_locked(generations, new_vtable.clever_reset);

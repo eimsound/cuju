@@ -43,6 +43,9 @@ fun frameInputEmpty(): FrameInput = FrameInput(
   imePreedit = Bytes(),
   imeCursorStart = 0u32,
   imeCursorEnd = 0u32,
+  hasImeDeleteSurrounding = false,
+  imeDeleteBeforeBytes = 0u32,
+  imeDeleteAfterBytes = 0u32,
   hasClipboardData = false,
   clipboardData = Bytes(),
   hasNativeTextEvent = false,
@@ -120,8 +123,15 @@ fun uiRuntimeNew(
     prevFontEpoch = 0u32,
     fontConfigSynced = true,
     monoAdvances = monoAdvancesDefault(),
+    systemThemeMode = effectiveThemeMode,
+    themeModeOverridden = false,
     lastCursorShape = CursorShape.Default
   )
+}
+
+fun uiRuntimeSetThemeModeOverride(runtime: &mut UiRuntime, overridden: Bool) {
+  if (runtime.themeModeOverridden == overridden) { return }
+  uiPut(runtime.themeModeOverridden, overridden)
 }
 
 fun uiRuntimeSetLocale(runtime: &mut UiRuntime, localeVersion: U32) {
@@ -202,7 +212,10 @@ impl UiRuntime {
     val themeFieldsChanged =
       this.themeMode != mode || this.accentRgba8 != accentRgba8 ||
       this.reducedMotion != reducedMotion
-    if (this.themeMode != mode) { uiPut(this.themeMode, mode) }
+    if (this.themeMode != mode) {
+      uiPut(this.themeMode, mode)
+      uiPut(this.themeModeOverridden, true)
+    }
     if (this.accentRgba8 != accentRgba8) { uiPut(this.accentRgba8, accentRgba8) }
     if (this.reducedMotion != reducedMotion) { uiPut(this.reducedMotion, reducedMotion) }
     if (this.localeVersion != localeVersion) { uiPut(this.localeVersion, localeVersion) }

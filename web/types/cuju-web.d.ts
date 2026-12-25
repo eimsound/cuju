@@ -43,6 +43,7 @@ export const OP_INPUT_IMAGE_DECODED: 20;
 export const OP_INPUT_FONT_METRICS: 21;
 export const OP_INPUT_BOLD_ADVANCES: 22;
 export const OP_INPUT_REGULAR_ADVANCES: 23;
+export const OP_INPUT_IME_DELETE_SURROUNDING: 24;
 
 export const OP_PAINT_RESET: 1;
 export const OP_PAINT_FRAME_CLEAR: 2;
@@ -380,7 +381,8 @@ export type InputEvent =
       emoji: number;
     }
   | { type: 'BoldAdvances'; milli: number[] }
-  | { type: 'RegularAdvances'; milli: number[] };
+  | { type: 'RegularAdvances'; milli: number[] }
+  | { type: 'ImeDeleteSurrounding'; beforeBytes: number; afterBytes: number };
 
 export type PaintOp =
   | { type: 'Reset' }
@@ -720,6 +722,22 @@ export interface RetainedNodeRecord {
   children: bigint[];
 }
 
+export interface DomPaintSinkStats {
+  frameCount: number;
+  resetCount: number;
+  liveNodeCount: number;
+  definedPathCount: number;
+  textFieldCount: number;
+  lastClear: { rgba8: number; scale: number; widthPx: number; heightPx: number } | null;
+  displayScale: number;
+  cssZoom: number;
+  lastBatch: { beginCount: number; retainCount: number; dropCount: number; opCount: number };
+  totals: { beginCount: number; retainCount: number; dropCount: number };
+  a11yRootId: bigint;
+  a11yFocusId: bigint;
+  a11yNodeCount: number;
+}
+
 export class DomPaintSink {
   constructor(rootElement: HTMLElement, options?: DomPaintSinkOptions);
   readonly rootElement: HTMLElement;
@@ -785,19 +803,7 @@ export class DomPaintSink {
     domId: string;
     element: SVGPathElement;
   } | null;
-  getStats(): {
-    frameCount: number;
-    resetCount: number;
-    liveNodeCount: number;
-    definedPathCount: number;
-    textFieldCount: number;
-    lastClear: { rgba8: number; scale: number; widthPx: number; heightPx: number } | null;
-    lastBatch: { beginCount: number; retainCount: number; dropCount: number; opCount: number };
-    totals: { beginCount: number; retainCount: number; dropCount: number };
-    a11yRootId: bigint;
-    a11yFocusId: bigint;
-    a11yNodeCount: number;
-  };
+  getStats(): DomPaintSinkStats;
   reset(): void;
   dispose(): void;
 }
@@ -952,6 +958,7 @@ export interface CujuRuntimeOptions
     bitmapId: number
   ) => Promise<{ ok: boolean; width: number; height: number; url?: string; pixels?: Uint8Array }>;
   onCloseRequested?: () => void;
+  onPaintError?: (error: unknown) => void;
   onFrame?: (result: CujuFrameResult) => void;
 }
 
@@ -962,6 +969,7 @@ export interface CujuFrameResult {
   platformCmds: PlatformCmd[];
   recovered: boolean;
   trapInfo: TrapInfo | null;
+  paintError: unknown;
 }
 
 export interface SafeAreaInsets {

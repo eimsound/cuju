@@ -395,27 +395,27 @@ private fun bridgeSmokeSeedMemos(runtime: &mut UiRuntime, runs: &mut BridgeMemoR
   bridgeSmokeStep(runtime) {
     withLocale("ar-EG") {
       sawTagInside = localeTag()
-      sawRtlInside = this.st.isRtl
-      val outerEpoch = this.st.environmentEpoch
-      val outerLocaleVersion = this.st.localeVersion
+      sawRtlInside = this.isRtl()
+      val outerEpoch = envEpoch()
+      val outerLocaleVersion = localeVersion()
       bridgeSmokeLocCard(this, runs)
       withForceLtr {
-        sawLtrInside = this.st.isRtl
-        sawForceLtrEpochMixed = this.st.environmentEpoch != outerEpoch
+        sawLtrInside = this.isRtl()
+        sawForceLtrEpochMixed = envEpoch() != outerEpoch
         bridgeSmokeLtrCard(this, runs)
         // Mutate inner state (slot) and verify outer envEpoch/localeVersion/isRtl still restore cleanly
         saveBytes("inner-mut-slot", b"ok")
       }
-      sawRestoredRtl = this.st.isRtl
+      sawRestoredRtl = this.isRtl()
       sawForceLtrEpochRestored =
-        this.st.environmentEpoch == outerEpoch &&
-        this.st.localeVersion == outerLocaleVersion &&
+        envEpoch() == outerEpoch &&
+        localeVersion() == outerLocaleVersion &&
         localeTag() == "ar-EG"
       val innerMutation = rememberBytes("inner-mut-slot", b"")
       sawForceLtrMutationRestored = innerMutation == b"ok"
     }
     sawRestoredTag = localeTag()
-    sawOuterAfterAll = this.st.isRtl
+    sawOuterAfterAll = this.isRtl()
   }
   if (runs.localeCardRuns != 1u32 || runs.ltrCardRuns != 1u32) { return 49i32 }
   if (sawTagInside != "ar-EG" || !sawRtlInside || sawLtrInside) { return 50i32 }
@@ -439,7 +439,7 @@ private fun bridgeSmokeSwitchLocale(runtime: &mut UiRuntime, runs: &mut BridgeMe
   bridgeSmokeStep(runtime) {
     withLocale("zh-Hant") {
       sawTagInside = localeTag()
-      sawRtlInside = this.st.isRtl
+      sawRtlInside = this.isRtl()
       bridgeSmokeLocCard(this, runs)
       withForceLtr { bridgeSmokeLtrCard(this, runs) }
       withLocale("ar-SA") {
@@ -451,10 +451,10 @@ private fun bridgeSmokeSwitchLocale(runtime: &mut UiRuntime, runs: &mut BridgeMe
         }
       }
       sawAfterNestedTag = localeTag()
-      val epochBeforeInvalid = this.st.environmentEpoch
+      val epochBeforeInvalid = envEpoch()
       withLocale("en--invalid") {
         sawInvalidUnchangedTag = localeTag()
-        sawInvalidNoEpochChurn = this.st.environmentEpoch == epochBeforeInvalid
+        sawInvalidNoEpochChurn = envEpoch() == epochBeforeInvalid
       }
     }
   }

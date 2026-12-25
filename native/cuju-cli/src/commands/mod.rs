@@ -26,11 +26,11 @@ pub(crate) use clever::{
     LINUX_HOST_SYSTEM_LIBRARIES, LINUX_MATH_LIBRARY, LinuxSystemLibrary,
     LinuxSystemLibraryEnvironment, NativeLinkInputs, locate_linux_system_library,
 };
-pub use dev::{DevSummary, cmd_dev};
+pub use dev::{DevSummary, cmd_dev, cmd_refresh_codegen};
 #[cfg(test)]
 pub(crate) use dev::{NativeDevLaunch, plan_native_dev_launch};
 #[cfg(test)]
-pub(crate) use dev_watch::ProjectMetadataTracker;
+pub(crate) use dev_watch::{ProjectMetadataTracker, refresh_codegen_and_touch_watched};
 pub use doctor::{DoctorCheck, DoctorReport, cmd_doctor};
 #[cfg(test)]
 pub(crate) use doctor_platforms::select_latest_ndk_version_directory;
@@ -52,7 +52,8 @@ pub use hot_reload::resolve_clever_hot_reload_bin;
 #[cfg(test)]
 pub(crate) use hot_reload::{
     CUJU_HOT_RELOAD_BIN_ENV, HotReloadToolLookup, build_interactive_hot_reload_command,
-    locate_clever_hot_reload, locate_clever_hot_reload_from_environment,
+    dev_build_shell_command_with_cuju, locate_clever_hot_reload,
+    locate_clever_hot_reload_from_environment,
 };
 #[cfg(test)]
 pub(crate) use launch::{

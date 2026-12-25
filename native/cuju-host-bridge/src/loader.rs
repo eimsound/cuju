@@ -5,41 +5,23 @@ use core::cell::UnsafeCell;
 use core::ptr;
 
 use cuju_host_abi::{
-    CUJU_HOST_LIB_ENV_CSTR, CUJU_HOST_LIB_NAME, CUJU_HOST_LIB_NAME_CSTR, SYM_CUJU_HOST_CLOSE,
-    SYM_CUJU_HOST_LOAD_STATE, SYM_CUJU_HOST_LOAD_STATE_LEN, SYM_CUJU_HOST_OPEN,
-    SYM_CUJU_HOST_POLL_LEN, SYM_CUJU_HOST_POLL_READ, SYM_CUJU_HOST_PRESENT,
+    CUJU_HOST_LIB_ENV, CUJU_HOST_LIB_ENV_CSTR, CUJU_HOST_LIB_NAME, CUJU_HOST_LIB_NAME_CSTR,
+    FnCujuHostClose, FnCujuHostLoadState, FnCujuHostLoadStateLen, FnCujuHostOpen,
+    FnCujuHostPollLen, FnCujuHostPollRead, FnCujuHostPresent, FnCujuHostSaveState,
+    SYM_CUJU_HOST_CLOSE, SYM_CUJU_HOST_LOAD_STATE, SYM_CUJU_HOST_LOAD_STATE_LEN,
+    SYM_CUJU_HOST_OPEN, SYM_CUJU_HOST_POLL_LEN, SYM_CUJU_HOST_POLL_READ, SYM_CUJU_HOST_PRESENT,
     SYM_CUJU_HOST_SAVE_STATE,
 };
 
-pub(crate) type FnOpen = unsafe extern "C" fn(*const u8, u64) -> u64;
-pub(crate) type FnU64 = unsafe extern "C" fn(u64) -> u64;
-pub(crate) type FnRead = unsafe extern "C" fn(u64, *mut u8, u64) -> u64;
-pub(crate) type FnWrite = unsafe extern "C" fn(u64, *const u8, u64) -> u64;
-
-pub(crate) struct BridgeTable {
-    pub(crate) open: Option<FnOpen>,
-    pub(crate) load_state_len: Option<FnU64>,
-    pub(crate) load_state: Option<FnRead>,
-    pub(crate) save_state: Option<FnWrite>,
-    pub(crate) poll_len: Option<FnU64>,
-    pub(crate) poll_read: Option<FnRead>,
-    pub(crate) present: Option<FnWrite>,
-    pub(crate) close: Option<FnU64>,
-}
-
-impl BridgeTable {
-    const fn empty() -> Self {
-        Self {
-            open: None,
-            load_state_len: None,
-            load_state: None,
-            save_state: None,
-            poll_len: None,
-            poll_read: None,
-            present: None,
-            close: None,
-        }
-    }
+pub(crate) struct ResolvedHostApi {
+    pub(crate) open: FnCujuHostOpen,
+    pub(crate) load_state_len: FnCujuHostLoadStateLen,
+    pub(crate) load_state: FnCujuHostLoadState,
+    pub(crate) save_state: FnCujuHostSaveState,
+    pub(crate) poll_len: FnCujuHostPollLen,
+    pub(crate) poll_read: FnCujuHostPollRead,
+    pub(crate) present: FnCujuHostPresent,
+    pub(crate) close: FnCujuHostClose,
 }
 
 struct SyncCell<T>(UnsafeCell<T>);
@@ -59,7 +41,119 @@ impl<T> SyncCell<T> {
     }
 }
 
-static BRIDGE_TABLE: SyncCell<BridgeTable> = SyncCell::new(BridgeTable::empty());
+static BRIDGE_TABLE: SyncCell<Option<ResolvedHostApi>> = SyncCell::new(None);
+
+/// Returns `true` when `bytes` contains at least one non-ASCII-whitespace byte.
+pub(crate) fn has_non_whitespace_bytes(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_whitespace() {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Trims leading and trailing ASCII whitespace from a UTF-16 slice (`[u16]`).
+#[allow(dead_code)]
+pub(crate) fn trim_ascii_whitespace_wide(units: &[u16]) -> &[u16] {
+    let mut start = 0usize;
+    while start < units.len() && is_ascii_whitespace_u16(units[start]) {
+        start += 1;
+    }
+    let mut end = units.len();
+    while end > start && is_ascii_whitespace_u16(units[end - 1]) {
+        end -= 1;
+    }
+    &units[start..end]
+}
+
+#[inline]
+const fn is_ascii_whitespace_u16(unit: u16) -> bool {
+    matches!(unit, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20)
+}
+
+/// Encodes an ASCII `&str` into a NUL-terminated UTF-16 buffer, returning the code-unit count
+/// excluding the trailing NUL.
+#[allow(dead_code)]
+pub(crate) fn encode_ascii_to_wide_nul(ascii: &[u8], output: &mut [u16]) -> Option<usize> {
+    let required = ascii.len().checked_add(1)?;
+    if required > output.len() {
+        return None;
+    }
+    let mut index = 0usize;
+    while index < ascii.len() {
+        output[index] = u16::from(ascii[index]);
+        index += 1;
+    }
+    output[ascii.len()] = 0;
+    Some(ascii.len())
+}
+
+/// Builds `<executable_directory>\<library_name>\0` in UTF-16 (`[u16]`) for Win32 `LoadLibraryExW`,
+/// accepting both `\` and `/` path separators.
+#[allow(dead_code)]
+pub(crate) fn build_windows_sibling_path_wide(
+    executable_path: &[u16],
+    library_name_ascii: &[u8],
+    output: &mut [u16],
+) -> Option<usize> {
+    let mut separator_index: Option<usize> = None;
+    let mut index = executable_path.len();
+    while index > 0 {
+        index -= 1;
+        let unit = executable_path[index];
+        if unit == u16::from(b'/') || unit == u16::from(b'\\') {
+            separator_index = Some(index);
+            break;
+        }
+    }
+    let directory_with_separator_length = separator_index?.checked_add(1)?;
+    let total_length = directory_with_separator_length.checked_add(library_name_ascii.len())?;
+    let required_capacity = total_length.checked_add(1)?;
+    if required_capacity > output.len() {
+        return None;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(
+            executable_path.as_ptr(),
+            output.as_mut_ptr(),
+            directory_with_separator_length,
+        );
+    }
+    let mut name_index = 0usize;
+    while name_index < library_name_ascii.len() {
+        output[directory_with_separator_length + name_index] =
+            u16::from(library_name_ascii[name_index]);
+        name_index += 1;
+    }
+    output[total_length] = 0;
+    Some(total_length)
+}
+
+/// Returns `true` when `wide_path` is an absolute Win32 path (`C:\...`, `C:/...`, `\\...`, `/...`)
+/// suitable for `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`.
+#[allow(dead_code)]
+pub(crate) fn is_windows_absolute_wide_path(wide_path: &[u16]) -> bool {
+    if wide_path.is_empty() {
+        return false;
+    }
+    let first = wide_path[0];
+    if first == u16::from(b'\\') || first == u16::from(b'/') {
+        return true;
+    }
+    if wide_path.len() >= 3 {
+        let is_ascii_drive =
+            (first >= u16::from(b'A') && first <= u16::from(b'Z'))
+                || (first >= u16::from(b'a') && first <= u16::from(b'z'));
+        let has_colon = wide_path[1] == u16::from(b':');
+        let has_sep =
+            wide_path[2] == u16::from(b'\\') || wide_path[2] == u16::from(b'/');
+        return is_ascii_drive && has_colon && has_sep;
+    }
+    false
+}
 
 /// Joins the parent directory of `executable_path`, an optional `relative_directory` suffix
 /// (for example `b"../Frameworks/"` on macOS or `b"Frameworks/"` on iOS), `library_name`, and a
@@ -183,16 +277,18 @@ mod unix_loader {
     use core::ptr;
 
     use super::{
-        BRIDGE_TABLE, BridgeTable, CUJU_HOST_LIB_ENV_CSTR, CUJU_HOST_LIB_NAME,
-        CUJU_HOST_LIB_NAME_CSTR, FnOpen, FnRead, FnU64, FnWrite, SYM_CUJU_HOST_CLOSE,
-        SYM_CUJU_HOST_LOAD_STATE, SYM_CUJU_HOST_LOAD_STATE_LEN, SYM_CUJU_HOST_OPEN,
-        SYM_CUJU_HOST_POLL_LEN, SYM_CUJU_HOST_POLL_READ, SYM_CUJU_HOST_PRESENT,
-        SYM_CUJU_HOST_SAVE_STATE, SyncCell, build_sibling_path,
+        BRIDGE_TABLE, CUJU_HOST_LIB_ENV, CUJU_HOST_LIB_ENV_CSTR, CUJU_HOST_LIB_NAME,
+        CUJU_HOST_LIB_NAME_CSTR, FnCujuHostClose, FnCujuHostLoadState, FnCujuHostLoadStateLen,
+        FnCujuHostOpen, FnCujuHostPollLen, FnCujuHostPollRead, FnCujuHostPresent,
+        FnCujuHostSaveState, ResolvedHostApi, SYM_CUJU_HOST_CLOSE, SYM_CUJU_HOST_LOAD_STATE,
+        SYM_CUJU_HOST_LOAD_STATE_LEN, SYM_CUJU_HOST_OPEN, SYM_CUJU_HOST_POLL_LEN,
+        SYM_CUJU_HOST_POLL_READ, SYM_CUJU_HOST_PRESENT, SYM_CUJU_HOST_SAVE_STATE, SyncCell,
+        build_sibling_path, has_non_whitespace_bytes,
     };
     use crate::sys::{
         PATH_BUFFER_CAPACITY, PTHREAD_ONCE_INIT, PthreadOnce, RTLD_LOCAL, RTLD_NOW,
-        STDERR_FILE_DESCRIPTOR, c_string_length, dlerror, dlopen, dlsym, getenv, pthread_once,
-        write,
+        STDERR_FILE_DESCRIPTOR, c_string_length, dlclose, dlerror, dlopen, dlsym, getenv,
+        pthread_once, write,
     };
 
     static INIT_ONCE: SyncCell<PthreadOnce> = SyncCell::new(PTHREAD_ONCE_INIT);
@@ -350,24 +446,144 @@ mod unix_loader {
         }
     }
 
+    unsafe fn resolve_required_symbol<T: Copy>(
+        library_handle: *mut c_void,
+        symbol: &'static CStr,
+        missing_symbol_out: &mut Option<&'static CStr>,
+    ) -> Option<T> {
+        if missing_symbol_out.is_some() {
+            return None;
+        }
+        let resolved = unsafe { lookup_symbol::<T>(library_handle, symbol) };
+        if resolved.is_none() {
+            *missing_symbol_out = Some(symbol);
+        }
+        resolved
+    }
+
+    unsafe fn resolve_all_symbols(library_handle: *mut c_void) -> Result<ResolvedHostApi, &'static CStr> {
+        let mut missing_symbol: Option<&'static CStr> = None;
+        let open = unsafe {
+            resolve_required_symbol::<FnCujuHostOpen>(
+                library_handle,
+                SYM_CUJU_HOST_OPEN,
+                &mut missing_symbol,
+            )
+        };
+        let load_state_len = unsafe {
+            resolve_required_symbol::<FnCujuHostLoadStateLen>(
+                library_handle,
+                SYM_CUJU_HOST_LOAD_STATE_LEN,
+                &mut missing_symbol,
+            )
+        };
+        let load_state = unsafe {
+            resolve_required_symbol::<FnCujuHostLoadState>(
+                library_handle,
+                SYM_CUJU_HOST_LOAD_STATE,
+                &mut missing_symbol,
+            )
+        };
+        let save_state = unsafe {
+            resolve_required_symbol::<FnCujuHostSaveState>(
+                library_handle,
+                SYM_CUJU_HOST_SAVE_STATE,
+                &mut missing_symbol,
+            )
+        };
+        let poll_len = unsafe {
+            resolve_required_symbol::<FnCujuHostPollLen>(
+                library_handle,
+                SYM_CUJU_HOST_POLL_LEN,
+                &mut missing_symbol,
+            )
+        };
+        let poll_read = unsafe {
+            resolve_required_symbol::<FnCujuHostPollRead>(
+                library_handle,
+                SYM_CUJU_HOST_POLL_READ,
+                &mut missing_symbol,
+            )
+        };
+        let present = unsafe {
+            resolve_required_symbol::<FnCujuHostPresent>(
+                library_handle,
+                SYM_CUJU_HOST_PRESENT,
+                &mut missing_symbol,
+            )
+        };
+        let close = unsafe {
+            resolve_required_symbol::<FnCujuHostClose>(
+                library_handle,
+                SYM_CUJU_HOST_CLOSE,
+                &mut missing_symbol,
+            )
+        };
+        match (
+            open,
+            load_state_len,
+            load_state,
+            save_state,
+            poll_len,
+            poll_read,
+            present,
+            close,
+        ) {
+            (
+                Some(open),
+                Some(load_state_len),
+                Some(load_state),
+                Some(save_state),
+                Some(poll_len),
+                Some(poll_read),
+                Some(present),
+                Some(close),
+            ) => Ok(ResolvedHostApi {
+                open,
+                load_state_len,
+                load_state,
+                save_state,
+                poll_len,
+                poll_read,
+                present,
+                close,
+            }),
+            _ => Err(missing_symbol.unwrap_or(SYM_CUJU_HOST_OPEN)),
+        }
+    }
+
     unsafe extern "C" fn cuju_host_bridge_init() {
         let flags = RTLD_NOW | RTLD_LOCAL;
         let mut library_handle = ptr::null_mut();
+        let mut explicit_env_configured = false;
 
         let environment_path = unsafe { getenv(CUJU_HOST_LIB_ENV_CSTR.as_ptr()) };
-        if !environment_path.is_null() && unsafe { *environment_path } != 0 {
-            library_handle = unsafe { dlopen(environment_path, flags) };
+        if !environment_path.is_null() {
+            let env_length = unsafe { c_string_length(environment_path) };
+            let env_bytes =
+                unsafe { core::slice::from_raw_parts(environment_path.cast::<u8>(), env_length) };
+            if has_non_whitespace_bytes(env_bytes) {
+                explicit_env_configured = true;
+                library_handle = unsafe { dlopen(environment_path, flags) };
+            }
         }
-        if library_handle.is_null() {
-            library_handle = try_open_executable_relative_library(flags);
-        }
-        if library_handle.is_null() {
-            library_handle = unsafe { dlopen(CUJU_HOST_LIB_NAME_CSTR.as_ptr(), flags) };
+        if !explicit_env_configured {
+            if library_handle.is_null() {
+                library_handle = try_open_executable_relative_library(flags);
+            }
+            if library_handle.is_null() {
+                library_handle = unsafe { dlopen(CUJU_HOST_LIB_NAME_CSTR.as_ptr(), flags) };
+            }
         }
         if library_handle.is_null() {
             let error_pointer = unsafe { dlerror() };
             write_stderr_bytes(b"cuju-host bridge: failed to load ");
             write_stderr_bytes(CUJU_HOST_LIB_NAME.as_bytes());
+            if explicit_env_configured {
+                write_stderr_bytes(b" (from ");
+                write_stderr_bytes(CUJU_HOST_LIB_ENV.as_bytes());
+                write_stderr_bytes(b")");
+            }
             write_stderr_bytes(b": ");
             if !error_pointer.is_null() {
                 let error_length = unsafe { c_string_length(error_pointer) };
@@ -382,49 +598,55 @@ mod unix_loader {
             return;
         }
 
-        // Safety: `pthread_once` guarantees exclusive single-threaded execution of this routine
-        // before any caller reads `BRIDGE_TABLE`.
-        unsafe {
-            *BRIDGE_TABLE.get() = BridgeTable {
-                open: lookup_symbol::<FnOpen>(library_handle, SYM_CUJU_HOST_OPEN),
-                load_state_len: lookup_symbol::<FnU64>(
-                    library_handle,
-                    SYM_CUJU_HOST_LOAD_STATE_LEN,
-                ),
-                load_state: lookup_symbol::<FnRead>(library_handle, SYM_CUJU_HOST_LOAD_STATE),
-                save_state: lookup_symbol::<FnWrite>(library_handle, SYM_CUJU_HOST_SAVE_STATE),
-                poll_len: lookup_symbol::<FnU64>(library_handle, SYM_CUJU_HOST_POLL_LEN),
-                poll_read: lookup_symbol::<FnRead>(library_handle, SYM_CUJU_HOST_POLL_READ),
-                present: lookup_symbol::<FnWrite>(library_handle, SYM_CUJU_HOST_PRESENT),
-                close: lookup_symbol::<FnU64>(library_handle, SYM_CUJU_HOST_CLOSE),
-            };
+        match unsafe { resolve_all_symbols(library_handle) } {
+            Ok(resolved_api) => {
+                // Safety: `pthread_once` guarantees exclusive single-threaded execution of this
+                // routine before any caller reads `BRIDGE_TABLE`.
+                unsafe {
+                    *BRIDGE_TABLE.get() = Some(resolved_api);
+                }
+            }
+            Err(missing_symbol) => {
+                write_stderr_bytes(b"cuju-host bridge: missing required symbol `");
+                write_stderr_bytes(missing_symbol.to_bytes());
+                write_stderr_bytes(b"` in ");
+                write_stderr_bytes(CUJU_HOST_LIB_NAME.as_bytes());
+                write_stderr_bytes(b"\n");
+                unsafe {
+                    let _ = dlclose(library_handle);
+                }
+            }
         }
     }
 
     #[inline]
-    pub(crate) fn bridge_table() -> &'static BridgeTable {
+    pub(crate) fn bridge_table() -> Option<&'static ResolvedHostApi> {
         unsafe {
             pthread_once(INIT_ONCE.get(), cuju_host_bridge_init);
-            &*BRIDGE_TABLE.get()
+            (*BRIDGE_TABLE.get()).as_ref()
         }
     }
 }
 
 #[cfg(windows)]
 mod windows_loader {
-    use core::ffi::{CStr, c_char, c_void};
+    use core::ffi::{CStr, c_void};
     use core::ptr;
 
     use super::{
-        BRIDGE_TABLE, BridgeTable, CUJU_HOST_LIB_ENV_CSTR, CUJU_HOST_LIB_NAME,
-        CUJU_HOST_LIB_NAME_CSTR, FnOpen, FnRead, FnU64, FnWrite, SYM_CUJU_HOST_CLOSE,
+        BRIDGE_TABLE, CUJU_HOST_LIB_ENV, CUJU_HOST_LIB_NAME, FnCujuHostClose, FnCujuHostLoadState,
+        FnCujuHostLoadStateLen, FnCujuHostOpen, FnCujuHostPollLen, FnCujuHostPollRead,
+        FnCujuHostPresent, FnCujuHostSaveState, ResolvedHostApi, SYM_CUJU_HOST_CLOSE,
         SYM_CUJU_HOST_LOAD_STATE, SYM_CUJU_HOST_LOAD_STATE_LEN, SYM_CUJU_HOST_OPEN,
         SYM_CUJU_HOST_POLL_LEN, SYM_CUJU_HOST_POLL_READ, SYM_CUJU_HOST_PRESENT,
-        SYM_CUJU_HOST_SAVE_STATE, SyncCell, build_windows_sibling_path, format_u32_decimal,
+        SYM_CUJU_HOST_SAVE_STATE, SyncCell, build_windows_sibling_path_wide,
+        encode_ascii_to_wide_nul, format_u32_decimal, is_windows_absolute_wide_path,
+        trim_ascii_whitespace_wide,
     };
     use crate::sys::{
-        GetEnvironmentVariableA, GetLastError, GetModuleFileNameA, GetProcAddress, GetStdHandle,
-        INIT_ONCE_STATIC_INIT, INVALID_HANDLE_VALUE, InitOnce, InitOnceExecuteOnce, LoadLibraryA,
+        FreeLibrary, GetEnvironmentVariableW, GetLastError, GetModuleFileNameW, GetProcAddress,
+        GetStdHandle, INIT_ONCE_STATIC_INIT, INVALID_HANDLE_VALUE, InitOnce, InitOnceExecuteOnce,
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
         ModuleHandle, PATH_BUFFER_CAPACITY, STD_ERROR_HANDLE, WriteFile,
     };
 
@@ -456,35 +678,61 @@ mod windows_loader {
         }
     }
 
-    fn try_load_from_environment() -> ModuleHandle {
-        let mut environment_buffer = [0u8; PATH_BUFFER_CAPACITY];
+    /// Checks `CUJU_HOST_LIB` via `GetEnvironmentVariableW`.
+    /// Returns `(true, handle)` when `CUJU_HOST_LIB` is set and non-whitespace, or `(false, null)`
+    /// when unset or blank so empty overrides never fall into unsafe `LoadLibrary` behavior.
+    fn try_load_from_environment() -> (bool, ModuleHandle) {
+        let mut env_name_wide = [0u16; 32];
+        if encode_ascii_to_wide_nul(CUJU_HOST_LIB_ENV.as_bytes(), &mut env_name_wide).is_none() {
+            return (false, ptr::null_mut());
+        }
+        let mut environment_buffer = [0u16; PATH_BUFFER_CAPACITY];
         let written_length = unsafe {
-            GetEnvironmentVariableA(
-                CUJU_HOST_LIB_ENV_CSTR.as_ptr(),
-                environment_buffer.as_mut_ptr().cast::<c_char>(),
+            GetEnvironmentVariableW(
+                env_name_wide.as_ptr(),
+                environment_buffer.as_mut_ptr(),
                 PATH_BUFFER_CAPACITY as u32,
             )
         } as usize;
         if written_length == 0 || written_length >= PATH_BUFFER_CAPACITY {
-            return ptr::null_mut();
+            return (false, ptr::null_mut());
         }
-        unsafe { LoadLibraryA(environment_buffer.as_ptr().cast::<c_char>()) }
+        let trimmed = trim_ascii_whitespace_wide(&environment_buffer[..written_length]);
+        if trimmed.is_empty() {
+            return (false, ptr::null_mut());
+        }
+        let mut path_buffer = [0u16; PATH_BUFFER_CAPACITY];
+        if trimmed.len() + 1 > PATH_BUFFER_CAPACITY {
+            return (true, ptr::null_mut());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(trimmed.as_ptr(), path_buffer.as_mut_ptr(), trimmed.len());
+        }
+        path_buffer[trimmed.len()] = 0;
+
+        let flags = if is_windows_absolute_wide_path(trimmed) {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        } else {
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        };
+        let handle = unsafe { LoadLibraryExW(path_buffer.as_ptr(), ptr::null_mut(), flags) };
+        (true, handle)
     }
 
     fn try_load_executable_sibling() -> ModuleHandle {
-        let mut executable_buffer = [0u8; PATH_BUFFER_CAPACITY];
+        let mut executable_buffer = [0u16; PATH_BUFFER_CAPACITY];
         let executable_length = unsafe {
-            GetModuleFileNameA(
+            GetModuleFileNameW(
                 ptr::null_mut(),
-                executable_buffer.as_mut_ptr().cast::<c_char>(),
+                executable_buffer.as_mut_ptr(),
                 PATH_BUFFER_CAPACITY as u32,
             )
         } as usize;
         if executable_length == 0 || executable_length >= PATH_BUFFER_CAPACITY {
             return ptr::null_mut();
         }
-        let mut sibling_buffer = [0u8; PATH_BUFFER_CAPACITY];
-        if build_windows_sibling_path(
+        let mut sibling_buffer = [0u16; PATH_BUFFER_CAPACITY];
+        if build_windows_sibling_path_wide(
             &executable_buffer[..executable_length],
             CUJU_HOST_LIB_NAME.as_bytes(),
             &mut sibling_buffer,
@@ -493,7 +741,29 @@ mod windows_loader {
         {
             return ptr::null_mut();
         }
-        unsafe { LoadLibraryA(sibling_buffer.as_ptr().cast::<c_char>()) }
+        unsafe {
+            LoadLibraryExW(
+                sibling_buffer.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+    }
+
+    fn try_load_safe_default_dirs() -> ModuleHandle {
+        let mut wide_name = [0u16; 64];
+        if encode_ascii_to_wide_nul(CUJU_HOST_LIB_NAME.as_bytes(), &mut wide_name).is_none() {
+            return ptr::null_mut();
+        }
+        // Uses `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (application dir, user dirs, System32) and
+        // NEVER searches the Current Working Directory (CWD) or untrusted `PATH`.
+        unsafe {
+            LoadLibraryExW(
+                wide_name.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
     }
 
     unsafe fn lookup_symbol<T: Copy>(library_handle: ModuleHandle, symbol: &CStr) -> Option<T> {
@@ -510,17 +780,127 @@ mod windows_loader {
         }
     }
 
+    unsafe fn resolve_required_symbol<T: Copy>(
+        library_handle: ModuleHandle,
+        symbol: &'static CStr,
+        missing_symbol_out: &mut Option<&'static CStr>,
+    ) -> Option<T> {
+        if missing_symbol_out.is_some() {
+            return None;
+        }
+        let resolved = unsafe { lookup_symbol::<T>(library_handle, symbol) };
+        if resolved.is_none() {
+            *missing_symbol_out = Some(symbol);
+        }
+        resolved
+    }
+
+    unsafe fn resolve_all_symbols(
+        library_handle: ModuleHandle,
+    ) -> Result<ResolvedHostApi, &'static CStr> {
+        let mut missing_symbol: Option<&'static CStr> = None;
+        let open = unsafe {
+            resolve_required_symbol::<FnCujuHostOpen>(
+                library_handle,
+                SYM_CUJU_HOST_OPEN,
+                &mut missing_symbol,
+            )
+        };
+        let load_state_len = unsafe {
+            resolve_required_symbol::<FnCujuHostLoadStateLen>(
+                library_handle,
+                SYM_CUJU_HOST_LOAD_STATE_LEN,
+                &mut missing_symbol,
+            )
+        };
+        let load_state = unsafe {
+            resolve_required_symbol::<FnCujuHostLoadState>(
+                library_handle,
+                SYM_CUJU_HOST_LOAD_STATE,
+                &mut missing_symbol,
+            )
+        };
+        let save_state = unsafe {
+            resolve_required_symbol::<FnCujuHostSaveState>(
+                library_handle,
+                SYM_CUJU_HOST_SAVE_STATE,
+                &mut missing_symbol,
+            )
+        };
+        let poll_len = unsafe {
+            resolve_required_symbol::<FnCujuHostPollLen>(
+                library_handle,
+                SYM_CUJU_HOST_POLL_LEN,
+                &mut missing_symbol,
+            )
+        };
+        let poll_read = unsafe {
+            resolve_required_symbol::<FnCujuHostPollRead>(
+                library_handle,
+                SYM_CUJU_HOST_POLL_READ,
+                &mut missing_symbol,
+            )
+        };
+        let present = unsafe {
+            resolve_required_symbol::<FnCujuHostPresent>(
+                library_handle,
+                SYM_CUJU_HOST_PRESENT,
+                &mut missing_symbol,
+            )
+        };
+        let close = unsafe {
+            resolve_required_symbol::<FnCujuHostClose>(
+                library_handle,
+                SYM_CUJU_HOST_CLOSE,
+                &mut missing_symbol,
+            )
+        };
+        match (
+            open,
+            load_state_len,
+            load_state,
+            save_state,
+            poll_len,
+            poll_read,
+            present,
+            close,
+        ) {
+            (
+                Some(open),
+                Some(load_state_len),
+                Some(load_state),
+                Some(save_state),
+                Some(poll_len),
+                Some(poll_read),
+                Some(present),
+                Some(close),
+            ) => Ok(ResolvedHostApi {
+                open,
+                load_state_len,
+                load_state,
+                save_state,
+                poll_len,
+                poll_read,
+                present,
+                close,
+            }),
+            _ => Err(missing_symbol.unwrap_or(SYM_CUJU_HOST_OPEN)),
+        }
+    }
+
     unsafe extern "system" fn cuju_host_bridge_init_once(
         _init_once: *mut InitOnce,
         _parameter: *mut c_void,
         _context: *mut *mut c_void,
     ) -> i32 {
-        let mut library_handle = try_load_from_environment();
-        if library_handle.is_null() {
-            library_handle = try_load_executable_sibling();
-        }
-        if library_handle.is_null() {
-            library_handle = unsafe { LoadLibraryA(CUJU_HOST_LIB_NAME_CSTR.as_ptr()) };
+        let (explicit_env_configured, mut library_handle) = try_load_from_environment();
+        if !explicit_env_configured {
+            if library_handle.is_null() {
+                library_handle = try_load_executable_sibling();
+            }
+            if library_handle.is_null() {
+                library_handle = try_load_safe_default_dirs();
+            }
         }
         if library_handle.is_null() {
             let error_code = unsafe { GetLastError() };
@@ -528,34 +908,41 @@ mod windows_loader {
             let decimal_bytes = format_u32_decimal(error_code, &mut decimal_buffer);
             write_stderr_bytes(b"cuju-host bridge: failed to load ");
             write_stderr_bytes(CUJU_HOST_LIB_NAME.as_bytes());
+            if explicit_env_configured {
+                write_stderr_bytes(b" (from ");
+                write_stderr_bytes(CUJU_HOST_LIB_ENV.as_bytes());
+                write_stderr_bytes(b")");
+            }
             write_stderr_bytes(b": Win32 error ");
             write_stderr_bytes(decimal_bytes);
             write_stderr_bytes(b"\n");
             return 1;
         }
 
-        // Safety: `InitOnceExecuteOnce` guarantees exclusive single-threaded execution of this
-        // callback before any caller reads `BRIDGE_TABLE`.
-        unsafe {
-            *BRIDGE_TABLE.get() = BridgeTable {
-                open: lookup_symbol::<FnOpen>(library_handle, SYM_CUJU_HOST_OPEN),
-                load_state_len: lookup_symbol::<FnU64>(
-                    library_handle,
-                    SYM_CUJU_HOST_LOAD_STATE_LEN,
-                ),
-                load_state: lookup_symbol::<FnRead>(library_handle, SYM_CUJU_HOST_LOAD_STATE),
-                save_state: lookup_symbol::<FnWrite>(library_handle, SYM_CUJU_HOST_SAVE_STATE),
-                poll_len: lookup_symbol::<FnU64>(library_handle, SYM_CUJU_HOST_POLL_LEN),
-                poll_read: lookup_symbol::<FnRead>(library_handle, SYM_CUJU_HOST_POLL_READ),
-                present: lookup_symbol::<FnWrite>(library_handle, SYM_CUJU_HOST_PRESENT),
-                close: lookup_symbol::<FnU64>(library_handle, SYM_CUJU_HOST_CLOSE),
-            };
+        match unsafe { resolve_all_symbols(library_handle) } {
+            Ok(resolved_api) => {
+                // Safety: `InitOnceExecuteOnce` guarantees exclusive single-threaded execution of
+                // this callback before any caller reads `BRIDGE_TABLE`.
+                unsafe {
+                    *BRIDGE_TABLE.get() = Some(resolved_api);
+                }
+            }
+            Err(missing_symbol) => {
+                write_stderr_bytes(b"cuju-host bridge: missing required symbol `");
+                write_stderr_bytes(missing_symbol.to_bytes());
+                write_stderr_bytes(b"` in ");
+                write_stderr_bytes(CUJU_HOST_LIB_NAME.as_bytes());
+                write_stderr_bytes(b"\n");
+                unsafe {
+                    let _ = FreeLibrary(library_handle);
+                }
+            }
         }
         1
     }
 
     #[inline]
-    pub(crate) fn bridge_table() -> &'static BridgeTable {
+    pub(crate) fn bridge_table() -> Option<&'static ResolvedHostApi> {
         unsafe {
             let _ = InitOnceExecuteOnce(
                 INIT_ONCE.get(),
@@ -563,7 +950,7 @@ mod windows_loader {
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
-            &*BRIDGE_TABLE.get()
+            (*BRIDGE_TABLE.get()).as_ref()
         }
     }
 }

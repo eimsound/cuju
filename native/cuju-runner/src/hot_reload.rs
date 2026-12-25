@@ -8,7 +8,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cuju_abi::{AbiError, compile_dynamic_library, dynamic_library_filename};
+use cuju_abi::{
+    AbiError, compile_dynamic_library, create_new_private_directory, dynamic_library_filename,
+    validate_private_directory,
+};
 use cuju_platform::{PlatformError, PlatformWaker};
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -111,25 +114,9 @@ pub struct HotReloader {
 }
 
 impl HotReloader {
-    /// Creates a new [`HotReloader`] with a dedicated temporary directory cleaned up on drop.
+    /// Creates a new [`HotReloader`] with a dedicated private (`0700`) temporary directory cleaned up on drop.
     pub fn new(config: HotReloaderConfig) -> Result<Self, PlatformError> {
-        let nanoseconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let sequence = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temporary_directory = std::env::temp_dir().join(format!(
-            "cuju_hot_reload_{}_{}_{}",
-            std::process::id(),
-            sequence,
-            nanoseconds
-        ));
-        fs::create_dir_all(&temporary_directory).map_err(|error| {
-            PlatformError::InitializationFailed(format!(
-                "failed to create hot-reload temp dir {}: {error}",
-                temporary_directory.display()
-            ))
-        })?;
+        let temporary_directory = create_hot_reload_staging_dir(&std::env::temp_dir())?;
 
         Ok(Self {
             initial_snapshot: scan_clvr_files(&config.entry_clever_path, &config.watch_directories),
@@ -158,6 +145,9 @@ impl HotReloader {
 
     /// Compiles the current `entry_clever_path` into the next uniquely-named generation library.
     pub fn compile_next_generation(&self) -> Result<(u64, PathBuf), AbiError> {
+        validate_private_directory(&self.temporary_directory).map_err(|error| {
+            AbiError::CompileFailed(format!("unsafe hot-reload staging directory: {error}"))
+        })?;
         let generation = self.generation.fetch_add(1, Ordering::AcqRel);
         let shared_library_path =
             self.temporary_directory
@@ -238,19 +228,30 @@ impl HotReloader {
                                     temporary_directory.join(dynamic_library_filename(&format!(
                                         "cuju_app_gen_{next_generation}"
                                     )));
-                                let event = match compile_dynamic_library(
-                                    &entry_clever_path,
-                                    &shared_library_path,
-                                ) {
-                                    Ok(()) => HotReloadEvent::Compiled {
+                                let event = if let Err(security_error) =
+                                    validate_private_directory(&temporary_directory)
+                                {
+                                    HotReloadEvent::CompileFailed {
                                         generation: next_generation,
-                                        shared_library_path,
-                                    },
-                                    Err(error) => {
-                                        let _ = fs::remove_file(&shared_library_path);
-                                        HotReloadEvent::CompileFailed {
+                                        error: format!(
+                                            "unsafe hot-reload staging directory: {security_error}"
+                                        ),
+                                    }
+                                } else {
+                                    match compile_dynamic_library(
+                                        &entry_clever_path,
+                                        &shared_library_path,
+                                    ) {
+                                        Ok(()) => HotReloadEvent::Compiled {
                                             generation: next_generation,
-                                            error: error.to_string(),
+                                            shared_library_path,
+                                        },
+                                        Err(error) => {
+                                            let _ = fs::remove_file(&shared_library_path);
+                                            HotReloadEvent::CompileFailed {
+                                                generation: next_generation,
+                                                error: error.to_string(),
+                                            }
                                         }
                                     }
                                 };
@@ -292,6 +293,34 @@ impl Drop for HotReloader {
         self.stop();
         let _ = fs::remove_dir_all(&self.temporary_directory);
     }
+}
+
+fn create_hot_reload_staging_dir(temporary_root: &Path) -> Result<PathBuf, PlatformError> {
+    let nanoseconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let sequence = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    #[cfg(unix)]
+    let uid = {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let temporary_directory = temporary_root.join(format!(
+        "cuju_hot_reload_{uid}_{}_{sequence}_{nanoseconds}",
+        std::process::id()
+    ));
+    create_new_private_directory(&temporary_directory).map_err(|error| {
+        PlatformError::InitializationFailed(format!(
+            "failed to create private hot-reload staging dir {}: {error}",
+            temporary_directory.display()
+        ))
+    })?;
+    Ok(temporary_directory)
 }
 
 fn scan_clvr_files(

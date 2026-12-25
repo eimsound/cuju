@@ -1,8 +1,12 @@
 package cuju
 
+import self.core.foundation.*
 import self.core.protocol.*
 
-// Retained PaintSink: live-node bookkeeping, begin/end/retain/drop and frame lifecycle.
+// Retained PaintSink: O(N) open-addressing hash-indexed live-node tree bookkeeping,
+// begin/end/retain/drop and frame lifecycle.
+
+private const PS_INDEX_EMPTY: U64 = 0xffff_ffffu64
 
 data PaintSink(
   val scopeStack: Buf<PaintScopeKind>,
@@ -19,7 +23,22 @@ data PaintSink(
   val prevLiveParents: Buf<U64>,
   val currLiveIds: Buf<U64>,
   val currLiveParents: Buf<U64>,
-  val pendingDropIds: Buf<U64>
+  val pendingDropIds: Buf<U64>,
+  val prevIndex: Buf<U64> = Buf<U64>(),
+  val prevFirstChild: Buf<U32> = Buf<U32>(),
+  val prevLastChild: Buf<U32> = Buf<U32>(),
+  val prevPrevSibling: Buf<U32> = Buf<U32>(),
+  val prevNextSibling: Buf<U32> = Buf<U32>(),
+  val prevAlive: Buf<U8> = Buf<U8>(),
+  val currIndex: Buf<U64> = Buf<U64>(),
+  val currFirstChild: Buf<U32> = Buf<U32>(),
+  val currLastChild: Buf<U32> = Buf<U32>(),
+  val currPrevSibling: Buf<U32> = Buf<U32>(),
+  val currNextSibling: Buf<U32> = Buf<U32>(),
+  val currAlive: Buf<U8> = Buf<U8>(),
+  val activeIndex: Buf<U64> = Buf<U64>(),
+  val pendingDropIndex: Buf<U64> = Buf<U64>(),
+  val treeIndexed: Bool = false
 )
 
 internal fun psCopyBytes(source: &Bytes): Bytes {
@@ -43,202 +62,690 @@ private fun psContainsU64(buffer: &Buf<U64>, target: U64): Bool {
   false
 }
 
-private fun psPushUniqueU64(buffer: &mut Buf<U64>, id: U64) {
-  if (id != 0u64 && !psContainsU64(buffer, id)) {
-    buffer.push(id)
+@noabort
+private fun psIdxCap(tableLength: U64): U64 =
+  if (tableLength >= 3u64 && (tableLength & 1u64) == 1u64) {
+    (tableLength -% 1u64) >> 1u64
+  } else {
+    0u64
+  }
+
+private fun psIdxLen(table: &Buf<U64>): U64 {
+  val capacity = psIdxCap(table.len)
+  if (capacity == 0u64) { 0u64 } else { table[capacity << 1u64] }
+}
+
+@noabort
+private fun psIdxBucket(key: U64, mask: U64): U64 =
+  ((key *% FOLDHASH_MIX_64) >> 32u64) & mask
+
+private fun psIdxInsertNoGrow(table: &mut Buf<U64>, key: U64, value: U32) {
+  val capacity = psIdxCap(table.len)
+  if (capacity == 0u64) { return }
+  val mask = capacity -% 1u64
+  val countIndex = capacity << 1u64
+  var slot = psIdxBucket(key, mask)
+  for (_ in 0u64 until capacity) {
+    val keyIndex = slot << 1u64
+    val valueIndex = keyIndex +% 1u64
+    if (valueIndex >= countIndex) { return }
+    val currentValue = table[valueIndex]
+    if (currentValue == PS_INDEX_EMPTY) {
+      table[keyIndex] = key
+      table[valueIndex] = value.toU64()
+      table[countIndex] = table[countIndex] +% 1u64
+      return
+    }
+    if (table[keyIndex] == key) {
+      table[valueIndex] = value.toU64()
+      return
+    }
+    slot = (slot +% 1u64) & mask
   }
 }
 
-private fun psRemoveU64(buffer: &mut Buf<U64>, target: U64) {
-  var kept = Buf<U64>.withCapacity(buffer.len)
-  for (i in 0u64 until buffer.len) {
-    if (buffer[i] != target) {
-      kept.push(buffer[i])
+private fun psIdxGrow(table: &mut Buf<U64>) {
+  val oldCapacity = psIdxCap(table.len)
+  val newCapacity = if (oldCapacity == 0u64) {
+    16u64
+  } else if (oldCapacity < 0x0800_0000u64) {
+    oldCapacity *% 2u64
+  } else {
+    oldCapacity
+  }
+  if (newCapacity == oldCapacity) { return }
+  val newLength = (newCapacity << 1u64) +% 1u64
+  var next = Buf<U64>.withCapacity(newLength)
+  for (_ in 0u64 until newCapacity) {
+    next.push(0u64)
+    next.push(PS_INDEX_EMPTY)
+  }
+  next.push(0u64)
+  if (oldCapacity > 0u64) {
+    val oldCountIndex = oldCapacity << 1u64
+    for (i in 0u64 until oldCapacity) {
+      val keyIndex = i << 1u64
+      val valueIndex = keyIndex +% 1u64
+      if (valueIndex < oldCountIndex) {
+        val storedValue = table[valueIndex]
+        if (storedValue != PS_INDEX_EMPTY) {
+          psIdxInsertNoGrow(next, table[keyIndex], storedValue.truncU32())
+        }
+      }
     }
   }
-  buffer = kept
+  table = next
 }
 
-private fun psSubtreeContainsAny(
+private fun psIdxGet(table: &Buf<U64>, key: U64): U32 {
+  if (key == 0u64) { return NODE_NONE }
+  val capacity = psIdxCap(table.len)
+  if (capacity == 0u64) { return NODE_NONE }
+  val countIndex = capacity << 1u64
+  if (table[countIndex] == 0u64) { return NODE_NONE }
+  val mask = capacity -% 1u64
+  var slot = psIdxBucket(key, mask)
+  for (_ in 0u64 until capacity) {
+    val keyIndex = slot << 1u64
+    val valueIndex = keyIndex +% 1u64
+    if (valueIndex >= countIndex) { return NODE_NONE }
+    val storedValue = table[valueIndex]
+    if (storedValue == PS_INDEX_EMPTY) { return NODE_NONE }
+    if (table[keyIndex] == key) { return storedValue.truncU32() }
+    slot = (slot +% 1u64) & mask
+  }
+  NODE_NONE
+}
+
+private fun psIdxContains(table: &Buf<U64>, key: U64): Bool =
+  key != 0u64 && psIdxGet(table, key) != NODE_NONE
+
+private fun psIdxSet(table: &mut Buf<U64>, key: U64, value: U32) {
+  if (key == 0u64 || value == NODE_NONE) { return }
+  val capacity = psIdxCap(table.len)
+  if (capacity == 0u64 || (table[capacity << 1u64] +% 1u64) *% 2u64 > capacity) {
+    psIdxGrow(table)
+  }
+  psIdxInsertNoGrow(table, key, value)
+}
+
+private fun psIdxRemove(table: &mut Buf<U64>, key: U64): Bool {
+  if (key == 0u64) { return false }
+  val capacity = psIdxCap(table.len)
+  if (capacity == 0u64) { return false }
+  val countIndex = capacity << 1u64
+  if (table[countIndex] == 0u64) { return false }
+  val mask = capacity -% 1u64
+  var slot = psIdxBucket(key, mask)
+  var found = capacity
+  for (_ in 0u64 until capacity) {
+    val keyIndex = slot << 1u64
+    val valueIndex = keyIndex +% 1u64
+    if (valueIndex >= countIndex) { return false }
+    if (table[valueIndex] == PS_INDEX_EMPTY) { return false }
+    if (table[keyIndex] == key) {
+      found = slot
+      break
+    }
+    slot = (slot +% 1u64) & mask
+  }
+  if (found >= capacity) { return false }
+  var hole = found
+  var current = (hole +% 1u64) & mask
+  for (_ in 0u64 until capacity) {
+    val currentKeyIndex = current << 1u64
+    val currentValueIndex = currentKeyIndex +% 1u64
+    val holeKeyIndex = hole << 1u64
+    val holeValueIndex = holeKeyIndex +% 1u64
+    if (currentValueIndex >= countIndex || holeValueIndex >= countIndex) { break }
+    val currentValue = table[currentValueIndex]
+    if (currentValue == PS_INDEX_EMPTY) { break }
+    val currentKey = table[currentKeyIndex]
+    val home = psIdxBucket(currentKey, mask)
+    val distanceCurrent = (current -% home) & mask
+    val distanceHole = (hole -% home) & mask
+    if (distanceHole < distanceCurrent) {
+      table[holeKeyIndex] = currentKey
+      table[holeValueIndex] = currentValue
+      hole = current
+    }
+    current = (current +% 1u64) & mask
+  }
+  val holeKeyIndex = hole << 1u64
+  val holeValueIndex = holeKeyIndex +% 1u64
+  if (holeValueIndex < countIndex) {
+    table[holeKeyIndex] = 0u64
+    table[holeValueIndex] = PS_INDEX_EMPTY
+  }
+  table[countIndex] = table[countIndex] -% 1u64
+  true
+}
+
+private fun psTreeAttachChild(
+  indexTable: &Buf<U64>,
+  firstChild: &mut Buf<U32>,
+  lastChild: &mut Buf<U32>,
+  prevSibling: &mut Buf<U32>,
+  nextSibling: &mut Buf<U32>,
+  parentId: U64,
+  childSlot: U32
+) {
+  if (parentId == 0u64) { return }
+  val parentSlot = psIdxGet(indexTable, parentId)
+  val parentPosition = parentSlot.toU64()
+  val childPosition = childSlot.toU64()
+  if (
+    parentSlot == NODE_NONE || parentPosition >= firstChild.len ||
+      parentPosition >= lastChild.len ||
+      childPosition >= prevSibling.len || childPosition >= nextSibling.len
+  ) {
+    return
+  }
+  val previousLast = lastChild[parentPosition]
+  if (previousLast == NODE_NONE) {
+    firstChild[parentPosition] = childSlot
+  } else if (previousLast.toU64() < nextSibling.len) {
+    nextSibling[previousLast.toU64()] = childSlot
+    prevSibling[childPosition] = previousLast
+  }
+  lastChild[parentPosition] = childSlot
+}
+
+private fun psTreeDetachChild(
+  indexTable: &Buf<U64>,
+  firstChild: &mut Buf<U32>,
+  lastChild: &mut Buf<U32>,
+  prevSibling: &mut Buf<U32>,
+  nextSibling: &mut Buf<U32>,
+  parentId: U64,
+  childSlot: U32
+) {
+  val childPosition = childSlot.toU64()
+  if (childPosition >= prevSibling.len || childPosition >= nextSibling.len) { return }
+  val previous = prevSibling[childPosition]
+  val next = nextSibling[childPosition]
+  prevSibling[childPosition] = NODE_NONE
+  nextSibling[childPosition] = NODE_NONE
+  if (parentId == 0u64) { return }
+  val parentSlot = psIdxGet(indexTable, parentId)
+  val parentPosition = parentSlot.toU64()
+  if (
+    parentSlot == NODE_NONE || parentPosition >= firstChild.len || parentPosition >= lastChild.len
+  ) {
+    return
+  }
+  if (previous == NODE_NONE) {
+    if (firstChild[parentPosition] == childSlot) {
+      firstChild[parentPosition] = next
+    }
+  } else if (previous.toU64() < nextSibling.len) {
+    nextSibling[previous.toU64()] = next
+  }
+  if (next == NODE_NONE) {
+    if (lastChild[parentPosition] == childSlot) {
+      lastChild[parentPosition] = previous
+    }
+  } else if (next.toU64() < prevSibling.len) {
+    prevSibling[next.toU64()] = previous
+  }
+}
+
+private fun psTreeUpsert(
+  ids: &mut Buf<U64>,
+  parents: &mut Buf<U64>,
+  indexTable: &mut Buf<U64>,
+  firstChild: &mut Buf<U32>,
+  lastChild: &mut Buf<U32>,
+  prevSibling: &mut Buf<U32>,
+  nextSibling: &mut Buf<U32>,
+  alive: &mut Buf<U8>,
+  nodeId: U64,
+  parentId: U64
+) {
+  if (nodeId == 0u64) { return }
+  val existingSlot = psIdxGet(indexTable, nodeId)
+  if (existingSlot != NODE_NONE && existingSlot.toU64() < parents.len) {
+    val slotPosition = existingSlot.toU64()
+    val oldParent = parents[slotPosition]
+    if (oldParent != parentId) {
+      psTreeDetachChild(
+        indexTable,
+        firstChild,
+        lastChild,
+        prevSibling,
+        nextSibling,
+        oldParent,
+        existingSlot
+      )
+      parents[slotPosition] = parentId
+      psTreeAttachChild(
+        indexTable,
+        firstChild,
+        lastChild,
+        prevSibling,
+        nextSibling,
+        parentId,
+        existingSlot
+      )
+    }
+    return
+  }
+  val newSlot = ids.len.truncU32()
+  ids.push(nodeId)
+  parents.push(parentId)
+  firstChild.push(NODE_NONE)
+  lastChild.push(NODE_NONE)
+  prevSibling.push(NODE_NONE)
+  nextSibling.push(NODE_NONE)
+  alive.push(1u8)
+  psIdxSet(indexTable, nodeId, newSlot)
+  psTreeAttachChild(
+    indexTable,
+    firstChild,
+    lastChild,
+    prevSibling,
+    nextSibling,
+    parentId,
+    newSlot
+  )
+}
+
+private fun psBuildTree(
+  sourceIds: &Buf<U64>,
+  sourceParents: &Buf<U64>,
+  outIds: &mut Buf<U64>,
+  outParents: &mut Buf<U64>,
+  outIndex: &mut Buf<U64>,
+  outFirstChild: &mut Buf<U32>,
+  outLastChild: &mut Buf<U32>,
+  outPrevSibling: &mut Buf<U32>,
+  outNextSibling: &mut Buf<U32>,
+  outAlive: &mut Buf<U8>
+) {
+  outIds.clear()
+  outParents.clear()
+  outIndex.clear()
+  outFirstChild.clear()
+  outLastChild.clear()
+  outPrevSibling.clear()
+  outNextSibling.clear()
+  outAlive.clear()
+  val count = if (sourceIds.len < sourceParents.len) { sourceIds.len } else { sourceParents.len }
+  for (i in 0u64 until count) {
+    val nodeId = sourceIds[i]
+    val parentId = sourceParents[i]
+    if (nodeId != 0u64) {
+      val existing = psIdxGet(outIndex, nodeId)
+      if (existing != NODE_NONE && existing.toU64() < outParents.len) {
+        outParents[existing.toU64()] = parentId
+      } else {
+        val newSlot = outIds.len.truncU32()
+        outIds.push(nodeId)
+        outParents.push(parentId)
+        outFirstChild.push(NODE_NONE)
+        outLastChild.push(NODE_NONE)
+        outPrevSibling.push(NODE_NONE)
+        outNextSibling.push(NODE_NONE)
+        outAlive.push(1u8)
+        psIdxSet(outIndex, nodeId, newSlot)
+      }
+    }
+  }
+  for (i in 0u64 until outIds.len) {
+    psTreeAttachChild(
+      outIndex,
+      outFirstChild,
+      outLastChild,
+      outPrevSibling,
+      outNextSibling,
+      outParents[i],
+      i.truncU32()
+    )
+  }
+}
+
+private fun psBuildSetTable(ids: &Buf<U64>): Buf<U64> {
+  var table = Buf<U64>()
+  for (i in 0u64 until ids.len) {
+    val id = ids[i]
+    if (id != 0u64) {
+      psIdxSet(table, id, 1u32)
+    }
+  }
+  table
+}
+
+private fun psEnsureIndexed(paintSink: &mut PaintSink) {
+  if (paintSink.treeIndexed) { return }
+  var prevIds = Buf<U64>()
+  var prevParents = Buf<U64>()
+  var prevIndex = Buf<U64>()
+  var prevFirst = Buf<U32>()
+  var prevLast = Buf<U32>()
+  var prevPrev = Buf<U32>()
+  var prevNext = Buf<U32>()
+  var prevAlive = Buf<U8>()
+  psBuildTree(
+    paintSink.prevLiveIds,
+    paintSink.prevLiveParents,
+    prevIds,
+    prevParents,
+    prevIndex,
+    prevFirst,
+    prevLast,
+    prevPrev,
+    prevNext,
+    prevAlive
+  )
+  var currIds = Buf<U64>()
+  var currParents = Buf<U64>()
+  var currIndex = Buf<U64>()
+  var currFirst = Buf<U32>()
+  var currLast = Buf<U32>()
+  var currPrev = Buf<U32>()
+  var currNext = Buf<U32>()
+  var currAlive = Buf<U8>()
+  psBuildTree(
+    paintSink.currLiveIds,
+    paintSink.currLiveParents,
+    currIds,
+    currParents,
+    currIndex,
+    currFirst,
+    currLast,
+    currPrev,
+    currNext,
+    currAlive
+  )
+  paintSink = paintSink.copy(
+    prevLiveIds = prevIds,
+    prevLiveParents = prevParents,
+    currLiveIds = currIds,
+    currLiveParents = currParents,
+    prevIndex = prevIndex,
+    prevFirstChild = prevFirst,
+    prevLastChild = prevLast,
+    prevPrevSibling = prevPrev,
+    prevNextSibling = prevNext,
+    prevAlive = prevAlive,
+    currIndex = currIndex,
+    currFirstChild = currFirst,
+    currLastChild = currLast,
+    currPrevSibling = currPrev,
+    currNextSibling = currNext,
+    currAlive = currAlive,
+    activeIndex = psBuildSetTable(paintSink.activeNodeIds),
+    pendingDropIndex = psBuildSetTable(paintSink.pendingDropIds),
+    treeIndexed = true
+  )
+}
+
+private fun psTreeSubtreeContainsAnyIndexed(
+  parents: &Buf<U64>,
+  indexTable: &Buf<U64>,
+  alive: &Buf<U8>,
+  rootId: U64,
+  activeIndex: &Buf<U64>,
+  activeIds: &Buf<U64>
+): Bool {
+  if (rootId == 0u64 || activeIds.len == 0u64) { return false }
+  val rootSlot = psIdxGet(indexTable, rootId)
+  if (rootSlot == NODE_NONE || rootSlot.toU64() >= alive.len || alive[rootSlot.toU64()] == 0u8) {
+    return false
+  }
+  if (psIdxContains(activeIndex, rootId)) { return true }
+  var visited = Buf<U64>()
+  val maxBudget = parents.len +% 1u64
+  for (i in 0u64 until activeIds.len) {
+    var current = activeIds[i]
+    var budget = maxBudget
+    while (current != 0u64 && budget > 0u64) decreases (budget) {
+      if (current == rootId) { return true }
+      if (psIdxContains(visited, current)) { break }
+      psIdxSet(visited, current, 1u32)
+      val slot = psIdxGet(indexTable, current)
+      if (slot == NODE_NONE || slot.toU64() >= parents.len || alive[slot.toU64()] == 0u8) {
+        break
+      }
+      current = parents[slot.toU64()]
+      budget = budget - 1u64
+    }
+  }
+  false
+}
+
+private fun psSubtreeContainsAnyFallback(
   ids: &Buf<U64>,
   parents: &Buf<U64>,
   rootId: U64,
   targets: &Buf<U64>
 ): Bool {
   if (rootId == 0u64 || targets.len == 0u64) { return false }
-  if (psContainsU64(targets, rootId)) { return true }
-  val count = if (ids.len < parents.len) { ids.len } else { parents.len }
-  if (count == 0u64) { return false }
-  var marked = Buf<Bool>.withCapacity(count)
-  for (i in 0u64 until count) {
-    marked.push(ids[i] == rootId)
-  }
-  for (pass in 0u64 until count) {
-    var changed = false
-    for (i in 0u64 until count) {
-      if (!marked[i]) {
-        val parentId = parents[i]
-        if (parentId != 0u64) {
-          for (j in 0u64 until count) {
-            if (marked[j] && ids[j] == parentId) {
-              marked[i] = true
-              if (psContainsU64(targets, ids[i])) { return true }
-              changed = true
-              break
-            }
-          }
-        }
-      }
-    }
-    if (!changed) { break }
-  }
-  false
+  var builtIds = Buf<U64>()
+  var builtParents = Buf<U64>()
+  var builtIndex = Buf<U64>()
+  var builtFirst = Buf<U32>()
+  var builtLast = Buf<U32>()
+  var builtPrev = Buf<U32>()
+  var builtNext = Buf<U32>()
+  var builtAlive = Buf<U8>()
+  psBuildTree(
+    ids,
+    parents,
+    builtIds,
+    builtParents,
+    builtIndex,
+    builtFirst,
+    builtLast,
+    builtPrev,
+    builtNext,
+    builtAlive
+  )
+  val targetIndex = psBuildSetTable(targets)
+  psTreeSubtreeContainsAnyIndexed(
+    builtParents,
+    builtIndex,
+    builtAlive,
+    rootId,
+    targetIndex,
+    targets
+  )
 }
 
-private fun psUpsertLive(ids: &mut Buf<U64>, parents: &mut Buf<U64>, nodeId: U64, parentId: U64) {
-  val count = if (ids.len < parents.len) { ids.len } else { parents.len }
-  for (i in 0u64 until count) {
-    if (ids[i] == nodeId) {
-      parents[i] = parentId
-      return
-    }
-  }
-  ids.push(nodeId)
-  parents.push(parentId)
-}
-
-private fun psRemoveLiveSubtree(
-  ids: &mut Buf<U64>,
-  parents: &mut Buf<U64>,
-  pendingDrops: &mut Buf<U64>,
-  rootId: U64
+private fun psEraseSubtreeIndexed(
+  ids: &Buf<U64>,
+  parents: &Buf<U64>,
+  indexTable: &mut Buf<U64>,
+  firstChild: &mut Buf<U32>,
+  lastChild: &mut Buf<U32>,
+  prevSibling: &mut Buf<U32>,
+  nextSibling: &mut Buf<U32>,
+  alive: &mut Buf<U8>,
+  rootId: U64,
+  removedIds: &mut Buf<U64>
 ) {
-  psRemoveU64(pendingDrops, rootId)
-  val count = if (ids.len < parents.len) { ids.len } else { parents.len }
-  if (count == 0u64) { return }
-  var dead = Buf<Bool>.withCapacity(count)
-  for (i in 0u64 until count) {
-    dead.push(ids[i] == rootId)
+  val rootSlot = psIdxGet(indexTable, rootId)
+  if (rootSlot == NODE_NONE || rootSlot.toU64() >= alive.len || alive[rootSlot.toU64()] == 0u8) {
+    return
   }
-  for (pass in 0u64 until count) {
-    var changed = false
-    for (i in 0u64 until count) {
-      if (!dead[i]) {
-        val parentId = parents[i]
-        if (parentId != 0u64) {
-          for (j in 0u64 until count) {
-            if (dead[j] && ids[j] == parentId) {
-              dead[i] = true
-              changed = true
-              break
-            }
-          }
-        }
+  psTreeDetachChild(
+    indexTable,
+    firstChild,
+    lastChild,
+    prevSibling,
+    nextSibling,
+    parents[rootSlot.toU64()],
+    rootSlot
+  )
+  var stack = Buf<U32>()
+  stack.push(rootSlot)
+  var budget = ids.len +% 1u64
+  while (stack.len > 0u64 && budget > 0u64) decreases (budget) {
+    val currentSlot = stack[stack.len - 1u64]
+    stack.truncate(stack.len - 1u64)
+    val position = currentSlot.toU64()
+    if (position < alive.len && alive[position] != 0u8) {
+      alive[position] = 0u8
+      val deadId = ids[position]
+      val _ = psIdxRemove(indexTable, deadId)
+      removedIds.push(deadId)
+      var childSlot = firstChild[position]
+      firstChild[position] = NODE_NONE
+      lastChild[position] = NODE_NONE
+      var childBudget = ids.len +% 1u64
+      while (childSlot != NODE_NONE && childBudget > 0u64) decreases (childBudget) {
+        val childPosition = childSlot.toU64()
+        val nextChild =
+          if (childPosition < nextSibling.len) { nextSibling[childPosition] } else { NODE_NONE }
+        if (childPosition < prevSibling.len) { prevSibling[childPosition] = NODE_NONE }
+        if (childPosition < nextSibling.len) { nextSibling[childPosition] = NODE_NONE }
+        stack.push(childSlot)
+        childSlot = nextChild
+        childBudget = childBudget - 1u64
       }
     }
-    if (!changed) { break }
+    budget = budget - 1u64
   }
-  var keptIds = Buf<U64>()
-  var keptParents = Buf<U64>()
-  for (i in 0u64 until count) {
-    if (dead[i]) {
-      psRemoveU64(pendingDrops, ids[i])
-    } else {
-      keptIds.push(ids[i])
-      keptParents.push(parents[i])
-    }
-  }
-  ids = keptIds
-  parents = keptParents
 }
 
-private fun psPruneUnvisitedChildren(
-  previousIds: &mut Buf<U64>,
-  previousParents: &mut Buf<U64>,
-  currentIds: &Buf<U64>,
-  pendingDrops: &mut Buf<U64>,
+private fun psPruneUnvisitedChildrenIndexed(
+  prevIds: &Buf<U64>,
+  prevParents: &Buf<U64>,
+  prevIndex: &mut Buf<U64>,
+  prevFirstChild: &mut Buf<U32>,
+  prevLastChild: &mut Buf<U32>,
+  prevPrevSibling: &mut Buf<U32>,
+  prevNextSibling: &mut Buf<U32>,
+  prevAlive: &mut Buf<U8>,
+  currIndex: &Buf<U64>,
+  pendingDropIds: &mut Buf<U64>,
+  pendingDropIndex: &mut Buf<U64>,
   closingId: U64
 ) {
-  val count =
-    if (previousIds.len < previousParents.len) { previousIds.len } else { previousParents.len }
-  if (count == 0u64 || closingId == 0u64) { return }
-  var dead = Buf<Bool>.withCapacity(count)
-  var anyDead = false
-  for (i in 0u64 until count) {
-    val isStaleChild =
-      previousParents[i] == closingId && !psContainsU64(currentIds, previousIds[i])
-    dead.push(isStaleChild)
-    if (isStaleChild) {
-      anyDead = true
-    }
-  }
-  if (!anyDead) { return }
-  for (pass in 0u64 until count) {
-    var changed = false
-    for (i in 0u64 until count) {
-      if (!dead[i]) {
-        val parentId = previousParents[i]
-        if (parentId != 0u64) {
-          for (j in 0u64 until count) {
-            if (dead[j] && previousIds[j] == parentId) {
-              dead[i] = true
-              changed = true
-              break
-            }
-          }
-        }
+  if (closingId == 0u64) { return }
+  val closingSlot = psIdxGet(prevIndex, closingId)
+  if (closingSlot == NODE_NONE || closingSlot.toU64() >= prevFirstChild.len) { return }
+  var staleRoots = Buf<U64>()
+  var childSlot = prevFirstChild[closingSlot.toU64()]
+  var childBudget = prevIds.len +% 1u64
+  while (childSlot != NODE_NONE && childBudget > 0u64) decreases (childBudget) {
+    val childPosition = childSlot.toU64()
+    val nextChild =
+      if (childPosition < prevNextSibling.len) { prevNextSibling[childPosition] } else { NODE_NONE }
+    if (childPosition < prevAlive.len && prevAlive[childPosition] != 0u8) {
+      val childId = prevIds[childPosition]
+      if (!psIdxContains(currIndex, childId)) {
+        staleRoots.push(childId)
       }
     }
-    if (!changed) { break }
+    childSlot = nextChild
+    childBudget = childBudget - 1u64
   }
-  var keptIds = Buf<U64>()
-  var keptParents = Buf<U64>()
-  for (i in 0u64 until count) {
-    if (dead[i]) {
-      if (!psContainsU64(currentIds, previousIds[i])) {
-        psPushUniqueU64(pendingDrops, previousIds[i])
-      }
-    } else {
-      keptIds.push(previousIds[i])
-      keptParents.push(previousParents[i])
+  if (staleRoots.len == 0u64) { return }
+  var removedIds = Buf<U64>()
+  for (i in 0u64 until staleRoots.len) {
+    psEraseSubtreeIndexed(
+      prevIds,
+      prevParents,
+      prevIndex,
+      prevFirstChild,
+      prevLastChild,
+      prevPrevSibling,
+      prevNextSibling,
+      prevAlive,
+      staleRoots[i],
+      removedIds
+    )
+  }
+  for (i in 0u64 until removedIds.len) {
+    val deadId = removedIds[i]
+    if (
+      deadId != 0u64 && !psIdxContains(currIndex, deadId) &&
+        !psIdxContains(pendingDropIndex, deadId)
+    ) {
+      psIdxSet(pendingDropIndex, deadId, 1u32)
+      pendingDropIds.push(deadId)
     }
   }
-  previousIds = keptIds
-  previousParents = keptParents
 }
 
-private fun psMarkRetainedSubtree(
-  previousIds: &Buf<U64>,
-  previousParents: &Buf<U64>,
-  currentIds: &mut Buf<U64>,
-  currentParents: &mut Buf<U64>,
+private fun psMarkRetainedSubtreeIndexed(
+  prevIds: &Buf<U64>,
+  prevIndex: &Buf<U64>,
+  prevFirstChild: &Buf<U32>,
+  prevNextSibling: &Buf<U32>,
+  prevAlive: &Buf<U8>,
+  currIds: &mut Buf<U64>,
+  currParents: &mut Buf<U64>,
+  currIndex: &mut Buf<U64>,
+  currFirstChild: &mut Buf<U32>,
+  currLastChild: &mut Buf<U32>,
+  currPrevSibling: &mut Buf<U32>,
+  currNextSibling: &mut Buf<U32>,
+  currAlive: &mut Buf<U8>,
+  pendingDropIndex: &mut Buf<U64>,
   rootId: U64,
   newParentId: U64
 ) {
-  psUpsertLive(currentIds, currentParents, rootId, newParentId)
-  val count =
-    if (previousIds.len < previousParents.len) { previousIds.len } else { previousParents.len }
-  if (count == 0u64) { return }
-  var marked = Buf<Bool>.withCapacity(count)
-  for (i in 0u64 until count) {
-    marked.push(previousIds[i] == rootId)
+  psTreeUpsert(
+    currIds,
+    currParents,
+    currIndex,
+    currFirstChild,
+    currLastChild,
+    currPrevSibling,
+    currNextSibling,
+    currAlive,
+    rootId,
+    newParentId
+  )
+  val _ = psIdxRemove(pendingDropIndex, rootId)
+  val rootSlot = psIdxGet(prevIndex, rootId)
+  if (rootSlot == NODE_NONE || rootSlot.toU64() >= prevAlive.len || prevAlive[rootSlot.toU64()] == 0u8) {
+    return
   }
-  for (pass in 0u64 until count) {
-    var changed = false
-    for (i in 0u64 until count) {
-      if (!marked[i]) {
-        val parentId = previousParents[i]
-        for (j in 0u64 until count) {
-          if (marked[j] && previousIds[j] == parentId) {
-            marked[i] = true
-            psUpsertLive(currentIds, currentParents, previousIds[i], parentId)
-            changed = true
-            break
-          }
-        }
+  var stack = Buf<U32>()
+  stack.push(rootSlot)
+  var directChildren = Buf<U32>()
+  var budget = prevIds.len +% 1u64
+  while (stack.len > 0u64 && budget > 0u64) decreases (budget) {
+    val parentSlot = stack[stack.len - 1u64]
+    stack.truncate(stack.len - 1u64)
+    val parentPosition = parentSlot.toU64()
+    val parentId = prevIds[parentPosition]
+    directChildren.clear()
+    var childSlot =
+      if (parentPosition < prevFirstChild.len) { prevFirstChild[parentPosition] } else { NODE_NONE }
+    var childBudget = prevIds.len +% 1u64
+    while (childSlot != NODE_NONE && childBudget > 0u64) decreases (childBudget) {
+      val childPosition = childSlot.toU64()
+      if (childPosition < prevAlive.len && prevAlive[childPosition] != 0u8) {
+        val childId = prevIds[childPosition]
+        psTreeUpsert(
+          currIds,
+          currParents,
+          currIndex,
+          currFirstChild,
+          currLastChild,
+          currPrevSibling,
+          currNextSibling,
+          currAlive,
+          childId,
+          parentId
+        )
+        val _ = psIdxRemove(pendingDropIndex, childId)
+        directChildren.push(childSlot)
       }
+      childSlot =
+        if (childPosition < prevNextSibling.len) { prevNextSibling[childPosition] } else { NODE_NONE }
+      childBudget = childBudget - 1u64
     }
-    if (!changed) { break }
+    var k = directChildren.len
+    while (k > 0u64) decreases (k) {
+      k = k - 1u64
+      stack.push(directChildren[k])
+    }
+    budget = budget - 1u64
   }
 }
 
@@ -257,7 +764,8 @@ fun paintSinkNew(): PaintSink = PaintSink(
   prevLiveParents = Buf<U64>(),
   currLiveIds = Buf<U64>(),
   currLiveParents = Buf<U64>(),
-  pendingDropIds = Buf<U64>()
+  pendingDropIds = Buf<U64>(),
+  treeIndexed = true
 )
 
 fun psBalance(paintSink: &PaintSink): ScopeBalance =
@@ -273,29 +781,56 @@ fun psIsBalanced(paintSink: &PaintSink): Bool =
   paintSink.nodeDepth == 0u32 && paintSink.clipDepth == 0u32 && paintSink.layerDepth == 0u32 &&
   paintSink.transformDepth == 0u32
 
-fun psIsNodeLive(paintSink: &PaintSink, nodeId: U64): Bool =
-  nodeId != 0u64 &&
-  (psContainsU64(paintSink.prevLiveIds, nodeId) ||
-      psContainsU64(paintSink.currLiveIds, nodeId))
+fun psIsNodeLive(paintSink: &PaintSink, nodeId: U64): Bool {
+  if (nodeId == 0u64) { return false }
+  if (paintSink.treeIndexed) {
+    psIdxContains(paintSink.prevIndex, nodeId) || psIdxContains(paintSink.currIndex, nodeId)
+  } else {
+    psContainsU64(paintSink.prevLiveIds, nodeId) || psContainsU64(paintSink.currLiveIds, nodeId)
+  }
+}
 
-fun psCanRetain(paintSink: &PaintSink, nodeId: U64): Bool =
-  nodeId != 0u64 && psContainsU64(paintSink.prevLiveIds, nodeId) &&
-  !psContainsU64(paintSink.activeNodeIds, nodeId) &&
-  !psSubtreeContainsAny(
-    paintSink.prevLiveIds,
-    paintSink.prevLiveParents,
-    nodeId,
-    paintSink.activeNodeIds
-  ) &&
-  !psSubtreeContainsAny(
-    paintSink.currLiveIds,
-    paintSink.currLiveParents,
-    nodeId,
-    paintSink.activeNodeIds
-  )
+fun psCanRetain(paintSink: &PaintSink, nodeId: U64): Bool {
+  if (nodeId == 0u64) { return false }
+  if (paintSink.treeIndexed) {
+    psIdxContains(paintSink.prevIndex, nodeId) && !psIdxContains(paintSink.activeIndex, nodeId) &&
+      !psTreeSubtreeContainsAnyIndexed(
+        paintSink.prevLiveParents,
+        paintSink.prevIndex,
+        paintSink.prevAlive,
+        nodeId,
+        paintSink.activeIndex,
+        paintSink.activeNodeIds
+      ) &&
+      !psTreeSubtreeContainsAnyIndexed(
+        paintSink.currLiveParents,
+        paintSink.currIndex,
+        paintSink.currAlive,
+        nodeId,
+        paintSink.activeIndex,
+        paintSink.activeNodeIds
+      )
+  } else {
+    psContainsU64(paintSink.prevLiveIds, nodeId) &&
+      !psContainsU64(paintSink.activeNodeIds, nodeId) &&
+      !psSubtreeContainsAnyFallback(
+        paintSink.prevLiveIds,
+        paintSink.prevLiveParents,
+        nodeId,
+        paintSink.activeNodeIds
+      ) &&
+      !psSubtreeContainsAnyFallback(
+        paintSink.currLiveIds,
+        paintSink.currLiveParents,
+        nodeId,
+        paintSink.activeNodeIds
+      )
+  }
+}
 
 fun psBeginFrame(paintSink: &mut PaintSink) {
-  paintSink = paintSink.copy(
+  psEnsureIndexed(paintSink)
+  paintSink = PaintSink(
     scopeStack = Buf<PaintScopeKind>(),
     activeNodeIds = Buf<U64>(),
     nodeDepth = 0u32,
@@ -310,7 +845,14 @@ fun psBeginFrame(paintSink: &mut PaintSink) {
     prevLiveParents = paintSink.prevLiveParents.share(),
     currLiveIds = Buf<U64>(),
     currLiveParents = Buf<U64>(),
-    pendingDropIds = Buf<U64>()
+    pendingDropIds = Buf<U64>(),
+    prevIndex = paintSink.prevIndex.share(),
+    prevFirstChild = paintSink.prevFirstChild.share(),
+    prevLastChild = paintSink.prevLastChild.share(),
+    prevPrevSibling = paintSink.prevPrevSibling.share(),
+    prevNextSibling = paintSink.prevNextSibling.share(),
+    prevAlive = paintSink.prevAlive.share(),
+    treeIndexed = true
   )
 }
 
@@ -332,7 +874,8 @@ fun psReset(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
     prevLiveParents = Buf<U64>(),
     currLiveIds = Buf<U64>(),
     currLiveParents = Buf<U64>(),
-    pendingDropIds = Buf<U64>()
+    pendingDropIds = Buf<U64>(),
+    treeIndexed = true
   )
   true
 }
@@ -359,9 +902,10 @@ fun psBeginNode(
   height: F32,
   testId: &Bytes
 ): Bool {
+  psEnsureIndexed(paintSink)
   if (
     nodeId == 0u64 || paintSink.nodeDepth >= SCOPE_DEPTH_MAX ||
-      psContainsU64(paintSink.activeNodeIds, nodeId)
+      psIdxContains(paintSink.activeIndex, nodeId)
   ) {
     return false
   }
@@ -375,25 +919,52 @@ fun psBeginNode(
   stack.push(PaintScopeKind.Node)
   var active = paintSink.activeNodeIds.share()
   active.push(nodeId)
-  var currentIds = paintSink.currLiveIds.share()
-  var currentParents = paintSink.currLiveParents.share()
-  psUpsertLive(currentIds, currentParents, nodeId, parentId)
-  var pendingDrops = paintSink.pendingDropIds.share()
-  psRemoveU64(pendingDrops, nodeId)
+  var nextActiveIndex = paintSink.activeIndex.share()
+  psIdxSet(nextActiveIndex, nodeId, 1u32)
+  var currIds = paintSink.currLiveIds.share()
+  var currParents = paintSink.currLiveParents.share()
+  var currIndex = paintSink.currIndex.share()
+  var currFirst = paintSink.currFirstChild.share()
+  var currLast = paintSink.currLastChild.share()
+  var currPrev = paintSink.currPrevSibling.share()
+  var currNext = paintSink.currNextSibling.share()
+  var currAlive = paintSink.currAlive.share()
+  psTreeUpsert(
+    currIds,
+    currParents,
+    currIndex,
+    currFirst,
+    currLast,
+    currPrev,
+    currNext,
+    currAlive,
+    nodeId,
+    parentId
+  )
+  var nextPendingDropIndex = paintSink.pendingDropIndex.share()
+  val _ = psIdxRemove(nextPendingDropIndex, nodeId)
   paintSink = paintSink.copy(
     scopeStack = stack,
     activeNodeIds = active,
     nodeDepth = paintSink.nodeDepth + 1u32,
     beginCount = paintSink.beginCount +% 1u32,
     opCount = paintSink.opCount +% 1u32,
-    currLiveIds = currentIds,
-    currLiveParents = currentParents,
-    pendingDropIds = pendingDrops
+    currLiveIds = currIds,
+    currLiveParents = currParents,
+    currIndex = currIndex,
+    currFirstChild = currFirst,
+    currLastChild = currLast,
+    currPrevSibling = currPrev,
+    currNextSibling = currNext,
+    currAlive = currAlive,
+    activeIndex = nextActiveIndex,
+    pendingDropIndex = nextPendingDropIndex
   )
   true
 }
 
 fun psEndNode(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
+  psEnsureIndexed(paintSink)
   if (
     paintSink.scopeStack.len == 0u64 || paintSink.activeNodeIds.len == 0u64 ||
       paintSink.nodeDepth == 0u32
@@ -408,14 +979,28 @@ fun psEndNode(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
   stack.truncate(topIndex)
   var active = paintSink.activeNodeIds.share()
   active.truncate(active.len - 1u64)
-  var previousIds = paintSink.prevLiveIds.share()
-  var previousParents = paintSink.prevLiveParents.share()
+  var nextActiveIndex = paintSink.activeIndex.share()
+  val _ = psIdxRemove(nextActiveIndex, closingId)
+  var prevIndex = paintSink.prevIndex.share()
+  var prevFirst = paintSink.prevFirstChild.share()
+  var prevLast = paintSink.prevLastChild.share()
+  var prevPrev = paintSink.prevPrevSibling.share()
+  var prevNext = paintSink.prevNextSibling.share()
+  var prevAlive = paintSink.prevAlive.share()
   var pendingDrops = paintSink.pendingDropIds.share()
-  psPruneUnvisitedChildren(
-    previousIds,
-    previousParents,
-    paintSink.currLiveIds,
+  var nextPendingDropIndex = paintSink.pendingDropIndex.share()
+  psPruneUnvisitedChildrenIndexed(
+    paintSink.prevLiveIds,
+    paintSink.prevLiveParents,
+    prevIndex,
+    prevFirst,
+    prevLast,
+    prevPrev,
+    prevNext,
+    prevAlive,
+    paintSink.currIndex,
     pendingDrops,
+    nextPendingDropIndex,
     closingId
   )
   paintSink = paintSink.copy(
@@ -423,9 +1008,15 @@ fun psEndNode(paintSink: &mut PaintSink, output: &mut Buf<U8>): Bool {
     activeNodeIds = active,
     nodeDepth = paintSink.nodeDepth - 1u32,
     opCount = paintSink.opCount +% 1u32,
-    prevLiveIds = previousIds,
-    prevLiveParents = previousParents,
-    pendingDropIds = pendingDrops
+    pendingDropIds = pendingDrops,
+    prevIndex = prevIndex,
+    prevFirstChild = prevFirst,
+    prevLastChild = prevLast,
+    prevPrevSibling = prevPrev,
+    prevNextSibling = prevNext,
+    prevAlive = prevAlive,
+    activeIndex = nextActiveIndex,
+    pendingDropIndex = nextPendingDropIndex
   )
   true
 }
@@ -437,6 +1028,7 @@ fun psRetainNode(
   x: F32,
   y: F32
 ): Bool {
+  psEnsureIndexed(paintSink)
   if (!psCanRetain(paintSink, nodeId)) { return false }
   val parentId = if (paintSink.activeNodeIds.len == 0u64) {
     0u64
@@ -444,73 +1036,149 @@ fun psRetainNode(
     paintSink.activeNodeIds[paintSink.activeNodeIds.len - 1u64]
   }
   encodePaintOp(output, PaintOp.RetainNode(nodeId, x, y))
-  var currentIds = paintSink.currLiveIds.share()
-  var currentParents = paintSink.currLiveParents.share()
-  psMarkRetainedSubtree(
+  var currIds = paintSink.currLiveIds.share()
+  var currParents = paintSink.currLiveParents.share()
+  var currIndex = paintSink.currIndex.share()
+  var currFirst = paintSink.currFirstChild.share()
+  var currLast = paintSink.currLastChild.share()
+  var currPrev = paintSink.currPrevSibling.share()
+  var currNext = paintSink.currNextSibling.share()
+  var currAlive = paintSink.currAlive.share()
+  var nextPendingDropIndex = paintSink.pendingDropIndex.share()
+  psMarkRetainedSubtreeIndexed(
     paintSink.prevLiveIds,
-    paintSink.prevLiveParents,
-    currentIds,
-    currentParents,
+    paintSink.prevIndex,
+    paintSink.prevFirstChild,
+    paintSink.prevNextSibling,
+    paintSink.prevAlive,
+    currIds,
+    currParents,
+    currIndex,
+    currFirst,
+    currLast,
+    currPrev,
+    currNext,
+    currAlive,
+    nextPendingDropIndex,
     nodeId,
     parentId
   )
   paintSink = paintSink.copy(
     retainCount = paintSink.retainCount +% 1u32,
     opCount = paintSink.opCount +% 1u32,
-    currLiveIds = currentIds,
-    currLiveParents = currentParents
+    currLiveIds = currIds,
+    currLiveParents = currParents,
+    currIndex = currIndex,
+    currFirstChild = currFirst,
+    currLastChild = currLast,
+    currPrevSibling = currPrev,
+    currNextSibling = currNext,
+    currAlive = currAlive,
+    pendingDropIndex = nextPendingDropIndex
   )
   true
 }
 
 fun psDropNode(paintSink: &mut PaintSink, output: &mut Buf<U8>, nodeId: U64): Bool {
+  psEnsureIndexed(paintSink)
   if (
-    nodeId == 0u64 || psContainsU64(paintSink.activeNodeIds, nodeId) ||
-      psSubtreeContainsAny(
-        paintSink.prevLiveIds,
+    nodeId == 0u64 || psIdxContains(paintSink.activeIndex, nodeId) ||
+      psTreeSubtreeContainsAnyIndexed(
         paintSink.prevLiveParents,
+        paintSink.prevIndex,
+        paintSink.prevAlive,
         nodeId,
+        paintSink.activeIndex,
         paintSink.activeNodeIds
       ) ||
-      psSubtreeContainsAny(
-        paintSink.currLiveIds,
+      psTreeSubtreeContainsAnyIndexed(
         paintSink.currLiveParents,
+        paintSink.currIndex,
+        paintSink.currAlive,
         nodeId,
+        paintSink.activeIndex,
         paintSink.activeNodeIds
       )
   ) {
     return false
   }
   encodePaintOp(output, PaintOp.DropNode(nodeId))
-  var previousIds = paintSink.prevLiveIds.share()
-  var previousParents = paintSink.prevLiveParents.share()
-  var currentIds = paintSink.currLiveIds.share()
-  var currentParents = paintSink.currLiveParents.share()
-  var pendingDrops = paintSink.pendingDropIds.share()
-  psRemoveLiveSubtree(previousIds, previousParents, pendingDrops, nodeId)
-  psRemoveLiveSubtree(currentIds, currentParents, pendingDrops, nodeId)
+  var prevIndex = paintSink.prevIndex.share()
+  var prevFirst = paintSink.prevFirstChild.share()
+  var prevLast = paintSink.prevLastChild.share()
+  var prevPrev = paintSink.prevPrevSibling.share()
+  var prevNext = paintSink.prevNextSibling.share()
+  var prevAlive = paintSink.prevAlive.share()
+  var currIndex = paintSink.currIndex.share()
+  var currFirst = paintSink.currFirstChild.share()
+  var currLast = paintSink.currLastChild.share()
+  var currPrev = paintSink.currPrevSibling.share()
+  var currNext = paintSink.currNextSibling.share()
+  var currAlive = paintSink.currAlive.share()
+  var nextPendingDropIndex = paintSink.pendingDropIndex.share()
+  var removedIds = Buf<U64>()
+  psEraseSubtreeIndexed(
+    paintSink.prevLiveIds,
+    paintSink.prevLiveParents,
+    prevIndex,
+    prevFirst,
+    prevLast,
+    prevPrev,
+    prevNext,
+    prevAlive,
+    nodeId,
+    removedIds
+  )
+  psEraseSubtreeIndexed(
+    paintSink.currLiveIds,
+    paintSink.currLiveParents,
+    currIndex,
+    currFirst,
+    currLast,
+    currPrev,
+    currNext,
+    currAlive,
+    nodeId,
+    removedIds
+  )
+  val _ = psIdxRemove(nextPendingDropIndex, nodeId)
+  for (i in 0u64 until removedIds.len) {
+    val _ = psIdxRemove(nextPendingDropIndex, removedIds[i])
+  }
   paintSink = paintSink.copy(
     dropCount = paintSink.dropCount +% 1u32,
     opCount = paintSink.opCount +% 1u32,
-    prevLiveIds = previousIds,
-    prevLiveParents = previousParents,
-    currLiveIds = currentIds,
-    currLiveParents = currentParents,
-    pendingDropIds = pendingDrops
+    prevIndex = prevIndex,
+    prevFirstChild = prevFirst,
+    prevLastChild = prevLast,
+    prevPrevSibling = prevPrev,
+    prevNextSibling = prevNext,
+    prevAlive = prevAlive,
+    currIndex = currIndex,
+    currFirstChild = currFirst,
+    currLastChild = currLast,
+    currPrevSibling = currPrev,
+    currNextSibling = currNext,
+    currAlive = currAlive,
+    pendingDropIndex = nextPendingDropIndex
   )
   true
 }
 
 fun psFlushDrops(paintSink: &mut PaintSink, output: &mut Buf<U8>): U32 {
   if (!psIsBalanced(paintSink)) { return 0u32 }
+  psEnsureIndexed(paintSink)
   var dropped = 0u32
   var totalDrops = paintSink.dropCount
   var totalOperations = paintSink.opCount
   var emitted = Buf<U64>()
   for (i in 0u64 until paintSink.pendingDropIds.len) {
     val id = paintSink.pendingDropIds[i]
-    if (!psContainsU64(paintSink.currLiveIds, id) && !psContainsU64(emitted, id)) {
-      emitted.push(id)
+    if (
+      id != 0u64 && psIdxContains(paintSink.pendingDropIndex, id) &&
+        !psIdxContains(paintSink.currIndex, id) && !psIdxContains(emitted, id)
+    ) {
+      psIdxSet(emitted, id, 1u32)
       encodePaintOp(output, PaintOp.DropNode(id))
       dropped = dropped +% 1u32
       totalDrops = totalDrops +% 1u32
@@ -519,22 +1187,95 @@ fun psFlushDrops(paintSink: &mut PaintSink, output: &mut Buf<U8>): U32 {
   }
   for (i in 0u64 until paintSink.prevLiveIds.len) {
     val id = paintSink.prevLiveIds[i]
-    if (!psContainsU64(paintSink.currLiveIds, id) && !psContainsU64(emitted, id)) {
-      emitted.push(id)
+    if (
+      id != 0u64 && psIdxContains(paintSink.prevIndex, id) &&
+        !psIdxContains(paintSink.currIndex, id) && !psIdxContains(emitted, id)
+    ) {
+      psIdxSet(emitted, id, 1u32)
       encodePaintOp(output, PaintOp.DropNode(id))
       dropped = dropped +% 1u32
       totalDrops = totalDrops +% 1u32
       totalOperations = totalOperations +% 1u32
     }
   }
-  paintSink = paintSink.copy(
-    dropCount = totalDrops,
-    opCount = totalOperations,
-    prevLiveIds = paintSink.currLiveIds.share(),
-    prevLiveParents = paintSink.currLiveParents.share(),
-    currLiveIds = Buf<U64>(),
-    currLiveParents = Buf<U64>(),
-    pendingDropIds = Buf<U64>()
-  )
+  if (psIdxLen(paintSink.currIndex) == paintSink.currLiveIds.len) {
+    paintSink = PaintSink(
+      scopeStack = Buf<PaintScopeKind>(),
+      activeNodeIds = Buf<U64>(),
+      nodeDepth = 0u32,
+      clipDepth = 0u32,
+      layerDepth = 0u32,
+      transformDepth = 0u32,
+      beginCount = paintSink.beginCount,
+      retainCount = paintSink.retainCount,
+      dropCount = totalDrops,
+      opCount = totalOperations,
+      prevLiveIds = paintSink.currLiveIds.share(),
+      prevLiveParents = paintSink.currLiveParents.share(),
+      currLiveIds = Buf<U64>(),
+      currLiveParents = Buf<U64>(),
+      pendingDropIds = Buf<U64>(),
+      prevIndex = paintSink.currIndex.share(),
+      prevFirstChild = paintSink.currFirstChild.share(),
+      prevLastChild = paintSink.currLastChild.share(),
+      prevPrevSibling = paintSink.currPrevSibling.share(),
+      prevNextSibling = paintSink.currNextSibling.share(),
+      prevAlive = paintSink.currAlive.share(),
+      treeIndexed = true
+    )
+  } else {
+    var filteredIds = Buf<U64>()
+    var filteredParents = Buf<U64>()
+    for (i in 0u64 until paintSink.currLiveIds.len) {
+      if (i < paintSink.currAlive.len && paintSink.currAlive[i] != 0u8) {
+        filteredIds.push(paintSink.currLiveIds[i])
+        filteredParents.push(paintSink.currLiveParents[i])
+      }
+    }
+    var nextIds = Buf<U64>()
+    var nextParents = Buf<U64>()
+    var nextIndex = Buf<U64>()
+    var nextFirst = Buf<U32>()
+    var nextLast = Buf<U32>()
+    var nextPrev = Buf<U32>()
+    var nextNext = Buf<U32>()
+    var nextAlive = Buf<U8>()
+    psBuildTree(
+      filteredIds,
+      filteredParents,
+      nextIds,
+      nextParents,
+      nextIndex,
+      nextFirst,
+      nextLast,
+      nextPrev,
+      nextNext,
+      nextAlive
+    )
+    paintSink = PaintSink(
+      scopeStack = Buf<PaintScopeKind>(),
+      activeNodeIds = Buf<U64>(),
+      nodeDepth = 0u32,
+      clipDepth = 0u32,
+      layerDepth = 0u32,
+      transformDepth = 0u32,
+      beginCount = paintSink.beginCount,
+      retainCount = paintSink.retainCount,
+      dropCount = totalDrops,
+      opCount = totalOperations,
+      prevLiveIds = nextIds,
+      prevLiveParents = nextParents,
+      currLiveIds = Buf<U64>(),
+      currLiveParents = Buf<U64>(),
+      pendingDropIds = Buf<U64>(),
+      prevIndex = nextIndex,
+      prevFirstChild = nextFirst,
+      prevLastChild = nextLast,
+      prevPrevSibling = nextPrev,
+      prevNextSibling = nextNext,
+      prevAlive = nextAlive,
+      treeIndexed = true
+    )
+  }
   dropped
 }

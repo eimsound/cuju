@@ -30,7 +30,7 @@ impl Ui {
       Rect(bounds.x + xOffset, bounds.y, segmentWidth, bounds.height)
     } else {
       val fillWidth = bounds.width * clampedValue
-      val fillX = if (this.st.isRtl) { bounds.x + bounds.width - fillWidth } else { bounds.x }
+      val fillX = if (isRtl()) { bounds.x + bounds.width - fillWidth } else { bounds.x }
       Rect(fillX, bounds.y, fillWidth, bounds.height)
     }
 

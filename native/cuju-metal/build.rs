@@ -1,13 +1,23 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// SOURCE NOTICE: this build script translates the Fuju-derived WGSL shaders
+// (`shaders/wgsl/cuju.wgsl` and `storage.wgsl`, derived from `src/Fuju/Shaders/cuju.wgsl` of
+// Fuju, https://github.com/eimsound/Fuju; Fuju's NOTICE reads "Fuju / Copyright 2026 Tryanks")
+// into Metal Shading Language (and, on macOS hosts with the Metal toolchain, precompiled
+// `.metallib` bytecode). Those shader artifacts remain under the Apache License, Version 2.0
+// (`LICENSES/Apache-2.0.txt`). Cuju's own build script code is offered under the MIT License.
+// See `NOTICE` and section 1.1 of `THIRD-PARTY-NOTICES.md`.
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Metal buffer index reserved for Naga's runtime-sized storage buffer lengths table.
 const METAL_SIZES_BUFFER_SLOT: u8 = 30;
 
-/// Expected WGSL entry point count matching `native/cuju-ios/src/shaders.rs::ENTRY_POINTS`.
+/// Expected WGSL entry point count matching `cuju_metal::shaders::ENTRY_POINTS`.
 const EXPECTED_ENTRY_POINT_COUNT: usize = 26;
 
 fn verify_struct_layout(
@@ -239,13 +249,13 @@ fn verify_all_layouts(module: &naga::Module) {
     );
 }
 
-fn build_resource_map() -> naga::back::msl::BindingMap {
+fn build_binding_map() -> naga::back::msl::BindingMap {
     use naga::ResourceBinding;
-    use naga::back::msl::BindTarget;
+    use naga::back::msl::{BindSamplerTarget, BindTarget};
 
     let mut resources = BTreeMap::new();
 
-    // Group 0: Uniforms and storage buffers (buffer 0..=10)
+    // Group 0: Uniforms & read-only storage buffers (mapped 1:1 to Metal buffer slots 0..=10).
     // Vertex buffer for `path_coverage_vertex` is bound at buffer(11),
     // and Naga's `sizes_buffer` is bound at buffer(30).
     for slot in 0u8..=10u8 {
@@ -261,7 +271,7 @@ fn build_resource_map() -> naga::back::msl::BindingMap {
         );
     }
 
-    // Group 1: Sampled textures & linear sampler
+    // Group 1: Sampled textures and linear sampler.
     resources.insert(
         ResourceBinding {
             group: 1,
@@ -278,7 +288,7 @@ fn build_resource_map() -> naga::back::msl::BindingMap {
             binding: 1,
         },
         BindTarget {
-            sampler: Some(naga::back::msl::BindSamplerTarget::Resource(0)),
+            sampler: Some(BindSamplerTarget::Resource(0)),
             ..BindTarget::default()
         },
     );
@@ -303,7 +313,7 @@ fn build_resource_map() -> naga::back::msl::BindingMap {
         },
     );
 
-    // Group 2: Backdrop blur texture
+    // Group 2: Backdrop blur texture.
     resources.insert(
         ResourceBinding {
             group: 2,
@@ -316,6 +326,39 @@ fn build_resource_map() -> naga::back::msl::BindingMap {
     );
 
     resources
+}
+
+fn try_precompile_metallib(
+    msl_path: &Path,
+    output_directory: &Path,
+    sdk: &str,
+    metal_std: &str,
+) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let air_path = output_directory.join("cuju.air");
+    let library_path = output_directory.join("cuju.metallib");
+
+    let air_succeeded = Command::new("xcrun")
+        .args(["-sdk", sdk, "metal", metal_std, "-c"])
+        .arg(msl_path)
+        .arg("-o")
+        .arg(&air_path)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !air_succeeded {
+        return false;
+    }
+
+    let linked = Command::new("xcrun")
+        .args(["-sdk", sdk, "metallib"])
+        .arg(&air_path)
+        .arg("-o")
+        .arg(&library_path)
+        .status()
+        .is_ok_and(|status| status.success());
+    linked && library_path.exists()
 }
 
 fn main() {
@@ -354,7 +397,7 @@ fn main() {
     assert_eq!(
         module.entry_points.len(),
         EXPECTED_ENTRY_POINT_COUNT,
-        "WGSL entry point count mismatch: got {}, expected {EXPECTED_ENTRY_POINT_COUNT}; update `shaders.rs::ENTRY_POINTS` and `EXPECTED_ENTRY_POINT_COUNT` together",
+        "WGSL entry point count mismatch: got {}, expected {EXPECTED_ENTRY_POINT_COUNT}; update `shaders::ENTRY_POINTS` and `EXPECTED_ENTRY_POINT_COUNT` together",
         module.entry_points.len()
     );
 
@@ -371,13 +414,13 @@ fn main() {
         )
     });
 
-    let resources = build_resource_map();
+    let binding_map = build_binding_map();
     let mut per_entry_point_map = naga::back::msl::EntryPointResourceMap::new();
     for entry_point in &module.entry_points {
         per_entry_point_map.insert(
             entry_point.name.clone(),
             naga::back::msl::EntryPointResources {
-                resources: resources.clone(),
+                resources: binding_map.clone(),
                 immediates_buffer: None,
                 sizes_buffer: Some(METAL_SIZES_BUFFER_SLOT),
             },
@@ -392,31 +435,31 @@ fn main() {
         force_loop_bounding: true,
         ..naga::back::msl::Options::default()
     };
-
     let pipeline_options = naga::back::msl::PipelineOptions {
+        entry_point: None,
         allow_and_force_point_size: false,
         vertex_pulling_transform: false,
         vertex_buffer_mappings: Vec::new(),
-        ..naga::back::msl::PipelineOptions::default()
+        binding_array_length_map: Default::default(),
     };
 
-    let (msl_source, translation_info) =
+    let (msl_source, translation_information) =
         naga::back::msl::write_string(&module, &module_information, &options, &pipeline_options)
             .unwrap_or_else(|error| panic!("MSL codegen failed: {error}"));
 
     assert_eq!(
-        translation_info.entry_point_names.len(),
+        translation_information.entry_point_names.len(),
         module.entry_points.len(),
-        "MSL entry point count mismatch"
+        "MSL entry point translation count mismatch"
     );
-    for (entry_point, translated) in module
+    for (entry_point, result) in module
         .entry_points
         .iter()
-        .zip(translation_info.entry_point_names.iter())
+        .zip(translation_information.entry_point_names.iter())
     {
-        if let Err(error) = translated {
+        if let Err(error) = result {
             panic!(
-                "MSL entry point `{}` failed translation: {error}",
+                "MSL entry point `{}` failed binding resolution: {error}",
                 entry_point.name
             );
         }
@@ -427,38 +470,41 @@ fn main() {
     fs::write(&msl_output, &msl_source)
         .unwrap_or_else(|error| panic!("failed to write {}: {error}", msl_output.display()));
 
-    // On macOS hosts targeting iOS, optionally precompile `.metal` -> `.air` -> `.metallib`.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if cfg!(target_os = "macos") && target_os == "ios" {
+    if target_os == "macos" {
+        if try_precompile_metallib(&msl_output, &output_directory, "macosx", "-std=macos-metal2.3")
+        {
+            println!("cargo:rustc-cfg=cuju_has_metallib");
+        }
+        for framework in [
+            "Metal",
+            "QuartzCore",
+            "Foundation",
+            "CoreGraphics",
+            "IOSurface",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=objc");
+    } else if target_os == "ios" {
         let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
         let sdk = if target_abi == "sim" {
             "iphonesimulator"
         } else {
             "iphoneos"
         };
-        let air_output = output_directory.join("cuju.air");
-        let metallib_output = output_directory.join("cuju.metallib");
-
-        let metal_compiled = Command::new("xcrun")
-            .args(["-sdk", sdk, "metal", "-std=ios-metal2.3", "-c"])
-            .arg(&msl_output)
-            .arg("-o")
-            .arg(&air_output)
-            .status()
-            .is_ok_and(|status| status.success());
-
-        if metal_compiled {
-            let metallib_linked = Command::new("xcrun")
-                .args(["-sdk", sdk, "metallib"])
-                .arg(&air_output)
-                .arg("-o")
-                .arg(&metallib_output)
-                .status()
-                .is_ok_and(|status| status.success());
-
-            if metallib_linked && metallib_output.exists() {
-                println!("cargo:rustc-cfg=cuju_has_metallib");
-            }
+        if try_precompile_metallib(&msl_output, &output_directory, sdk, "-std=ios-metal2.3") {
+            println!("cargo:rustc-cfg=cuju_has_metallib");
         }
+        for framework in [
+            "Metal",
+            "QuartzCore",
+            "Foundation",
+            "CoreGraphics",
+            "IOSurface",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=objc");
     }
 }

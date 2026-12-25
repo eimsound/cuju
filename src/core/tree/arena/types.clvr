@@ -57,6 +57,12 @@ const NODE_OVERLAY_LAYER_MAX: U32 = 3u32
 /// A container that gets its place when it closes.
 const NODE_FLAG_SETTLES: U32 = 4096u32
 
+/// A cross-paragraph text selection container (`selectionArea`).
+const NODE_FLAG_SELECTION_AREA: U32 = 8192u32
+
+/// An interactive drop target registered for desktop drag-and-drop hit-testing.
+const NODE_FLAG_DROP_TARGET: U32 = 16384u32
+
 data RectBits(val xBits: U32, val yBits: U32, val wBits: U32, val hBits: U32)
 
 fun rectBitsZero(): RectBits = RectBits(0u32, 0u32, 0u32, 0u32)

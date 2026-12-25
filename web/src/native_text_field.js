@@ -88,15 +88,18 @@ export function utf8ByteOffsetToUtf16Offset(text, utf8ByteOffset) {
   return i;
 }
 
-/** Reads an `<input>` / `<textarea>` value and selection as UTF-8 byte offsets. */
+/** Reads an `<input>` / `<textarea>` value and directed selection (anchor -> cursor) as UTF-8 byte offsets. */
 function readUtf8Selection(element) {
   const value = element.value ?? '';
   const rawStart = element.selectionStart ?? value.length;
   const rawEnd = element.selectionEnd ?? rawStart;
+  const low = utf16OffsetToUtf8ByteOffset(value, rawStart);
+  const high = utf16OffsetToUtf8ByteOffset(value, rawEnd);
+  const isBackward = element.selectionDirection === 'backward' && rawStart !== rawEnd;
   return {
     text: value,
-    selectionStart: utf16OffsetToUtf8ByteOffset(value, rawStart),
-    selectionEnd: utf16OffsetToUtf8ByteOffset(value, rawEnd),
+    selectionStart: isBackward ? high : low,
+    selectionEnd: isBackward ? low : high,
   };
 }
 
@@ -320,26 +323,55 @@ export class NativeTextFieldHost {
       element.value = nextText;
     }
 
-    const selectionStartUtf16 = utf8ByteOffsetToUtf16Offset(nextText, state.selStart ?? 0);
-    const selectionEndUtf16 = utf8ByteOffsetToUtf16Offset(nextText, state.selEnd ?? 0);
+    const stateSelectionStart = state.selStart ?? 0;
+    const stateSelectionEnd = state.selEnd ?? 0;
+    const selectionStartUtf16 = utf8ByteOffsetToUtf16Offset(nextText, stateSelectionStart);
+    const selectionEndUtf16 = utf8ByteOffsetToUtf16Offset(nextText, stateSelectionEnd);
     const selectionLow = Math.min(selectionStartUtf16, selectionEndUtf16);
     const selectionHigh = Math.max(selectionStartUtf16, selectionEndUtf16);
+    const explicitBackward = selectionStartUtf16 > selectionEndUtf16;
+    const currentStart = element.selectionStart ?? -1;
+    const currentEnd = element.selectionEnd ?? -1;
+    const currentDirection = element.selectionDirection ?? 'none';
+
+    const preserveExistingBackward =
+      !valueChanged &&
+      !explicitBackward &&
+      selectionLow < selectionHigh &&
+      currentStart === selectionLow &&
+      currentEnd === selectionHigh &&
+      currentDirection === 'backward';
+
+    const desiredDirection =
+      selectionLow === selectionHigh
+        ? 'none'
+        : explicitBackward || preserveExistingBackward
+          ? 'backward'
+          : 'forward';
 
     const isDomFocused = this._document.activeElement === element;
     if ((valueChanged || isDomFocused || focused) && typeof element.setSelectionRange === 'function') {
-      const currentStart = element.selectionStart ?? -1;
-      const currentEnd = element.selectionEnd ?? -1;
-      if (currentStart !== selectionLow || currentEnd !== selectionHigh) {
+      const rangeChanged = currentStart !== selectionLow || currentEnd !== selectionHigh;
+      const directionChanged =
+        selectionLow !== selectionHigh &&
+        desiredDirection !== currentDirection &&
+        !(desiredDirection === 'forward' && currentDirection === 'none' && !valueChanged && !rangeChanged);
+      if (rangeChanged || directionChanged) {
         try {
-          element.setSelectionRange(selectionLow, selectionHigh);
+          element.setSelectionRange(selectionLow, selectionHigh, desiredDirection);
         } catch {
           // Some input types or detached elements may throw on setSelectionRange
         }
       }
     }
     record.lastSentText = nextText;
-    record.lastSentSelectionStart = state.selStart ?? 0;
-    record.lastSentSelectionEnd = state.selEnd ?? 0;
+    if (preserveExistingBackward) {
+      record.lastSentSelectionStart = Math.max(stateSelectionStart, stateSelectionEnd);
+      record.lastSentSelectionEnd = Math.min(stateSelectionStart, stateSelectionEnd);
+    } else {
+      record.lastSentSelectionStart = stateSelectionStart;
+      record.lastSentSelectionEnd = stateSelectionEnd;
+    }
   }
 
   _syncFieldFocus(record, fieldId, wantsFocus, deferFocus) {
@@ -554,7 +586,16 @@ export class NativeTextFieldHost {
         this._activeFieldId = 0n;
       }
       if (record.isComposing) {
-        record.isComposing = false;
+        try {
+          this._emit({
+            type: 'ImePreedit',
+            cursorStart: 0,
+            cursorEnd: 0,
+            text: '',
+          });
+        } finally {
+          record.isComposing = false;
+        }
       }
       if (record.syncing) return;
       const { selectionStart, selectionEnd } = readUtf8Selection(record.element);

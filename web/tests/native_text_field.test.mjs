@@ -210,4 +210,108 @@ describe('NativeTextFieldHost bidirectional sync & IME guard', () => {
     host.dispose();
     assert.equal(host.size, 0);
   });
+
+  it('preserves backward selection direction across read/apply and clears IME preedit on blur while composing', () => {
+    const document = new MockDocument();
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const emitted = [];
+
+    const host = new NativeTextFieldHost({
+      document,
+      onInputEvent: (event) => emitted.push(event),
+    });
+
+    const element = host.place(
+      {
+        type: 'PlaceTextField',
+        fieldId: 88n,
+        bounds: [0, 0, 200, 32],
+        fieldFlags: TEXT_FIELD_FLAG_FOCUSED,
+        selStart: 0,
+        selEnd: 5,
+        fontSize: 14,
+        textColorRgba8: 0xffffffff,
+        text: 'hello',
+      },
+      parent,
+      0,
+      0
+    );
+    assert.equal(element.selectionStart, 0);
+    assert.equal(element.selectionEnd, 5);
+    assert.equal(element.selectionDirection, 'forward');
+
+    // 1. User performs Shift+ArrowLeft backward selection in DOM: anchor=5, cursor=2
+    emitted.length = 0;
+    element.setSelectionRange(2, 5, 'backward');
+    element.dispatchEvent({ type: 'select' });
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].kind, NATIVE_TEXT_EVENT_SELECTION);
+    assert.equal(emitted[0].selStart, 5);
+    assert.equal(emitted[0].selEnd, 2);
+
+    // 2. Next frame echoes unordered (selStart=2, selEnd=5) on unchanged text -> must preserve 'backward'!
+    host.place(
+      {
+        type: 'PlaceTextField',
+        fieldId: 88n,
+        bounds: [0, 0, 200, 32],
+        fieldFlags: TEXT_FIELD_FLAG_FOCUSED,
+        selStart: 2,
+        selEnd: 5,
+        fontSize: 14,
+        textColorRgba8: 0xffffffff,
+        text: 'hello',
+      },
+      parent,
+      0,
+      0
+    );
+    assert.equal(element.selectionStart, 2);
+    assert.equal(element.selectionEnd, 5);
+    assert.equal(element.selectionDirection, 'backward');
+
+    // 3. Explicit backward selection from core (selStart=4, selEnd=1) applies 'backward' direction
+    host.place(
+      {
+        type: 'PlaceTextField',
+        fieldId: 88n,
+        bounds: [0, 0, 200, 32],
+        fieldFlags: TEXT_FIELD_FLAG_FOCUSED,
+        selStart: 4,
+        selEnd: 1,
+        fontSize: 14,
+        textColorRgba8: 0xffffffff,
+        text: 'hello',
+      },
+      parent,
+      0,
+      0
+    );
+    assert.equal(element.selectionStart, 1);
+    assert.equal(element.selectionEnd, 4);
+    assert.equal(element.selectionDirection, 'backward');
+
+    // 4. Blur while isComposing is true emits empty ImePreedit clear BEFORE blur and resets isComposing
+    emitted.length = 0;
+    element.dispatchEvent({ type: 'compositionstart' });
+    assert.equal(host.getField(88n).isComposing, true);
+    element.dispatchEvent({ type: 'compositionupdate', data: 'に' });
+    emitted.length = 0;
+
+    element.blur();
+    assert.equal(host.getField(88n).isComposing, false);
+    assert.equal(emitted.length, 2);
+    assert.deepEqual(emitted[0], {
+      type: 'ImePreedit',
+      cursorStart: 0,
+      cursorEnd: 0,
+      text: '',
+    });
+    assert.equal(emitted[1].type, 'NativeTextFieldEvent');
+    assert.equal(emitted[1].kind, NATIVE_TEXT_EVENT_BLUR);
+
+    host.dispose();
+  });
 });

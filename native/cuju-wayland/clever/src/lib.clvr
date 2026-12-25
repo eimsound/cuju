@@ -109,6 +109,7 @@ data ImeCursorRectOut(val x: I32, val y: I32, val width: I32, val height: I32)
 data ImeDoneInput(
   val hasWindow: U32,
   val imeActive: U32,
+  val serialMatches: U32,
   val hadPreedit: U32,
   val deleteBefore: U32,
   val deleteAfter: U32,
@@ -122,8 +123,8 @@ data ImeDoneInput(
 @derive(Eq)
 data ImeDonePlan(
   val clearBeforeDelete: U32,
-  val backspaceCount: U32,
-  val deleteCount: U32,
+  val deleteBeforeBytes: U32,
+  val deleteAfterBytes: U32,
   val clearBeforeCommit: U32,
   val emitCommit: U32,
   val emitPreedit: U32,

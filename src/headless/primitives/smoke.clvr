@@ -709,7 +709,7 @@ private fun hlSmokeKey(
     keys = keys.copy(ticks = keys.ticks +% hlSmokeRepeatButton(this).ticks)
     val result = richText("rich", spans)
     if (result.clickedLinkId.len > 0u64) { keys = keys.copy(links = keys.links +% 1u32) }
-    keys = keys.copy(used = this.st.keyConsumed)
+    keys = keys.copy(used = keyConsumed())
   }
 }
 

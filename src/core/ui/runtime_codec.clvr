@@ -37,7 +37,10 @@ fun encodeUiRuntime(output: &mut Buf<U8>, runtime: &UiRuntime, sameHost: Bool = 
     (if (runtime.lastInputWasKeyboard) { 32u32 } else { 0u32 }) |
     (if (runtime.scrollBarMode == ScrollBarMode.AlwaysShown) { 64u32 } else { 0u32 }) |
     (if (runtime.systemReducedMotion) { 128u32 } else { 0u32 }) |
-    ((runtime.lastCursorShape.discriminant & 0xffu32) << 8u32)
+    ((runtime.lastCursorShape.discriminant & 0xffu32) << 8u32) |
+    (if (runtime.themeModeOverridden) { 0x1_0000u32 } else { 0u32 }) |
+    ((runtime.systemThemeMode.discriminant & 3u32) << 17u32) |
+    0x8_0000u32
   writeU32Le(output, flags)
   writeU64Le(output, runtime.focusedId)
   writeU64Le(output, runtime.openPopupId)
@@ -107,7 +110,7 @@ private fun readProportionalAdvances(
   Some(DecodedProportionalAdvances(valid, nextOffset))
 }
 
-fun decodeUiRuntime(bytes: &Bytes, offset: U64): UiRuntime? {
+fun decodeUiRuntime(bytes: &Bytes, offset: U64, sameHost: Bool = false): UiRuntime? {
   if (offset > bytes.len || 80u64 > bytes.len - offset) { return null }
   val magic = readU32Le(bytes, offset) ?: return null
   val version = readU32Le(bytes, offset + 4u64) ?: return null
@@ -191,6 +194,13 @@ fun decodeUiRuntime(bytes: &Bytes, offset: U64): UiRuntime? {
     if ((flags & 64u32) != 0u32) { ScrollBarMode.AlwaysShown } else { ScrollBarMode.AutoHide }
   val lastCursorShape =
     CursorShape.fromDiscriminant((flags >> 8u32) & 0xffu32) ?: CursorShape.Default
+  val themeModeOverridden = (flags & 0x1_0000u32) != 0u32
+  val systemThemeMode =
+    if ((flags & 0x8_0000u32) != 0u32) {
+      ThemeMode.fromDiscriminant((flags >> 17u32) & 3u32) ?: themeMode
+    } else {
+      themeMode
+    }
   val initialPointer = pointerAway()
   Some(
     UiRuntime(
@@ -222,7 +232,7 @@ fun decodeUiRuntime(bytes: &Bytes, offset: U64): UiRuntime? {
       prevLocaleVersion = localeVersion,
       isRtl = (flags & 1u32) != 0u32,
       prevRtl = (flags & 1u32) != 0u32,
-      prevImeActive = (flags & 8u32) != 0u32,
+      prevImeActive = sameHost && (flags & 8u32) != 0u32,
       prevImeRect = Rect(imeX, imeY, imeWidth, imeHeight),
       clipboardText = clipboardText,
       openPopupId = openPopupId,
@@ -241,6 +251,8 @@ fun decodeUiRuntime(bytes: &Bytes, offset: U64): UiRuntime? {
       fontEpoch = fontEpoch,
       prevFontEpoch = fontEpoch,
       fontConfigSynced = fontFamily.len == 0u64 && monospaceFontFamily.len == 0u64,
+      systemThemeMode = systemThemeMode,
+      themeModeOverridden = themeModeOverridden,
       systemAccentRgba8 = systemAccentRgba8,
       systemReducedMotion = (flags & 128u32) != 0u32,
       monoAdvances = monospaceAdvances,

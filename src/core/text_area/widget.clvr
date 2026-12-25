@@ -32,7 +32,6 @@ impl Ui {
 
     registerFocusable(nodeId, disabled)
     val hovered = isHovered(nodeId) && !disabled
-    val focusVisible = isFocusVisible(nodeId) && !disabled
 
     val metrics = taResolveMetrics(
       this,
@@ -57,13 +56,15 @@ impl Ui {
     )
     taHandlePointerSelection(this, nodeId, document, viewState, metrics, extentBefore, rows)
 
-    // Re-read focus after click handling
-    val focusedNow = isFocused(nodeId) && !disabled
     var effects = TaEditEffects(changed = false, revealCaret = false)
-    taApplyA11ySetValue(this, nodeId, document, viewState, effects, metrics)
+    taApplyExternalInput(this, nodeId, document, viewState, effects, metrics)
+    // Re-read focus after click and native focus/blur handling
+    val focusedNow = isFocused(nodeId) && !disabled
+    val focusVisible = isFocusVisible(nodeId) && !disabled
     if (focusedNow) {
       taHandleEditingInput(this, document, viewState, effects, metrics)
     }
+    val preeditText = syncImePreedit(nodeId, focusedNow && !metrics.readOnly)
 
     // Recompute the layout window after potential edits
     val extentEdited =
@@ -91,24 +92,65 @@ impl Ui {
     val paintOpened = beginPaintNode(nodeId, bounds, id.utf8)
     taPaintFrame(this, bounds, resolvedStyle, look)
     val name = if (placeholder.len > 0u64) { placeholder.share() } else { id.share() }
-    taPaintContent(
-      this,
-      document,
-      viewState,
-      metrics,
-      extent,
-      resolvedStyle,
-      visible,
-      look,
-      placeholder
-    )
-    // Push TextArea arena node BEFORE painting scrollbars so scrollbar arena nodes
-    // sit on top of `nodeId` in hit-testing order (matching `scrollView`).
-    val arenaIndex =
-      taPushNode(this, nodeId, id, document, viewState, metrics, extent, look, spanStart.quadStart)
-    interactiveScrollBarPaint(bars.vertical, bounds, viewState.scrollY, extent.contentHeight)
-    if (taNeedsHBar(metrics, extent)) {
-      interactiveScrollBarPaint(bars.horizontal, bounds, viewState.scrollX, extent.contentWidth)
+    val arenaIndex = if (isPaintSinkMode()) {
+      val composing = syncNativeTextComposing(nodeId, focusedNow)
+      taPaintNative(
+        this,
+        nodeId,
+        document,
+        viewState,
+        metrics,
+        extent,
+        resolvedStyle,
+        visible,
+        look,
+        placeholder,
+        composing
+      )
+      taPushNode(
+        this,
+        nodeId,
+        id,
+        document,
+        viewState,
+        metrics,
+        extent,
+        look,
+        preeditText,
+        spanStart.quadStart
+      )
+    } else {
+      taPaintContent(
+        this,
+        document,
+        viewState,
+        metrics,
+        extent,
+        resolvedStyle,
+        visible,
+        look,
+        placeholder,
+        preeditText
+      )
+      // Push TextArea arena node BEFORE painting scrollbars so scrollbar arena nodes
+      // sit on top of `nodeId` in hit-testing order (matching `scrollView`).
+      val pushedIndex = taPushNode(
+        this,
+        nodeId,
+        id,
+        document,
+        viewState,
+        metrics,
+        extent,
+        look,
+        preeditText,
+        spanStart.quadStart
+      )
+      interactiveScrollBarPaint(bars.vertical, bounds, viewState.scrollY, extent.contentHeight)
+      if (taNeedsHBar(metrics, extent)) {
+        interactiveScrollBarPaint(bars.horizontal, bounds, viewState.scrollX, extent.contentWidth)
+      }
+      pushedIndex
     }
     if (paintOpened) { endPaintNode() }
     val span = endSceneSpan(spanStart)

@@ -273,9 +273,9 @@ private fun svgArcSweepDelta(delta: F64, sweep: Bool): F64 {
 // One cubic per quarter turn at most.
 private fun svgArcCubicCount(delta: F64): U32 {
   val rawCountFloat = (delta.abs() / (PATH_PI_F64 * 0.5f64) - 1.0e-9f64).ceil()
-  val rawCount = if (rawCountFloat < 1.0f64) {
+  val rawCount = if (!(rawCountFloat >= 1.0f64)) {
     1u32
-  } else if (rawCountFloat > 16.0f64) {
+  } else if (!(rawCountFloat <= 16.0f64)) {
     16u32
   } else {
     rawCountFloat.truncU32()

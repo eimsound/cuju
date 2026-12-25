@@ -5,6 +5,7 @@ import self.core.*
 // The color a design system gives text and icons that name none.
 
 /// The foreground color in each theme mode of the window.
+@derive(Eq)
 data ForegroundColors(val light: U32, val dark: U32, val highContrast: U32)
 
 private fun foregroundNamespace(): String = "cuju"
@@ -26,21 +27,92 @@ private fun decodeForegroundColors(payload: &Bytes): ForegroundColors? {
   Some(ForegroundColors(light, dark, highContrast))
 }
 
+private fun pushScopedForegroundSlot(ui: &mut Ui, colors: ForegroundColors?): (SavedSlot, U64) {
+  val slotId = designSlotId(foregroundNamespace(), foregroundSlotKey())
+  val savedSlot = ui.saveSlotSnapshot(slotId)
+  val scopedMix = if (colors == null) {
+    dsRemoveSlot(ui, slotId)
+    widgetIdMixU64(slotId, 0u64)
+  } else {
+    val encoded = encodeForegroundColors(colors)
+    ui.putSlot(slotId, SlotKind.DesignToken, encoded)
+    widgetIdMixBytes(slotId, encoded)
+  }
+  (savedSlot, scopedMix)
+}
+
+private fun popScopedForegroundSlot(
+  ui: &mut Ui,
+  colors: ForegroundColors?,
+  savedSlot: SavedSlot
+) {
+  val slotId = designSlotId(foregroundNamespace(), foregroundSlotKey())
+  var currentAfter: ForegroundColors? = null
+  val _ = ui.withDesignTokenSlotBytes(foregroundNamespace(), foregroundSlotKey()) { payload ->
+      currentAfter = decodeForegroundColors(payload)
+  }
+  val hasAfterSlot = ui.hasSlotOfKind(slotId, SlotKind.DesignToken)
+  val unchangedFromScoped = if (colors == null) {
+    !hasAfterSlot
+  } else {
+    hasAfterSlot && currentAfter == colors
+  }
+  if (unchangedFromScoped) {
+    ui.restoreSlotSnapshot(slotId, savedSlot)
+  }
+}
+
 impl Ui {
   /// Colors for what is drawn from here on, null for none; returns the ones before. What was drawn
   /// with other colors is drawn again only once a design token changes, such as the theme's own.
   fun setForegroundColors(&mut this, colors: ForegroundColors?): ForegroundColors? {
     val slotId = designSlotId(foregroundNamespace(), foregroundSlotKey())
+    val hadSlot = hasSlotOfKind(slotId, SlotKind.DesignToken)
     var before: ForegroundColors? = null
     val _ = withDesignTokenSlotBytes(foregroundNamespace(), foregroundSlotKey()) { payload ->
         before = decodeForegroundColors(payload)
     }
     if (colors == null) {
-      dsRemoveSlot(this, slotId)
-    } else if (before != colors || !hasSlotOfKind(slotId, SlotKind.DesignToken)) {
-      this.putSlot(slotId, SlotKind.DesignToken, encodeForegroundColors(colors))
+      if (hadSlot) {
+        dsRemoveSlot(this, slotId)
+        advanceEnvironmentEpoch(widgetIdMixU64(slotId, 0u64))
+      }
+    } else if (before != colors || !hadSlot) {
+      val encoded = encodeForegroundColors(colors)
+      val epochMix = widgetIdMixBytes(slotId, encoded)
+      this.putSlot(slotId, SlotKind.DesignToken, encoded)
+      advanceEnvironmentEpoch(epochMix)
     }
     before
+  }
+
+  /// Temporarily scopes `colors` (`null` clears inherited foreground colors) for `body`,
+  /// mixing `colors` into `environmentEpoch` deterministically without marking idle frames
+  /// changed, and restoring the outer foreground slot on exit unless `body` persistently
+  /// wrote a different foreground slot value.
+  fun withForegroundColors(
+    &mut this,
+    colors: ForegroundColors?,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val (savedSlot, scopedMix) = pushScopedForegroundSlot(this, colors)
+    withScopedEnvironmentEpoch(scopedMix, body)
+    popScopedForegroundSlot(this, colors, savedSlot)
+  }
+
+  /// Atomically scopes both a design-token byte slot (`namespaceTag` / `slotKey`) and
+  /// `colors` for `body`, restoring both snapshots on exit without marking idle frames changed.
+  fun withDesignTokenAndForeground(
+    &mut this,
+    namespaceTag: &String,
+    slotKey: &String,
+    payload: &Bytes,
+    colors: ForegroundColors?,
+    body: once(&mut Ui).() -> Unit
+  ) {
+    val (savedSlot, scopedMix) = pushScopedForegroundSlot(this, colors)
+    dsWithDesignTokenBytesMixed(this, namespaceTag, slotKey, payload, scopedMix, body)
+    popScopedForegroundSlot(this, colors, savedSlot)
   }
 
   /// The color in the window's theme mode, null when no design system has set one.

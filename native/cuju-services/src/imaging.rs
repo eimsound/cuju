@@ -384,8 +384,10 @@ fn decode_gif(data: &[u8]) -> Result<DecodedImage, PlatformError> {
     })
 }
 
-/// Parses an SVG/SVGZ document and rasterizes it to `(width_pixels, height_pixels)` premultiplied RGBA8.
-fn decode_svg_with_fontdb(
+/// Parses an SVG/SVGZ document and rasterizes it to `(width_pixels, height_pixels)` premultiplied
+/// RGBA8, blocking all local filesystem and external URL `<image href="..."/>` references while
+/// preserving bounded inline `data:` image decoding and `<text>` shaping.
+pub fn decode_svg_with_fontdb(
     svg_bytes: &[u8],
     width_pixels: u32,
     height_pixels: u32,
@@ -398,8 +400,18 @@ fn decode_svg_with_fontdb(
     }
     let _ = validate_rgba8_dimensions(width_pixels, height_pixels)?;
 
+    let default_data_resolver = resvg::usvg::ImageHrefResolver::default_data_resolver();
     let options = resvg::usvg::Options {
         fontdb: font_database,
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, opts| {
+                if data.len() > MAX_DECODE_BYTES {
+                    return None;
+                }
+                default_data_resolver(mime, data, opts)
+            }),
+            resolve_string: Box::new(|_href, _opts| None),
+        },
         ..Default::default()
     };
 

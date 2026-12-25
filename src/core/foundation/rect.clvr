@@ -15,8 +15,9 @@ fun rectContains(rectangle: Rect, pointX: F32, pointY: F32): Bool =
 
 fun rectIntersect(first: Rect, second: Rect): Rect {
   if (
-    first.width <= 0.0f32 || first.height <= 0.0f32 || second.width <= 0.0f32 ||
-      second.height <= 0.0f32
+    !(first.width > 0.0f32) || !(first.height > 0.0f32) || !(second.width > 0.0f32) ||
+      !(second.height > 0.0f32) || f32IsNaN(first.x) || f32IsNaN(first.y) ||
+      f32IsNaN(second.x) || f32IsNaN(second.y)
   ) {
     return rectZero()
   }
@@ -24,13 +25,20 @@ fun rectIntersect(first: Rect, second: Rect): Rect {
   val top = f32Max(first.y, second.y)
   val right = f32Min(first.x + first.width, second.x + second.width)
   val bottom = f32Min(first.y + first.height, second.y + second.height)
-  if (right <= left || bottom <= top) { return rectZero() }
-  Rect(left, top, right - left, bottom - top)
+  if (!(right > left) || !(bottom > top)) { return rectZero() }
+  val width = right - left
+  val height = bottom - top
+  if (!(width > 0.0f32) || !(height > 0.0f32)) { return rectZero() }
+  Rect(left, top, width, height)
 }
 
 fun rectUnion(first: Rect, second: Rect): Rect {
-  val firstEmpty = first.width <= 0.0f32 || first.height <= 0.0f32
-  val secondEmpty = second.width <= 0.0f32 || second.height <= 0.0f32
+  val firstEmpty =
+    !(first.width > 0.0f32) || !(first.height > 0.0f32) || f32IsNaN(first.x) ||
+    f32IsNaN(first.y)
+  val secondEmpty =
+    !(second.width > 0.0f32) || !(second.height > 0.0f32) || f32IsNaN(second.x) ||
+    f32IsNaN(second.y)
   if (firstEmpty && secondEmpty) { return rectZero() }
   if (firstEmpty) { return second }
   if (secondEmpty) { return first }
@@ -38,7 +46,10 @@ fun rectUnion(first: Rect, second: Rect): Rect {
   val top = f32Min(first.y, second.y)
   val right = f32Max(first.x + first.width, second.x + second.width)
   val bottom = f32Max(first.y + first.height, second.y + second.height)
-  Rect(left, top, right - left, bottom - top)
+  val width = right - left
+  val height = bottom - top
+  if (!(width > 0.0f32) || !(height > 0.0f32)) { return rectZero() }
+  Rect(left, top, width, height)
 }
 
 fun intRectIntersect(first: IntRect, second: IntRect): IntRect {

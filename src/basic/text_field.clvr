@@ -88,27 +88,67 @@ private fun ctrlCopyBytes(source: &Bytes): Bytes {
 }
 
 // Mirrors an edit made in the native <input> of the web host. Returns true when the state changed.
-private fun textFieldSyncNative(ui: &Ui, edit: &mut TextEditState): Bool {
-  val replace = ui.input.nativeTextKind == NativeTextEventKind.Replace
-  if (!replace && ui.input.nativeTextKind != NativeTextEventKind.Selection) { return false }
-  if (replace) {
-    if (!isValidUtf8(ui.input.nativeTextUtf8)) { return false }
-    edit = TextEditState(ctrlCopyBytes(ui.input.nativeTextUtf8), 0u64, 0u64)
+private fun textFieldApplyNativeItem(
+  ui: &mut Ui,
+  nodeId: U64,
+  readOnly: Bool,
+  item: &NativeTextEventItem,
+  edit: &mut TextEditState
+): Bool {
+  if (item.kind == NativeTextEventKind.Focus) {
+    ui.requestFocus(nodeId)
+    return false
   }
-  val selectionStart = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionStart.toU64())
-  val selectionEnd = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionEnd.toU64())
+  if (item.kind == NativeTextEventKind.Blur) {
+    if (ui.isFocused(nodeId)) { ui.setFocus(0u64) }
+    return false
+  }
+  val replace = item.kind == NativeTextEventKind.Replace
+  if (!replace && item.kind != NativeTextEventKind.Selection) { return false }
+  if (replace) {
+    if (readOnly || !isValidUtf8(item.utf8)) { return false }
+    edit = TextEditState(ctrlCopyBytes(item.utf8), 0u64, 0u64)
+  }
+  val selectionStart = utf8ClampBoundary(edit.text, item.selectionStart.toU64())
+  val selectionEnd = utf8ClampBoundary(edit.text, item.selectionEnd.toU64())
   edit = edit.copy(cursor = selectionEnd, anchor = selectionStart)
   true
 }
 
 // Applies edits made outside the app: the native <input> and the A11y SetValue action.
-private fun textFieldSyncExternal(ui: &Ui, nodeId: U64, edit: &mut TextEditState): Bool {
+private fun textFieldSyncExternal(
+  ui: &mut Ui,
+  nodeId: U64,
+  readOnly: Bool,
+  edit: &mut TextEditState
+): Bool {
   var dirty = false
-  if (ui.input.hasNativeTextEvent && ui.input.nativeTextFieldId == nodeId) {
-    dirty = textFieldSyncNative(ui, edit)
+  if (ui.input.nativeTextEvents.len > 0u64) {
+    for (index in 0u64 until ui.input.nativeTextEvents.len) {
+      val item = ui.input.nativeTextEvents[index].share()
+      if (item.fieldId == nodeId) {
+        if (textFieldApplyNativeItem(ui, nodeId, readOnly, item, edit)) {
+          dirty = true
+        }
+      }
+    }
+  } else if (ui.input.hasNativeTextEvent && ui.input.nativeTextFieldId == nodeId) {
+    val kind = ui.input.nativeTextKind
+    if (kind != null) {
+      val fallbackItem = NativeTextEventItem(
+        ui.input.nativeTextFieldId,
+        kind,
+        ui.input.nativeTextSelectionStart,
+        ui.input.nativeTextSelectionEnd,
+        ui.input.nativeTextUtf8.share()
+      )
+      if (textFieldApplyNativeItem(ui, nodeId, readOnly, fallbackItem, edit)) {
+        dirty = true
+      }
+    }
   }
   if (
-    ui.input.hasA11yAction && ui.input.a11yTargetId == nodeId &&
+    !readOnly && ui.input.hasA11yAction && ui.input.a11yTargetId == nodeId &&
       ui.input.a11yAction == A11yAction.SetValue && isValidUtf8(ui.input.a11yValue)
   ) {
     edit = textEditNew(ctrlCopyBytes(ui.input.a11yValue))
@@ -131,10 +171,10 @@ private fun textFieldMoveCaretTo(edit: &mut TextEditState, position: U64, extend
 // Returns null when the key is not a shortcut, otherwise whether the state changed.
 private fun textFieldShortcut(
   ui: &mut Ui,
+  keyCode: U32,
   flags: TextFieldFlags,
   edit: &mut TextEditState
 ): Bool? {
-  val keyCode = ui.input.keyDownCode
   if (keyCode == KEY_A) {
     textEditSelectAll(edit)
     return true
@@ -160,12 +200,12 @@ private fun textFieldShortcut(
 
 // Deletion and caret movement. Returns false when the key does not belong to the field.
 private fun textFieldEditKey(
-  ui: &Ui,
+  keyCode: U32,
+  modifiers: U32,
   readOnly: Bool,
   edit: &mut TextEditState
 ): Bool {
-  val keyCode = ui.input.keyDownCode
-  val shift = (ui.input.keyDownModifiers & MOD_SHIFT) != 0u32
+  val shift = (modifiers & MOD_SHIFT) != 0u32
   if (keyCode == KEY_BACKSPACE && !readOnly) {
     textEditBackspace(edit)
   } else if (keyCode == KEY_DELETE && !readOnly) {
@@ -184,36 +224,97 @@ private fun textFieldEditKey(
   true
 }
 
-private fun textFieldHandleKey(ui: &mut Ui, flags: TextFieldFlags, edit: &mut TextEditState): Bool {
-  if ((ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32) {
-    val handled = textFieldShortcut(ui, flags, edit)
+private fun textFieldHandleKey(
+  ui: &mut Ui,
+  keyCode: U32,
+  modifiers: U32,
+  flags: TextFieldFlags,
+  edit: &mut TextEditState
+): Bool {
+  if ((modifiers & (MOD_CONTROL | MOD_META)) != 0u32) {
+    val handled = textFieldShortcut(ui, keyCode, flags, edit)
     if (handled != null) {
       ui.markKeyConsumed()
       return handled
     }
   }
-  val handled = textFieldEditKey(ui, flags.readOnly, edit)
+  val handled = textFieldEditKey(keyCode, modifiers, flags.readOnly, edit)
   if (handled) { ui.markKeyConsumed() }
   handled
 }
 
-// Typed text, pasted text and keys while the field owns focus. Returns true when the state changed.
+// Typed text, pasted text, IME surrounding deletion and keys while the field owns focus.
+// Processes ordered per-frame events in arrival order. Returns true when the state changed.
 private fun textFieldHandleFocused(
   ui: &mut Ui,
   flags: TextFieldFlags,
   edit: &mut TextEditState
 ): Bool {
   var dirty = false
+  val keyAlreadyConsumed = ui.keyConsumed()
+  if (ui.input.textEvents.len > 0u64) {
+    for (index in 0u64 until ui.input.textEvents.len) {
+      val event = ui.input.textEvents[index].share()
+      when (event) {
+        is FrameTextEvent.TextInput -> {
+          if (!flags.readOnly && event.utf8.len > 0u64 && textEditInsert(edit, event.utf8)) {
+            dirty = true
+          }
+        }
+        is FrameTextEvent.ClipboardData -> {
+          if (!flags.readOnly && event.utf8.len > 0u64 && textEditInsert(edit, event.utf8)) {
+            dirty = true
+          }
+        }
+        is FrameTextEvent.ImeDeleteSurrounding -> {
+          if (
+            !flags.readOnly &&
+              textEditDeleteSurrounding(edit, event.beforeBytes, event.afterBytes)
+          ) {
+            dirty = true
+          }
+        }
+        is FrameTextEvent.KeyDown -> {
+          if (
+            !keyAlreadyConsumed &&
+              textFieldHandleKey(ui, event.keyCode, event.modifiers, flags, edit)
+          ) {
+            dirty = true
+          }
+        }
+        is FrameTextEvent.ImePreedit -> {}
+      }
+    }
+    return dirty
+  }
   if (ui.input.hasTextInput && !flags.readOnly && ui.input.textInput.len > 0u64) {
-    { val _ = textEditInsert(edit, ui.input.textInput) }
-    dirty = true
+    if (textEditInsert(edit, ui.input.textInput)) { dirty = true }
   }
   if (ui.input.hasClipboardData && !flags.readOnly && ui.input.clipboardData.len > 0u64) {
-    { val _ = textEditInsert(edit, ui.input.clipboardData) }
+    if (textEditInsert(edit, ui.input.clipboardData)) { dirty = true }
+  }
+  if (
+    ui.input.hasImeDeleteSurrounding && !flags.readOnly &&
+      textEditDeleteSurrounding(
+        edit,
+        ui.input.imeDeleteBeforeBytes,
+        ui.input.imeDeleteAfterBytes
+      )
+  ) {
     dirty = true
   }
-  if (ui.input.keyDown && !ui.st.keyConsumed) {
-    if (textFieldHandleKey(ui, flags, edit)) { dirty = true }
+  if (ui.input.keyDown && !keyAlreadyConsumed) {
+    if (
+      textFieldHandleKey(
+        ui,
+        ui.input.keyDownCode,
+        ui.input.keyDownModifiers,
+        flags,
+        edit
+      )
+    ) {
+      dirty = true
+    }
   }
   dirty
 }
@@ -468,18 +569,18 @@ private fun textFieldHandlePointer(
     drag = drag.copy(dragging = false)
     return false
   }
-  if (!ui.st.pointerConsumed && rectContains(bounds, ui.st.pointerX, ui.st.pointerY)) {
+  if (!ui.pointerConsumed() && rectContains(bounds, ui.pointerX(), ui.pointerY())) {
     ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
   }
   val originX = bounds.x + TEXT_FIELD_PAD_X - scrollX
   val maskCodepoint = if (flags.password) { TEXT_FIELD_MASK_CP } else { 0u32 }
   val primaryUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
   if (
-    ui.input.pointerDown && !ui.st.pointerConsumed &&
+    ui.input.pointerDown && !ui.pointerConsumed() &&
       ui.input.pointerButton == PointerButton.Primary &&
       rectContains(bounds, ui.input.pointerX, ui.input.pointerY)
   ) {
-    val wasFocused = ui.st.previousFocusedId == nodeId
+    val wasFocused = ui.prevFocusedId() == nodeId
     ui.requestFocus(nodeId)
     ui.markPointerConsumed()
     val hitOffset = textEditHitTestX(
@@ -504,7 +605,7 @@ private fun textFieldHandlePointer(
   }
   if (
     drag.dragging && !ui.input.pointerDown && (ui.input.pointerMoved || primaryUp) &&
-      !ui.input.pointerCancel && ui.isFocused(nodeId) && ui.st.windowFocused
+      !ui.input.pointerCancel && ui.isFocused(nodeId) && ui.windowFocused()
   ) {
     val hitOffset = textEditHitTestX(
       edit.text,
@@ -518,7 +619,7 @@ private fun textFieldHandlePointer(
   if (
     drag.dragging &&
       (ui.input.pointerCancel || ui.input.pointerDown || !ui.isFocused(nodeId) ||
-          !ui.st.windowFocused)
+          !ui.windowFocused())
   ) {
     drag = drag.copy(dragging = false)
   }
@@ -568,13 +669,12 @@ impl Ui {
       edit,
       drag
     )
-    val focused = isFocused(nodeId) && !disabled
-    val focusVisible = isFocusVisible(nodeId) && !disabled
-
-    if (!disabled && !readOnly && textFieldSyncExternal(this, nodeId, edit)) {
+    if (!disabled && textFieldSyncExternal(this, nodeId, readOnly, edit)) {
       drag = drag.copy(dragging = false)
       dirty = true
     }
+    val focused = isFocused(nodeId) && !disabled
+    val focusVisible = isFocusVisible(nodeId) && !disabled
     if (focused && textFieldHandleFocused(this, flags, edit)) { dirty = true }
     val totalWidthAfter =
       textFieldOffsetAt(edit, edit.text.len, scaledBodyFontSize, password, face)

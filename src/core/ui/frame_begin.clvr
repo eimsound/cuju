@@ -161,6 +161,8 @@ private fun frameStartState(
     frameStartFontEpoch = session.fontEpoch,
     fontConfigurationSynchronized = runtime.fontConfigSynced,
     monospaceAdvances = session.monospaceAdvances,
+    systemThemeMode = session.systemThemeMode,
+    themeModeOverridden = session.themeModeOverridden,
     systemAccentRgba8 = session.systemAccentRgba8,
     systemReducedMotion = session.systemReducedMotion,
     wheelLayer = wheelLayer,

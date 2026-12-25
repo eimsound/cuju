@@ -296,7 +296,7 @@ internal fun hierarchyRow(
     val depth = treeClampDepth(node.depth)
     val layout = hierarchyRowLayout(rows, peekNextOriginForWidth(rows.viewportWidth), depth)
     val hovered =
-      rows.pointer.hovering && rectContains(layout.row, this.st.pointerX, this.st.pointerY)
+      rows.pointer.hovering && rectContains(layout.row, pointerX(), pointerY())
     val clicked =
       rows.pointer.pressedInside &&
       rectContains(layout.row, this.input.pointerX, this.input.pointerY)

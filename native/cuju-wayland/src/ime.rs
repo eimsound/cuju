@@ -3,10 +3,9 @@
 use std::ffi::CStr;
 use std::ptr;
 
-use cuju_platform::{KeyModifiers, TextInputRect, WindowEvent};
+use cuju_platform::{TextInputRect, WindowEvent};
 
 use crate::clever_ffi;
-use crate::keyboard::vk;
 use crate::sys::{self, WlArgument, WlProxy, op};
 
 /// Manages the seat's `zwp_text_input_v3` proxy and double-buffered IME state.
@@ -58,6 +57,10 @@ impl WaylandTextInput {
 
     pub fn entered_surface_id(&self) -> Option<u64> {
         self.entered_surface_id
+    }
+
+    pub fn commits(&self) -> u32 {
+        self.commits
     }
 
     /// Handles `zwp_text_input_v3.enter`, synchronizing `rectangle` immediately if active.
@@ -131,42 +134,46 @@ impl WaylandTextInput {
         rectangle: TextInputRect,
         popup_offset: [f32; 2],
     ) {
-        if self.proxy.is_null() || self.entered_root_id != Some(window_id) {
+        if self.entered_root_id != Some(window_id) {
             return;
         }
 
         if rectangle.enabled {
-            unsafe {
-                if !self.enabled {
-                    sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_ENABLE, &mut []);
-                    self.enabled = true;
+            if !self.proxy.is_null() {
+                unsafe {
+                    if !self.enabled {
+                        sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_ENABLE, &mut []);
+                    }
+                    let mut content_arguments = [WlArgument::uint(0), WlArgument::uint(0)];
+                    sys::marshal(
+                        self.proxy,
+                        op::ZWP_TEXT_INPUT_SET_CONTENT_TYPE,
+                        &mut content_arguments,
+                    );
+                    let (cursor_x, cursor_y, cursor_width, cursor_height) =
+                        clever_ffi::ime_cursor_rect(rectangle, popup_offset);
+                    let mut rectangle_arguments = [
+                        WlArgument::int(cursor_x),
+                        WlArgument::int(cursor_y),
+                        WlArgument::int(cursor_width),
+                        WlArgument::int(cursor_height),
+                    ];
+                    sys::marshal(
+                        self.proxy,
+                        op::ZWP_TEXT_INPUT_SET_CURSOR_RECTANGLE,
+                        &mut rectangle_arguments,
+                    );
+                    sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_COMMIT, &mut []);
                 }
-                let mut content_arguments = [WlArgument::uint(0), WlArgument::uint(0)];
-                sys::marshal(
-                    self.proxy,
-                    op::ZWP_TEXT_INPUT_SET_CONTENT_TYPE,
-                    &mut content_arguments,
-                );
-                let (cursor_x, cursor_y, cursor_width, cursor_height) =
-                    clever_ffi::ime_cursor_rect(rectangle, popup_offset);
-                let mut rectangle_arguments = [
-                    WlArgument::int(cursor_x),
-                    WlArgument::int(cursor_y),
-                    WlArgument::int(cursor_width),
-                    WlArgument::int(cursor_height),
-                ];
-                sys::marshal(
-                    self.proxy,
-                    op::ZWP_TEXT_INPUT_SET_CURSOR_RECTANGLE,
-                    &mut rectangle_arguments,
-                );
-                sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_COMMIT, &mut []);
             }
+            self.enabled = true;
             self.commits = self.commits.wrapping_add(1);
         } else if self.enabled {
-            unsafe {
-                sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_DISABLE, &mut []);
-                sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_COMMIT, &mut []);
+            if !self.proxy.is_null() {
+                unsafe {
+                    sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_DISABLE, &mut []);
+                    sys::marshal(self.proxy, op::ZWP_TEXT_INPUT_COMMIT, &mut []);
+                }
             }
             self.commits = self.commits.wrapping_add(1);
             self.enabled = false;
@@ -222,10 +229,14 @@ impl WaylandTextInput {
     }
 
     /// Applies accumulated IME events on `zwp_text_input_v3.done` in protocol order:
-    /// 1. `delete_surrounding_text`
+    /// 1. `delete_surrounding_text` -> `WindowEvent::ImeDeleteSurrounding`
     /// 2. `commit_string` -> `WindowEvent::TextInput`
     /// 3. `preedit_string` -> `WindowEvent::ImePreedit`
-    pub fn on_done(&mut self, _serial: u32, ime_active: bool) -> Vec<(u64, WindowEvent)> {
+    ///
+    /// Per `zwp_text_input_v3`, when `serial != self.commits`, stale `delete_surrounding_text` and
+    /// `commit_string` from a previous commit/focus epoch are ignored while current `preedit_string`
+    /// updates or clears cleanly.
+    pub fn on_done(&mut self, serial: u32, ime_active: bool) -> Vec<(u64, WindowEvent)> {
         let commit = self.pending_commit.take();
         let preedit = self.pending_preedit.take();
         let begin = self.pending_cursor_begin;
@@ -236,6 +247,7 @@ impl WaylandTextInput {
         self.pending_delete_after = 0;
 
         let mut output = Vec::new();
+        let serial_matches = serial == self.commits;
         let has_commit = commit.as_ref().is_some_and(|text| !text.is_empty());
         let has_preedit = preedit.as_ref().is_some_and(|text| !text.is_empty());
         let preedit_length = preedit
@@ -245,6 +257,7 @@ impl WaylandTextInput {
         let plan = clever_ffi::ime_plan_done(
             self.entered_root_id.is_some(),
             ime_active,
+            serial_matches,
             self.had_preedit,
             delete_before,
             delete_after,
@@ -266,11 +279,14 @@ impl WaylandTextInput {
         if plan.clear_before_delete {
             output.push((window_id, cleared_preedit()));
         }
-        if plan.backspace_count > 0 {
-            push_key_taps(&mut output, window_id, vk::BACKSPACE, plan.backspace_count);
-        }
-        if plan.delete_count > 0 {
-            push_key_taps(&mut output, window_id, vk::DELETE, plan.delete_count);
+        if plan.delete_before_bytes > 0 || plan.delete_after_bytes > 0 {
+            output.push((
+                window_id,
+                WindowEvent::ImeDeleteSurrounding {
+                    before_bytes: plan.delete_before_bytes,
+                    after_bytes: plan.delete_after_bytes,
+                },
+            ));
         }
         if plan.clear_before_commit {
             output.push((window_id, cleared_preedit()));
@@ -321,32 +337,6 @@ fn cleared_preedit() -> WindowEvent {
         cursor_start: 0,
         cursor_end: 0,
         text: String::new(),
-    }
-}
-
-/// Queues `count` unmodified press/release pairs of `key_code`.
-fn push_key_taps(
-    output: &mut Vec<(u64, WindowEvent)>,
-    window_id: u64,
-    key_code: u32,
-    count: u32,
-) {
-    for _ in 0..count {
-        output.push((
-            window_id,
-            WindowEvent::KeyDown {
-                key_code,
-                modifiers: KeyModifiers::empty(),
-                repeat: false,
-            },
-        ));
-        output.push((
-            window_id,
-            WindowEvent::KeyUp {
-                key_code,
-                modifiers: KeyModifiers::empty(),
-            },
-        ));
     }
 }
 

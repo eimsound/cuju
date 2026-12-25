@@ -1,12 +1,15 @@
-//! Pure native iOS / iPadOS UIKit + QuartzCore + Metal + CoreText + ImageIO platform shell for Cuju.
+//! Pure native iOS / iPadOS UIKit + QuartzCore + CoreText + ImageIO platform shell for Cuju,
+//! sharing Metal 2.3+ rendering and build-time WGSL-to-MSL translation with `cuju-macos` via
+//! [`cuju_metal`].
 //!
 //! Zero `winit`, zero `wgpu`, zero X11/XCB, zero `tokio`, and zero runtime `naga`.
 
 pub mod abi;
-pub mod damage;
 pub mod input;
 pub mod layout;
-pub mod shaders;
+
+pub use cuju_metal::damage;
+pub use cuju_metal::shaders;
 
 #[cfg(target_os = "ios")]
 pub mod accessibility;
@@ -24,10 +27,13 @@ pub mod text;
 pub mod window;
 
 pub use abi::{
-    CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize, CFRange, MTLClearColor, MTLOrigin,
+    CFRange, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize, MTLClearColor, MTLOrigin,
     MTLRegion, MTLScissorRect, MTLSize, MTLViewport, NSRange, UIEdgeInsets,
 };
-pub use damage::{DamageHistory, DamagePlan, DrawableDamageTracker, MAX_DAMAGE_RECTS, PxRect};
+pub use damage::{
+    DAMAGE_HISTORY_LEN, DamageHistory, DamagePlan, DrawableDamageTracker, DrawableKey,
+    MAX_DAMAGE_PERCENT, MAX_DAMAGE_RECTS, PxRect,
+};
 pub use input::{
     MultiTouchTracker, TouchKind, TouchPhase, TouchSample, TranslatedUiKey, hid,
     hid_usage_to_keycode, translate_ui_key, uikey_modifier_flags_to_cuju, utf8_byte_to_utf16_index,

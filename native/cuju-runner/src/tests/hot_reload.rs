@@ -436,3 +436,36 @@ fn flag_aware_app_trap_under_high_flags_does_not_trigger_legacy_fallback() {
 
     host.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn hot_reloader_staging_dir_is_mode_0700_and_rejects_permission_tampering() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let temporary = make_temp_dir("staging_0700");
+    let app_directory = temporary.0.join("app");
+    fs::create_dir_all(&app_directory).expect("create app dir");
+    let entry = write_flag_aware_test_app(&app_directory, "sec_app");
+
+    let reloader = HotReloader::new(HotReloaderConfig::new(entry, vec![app_directory]))
+        .expect("HotReloader::new");
+    let metadata = fs::symlink_metadata(reloader.temp_dir()).expect("stat staging dir");
+    assert!(!metadata.file_type().is_symlink());
+    assert_eq!(
+        metadata.mode() & 0o077,
+        0,
+        "staging dir must be 0700 private, got {:04o}",
+        metadata.mode() & 0o777
+    );
+
+    // Weakening permissions to 0777 must cause `compile_next_generation` to refuse the directory.
+    fs::set_permissions(reloader.temp_dir(), fs::Permissions::from_mode(0o777))
+        .expect("weaken staging dir permissions");
+    let error = reloader
+        .compile_next_generation()
+        .expect_err("compile_next_generation must reject non-0700 staging directory");
+    assert!(
+        error.to_string().contains("unsafe hot-reload staging directory"),
+        "unexpected error: {error}"
+    );
+}

@@ -26,7 +26,8 @@ enum InputOp: U8 {
   ImageDecoded = 20,
   FontMetrics = 21,
   BoldAdvances = 22,
-  RegularAdvances = 23
+  RegularAdvances = 23,
+  ImeDeleteSurrounding = 24
 }
 
 enum InputEvent {
@@ -79,7 +80,8 @@ enum InputEvent {
   // Proportional bold advances of the host's fonts, see `BOLD_ADVANCE_COUNT`
   BoldAdvances(val thousandths: Buf<U32>),
   // Proportional regular advances of the host's fonts, see `BOLD_ADVANCE_COUNT`
-  RegularAdvances(val thousandths: Buf<U32>)
+  RegularAdvances(val thousandths: Buf<U32>),
+  ImeDeleteSurrounding(val beforeBytes: U32, val afterBytes: U32)
 }
 
 data DecodedInputEvent(val event: InputEvent, val flags: U8, val nextOffset: U64)
@@ -108,6 +110,7 @@ private fun inputOpOf(event: &InputEvent): InputOp = when (event) {
   is InputEvent.FontMetrics -> InputOp.FontMetrics
   is InputEvent.BoldAdvances -> InputOp.BoldAdvances
   is InputEvent.RegularAdvances -> InputOp.RegularAdvances
+  is InputEvent.ImeDeleteSurrounding -> InputOp.ImeDeleteSurrounding
 }
 
 // Pointer movement, buttons and wheel
@@ -161,6 +164,10 @@ private fun writeTextEvent(payload: &mut Buf<U8>, event: &InputEvent) {
       writeU32Le(payload, event.cursorStart)
       writeU32Le(payload, event.cursorEnd)
       writeBytesPrefixed(payload, event.utf8)
+    }
+    is InputEvent.ImeDeleteSurrounding -> {
+      writeU32Le(payload, event.beforeBytes)
+      writeU32Le(payload, event.afterBytes)
     }
     is InputEvent.ClipboardData -> {
       writeBytesPrefixed(payload, event.utf8)
@@ -251,7 +258,7 @@ fun encodeInputEvent(output: &mut Buf<U8>, event: &InputEvent) {
     InputOp.PointerMove, InputOp.PointerDown, InputOp.PointerUp, InputOp.Scroll ->
       writePointerEvent(payload, event)
     InputOp.KeyDown, InputOp.KeyUp, InputOp.TextInput, InputOp.ImePreedit,
-    InputOp.ClipboardData, InputOp.NativeTextFieldEvent ->
+    InputOp.ClipboardData, InputOp.NativeTextFieldEvent, InputOp.ImeDeleteSurrounding ->
       writeTextEvent(payload, event)
     InputOp.Resize, InputOp.Focus, InputOp.Appearance, InputOp.Tick, InputOp.FontMetrics,
     InputOp.BoldAdvances, InputOp.RegularAdvances ->
@@ -332,6 +339,11 @@ private fun takeTextEvent(
       val cursorEnd = takeU32(bytes, cursor, end) ?: return null
       val utf8 = takeBytes(bytes, cursor, end) ?: return null
       InputEvent.ImePreedit(cursorStart, cursorEnd, utf8)
+    }
+    InputOp.ImeDeleteSurrounding -> {
+      val beforeBytes = takeU32(bytes, cursor, end) ?: return null
+      val afterBytes = takeU32(bytes, cursor, end) ?: return null
+      InputEvent.ImeDeleteSurrounding(beforeBytes, afterBytes)
     }
     InputOp.ClipboardData -> {
       val utf8 = takeBytes(bytes, cursor, end) ?: return null
@@ -447,7 +459,7 @@ fun decodeInputEvent(bytes: &Bytes, offset: U64): DecodedInputEvent? {
     InputOp.PointerMove, InputOp.PointerDown, InputOp.PointerUp, InputOp.Scroll ->
       takePointerEvent(bytes, cursor, end, operation)
     InputOp.KeyDown, InputOp.KeyUp, InputOp.TextInput, InputOp.ImePreedit,
-    InputOp.ClipboardData, InputOp.NativeTextFieldEvent ->
+    InputOp.ClipboardData, InputOp.NativeTextFieldEvent, InputOp.ImeDeleteSurrounding ->
       takeTextEvent(bytes, cursor, end, operation)
     InputOp.Resize, InputOp.Focus, InputOp.Appearance, InputOp.Tick, InputOp.FontMetrics,
     InputOp.BoldAdvances, InputOp.RegularAdvances ->

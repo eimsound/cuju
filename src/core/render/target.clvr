@@ -325,7 +325,7 @@ fun targetPushVectorPath(
       target.paintSink,
       output,
       pathId,
-      if (evenOdd) { 1u32 } else { 0u32 },
+      pathFillRuleFlag(evenOdd),
       viewbox,
       svgData
     )
@@ -797,6 +797,14 @@ fun targetApplyViewboxTransform(
     sceneTransformDescendantClips(
       target.scene,
       clipHandle.clipIndex +% 1u32,
+      target.scene.clips.len.truncU32(),
+      finalScale,
+      finalTranslateX,
+      finalTranslateY
+    )
+    sceneTransformDescendantLayers(
+      target.scene,
+      clipHandle.clipIndex,
       target.scene.clips.len.truncU32(),
       finalScale,
       finalTranslateX,

@@ -100,11 +100,16 @@ fun graphemePrevBoundary(bytes: &Bytes, position: U64): U64 {
   graphemeBoundaryUpTo(bytes, 0u64, graphemeCharStart(bytes, start - 1u64))
 }
 
-/// The last cluster boundary at or before the character boundary `position`, counting clusters from
-/// the boundary `start`.
-fun graphemeFloorBoundary(bytes: &Bytes, start: U64, position: U64): U64 =
-  if (position <= start || position >= bytes.len) { position } else { graphemeBoundaryUpTo(
-    bytes,
-    start,
-    position
-  ) }
+/// The last cluster boundary at or before `position` (clamped to `[0, bytes.len]` and snapped to a
+/// valid UTF-8 codepoint start), counting clusters from `start`.
+fun graphemeFloorBoundary(bytes: &Bytes, start: U64, position: U64): U64 {
+  val clampedStart =
+    graphemeCharStart(bytes, if (start <= bytes.len) { start } else { bytes.len })
+  if (position >= bytes.len) { return bytes.len }
+  val charStart = graphemeCharStart(bytes, position)
+  if (charStart <= clampedStart) {
+    clampedStart
+  } else {
+    graphemeBoundaryUpTo(bytes, clampedStart, charStart)
+  }
+}

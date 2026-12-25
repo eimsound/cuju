@@ -1,26 +1,26 @@
-//! Native macOS platform shell for Cuju: AppKit windowing, Metal 2.3+ renderer, CoreText
-//! typography, ImageIO raster decoding, and VoiceOver/AccessKit accessibility.
+//! Native macOS platform shell for Cuju: AppKit windowing, CoreText typography, ImageIO raster
+//! decoding, VoiceOver/AccessKit accessibility, and Metal 2.3+ rendering via [`cuju_metal`].
 //!
-//! Zero `winit`, zero `wgpu`, zero X11/XCB, zero `tokio`, and zero runtime `naga` (`naga` runs
-//! strictly at build time in `build.rs` to translate `shaders/wgsl/cuju.wgsl` + `storage.wgsl`
-//! into Metal Shading Language).
+//! Zero `winit`, zero `wgpu`, zero X11/XCB, zero `tokio`, and zero runtime `naga` (build-time
+//! WGSL-to-MSL translation and Metal rendering are shared with `cuju-ios` inside `cuju-metal`).
 //!
-//! Core geometry, traffic-light titlebar layout, `CAMetalLayer` drawable damage tracking, key/cursor/
-//! material mappings, C ABI struct layouts, and build-time MSL validation compile unconditionally
-//! on all host targets so CI can test them on Linux x86_64 alongside cross-checking the
-//! `#[cfg(target_os = "macos")]` Apple OS bindings on `aarch64-apple-darwin`.
+//! Core geometry, traffic-light titlebar layout, `CAMetalLayer` drawable damage tracking,
+//! key/cursor/material mappings, C ABI struct layouts, and build-time MSL validation compile
+//! unconditionally on all host targets so CI can test them on Linux x86_64 alongside
+//! cross-checking the `#[cfg(target_os = "macos")]` Apple OS bindings on `aarch64-apple-darwin`.
 
 pub mod abi;
 pub mod accessibility;
-pub mod damage;
 pub mod geometry;
 pub mod keys;
-pub mod shaders;
+
+pub use cuju_metal::damage;
+pub use cuju_metal::shaders;
 
 #[cfg(target_os = "macos")]
 pub mod imaging;
 #[cfg(target_os = "macos")]
-pub mod metal;
+pub use cuju_metal::renderer as metal;
 #[cfg(target_os = "macos")]
 pub mod objc;
 #[cfg(target_os = "macos")]
@@ -32,11 +32,11 @@ pub mod window;
 
 pub use abi::{
     CFRange, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize, MTLClearColor, MTLOrigin,
-    MTLRegion, MTLScissorRect, MTLSize, NSEdgeInsets, NSRange,
+    MTLRegion, MTLScissorRect, MTLSize, MTLViewport, NSEdgeInsets, NSRange,
 };
 pub use damage::{
-    DAMAGE_HISTORY_LEN, DamageHistory, DamagePlan, DrawableDamageTracker, MAX_DAMAGE_PERCENT,
-    MAX_DAMAGE_RECTS, PxRect,
+    DAMAGE_HISTORY_LEN, DamageHistory, DamagePlan, DrawableDamageTracker, DrawableKey,
+    MAX_DAMAGE_PERCENT, MAX_DAMAGE_RECTS, PxRect,
 };
 pub use geometry::{
     ResolvedPopupGeometry, TrafficLightLayout, appkit_rect_to_top_left, caret_rect_to_appkit,
@@ -51,20 +51,17 @@ pub use keys::{
 };
 pub use shaders::{
     BlurUniforms, CompositeUniforms, DrawBatch, ENTRY_POINTS, FRAMES_IN_FLIGHT, FrameBufferLayout,
-    GENERATED_MSL, GPU_STRUCT_SIZES, LayerPlan, MAX_BLUR_TAPS, METAL_BUFFER_ALIGNMENT,
-    MIN_FRAME_BUFFER_BYTES, MslBufferSizes, PathCoverageDraw, PreparedScene, PrimitiveKind,
-    QuadDrawMode, Uniforms, align_up_256, bindings, classify_quad, compute_blur_taps,
-    premultiply_rgba8_into,
+    GENERATED_METALLIB, GENERATED_MSL, GPU_STRUCT_SIZES, LayerPlan, MAX_BLUR_TAPS,
+    METAL_BUFFER_ALIGNMENT, MIN_FRAME_BUFFER_BYTES, MslBufferSizes, PathCoverageDraw,
+    PreparedScene, PrimitiveKind, QuadDrawMode, Uniforms, align_up_256, bindings, classify_quad,
+    compute_blur_taps, premultiply_rgba8_into,
 };
-
-#[cfg(cuju_has_metallib)]
-pub use shaders::GENERATED_METALLIB;
 
 pub use accessibility::{MacAccessibilityBridge, ns_accessibility_role_name};
 #[cfg(target_os = "macos")]
-pub use imaging::ImageIoDecoder;
+pub use cuju_metal::MetalRenderer;
 #[cfg(target_os = "macos")]
-pub use metal::MetalRenderer;
+pub use imaging::ImageIoDecoder;
 #[cfg(target_os = "macos")]
 pub use platform::{MacClipboard, MacPlatform, MacWaker, open_url, read_system_appearance};
 #[cfg(target_os = "macos")]

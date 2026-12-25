@@ -32,10 +32,10 @@ export fun consumerSmoke(): I32 {
     outputA11y,
   ) {
     withLocale("ar-EG") {
-      sawArabicRtl = this.st.isRtl
+      sawArabicRtl = this.isRtl()
       sawReadTag = readLocaleTag()
       withForceLtr {
-        sawForcedLtr = this.st.isRtl
+        sawForcedLtr = this.isRtl()
         sawReadForceLtr = readI18nState().forceLtr
       }
     }

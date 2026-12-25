@@ -21,7 +21,7 @@ export const FRAME_FLAG_HAS_A11Y_DIFF = 8;
 export const FRAME_HEADER_BYTES = 64;
 export const RECORD_HEADER_BYTES = 6;
 
-// InputEvent opcodes (1..=23)
+// InputEvent opcodes (1..=24)
 export const OP_INPUT_POINTER_MOVE = 1;
 export const OP_INPUT_POINTER_DOWN = 2;
 export const OP_INPUT_POINTER_UP = 3;
@@ -45,6 +45,7 @@ export const OP_INPUT_IMAGE_DECODED = 20;
 export const OP_INPUT_FONT_METRICS = 21;
 export const OP_INPUT_BOLD_ADVANCES = 22;
 export const OP_INPUT_REGULAR_ADVANCES = 23;
+export const OP_INPUT_IME_DELETE_SURROUNDING = 24;
 
 // PaintOp opcodes (1..=21)
 export const OP_PAINT_RESET = 1;

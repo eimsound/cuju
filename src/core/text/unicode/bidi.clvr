@@ -143,14 +143,36 @@ private fun bidiOpenEmbedding(
   }
 }
 
+// UAX #9 Rule X5c: determine whether `FSI` at `fsiIndex` resolves as `RLI` (`true`) or `LRI` (`false`)
+// by scanning up to its matching `PDI` (or end of paragraph), skipping nested isolates.
+private fun bidiFsiWantsRtl(originalClasses: &Buf<BidiClass>, fsiIndex: U64): Bool {
+  var isolateDepth = 0u32
+  var index = fsiIndex +% 1u64
+  while (index < originalClasses.len) decreases (originalClasses.len - index) {
+    val bidiClass = originalClasses[index]
+    if (bidiClass == BidiClass.Lri || bidiClass == BidiClass.Rli || bidiClass == BidiClass.Fsi) {
+      isolateDepth = isolateDepth +% 1u32
+    } else if (bidiClass == BidiClass.Pdi) {
+      if (isolateDepth == 0u32) {
+        return false
+      }
+      isolateDepth = isolateDepth -% 1u32
+    } else if (isolateDepth == 0u32) {
+      if (bidiClass == BidiClass.L) { return false }
+      if (bidiClass == BidiClass.R || bidiClass == BidiClass.Al) { return true }
+    }
+    index = index +% 1u64
+  }
+  false
+}
+
 // X5a..X5c: RLI, LRI, FSI
 private fun bidiOpenIsolate(
   stack: &mut BidiStack,
   depth: BidiDepth,
-  bidiClass: BidiClass,
+  wantRtl: Bool,
   currentLevel: U8
 ): BidiDepth {
-  val wantRtl = bidiClass == BidiClass.Rli
   val nextLevel =
     if (wantRtl) { bidiNextOddLevel(currentLevel) } else { bidiNextEvenLevel(currentLevel) }
   if (nextLevel <= BIDI_MAX_DEPTH && depth.overflowIsolate == 0u32 && depth.overflowEmbedding == 0u32) {
@@ -188,13 +210,19 @@ private fun bidiCloseEmbedding(stack: &mut BidiStack, depth: BidiDepth): BidiDep
   depth
 }
 
-// X1..X8: explicit embeddings, overrides, and isolates
+// X1..X8: explicit embeddings, overrides, and isolates. Also records valid matched
+// `[LRI/RLI/FSI .. PDI]` isolate partner indices (sentinel = `originalClasses.len` when unmatched).
 private fun bidiResolveExplicit(
   levels: &mut Buf<U8>,
   types: &mut Buf<BidiClass>,
   originalClasses: &Buf<BidiClass>,
-  baseLevel: U8
+  baseLevel: U8,
+  matchingPdi: &mut Buf<U64>,
+  matchingInitiator: &mut Buf<U64>,
+  isValidInitiator: &mut Buf<Bool>
 ) {
+  val noPartner = originalClasses.len
+  var openIsolates = Buf<U64>()
   var stack = BidiStack(Buf<U8>(), Buf<U8>(), Buf<U8>())
   bidiStackPush(stack, baseLevel, 0u8, 0u8)
   var depth = BidiDepth(0u32, 0u32, 0u32)
@@ -211,9 +239,31 @@ private fun bidiResolveExplicit(
     } else if (bidiClass == BidiClass.Rli || bidiClass == BidiClass.Lri || bidiClass == BidiClass.Fsi) {
       levels[i] = currentLevel
       types[i] = bidiOverriddenType(bidiStackOverride(stack), bidiClass)
-      depth = bidiOpenIsolate(stack, depth, bidiClass, currentLevel)
+      val wantRtl =
+        if (bidiClass == BidiClass.Rli) {
+          true
+        } else if (bidiClass == BidiClass.Fsi) {
+          bidiFsiWantsRtl(originalClasses, i)
+        } else {
+          false
+        }
+      val previousValidIsolate = depth.validIsolate
+      depth = bidiOpenIsolate(stack, depth, wantRtl, currentLevel)
+      if (depth.validIsolate > previousValidIsolate) {
+        openIsolates.push(i)
+        isValidInitiator[i] = true
+      }
     } else if (bidiClass == BidiClass.Pdi) {
+      val closesValidIsolate = depth.overflowIsolate == 0u32 && depth.validIsolate > 0u32
       depth = bidiCloseIsolate(stack, depth)
+      if (closesValidIsolate && openIsolates.len > 0u64) {
+        val initiatorIndex = openIsolates[openIsolates.len - 1u64]
+        openIsolates.truncate(openIsolates.len - 1u64)
+        if (initiatorIndex < noPartner) {
+          matchingPdi[initiatorIndex] = i
+          matchingInitiator[i] = initiatorIndex
+        }
+      }
       levels[i] = bidiStackLevel(stack, baseLevel)
       types[i] = bidiOverriddenType(bidiStackOverride(stack), bidiClass)
     } else if (bidiClass == BidiClass.Pdf) {
@@ -352,59 +402,145 @@ private fun bidiResolveWeak(types: &mut Buf<BidiClass>, baseLevel: U8) {
   bidiResolveLatinDigits(types, baseLevel)
 }
 
-// Nearest strong direction before `runStart`, or `fallback` at the start of the text.
+// Steps forward one codepoint within the same UAX #9 BD13 isolating run sequence:
+// - A matched isolate initiator jumps directly to its matching `PDI` (`matchingPdi[position] > position`).
+// - Otherwise, if `position + 1` is `count` or a matched `PDI` (closing `position`'s enclosing isolate),
+//   returns `count` (`eos`).
+// - An unclosed valid isolate initiator (`isValidInitiator[position] && matchingPdi[position] == count`)
+//   ends its outer isolating run sequence at `eos` (`count`).
+private fun bidiNextInSequence(
+  position: U64,
+  count: U64,
+  matchingPdi: &Buf<U64>,
+  matchingInitiator: &Buf<U64>,
+  isValidInitiator: &Buf<Bool>
+): U64 {
+  if (position >= count) { return count }
+  val partnerPdi = matchingPdi[position]
+  if (partnerPdi < count && partnerPdi > position) {
+    return partnerPdi
+  }
+  if (isValidInitiator[position]) {
+    return count
+  }
+  val nextPosition = position +% 1u64
+  if (nextPosition >= count || matchingInitiator[nextPosition] < count) {
+    count
+  } else {
+    nextPosition
+  }
+}
+
+// Steps backward one codepoint within the same UAX #9 BD13 isolating run sequence:
+// - A matched `PDI` jumps directly back to its matching isolate initiator (`matchingInitiator[position] < position`).
+// - Otherwise, if `position == 0` or `position - 1` is a valid isolate initiator (opening `position`'s enclosing
+//   isolate), returns `count` (`sos`).
+private fun bidiPrevInSequence(
+  position: U64,
+  count: U64,
+  matchingInitiator: &Buf<U64>,
+  isValidInitiator: &Buf<Bool>
+): U64 {
+  if (position >= count) { return count }
+  val partnerInitiator = matchingInitiator[position]
+  if (partnerInitiator < position) {
+    return partnerInitiator
+  }
+  if (position == 0u64) { return count }
+  val previousPosition = position -% 1u64
+  if (isValidInitiator[previousPosition]) {
+    count
+  } else {
+    previousPosition
+  }
+}
+
+// Nearest strong direction before `runStart` in its isolating run sequence, or `fallback` at `sos`.
 private fun bidiStrongDirBefore(
   types: &Buf<BidiClass>,
   runStart: U64,
-  fallback: BidiClass
+  fallback: BidiClass,
+  matchingInitiator: &Buf<U64>,
+  isValidInitiator: &Buf<Bool>
 ): BidiClass {
-  var backwardIndex = runStart
-  while (backwardIndex > 0u64) decreases (backwardIndex) {
-    backwardIndex = backwardIndex -% 1u64
-    val strongDirection = bidiStrongDirForN1(types[backwardIndex])
+  val count = types.len
+  var current = bidiPrevInSequence(runStart, count, matchingInitiator, isValidInitiator)
+  while (current < count) decreases (current + 1u64) {
+    val strongDirection = bidiStrongDirForN1(types[current])
     if (strongDirection != BidiClass.On) { return strongDirection }
+    current = bidiPrevInSequence(current, count, matchingInitiator, isValidInitiator)
   }
   fallback
 }
 
-// Nearest strong direction from `runEnd` on, or `fallback` at the end of the text.
+// Nearest strong direction from `afterCursor` on in its isolating run sequence, or `fallback` at `eos`.
 private fun bidiStrongDirAfter(
   types: &Buf<BidiClass>,
-  runEnd: U64,
-  fallback: BidiClass
+  afterCursor: U64,
+  fallback: BidiClass,
+  matchingPdi: &Buf<U64>,
+  matchingInitiator: &Buf<U64>,
+  isValidInitiator: &Buf<Bool>
 ): BidiClass {
-  var forwardIndex = runEnd
-  while (forwardIndex < types.len) decreases (types.len - forwardIndex) {
-    val strongDirection = bidiStrongDirForN1(types[forwardIndex])
+  val count = types.len
+  var current = afterCursor
+  while (current < count) decreases (count - current) {
+    val strongDirection = bidiStrongDirForN1(types[current])
     if (strongDirection != BidiClass.On) { return strongDirection }
-    forwardIndex = forwardIndex +% 1u64
+    current = bidiNextInSequence(current, count, matchingPdi, matchingInitiator, isValidInitiator)
   }
   fallback
 }
 
-// N1 & N2: resolve neutral runs
-private fun bidiResolveNeutrals(types: &mut Buf<BidiClass>, levels: &Buf<U8>) {
+// N1 & N2: resolve neutral runs within each isolating run sequence (skipping matched isolate spans).
+private fun bidiResolveNeutrals(
+  types: &mut Buf<BidiClass>,
+  levels: &Buf<U8>,
+  matchingPdi: &Buf<U64>,
+  matchingInitiator: &Buf<U64>,
+  isValidInitiator: &Buf<Bool>
+) {
   val count = types.len
-  var index = 0u64
-  while (index < count) decreases (count - index) {
-    if (!bidiIsNeutralForN1(types[index])) {
-      index = index +% 1u64
-    } else {
-      val runStart = index
-      while (index < count && (bidiIsNeutralForN1(types[index]) || types[index] == BidiClass.Bn))
-        decreases (count - index)
-      {
-        index = index +% 1u64
+  var visited = Buf<Bool>.withCapacity(count)
+  for (_ in 0u64 until count) {
+    visited.push(false)
+  }
+  var runIndices = Buf<U64>()
+  for (startIndex in 0u64 until count) {
+    if (!visited[startIndex] && bidiIsNeutralForN1(types[startIndex])) {
+      runIndices.clear()
+      var cursor = startIndex
+      while (
+        cursor < count && (bidiIsNeutralForN1(types[cursor]) || types[cursor] == BidiClass.Bn)
+      ) decreases (count - cursor) {
+        visited[cursor] = true
+        runIndices.push(cursor)
+        cursor = bidiNextInSequence(cursor, count, matchingPdi, matchingInitiator, isValidInitiator)
       }
-      val runEnd = index
-      val embeddingDirection = bidiEmbedDir(levels[runStart])
-      val beforeDirection = bidiStrongDirBefore(types, runStart, embeddingDirection)
-      val afterDirection = bidiStrongDirAfter(types, runEnd, embeddingDirection)
+      val embeddingDirection = bidiEmbedDir(levels[startIndex])
+      val beforeDirection =
+        bidiStrongDirBefore(
+          types,
+          startIndex,
+          embeddingDirection,
+          matchingInitiator,
+          isValidInitiator
+        )
+      val afterDirection =
+        bidiStrongDirAfter(
+          types,
+          cursor,
+          embeddingDirection,
+          matchingPdi,
+          matchingInitiator,
+          isValidInitiator
+        )
       val resolved =
         if (beforeDirection == afterDirection) { beforeDirection } else { embeddingDirection }
-      for (j in runStart until runEnd) {
-        if (types[j] != BidiClass.Bn) {
-          types[j] = resolved
+      for (k in 0u64 until runIndices.len) {
+        val neutralIndex = runIndices[k]
+        if (types[neutralIndex] != BidiClass.Bn) {
+          types[neutralIndex] = resolved
         }
       }
     }
@@ -466,16 +602,30 @@ private fun bidiResolveLevelsFromClasses(
   baseLevel: U8
 ): Buf<U8> {
   val count = originalClasses.len
-  var levels = Buf<U8>()
-  var types = Buf<BidiClass>()
+  var levels = Buf<U8>.withCapacity(count)
+  var types = Buf<BidiClass>.withCapacity(count)
+  var matchingPdi = Buf<U64>.withCapacity(count)
+  var matchingInitiator = Buf<U64>.withCapacity(count)
+  var isValidInitiator = Buf<Bool>.withCapacity(count)
   for (i in 0u64 until count) {
     levels.push(baseLevel)
     types.push(originalClasses[i])
+    matchingPdi.push(count)
+    matchingInitiator.push(count)
+    isValidInitiator.push(false)
   }
   if (count == 0u64) { return levels }
-  bidiResolveExplicit(levels, types, originalClasses, baseLevel)
+  bidiResolveExplicit(
+    levels,
+    types,
+    originalClasses,
+    baseLevel,
+    matchingPdi,
+    matchingInitiator,
+    isValidInitiator
+  )
   bidiResolveWeak(types, baseLevel)
-  bidiResolveNeutrals(types, levels)
+  bidiResolveNeutrals(types, levels, matchingPdi, matchingInitiator, isValidInitiator)
   bidiApplyImplicitLevels(levels, types)
   bidiResetTrailingLevels(levels, originalClasses, baseLevel)
   levels

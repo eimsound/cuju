@@ -111,65 +111,158 @@ internal fun resolveBasicFormatter(
 // 1. Host Format Cache Seam (Native Shell `Intl.*` / OS Formatter Injection)
 // -----------------------------------------------------------------------------
 
+const HOST_FORMAT_CACHE_MAX_ENTRIES: U64 = 256u64
+private const HOST_CACHE_SLOT_EMPTY: U64 = 0xffff_ffffu64
+private const HOST_CACHE_TABLE_CAPACITY: U64 = 512u64
+private const HOST_CACHE_TABLE_MASK: U64 = 511u64
+
 @derive(Show)
 data HostFormatEntry(
   val key: String,
   val formatted: String,
 )
 
+private fun hostCacheHashKey(key: &String): U64 {
+  val bytes = key.utf8
+  var hash = 0xcbf2_9ce4_8422_2325u64
+  for (i in 0u64 until bytes.len) {
+    hash = (hash ^ bytes[i].toU64()) *% 0x0000_0100_0000_01b3u64
+  }
+  val mixed = (hash ^ (hash >> 32u64)) *% 0x9e37_79b9_7f4a_7c15u64
+  mixed ^ (mixed >> 31u64)
+}
+
+private fun hostCacheEmptySlots(): Buf<U64> {
+  var slots = Buf<U64>.withCapacity(HOST_CACHE_TABLE_CAPACITY)
+  for (_ in 0u64 until HOST_CACHE_TABLE_CAPACITY) {
+    slots.push(HOST_CACHE_SLOT_EMPTY)
+  }
+  slots
+}
+
+private fun hostCacheFindSlot(
+  slots: &Buf<U64>,
+  keys: &Buf<String>,
+  key: &String,
+  keyHash: U64,
+): U64 {
+  if (slots.len < HOST_CACHE_TABLE_CAPACITY) { return HOST_CACHE_SLOT_EMPTY }
+  var bucket = keyHash & HOST_CACHE_TABLE_MASK
+  for (_ in 0u64 until HOST_CACHE_TABLE_CAPACITY) {
+    val entrySlot = slots[bucket]
+    if (entrySlot == HOST_CACHE_SLOT_EMPTY) {
+      return HOST_CACHE_SLOT_EMPTY
+    }
+    if (entrySlot < keys.len && keys[entrySlot] == key) {
+      return entrySlot
+    }
+    bucket = (bucket +% 1u64) & HOST_CACHE_TABLE_MASK
+  }
+  HOST_CACHE_SLOT_EMPTY
+}
+
+private fun hostCacheInsertSlot(
+  slots: &mut Buf<U64>,
+  keys: &Buf<String>,
+  key: &String,
+  keyHash: U64,
+  entrySlot: U64,
+) {
+  var bucket = keyHash & HOST_CACHE_TABLE_MASK
+  for (_ in 0u64 until HOST_CACHE_TABLE_CAPACITY) {
+    val current = slots[bucket]
+    if (current == HOST_CACHE_SLOT_EMPTY || (current < keys.len && keys[current] == key)) {
+      slots[bucket] = entrySlot
+      return
+    }
+    bucket = (bucket +% 1u64) & HOST_CACHE_TABLE_MASK
+  }
+}
+
+private fun hostCacheRemoveSlot(
+  slots: &mut Buf<U64>,
+  keys: &Buf<String>,
+  key: &String,
+  keyHash: U64,
+) {
+  var bucket = keyHash & HOST_CACHE_TABLE_MASK
+  var found = HOST_CACHE_TABLE_CAPACITY
+  for (_ in 0u64 until HOST_CACHE_TABLE_CAPACITY) {
+    val current = slots[bucket]
+    if (current == HOST_CACHE_SLOT_EMPTY) { return }
+    if (current < keys.len && keys[current] == key) {
+      found = bucket
+      break
+    }
+    bucket = (bucket +% 1u64) & HOST_CACHE_TABLE_MASK
+  }
+  if (found >= HOST_CACHE_TABLE_CAPACITY) { return }
+  var hole = found
+  var scan = (hole +% 1u64) & HOST_CACHE_TABLE_MASK
+  for (_ in 0u64 until HOST_CACHE_TABLE_CAPACITY) {
+    val candidateSlot = slots[scan]
+    if (candidateSlot == HOST_CACHE_SLOT_EMPTY || candidateSlot >= keys.len) { break }
+    val home = hostCacheHashKey(keys[candidateSlot]) & HOST_CACHE_TABLE_MASK
+    val distanceCandidate = (scan -% home) & HOST_CACHE_TABLE_MASK
+    val distanceHole = (hole -% home) & HOST_CACHE_TABLE_MASK
+    if (distanceHole < distanceCandidate) {
+      slots[hole] = candidateSlot
+      hole = scan
+    }
+    scan = (scan +% 1u64) & HOST_CACHE_TABLE_MASK
+  }
+  slots[hole] = HOST_CACHE_SLOT_EMPTY
+}
+
 data HostFormatCache(
-  val entries: Buf<HostFormatEntry>,
+  val slots: Buf<U64>,
+  val keys: Buf<String> = Buf<String>(),
+  val values: Buf<String> = Buf<String>(),
+  val evictionCursor: U64 = 0u64,
 )
 
-fun hostFormatCacheEmpty(): HostFormatCache = HostFormatCache(Buf<HostFormatEntry>())
+fun hostFormatCacheEmpty(): HostFormatCache =
+  HostFormatCache(Buf<U64>(), Buf<String>(), Buf<String>(), 0u64)
 
-private fun numberStyleTag(style: NumberStyle): U64 = when (style) {
-  NumberStyle.Decimal -> 0u64
-  NumberStyle.Currency -> 1u64
-  NumberStyle.Percent -> 2u64
+private fun asciiTrimAndUppercase(text: &String): String {
+  val bytes = text.utf8
+  var start = 0u64
+  var end = bytes.len
+  while (start < end && bytes[start] <= 32u8) decreases (end - start) {
+    start = start +% 1u64
+  }
+  while (end > start && bytes[end - 1u64] <= 32u8) decreases (end - start) {
+    end = end - 1u64
+  }
+  var normalized = Bytes.withCapacity(end - start)
+  for (i in start until end) {
+    val byte = bytes[i]
+    val upper = if (byte >= 97u8 && byte <= 122u8) { byte - 32u8 } else { byte }
+    normalized.push(upper)
+  }
+  String.fromUtf8(normalized) ?: text.share()
 }
 
-private fun currencyDisplayTag(display: CurrencyDisplay): U64 = when (display) {
-  CurrencyDisplay.Symbol -> 0u64
-  CurrencyDisplay.Code -> 1u64
-  CurrencyDisplay.Name -> 2u64
-}
-
-private fun dateTimeStyleTag(style: DateTimeStyle): U64 = when (style) {
-  DateTimeStyle.None -> 0u64
-  DateTimeStyle.Full -> 1u64
-  DateTimeStyle.Long -> 2u64
-  DateTimeStyle.Medium -> 3u64
-  DateTimeStyle.Short -> 4u64
-}
-
-private fun textWidthTag(width: TextWidth): U64 = when (width) {
-  TextWidth.None -> 0u64
-  TextWidth.Narrow -> 1u64
-  TextWidth.Short -> 2u64
-  TextWidth.Long -> 3u64
-}
-
-private fun numericStyleTag(style: NumericStyle): U64 = when (style) {
-  NumericStyle.None -> 0u64
-  NumericStyle.Numeric -> 1u64
-  NumericStyle.TwoDigit -> 2u64
-}
-
-private fun monthStyleTag(style: MonthStyle): U64 = when (style) {
-  MonthStyle.None -> 0u64
-  MonthStyle.Numeric -> 1u64
-  MonthStyle.TwoDigit -> 2u64
-  MonthStyle.Narrow -> 3u64
-  MonthStyle.Short -> 4u64
-  MonthStyle.Long -> 5u64
+private fun asciiTrim(text: &String): String {
+  val bytes = text.utf8
+  var start = 0u64
+  var end = bytes.len
+  while (start < end && bytes[start] <= 32u8) decreases (end - start) {
+    start = start +% 1u64
+  }
+  while (end > start && bytes[end - 1u64] <= 32u8) decreases (end - start) {
+    end = end - 1u64
+  }
+  if (start == 0u64 && end == bytes.len) { return text.share() }
+  String.fromUtf8(bytes.sub(start, end - start).toBuf()) ?: text.share()
 }
 
 private fun canonicalLocaleKey(locale: &String): String {
-  val parsed = parseLocale(locale)
+  val trimmed = asciiTrim(locale)
+  val parsed = parseLocale(trimmed)
   when (parsed) {
     is Ok -> parsed.value.toTag()
-    is Err -> locale.share()
+    is Err -> trimmed
   }
 }
 
@@ -180,12 +273,38 @@ fun hostNumberCacheKey(
 ): String {
   val canonicalLocale = canonicalLocaleKey(locale)
   val canonicalLocaleLength = canonicalLocale.utf8.len
-  val currency = options.currency.share()
-  val currencyLength = currency.utf8.len
-  val negativeFlag: U64 = if (value.negative) { 1u64 } else { 0u64 }
+  var normalizedFractional = value.fractionalDigits
+  var normalizedScale = value.scale
+  if (normalizedFractional == 0u64) {
+    normalizedScale = 0u8
+  } else {
+    while (normalizedScale > 0u8 && (normalizedFractional % 10u64) == 0u64)
+      decreases (normalizedScale.toU64())
+    {
+      normalizedFractional = normalizedFractional / 10u64
+      normalizedScale = normalizedScale - 1u8
+    }
+  }
+  val isZeroMagnitude = value.integerPart == 0u64 && normalizedFractional == 0u64
+  val negativeFlag: U64 = if (value.negative && !isZeroMagnitude) { 1u64 } else { 0u64 }
   val useGroupingFlag: U64 = if (options.useGrouping) { 1u64 } else { 0u64 }
+  val minimumInteger =
+    if (options.minimumIntegerDigits == 0u8) { 1u8 } else { options.minimumIntegerDigits }
+  val minimumFraction = options.minimumFractionDigits
   val hasMaximumFractionDigitsFlag: U64 =
     if (options.hasMaximumFractionDigits) { 1u64 } else { 0u64 }
+  val maximumFraction =
+    if (options.hasMaximumFractionDigits) {
+      if (options.maximumFractionDigits < minimumFraction) {
+        minimumFraction
+      } else {
+        options.maximumFractionDigits
+      }
+    } else {
+      0u8
+    }
+  val currency = asciiTrimAndUppercase(options.currency)
+  val currencyLength = currency.utf8.len
   buildString {
     add("N|")
     addU64(canonicalLocaleLength)
@@ -196,19 +315,19 @@ fun hostNumberCacheKey(
     add("|")
     addU64(value.integerPart)
     add("|")
-    addU64(value.fractionalDigits)
+    addU64(normalizedFractional)
     add("|")
-    addU64(value.scale.toU64())
+    addU64(normalizedScale.toU64())
     add("|")
-    addU64(numberStyleTag(options.style))
+    addU64(options.style.discriminant.toU64())
     add("|")
     addU64(useGroupingFlag)
     add("|")
-    addU64(options.minimumIntegerDigits.toU64())
+    addU64(minimumInteger.toU64())
     add("|")
-    addU64(options.minimumFractionDigits.toU64())
+    addU64(minimumFraction.toU64())
     add("|")
-    addU64(options.maximumFractionDigits.toU64())
+    addU64(maximumFraction.toU64())
     add("|")
     addU64(hasMaximumFractionDigitsFlag)
     add("|")
@@ -216,7 +335,7 @@ fun hostNumberCacheKey(
     add(":")
     add(currency)
     add("|")
-    addU64(currencyDisplayTag(options.currencyDisplay))
+    addU64(options.currencyDisplay.discriminant.toU64())
   }
 }
 
@@ -227,8 +346,8 @@ fun hostDateTimeCacheKey(
 ): String {
   val canonicalLocale = canonicalLocaleKey(locale)
   val canonicalLocaleLength = canonicalLocale.utf8.len
-  val hour12Flag: U64 = if (options.hour12) { 1u64 } else { 0u64 }
   val hasHour12Flag: U64 = if (options.hasHour12) { 1u64 } else { 0u64 }
+  val hour12Flag: U64 = if (options.hasHour12 && options.hour12) { 1u64 } else { 0u64 }
   buildString {
     add("D|")
     addU64(canonicalLocaleLength)
@@ -249,59 +368,81 @@ fun hostDateTimeCacheKey(
     add("|")
     addI64(value.offsetMinutes.toI64())
     add("|")
-    addU64(dateTimeStyleTag(options.dateStyle))
+    addU64(options.dateStyle.discriminant.toU64())
     add("|")
-    addU64(dateTimeStyleTag(options.timeStyle))
+    addU64(options.timeStyle.discriminant.toU64())
     add("|")
     addU64(hour12Flag)
     add("|")
     addU64(hasHour12Flag)
     add("|")
-    addU64(textWidthTag(options.weekday))
+    addU64(options.weekday.discriminant.toU64())
     add("|")
-    addU64(textWidthTag(options.era))
+    addU64(options.era.discriminant.toU64())
     add("|")
-    addU64(numericStyleTag(options.year))
+    addU64(options.year.discriminant.toU64())
     add("|")
-    addU64(monthStyleTag(options.month))
+    addU64(options.month.discriminant.toU64())
     add("|")
-    addU64(numericStyleTag(options.day))
+    addU64(options.day.discriminant.toU64())
     add("|")
-    addU64(numericStyleTag(options.hour))
+    addU64(options.hour.discriminant.toU64())
     add("|")
-    addU64(numericStyleTag(options.minute))
+    addU64(options.minute.discriminant.toU64())
     add("|")
-    addU64(numericStyleTag(options.second))
+    addU64(options.second.discriminant.toU64())
     add("|")
-    addU64(textWidthTag(options.timeZoneName))
+    addU64(options.timeZoneName.discriminant.toU64())
   }
 }
 
 impl HostFormatCache {
-  fun len(&this): U64 = this.entries.len
+  fun len(&this): U64 = this.keys.len
 
   fun lookup(&this, key: &String): String? {
-    for (i in 0u64 until this.entries.len) {
-      if (this.entries[i].key == key) {
-        return Some(this.entries[i].formatted.share())
-      }
+    if (this.keys.len == 0u64) { return null }
+    val keyHash = hostCacheHashKey(key)
+    val slot = hostCacheFindSlot(this.slots, this.keys, key, keyHash)
+    if (slot != HOST_CACHE_SLOT_EMPTY && slot < this.values.len) {
+      Some(this.values[slot].share())
+    } else {
+      null
     }
-    null
   }
 
   fun put(&mut this, key: String, formatted: String) {
-    var next = this.entries.share()
-    var updated = false
-    for (i in 0u64 until next.len) {
-      if (!updated && next[i].key == key) {
-        next[i] = HostFormatEntry(key.share(), formatted.share())
-        updated = true
+    var nextSlots =
+      if (this.slots.len == HOST_CACHE_TABLE_CAPACITY) {
+        this.slots.share()
+      } else {
+        hostCacheEmptySlots()
       }
+    var nextKeys = this.keys.share()
+    var nextValues = this.values.share()
+    val keyHash = hostCacheHashKey(key)
+    val existingSlot = hostCacheFindSlot(nextSlots, nextKeys, key, keyHash)
+    if (existingSlot != HOST_CACHE_SLOT_EMPTY && existingSlot < nextValues.len) {
+      nextValues[existingSlot] = formatted
+      this = HostFormatCache(nextSlots, nextKeys, nextValues, this.evictionCursor)
+      return
     }
-    if (!updated) {
-      next.push(HostFormatEntry(key, formatted))
+    if (nextKeys.len < HOST_FORMAT_CACHE_MAX_ENTRIES) {
+      val slot = nextKeys.len
+      nextKeys.push(key.share())
+      nextValues.push(formatted)
+      hostCacheInsertSlot(nextSlots, nextKeys, key, keyHash, slot)
+      this = HostFormatCache(nextSlots, nextKeys, nextValues, this.evictionCursor)
+      return
     }
-    this = HostFormatCache(next)
+    val victimSlot = this.evictionCursor % HOST_FORMAT_CACHE_MAX_ENTRIES
+    val victimKey = nextKeys[victimSlot].share()
+    val victimHash = hostCacheHashKey(victimKey)
+    hostCacheRemoveSlot(nextSlots, nextKeys, victimKey, victimHash)
+    nextKeys[victimSlot] = key.share()
+    nextValues[victimSlot] = formatted
+    hostCacheInsertSlot(nextSlots, nextKeys, key, keyHash, victimSlot)
+    val nextCursor = (victimSlot +% 1u64) % HOST_FORMAT_CACHE_MAX_ENTRIES
+    this = HostFormatCache(nextSlots, nextKeys, nextValues, nextCursor)
   }
 
   fun putNumber(
@@ -395,7 +536,7 @@ impl L10nFormatter for CujuL10nFormatter {
     value: &DecimalValue,
     options: &NumberFormatOptions,
   ): String {
-    if (this.hostCache.entries.len > 0u64) {
+    if (this.hostCache.len() > 0u64) {
       val key = hostNumberCacheKey(locale, value, options)
       val hit = this.hostCache.lookup(key)
       if (hit != null) { return hit }
@@ -415,7 +556,7 @@ impl L10nFormatter for CujuL10nFormatter {
     value: &DateTimeValue,
     options: &DateTimeFormatOptions,
   ): String {
-    if (this.hostCache.entries.len > 0u64) {
+    if (this.hostCache.len() > 0u64) {
       val key = hostDateTimeCacheKey(locale, value, options)
       val hit = this.hostCache.lookup(key)
       if (hit != null) { return hit }

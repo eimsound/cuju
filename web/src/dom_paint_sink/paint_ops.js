@@ -32,6 +32,8 @@ function createFrameState(sink, frameId) {
     emittedFieldIdsThisFrame: new Set(),
     /** @type {Set<bigint>} */
     candidateRemovedFieldIds: new Set(),
+    /** @type {bigint[]} */
+    staleSubtreeCandidates: [],
   };
 }
 
@@ -192,6 +194,7 @@ export class PaintOperationMethods {
     frame.nextRootTextFieldIds.clear();
     frame.emittedFieldIdsThisFrame.clear();
     frame.candidateRemovedFieldIds.clear();
+    frame.staleSubtreeCandidates.length = 0;
     frame.sawRootStructureOperations = false;
   }
 
@@ -252,8 +255,18 @@ export class PaintOperationMethods {
   }
 
   /** Links `nodeId` under the innermost open node, or into the root child list. */
-  _linkChildNode(frame, nodeId) {
+  _linkChildNode(frame, nodeId, record) {
     const parentNodeId = currentNodeId(frame);
+    if (record) {
+      const previousParentId = record.parentNodeId ?? 0n;
+      if (previousParentId !== 0n && previousParentId !== parentNodeId) {
+        const previousParent = this._nodes.get(previousParentId);
+        if (previousParent) {
+          previousParent.children = previousParent.children.filter((id) => id !== nodeId);
+        }
+      }
+      record.parentNodeId = parentNodeId;
+    }
     if (parentNodeId !== 0n) {
       const parentRecord = this._nodes.get(parentNodeId);
       if (parentRecord) parentRecord.children.push(nodeId);
@@ -273,10 +286,9 @@ export class PaintOperationMethods {
     this._totalStatistics.beginCount++;
 
     const parentScope = currentScope(frame);
-    this._linkChildNode(frame, nodeId);
-
     const record =
       this._nodes.get(nodeId) || this._createNodeRecord(nodeId, operation, frame.frameId);
+    this._linkChildNode(frame, nodeId, record);
     this._reopenNodeRecord(record, operation, frame.frameId);
     this._syncNodeTestId(record, operation.testId ?? '');
 
@@ -301,6 +313,7 @@ export class PaintOperationMethods {
     element.style.outline = '2px solid transparent';
     const record = {
       nodeId,
+      parentNodeId: 0n,
       element,
       testId: '',
       x: operation.x,
@@ -376,16 +389,18 @@ export class PaintOperationMethods {
       record.previousTextFieldIds.clear();
       const stale = record.previousChildren;
       record.previousChildren = [];
-      this._markUnvisitedSubtreesDead(stale, frame.frameId);
+      for (let i = 0; i < stale.length; i++) {
+        frame.staleSubtreeCandidates.push(stale[i]);
+      }
     }
   }
 
-  _markUnvisitedSubtreesDead(nodeIds, frameId) {
+  _markUnvisitedSubtreesDead(nodeIds, frameId, frame = null) {
     for (let i = 0; i < nodeIds.length; i++) {
       const id = nodeIds[i];
       const record = this._nodes.get(id);
       if (record && record.lastVisitedFrame !== frameId) {
-        this._markSubtreeDead(id);
+        this._markSubtreeDead(id, frameId, frame);
       }
     }
   }
@@ -408,7 +423,7 @@ export class PaintOperationMethods {
     this._totalStatistics.retainCount++;
 
     const parentScope = currentScope(frame);
-    this._linkChildNode(frame, nodeId);
+    this._linkChildNode(frame, nodeId, record);
 
     // Keep existing DOM element & subtree intact in place!
     // Only update its transform if relative offset changed.
@@ -428,7 +443,19 @@ export class PaintOperationMethods {
     }
     frame.dropCount++;
     this._totalStatistics.dropCount++;
-    this._markSubtreeDead(nodeId);
+    const droppedRecord = this._nodes.get(nodeId);
+    const droppedElement = droppedRecord ? droppedRecord.element : null;
+    if (droppedElement) {
+      for (let i = 0; i < frame.scopeStack.length; i++) {
+        const scopeChildren = frame.scopeStack[i].domChildren;
+        for (let j = scopeChildren.length - 1; j >= 0; j--) {
+          if (scopeChildren[j] === droppedElement) {
+            scopeChildren.splice(j, 1);
+          }
+        }
+      }
+    }
+    this._markSubtreeDead(nodeId, null, frame);
     this._detachNodeId(nodeId);
   }
 
@@ -554,6 +581,8 @@ export class PaintOperationMethods {
       frame.sawRootStructureOperations || sawRootScopes || nextRootTextFieldIds.size > 0;
 
     this._reconcileRootChildren(frame);
+    this._markUnvisitedSubtreesDead(frame.staleSubtreeCandidates, frame.frameId, frame);
+    frame.staleSubtreeCandidates.length = 0;
 
     if (sawRootRebuild) {
       this._pruneScopePool(this._rootScopePool, rootScopeCursor);
@@ -574,7 +603,9 @@ export class PaintOperationMethods {
     if (frame.sawRootStructureOperations) {
       reconcileChildren(this._surfaceElement, domChildren, this._preservedSurfaceNodes);
       reconcileChildren(this._rootElement, [], this._preservedRootNodes);
-      this._markUnvisitedSubtreesDead(this._rootPreviousChildren, frame.frameId);
+      for (let i = 0; i < this._rootPreviousChildren.length; i++) {
+        frame.staleSubtreeCandidates.push(this._rootPreviousChildren[i]);
+      }
     } else {
       // Batch only carried auxiliary ops / DropNode; keep surviving prior roots
       this._rootChildren = this._rootPreviousChildren.filter((id) => this.holdsNode(id));

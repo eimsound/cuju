@@ -65,7 +65,26 @@ internal fun canPatchChildInScene(
   val quadCount = sceneSpanLen(span.quadStart, span.quadEnd)
   val quadCulled = sceneIsCulledByClip(scene, bounds, SCENE_CLIP_ROOT)
   if (quadCulled && quadCount != 0u32) { return false }
-  if (!quadCulled && quadCount != 1u32) { return false }
+  if (!quadCulled && (quadCount != 1u32 || span.quadStart.toU64() >= scene.quads.len)) {
+    return false
+  }
+  val shadowCount = sceneSpanLen(span.shadowStart, span.shadowEnd)
+  if (child.hasShadow) {
+    val margin = f32Max(0.0f32, child.shadowSigma) * 3.0f32 + 1.0f32
+    val shadowCullBounds = Rect(
+      bounds.x - margin,
+      bounds.y - margin,
+      bounds.width + margin * 2.0f32,
+      bounds.height + margin * 2.0f32
+    )
+    val shadowCulled = sceneIsCulledByClip(scene, shadowCullBounds, SCENE_CLIP_ROOT)
+    if (shadowCulled && shadowCount != 0u32) { return false }
+    if (!shadowCulled && (shadowCount != 1u32 || span.shadowStart.toU64() >= scene.shadows.len)) {
+      return false
+    }
+  } else if (shadowCount != 0u32) {
+    return false
+  }
   val underlineCount = sceneSpanLen(span.underlineStart, span.underlineEnd)
   if (child.hasUnderline) {
     if (
@@ -148,6 +167,28 @@ private fun patchStepScene(
   true
 }
 
+private fun rollbackSceneToSpan(
+  scene: &mut GpuScene,
+  checkpoint: PrimitiveSpan,
+  savedNextLayerId: U32,
+  savedLayerSequences: Buf<U32>
+) {
+  scene.clips.truncate(checkpoint.clipStart.toU64())
+  scene.clipShapes.truncate(checkpoint.clipStart.toU64())
+  scene.quads.truncate(checkpoint.quadStart.toU64())
+  scene.shadows.truncate(checkpoint.shadowStart.toU64())
+  scene.underlines.truncate(checkpoint.underlineStart.toU64())
+  scene.monoSprites.truncate(checkpoint.monoStart.toU64())
+  scene.polySprites.truncate(checkpoint.polyStart.toU64())
+  scene.layers.truncate(checkpoint.layerStart.toU64())
+  scene.pathFills.truncate(checkpoint.pathFillStart.toU64())
+  scene.pathVertices.truncate(checkpoint.pathVertStart.toU64())
+  scene = scene.copy(
+    orders = OrderTracker(savedLayerSequences),
+    nextLayerId = savedNextLayerId
+  )
+}
+
 // Replays, replays and patches, or emits one child according to its decision.
 private fun emitPlannedChild(
   runtime: &RetainedRuntime,
@@ -172,6 +213,10 @@ private fun emitPlannedChild(
   )) {
     return emitChildToScene(built, rectangle, child, plan.scale)
   }
+  val checkpoint = sceneBeginSpan(built)
+  val savedNextLayerId = built.nextLayerId
+  val savedLayerSequences = built.orders.layerSeqs.share()
+  val savedDamageCount = built.damageRects.len
   val replayed = sceneReplaySpan(
     runtime.scene,
     previous.span,
@@ -182,6 +227,8 @@ private fun emitPlannedChild(
     SCENE_LAYER_ROOT
   )
   if (patches && !patchChildInScene(built, replayed, rectangle, child, plan.scale)) {
+    rollbackSceneToSpan(built, checkpoint, savedNextLayerId, savedLayerSequences)
+    built.damageRects.truncate(savedDamageCount)
     emitChildToScene(built, rectangle, child, plan.scale)
   } else {
     replayed

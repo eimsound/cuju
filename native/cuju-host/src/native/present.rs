@@ -2,8 +2,8 @@
 //! paint-sink recording, and next-frame scheduling to [`cuju_runner::HostEngine`].
 
 use cuju_platform::{
-    A11yDiffOp, FrameFlags, PaintOp, PresentPayload, RenderMode, Renderer, decode_a11y_diff,
-    decode_paint_ops, decode_platform_cmds, decode_present_payload,
+    A11yDiffOp, CUJU_PROTOCOL_VERSION, FrameFlags, PaintOp, PresentPayload, RenderMode, Renderer,
+    decode_a11y_diff, decode_paint_ops, decode_platform_cmds, decode_present_payload,
 };
 use cuju_runner::{HostWindow, RENDER_MODE_MASK};
 
@@ -21,6 +21,12 @@ impl<W: HostWindow, R: Renderer> NativeCore<W, R> {
     fn present_frame_inner(&mut self, raw_bytes: &[u8]) -> Result<(), String> {
         self.engine.clear_force_full_rebuild();
         let payload = decode_present_payload(raw_bytes).map_err(|error| error.to_string())?;
+        if payload.header.protocol_version != CUJU_PROTOCOL_VERSION {
+            return Err(format!(
+                "FrameHeader protocol_version mismatch: host expected {CUJU_PROTOCOL_VERSION}, got {}",
+                payload.header.protocol_version
+            ));
+        }
         let base_mode = RenderMode::from_u32(payload.header.render_mode & RENDER_MODE_MASK)
             .unwrap_or_else(|| self.engine.base_render_mode());
 
@@ -76,7 +82,8 @@ impl<W: HostWindow, R: Renderer> NativeCore<W, R> {
         }
 
         self.engine
-            .submit_effect_wire(payload.effect_commands_bytes);
+            .submit_effect_wire(payload.effect_commands_bytes)
+            .map_err(|error| error.to_string())?;
 
         if !payload.platform_commands_bytes.is_empty() {
             let commands = decode_platform_cmds(payload.platform_commands_bytes)

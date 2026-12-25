@@ -424,4 +424,124 @@ describe('DomPaintSink retained DOM reconciler', () => {
     assert.equal(freshElement.getAttribute('aria-label'), null);
     sink.dispose();
   });
+
+  it('preserves reparented subtrees across A{W{X}} -> B{RetainNode X}, A{} and A{X} -> A{}, B{RetainNode X}', () => {
+    const document = new MockDocument();
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const sink = new DomPaintSink(root, { document });
+
+    // Frame 1: A(10) -> W(20) -> X(30) with leaf quad, and empty B(40)
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 10n, x: 0, y: 0, width: 400, height: 300, testId: 'A' },
+      { type: 'BeginNode', nodeId: 20n, x: 10, y: 10, width: 200, height: 100, testId: 'W' },
+      { type: 'BeginNode', nodeId: 30n, x: 20, y: 20, width: 100, height: 40, testId: 'X' },
+      {
+        type: 'FillQuad',
+        bounds: [20, 20, 100, 40],
+        background: [0.2, 0.5, 0.9, 1],
+        borderColor: [0, 0, 0, 0],
+        borderWidths: [0, 0, 0, 0],
+        radii: [0, 0, 0, 0],
+      },
+      { type: 'EndNode' },
+      { type: 'EndNode' },
+      { type: 'EndNode' },
+      { type: 'BeginNode', nodeId: 40n, x: 0, y: 300, width: 400, height: 200, testId: 'B' },
+      { type: 'EndNode' },
+    ]);
+
+    const xElementBefore = sink.getNode(30n).element;
+    const xQuadBefore = xElementBefore.childNodes[0];
+
+    // Frame 2: B retains X BEFORE A closes (unvisited wrapper W still references X in W.children)
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 40n, x: 0, y: 300, width: 400, height: 200, testId: 'B' },
+      { type: 'RetainNode', nodeId: 30n, x: 30, y: 320 },
+      { type: 'EndNode' },
+      { type: 'BeginNode', nodeId: 10n, x: 0, y: 0, width: 400, height: 300, testId: 'A' },
+      { type: 'EndNode' },
+    ]);
+
+    assert.equal(sink.holdsNode(20n), false, 'unvisited wrapper W must be removed');
+    assert.equal(sink.holdsNode(30n), true, 'reparented node X must stay alive');
+    assert.strictEqual(sink.getNode(30n).element, xElementBefore);
+    assert.strictEqual(sink.getNode(30n).element.childNodes[0], xQuadBefore);
+    assert.strictEqual(xElementBefore.parentNode, sink.getNode(40n).element);
+
+    // Frame 3: B closes BEFORE A opens and retains X (A{X} -> A{}, B{RetainNode X} order)
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 40n, x: 0, y: 300, width: 400, height: 200, testId: 'B' },
+      { type: 'EndNode' },
+      { type: 'BeginNode', nodeId: 10n, x: 0, y: 0, width: 400, height: 300, testId: 'A' },
+      { type: 'RetainNode', nodeId: 30n, x: 15, y: 25 },
+      { type: 'EndNode' },
+    ]);
+
+    assert.equal(sink.holdsNode(30n), true, 'node X reparented after previous parent closed must stay alive');
+    assert.strictEqual(sink.getNode(30n).element, xElementBefore);
+    assert.strictEqual(xElementBefore.parentNode, sink.getNode(10n).element);
+
+    // Frame 4: Wrap X in W2(21) under A, then in Frame 5 close A first, then retain X under B
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 10n, x: 0, y: 0, width: 400, height: 300, testId: 'A' },
+      { type: 'BeginNode', nodeId: 21n, x: 5, y: 5, width: 200, height: 100, testId: 'W2' },
+      { type: 'RetainNode', nodeId: 30n, x: 15, y: 25 },
+      { type: 'EndNode' },
+      { type: 'EndNode' },
+      { type: 'BeginNode', nodeId: 40n, x: 0, y: 300, width: 400, height: 200, testId: 'B' },
+      { type: 'EndNode' },
+    ]);
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 10n, x: 0, y: 0, width: 400, height: 300, testId: 'A' },
+      { type: 'EndNode' },
+      { type: 'BeginNode', nodeId: 40n, x: 0, y: 300, width: 400, height: 200, testId: 'B' },
+      { type: 'RetainNode', nodeId: 30n, x: 40, y: 340 },
+      { type: 'EndNode' },
+    ]);
+
+    assert.equal(sink.holdsNode(21n), false, 'unvisited wrapper W2 must be removed');
+    assert.equal(sink.holdsNode(30n), true, 'node X must survive deferred cleanup');
+    assert.strictEqual(xElementBefore.parentNode, sink.getNode(40n).element);
+    sink.dispose();
+  });
+
+  it('does not re-attach a ghost DOM node on same-frame RetainNode followed by DropNode', () => {
+    const document = new MockDocument();
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const sink = new DomPaintSink(root, { document });
+
+    // Frame 1: create parent(1) with child(2) and root sibling(3)
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 1n, x: 0, y: 0, width: 300, height: 200, testId: 'parent' },
+      { type: 'BeginNode', nodeId: 2n, x: 10, y: 10, width: 80, height: 30, testId: 'child' },
+      { type: 'EndNode' },
+      { type: 'EndNode' },
+      { type: 'BeginNode', nodeId: 3n, x: 0, y: 210, width: 80, height: 30, testId: 'sibling' },
+      { type: 'EndNode' },
+    ]);
+
+    const childElement = sink.getNode(2n).element;
+    const siblingElement = sink.getNode(3n).element;
+
+    // Frame 2: RetainNode then DropNode inside open parent scope AND at root scope
+    sink.applyOps([
+      { type: 'BeginNode', nodeId: 1n, x: 0, y: 0, width: 300, height: 200, testId: 'parent' },
+      { type: 'RetainNode', nodeId: 2n, x: 12, y: 12 },
+      { type: 'DropNode', nodeId: 2n },
+      { type: 'EndNode' },
+      { type: 'RetainNode', nodeId: 3n, x: 0, y: 215 },
+      { type: 'DropNode', nodeId: 3n },
+    ]);
+
+    assert.equal(sink.holdsNode(2n), false);
+    assert.equal(childElement.parentNode, null, 'dropped child must not be re-attached as ghost');
+    assert.equal(sink.getNode(1n).element.childNodes.includes(childElement), false);
+
+    assert.equal(sink.holdsNode(3n), false);
+    assert.equal(siblingElement.parentNode, null, 'dropped root sibling must not be re-attached as ghost');
+    assert.equal(sink.surfaceElement.childNodes.includes(siblingElement), false);
+    sink.dispose();
+  });
 });

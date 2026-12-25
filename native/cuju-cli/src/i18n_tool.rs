@@ -248,17 +248,38 @@ fn is_cuju_i18n_name(name: &str) -> bool {
 
 fn find_prebuilt_in_pkg_root(package_root: &Path) -> Option<PathBuf> {
     let binary_name = exe_name("clever-i18n");
-    let candidates = [
-        package_root.join("bin").join(&binary_name),
+    let explicit_staged = package_root.join("bin").join(&binary_name);
+    if is_executable_file(&explicit_staged) {
+        return Some(explicit_staged);
+    }
+    let cargo_candidates = [
         package_root
             .join("target")
             .join("release")
             .join(&binary_name),
         package_root.join("target").join("debug").join(&binary_name),
     ];
-    candidates
-        .into_iter()
-        .find(|candidate| is_executable_file(candidate))
+    let mut best: Option<(Option<SystemTime>, PathBuf)> = None;
+    for candidate in cargo_candidates {
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        let modified = fs::metadata(&candidate)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        let should_replace = match &best {
+            None => true,
+            Some((best_modified, _)) => match (modified, *best_modified) {
+                (Some(current_time), Some(best_time)) => current_time > best_time,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if should_replace {
+            best = Some((modified, candidate));
+        }
+    }
+    best.map(|(_, path)| path)
 }
 
 fn has_clever_i18n_cargo_manifest(package_root: &Path) -> bool {

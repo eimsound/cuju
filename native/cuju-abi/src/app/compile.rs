@@ -10,7 +10,10 @@ use std::{env, fs, path};
 use super::backend::{OPTIONAL_DYNAMIC_ABI_SYMBOLS, REQUIRED_DYNAMIC_ABI_SYMBOLS};
 use super::clever_cmd::clever_command;
 use super::error::AbiError;
-use super::so_cache::{compute_so_cache_key, prune_so_cache_dir, resolve_so_cache_dir};
+use super::so_cache::{
+    compute_so_cache_key, ensure_private_directory, prune_so_cache_dir, resolve_so_cache_dir,
+    validate_cached_library_file, validate_private_directory,
+};
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -448,8 +451,9 @@ pub fn compile_dynamic_library(
         None
     };
 
-    if let Some((_, ref cached_shared_library)) = cache_target
-        && cached_shared_library.is_file()
+    if let Some((ref cache_directory, ref cached_shared_library)) = cache_target
+        && validate_private_directory(cache_directory).is_ok()
+        && validate_cached_library_file(cached_shared_library)
         && fs::copy(cached_shared_library, output_shared_library).is_ok()
     {
         return Ok(());
@@ -567,14 +571,24 @@ fn store_in_so_cache(
     output_shared_library: &Path,
     file_extension: &str,
 ) {
-    if fs::create_dir_all(cache_directory).is_ok() {
+    if ensure_private_directory(cache_directory).is_ok() {
         let sequence = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temporary_cache_path = cache_directory.join(format!(
             ".tmp_{}_{sequence}.{file_extension}",
             std::process::id()
         ));
         if fs::copy(output_shared_library, &temporary_cache_path).is_ok() {
-            if fs::rename(&temporary_cache_path, cached_shared_library).is_err() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(
+                    &temporary_cache_path,
+                    fs::Permissions::from_mode(0o600),
+                );
+            }
+            if validate_private_directory(cache_directory).is_err()
+                || fs::rename(&temporary_cache_path, cached_shared_library).is_err()
+            {
                 let _ = fs::remove_file(&temporary_cache_path);
             } else {
                 prune_so_cache_dir(cache_directory, file_extension);

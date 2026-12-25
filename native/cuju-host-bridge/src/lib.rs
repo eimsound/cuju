@@ -15,19 +15,22 @@
 mod loader;
 mod sys;
 
-use cuju_host_abi::CUJU_HOST_ERR;
+use cuju_host_abi::{
+    CUJU_HOST_ERR, FnCujuHostClose, FnCujuHostLoadState, FnCujuHostLoadStateLen, FnCujuHostOpen,
+    FnCujuHostPollLen, FnCujuHostPollRead, FnCujuHostPresent, FnCujuHostSaveState,
+};
 
 use loader::bridge_table;
 
 /// Lazily loads the dynamic Cuju host library and forwards `cuju_host_open`.
-/// Returns `0` if the host library or symbol cannot be loaded.
+/// Returns `0` if the host library or any required symbol cannot be loaded.
 ///
 /// # Safety
 /// Same preconditions as `cuju_host::cuju_host_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuju_host_open(config_pointer: *const u8, config_length: u64) -> u64 {
-    match bridge_table().open {
-        Some(function) => unsafe { function(config_pointer, config_length) },
+    match bridge_table() {
+        Some(api) => unsafe { (api.open)(config_pointer, config_length) },
         None => 0,
     }
 }
@@ -35,8 +38,8 @@ pub unsafe extern "C" fn cuju_host_open(config_pointer: *const u8, config_length
 /// Lazily loads the dynamic Cuju host library and forwards `cuju_host_load_state_len`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cuju_host_load_state_len(handle: u64) -> u64 {
-    match bridge_table().load_state_len {
-        Some(function) => unsafe { function(handle) },
+    match bridge_table() {
+        Some(api) => (api.load_state_len)(handle),
         None => CUJU_HOST_ERR,
     }
 }
@@ -51,8 +54,8 @@ pub unsafe extern "C" fn cuju_host_load_state(
     output_pointer: *mut u8,
     output_length: u64,
 ) -> u64 {
-    match bridge_table().load_state {
-        Some(function) => unsafe { function(handle, output_pointer, output_length) },
+    match bridge_table() {
+        Some(api) => unsafe { (api.load_state)(handle, output_pointer, output_length) },
         None => CUJU_HOST_ERR,
     }
 }
@@ -67,8 +70,8 @@ pub unsafe extern "C" fn cuju_host_save_state(
     data_pointer: *const u8,
     data_length: u64,
 ) -> u64 {
-    match bridge_table().save_state {
-        Some(function) => unsafe { function(handle, data_pointer, data_length) },
+    match bridge_table() {
+        Some(api) => unsafe { (api.save_state)(handle, data_pointer, data_length) },
         None => CUJU_HOST_ERR,
     }
 }
@@ -76,8 +79,8 @@ pub unsafe extern "C" fn cuju_host_save_state(
 /// Lazily loads the dynamic Cuju host library and forwards `cuju_host_poll_len`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cuju_host_poll_len(handle: u64) -> u64 {
-    match bridge_table().poll_len {
-        Some(function) => unsafe { function(handle) },
+    match bridge_table() {
+        Some(api) => (api.poll_len)(handle),
         None => CUJU_HOST_ERR,
     }
 }
@@ -92,8 +95,8 @@ pub unsafe extern "C" fn cuju_host_poll_read(
     output_pointer: *mut u8,
     output_length: u64,
 ) -> u64 {
-    match bridge_table().poll_read {
-        Some(function) => unsafe { function(handle, output_pointer, output_length) },
+    match bridge_table() {
+        Some(api) => unsafe { (api.poll_read)(handle, output_pointer, output_length) },
         None => CUJU_HOST_ERR,
     }
 }
@@ -108,8 +111,8 @@ pub unsafe extern "C" fn cuju_host_present(
     frame_pointer: *const u8,
     frame_length: u64,
 ) -> u64 {
-    match bridge_table().present {
-        Some(function) => unsafe { function(handle, frame_pointer, frame_length) },
+    match bridge_table() {
+        Some(api) => unsafe { (api.present)(handle, frame_pointer, frame_length) },
         None => CUJU_HOST_ERR,
     }
 }
@@ -117,11 +120,20 @@ pub unsafe extern "C" fn cuju_host_present(
 /// Lazily loads the dynamic Cuju host library and forwards `cuju_host_close`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cuju_host_close(handle: u64) -> u64 {
-    match bridge_table().close {
-        Some(function) => unsafe { function(handle) },
+    match bridge_table() {
+        Some(api) => (api.close)(handle),
         None => CUJU_HOST_ERR,
     }
 }
+
+const _: FnCujuHostOpen = cuju_host_open;
+const _: FnCujuHostLoadStateLen = cuju_host_load_state_len;
+const _: FnCujuHostLoadState = cuju_host_load_state;
+const _: FnCujuHostSaveState = cuju_host_save_state;
+const _: FnCujuHostPollLen = cuju_host_poll_len;
+const _: FnCujuHostPollRead = cuju_host_poll_read;
+const _: FnCujuHostPresent = cuju_host_present;
+const _: FnCujuHostClose = cuju_host_close;
 
 /// Satisfies `DW.ref.rust_eh_personality` references retained in precompiled `core`
 /// (especially in debug builds) when linking the static bridge archive into non-Rust C
@@ -152,7 +164,9 @@ mod tests {
     use super::CUJU_HOST_ERR;
     use crate::loader::{
         build_ios_frameworks_path, build_macos_frameworks_path, build_sibling_path,
-        build_windows_sibling_path, format_u32_decimal,
+        build_windows_sibling_path, build_windows_sibling_path_wide, encode_ascii_to_wide_nul,
+        format_u32_decimal, has_non_whitespace_bytes, is_windows_absolute_wide_path,
+        trim_ascii_whitespace_wide,
     };
     use crate::sys::c_string_length;
 
@@ -405,6 +419,108 @@ int main(void) {
                     && stderr_text.contains(CUJU_HOST_LIB_NAME),
                 "expected missing-library diagnostic on stderr for {profile_name}, got: {stderr_text:?}"
             );
+
+            // Empty/whitespace `CUJU_HOST_LIB` must NOT be honored as a valid path.
+            let empty_env_output = Command::new(&executable_path)
+                .current_dir(&temporary_directory.0)
+                .env(cuju_host_abi::CUJU_HOST_LIB_ENV, "   ")
+                .env_remove("LD_LIBRARY_PATH")
+                .output()
+                .expect("run linked C bridge smoke executable with blank CUJU_HOST_LIB");
+            assert!(empty_env_output.status.success());
+            let empty_env_stderr = String::from_utf8_lossy(&empty_env_output.stderr);
+            assert!(
+                !empty_env_stderr.contains("(from CUJU_HOST_LIB)"),
+                "blank CUJU_HOST_LIB must be ignored rather than passed to dlopen: {empty_env_stderr:?}"
+            );
+
+            // All-or-nothing symbol check: a shared library defining 7/8 symbols (missing
+            // `cuju_host_present`) must be rejected completely so `cuju_host_open` returns 0
+            // instead of calling the partial library's `cuju_host_open` (which returns 77).
+            let partial_c = temporary_directory.0.join("partial_host.c");
+            let partial_so = temporary_directory
+                .0
+                .join(format!("partial_{profile_name}_{CUJU_HOST_LIB_NAME}"));
+            std::fs::write(
+                &partial_c,
+                r#"
+#include <stdint.h>
+uint64_t cuju_host_open(const uint8_t *p, uint64_t n) { (void)p; (void)n; return 77; }
+uint64_t cuju_host_load_state_len(uint64_t h) { (void)h; return 0; }
+uint64_t cuju_host_load_state(uint64_t h, uint8_t *p, uint64_t n) { (void)h; (void)p; (void)n; return 0; }
+uint64_t cuju_host_save_state(uint64_t h, const uint8_t *p, uint64_t n) { (void)h; (void)p; (void)n; return 0; }
+uint64_t cuju_host_poll_len(uint64_t h) { (void)h; return 0; }
+uint64_t cuju_host_poll_read(uint64_t h, uint8_t *p, uint64_t n) { (void)h; (void)p; (void)n; return 0; }
+/* Intentionally omit cuju_host_present! */
+uint64_t cuju_host_close(uint64_t h) { (void)h; return 0; }
+"#,
+            )
+            .expect("write partial_host.c");
+            let mut build_partial_so = Command::new(&c_compiler);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            build_partial_so.arg("-dynamiclib");
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            build_partial_so.args(["-shared", "-fPIC"]);
+            let partial_status = build_partial_so
+                .arg(&partial_c)
+                .arg("-o")
+                .arg(&partial_so)
+                .status()
+                .expect("compile partial_host shared library");
+            assert!(partial_status.success());
+
+            let partial_run = Command::new(&executable_path)
+                .current_dir(&temporary_directory.0)
+                .env(cuju_host_abi::CUJU_HOST_LIB_ENV, &partial_so)
+                .output()
+                .expect("run bridge smoke against partial_host shared library");
+            assert!(
+                partial_run.status.success(),
+                "all-or-nothing loader must reject partial library (cuju_host_open == 0), exited {:?}: {}",
+                partial_run.status.code(),
+                String::from_utf8_lossy(&partial_run.stderr)
+            );
+            let partial_stderr = String::from_utf8_lossy(&partial_run.stderr);
+            assert!(
+                partial_stderr.contains("missing required symbol `cuju_host_present`"),
+                "expected missing symbol diagnostic on stderr, got: {partial_stderr:?}"
+            );
         }
+    }
+
+    #[test]
+    fn windows_wide_path_and_env_whitespace_helpers_handle_unicode_and_drive_paths() {
+        assert!(!has_non_whitespace_bytes(b""));
+        assert!(!has_non_whitespace_bytes(b" \t\r\n "));
+        assert!(has_non_whitespace_bytes(b" /opt/libcuju_host.so "));
+
+        // Unicode Windows executable path: `C:\Users\张三\App\demo.exe`
+        let unicode_exe: Vec<u16> = "C:\\Users\\张三\\App\\demo.exe".encode_utf16().collect();
+        let mut wide_out = [0xFFFFu16; 64];
+        let written =
+            build_windows_sibling_path_wide(&unicode_exe, b"cuju_host.dll", &mut wide_out)
+                .expect("wide sibling path must fit");
+        let expected: Vec<u16> = "C:\\Users\\张三\\App\\cuju_host.dll"
+            .encode_utf16()
+            .collect();
+        assert_eq!(&wide_out[..written], expected.as_slice());
+        assert_eq!(wide_out[written], 0);
+        assert!(is_windows_absolute_wide_path(&wide_out[..written]));
+
+        let unc_path: Vec<u16> = "\\\\server\\share\\cuju_host.dll".encode_utf16().collect();
+        assert!(is_windows_absolute_wide_path(&unc_path));
+        let relative_path: Vec<u16> = "bin\\cuju_host.dll".encode_utf16().collect();
+        assert!(!is_windows_absolute_wide_path(&relative_path));
+
+        let padded_wide: Vec<u16> = " \t C:\\cuju_host.dll \r\n".encode_utf16().collect();
+        let trimmed = trim_ascii_whitespace_wide(&padded_wide);
+        let expected_trimmed: Vec<u16> = "C:\\cuju_host.dll".encode_utf16().collect();
+        assert_eq!(trimmed, expected_trimmed.as_slice());
+        assert!(trim_ascii_whitespace_wide(&[0x20, 0x09, 0x0D, 0x0A]).is_empty());
+
+        let mut wide_ascii = [0u16; 16];
+        let len = encode_ascii_to_wide_nul(b"cuju_host.dll", &mut wide_ascii).unwrap();
+        assert_eq!(len, 13);
+        assert_eq!(wide_ascii[13], 0);
     }
 }

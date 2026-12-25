@@ -23,15 +23,47 @@ private fun ctrlIconSvg(iconKind: BasicIcon): String =
     BasicIcon.Search -> "M7 3 A4 4 0 1 0 7 11 A4 4 0 1 0 7 3 M10 10 L14 14"
   }
 
-private fun ctrlIconTriangles(width: F32, height: F32): Buf<PathVertexCmd> {
-  var vertices = Buf<PathVertexCmd>()
-  val centerX = width * 0.5f32
-  val centerY = height * 0.5f32
-  val radius = f32Min(width, height) * 0.35f32
-  vertices.push(PathVertexCmd(f32ToBits(centerX), f32ToBits(centerY - radius), 0u32, 0u32))
-  vertices.push(PathVertexCmd(f32ToBits(centerX + radius), f32ToBits(centerY + radius), 0u32, 0u32))
-  vertices.push(PathVertexCmd(f32ToBits(centerX - radius), f32ToBits(centerY + radius), 0u32, 0u32))
-  vertices
+private fun svgScaleContoursToBounds(
+  svgData: &String,
+  bounds: Rect,
+  scaleX: F32,
+  scaleY: F32
+): PathContours {
+  val parsed = svgPathParse(svgData)
+  if ((scaleX - scaleY).abs() <= 1.0e-4f32) {
+    return pathFlattenCommands(parsed, bounds.x, bounds.y, scaleX, PATH_FLATTEN_TOLERANCE)
+  }
+  val maxAxisScale = f32Max(0.0625f32, f32Max(scaleX, scaleY))
+  val unitContours =
+    pathFlattenCommands(parsed, 0.0f32, 0.0f32, 1.0f32, PATH_FLATTEN_TOLERANCE / maxAxisScale)
+  var mappedPoints = Buf<Point>.withCapacity(unitContours.points.len)
+  for (i in 0u64 until unitContours.points.len) {
+    val point = unitContours.points[i]
+    mappedPoints.push(Point(bounds.x + point.x * scaleX, bounds.y + point.y * scaleY))
+  }
+  PathContours(
+    mappedPoints,
+    unitContours.contourStarts.share(),
+    unitContours.contourCounts.share(),
+    unitContours.contourClosed.share()
+  )
+}
+
+private fun svgTriangulateForBounds(
+  svgData: &String,
+  bounds: Rect,
+  isStroke: Bool,
+  strokeWidth: F32
+): TriangulatedPath {
+  val scaleX = bounds.width / 16.0f32
+  val scaleY = bounds.height / 16.0f32
+  val contours = svgScaleContoursToBounds(svgData, bounds, scaleX, scaleY)
+  if (isStroke) {
+    val scaledStroke = f32Max(0.5f32, strokeWidth) * f32Min(scaleX, scaleY)
+    pathStrokeToFill(contours, scaledStroke, LineCap.Round, LineJoin.Round, 4.0f32)
+  } else {
+    pathTriangulateFill(contours)
+  }
 }
 
 private fun imagePropsHash(
@@ -73,7 +105,7 @@ impl Ui {
   ) {
     val nodeId = childId(id)
     val bounds = allocRect(f32Max(1.0f32, width), f32Max(1.0f32, height))
-    val physicalX = if (this.st.isRtl) { 1.0f32 - alignX } else { alignX }
+    val physicalX = if (isRtl()) { 1.0f32 - alignX } else { alignX }
     val placement = imagePlacement(bounds, source.size, fit, physicalX, alignY)
     val bitmapId = source.bitmapId
 
@@ -125,15 +157,50 @@ impl Ui {
     val palette = theme()
     val color = if (colorRgba8 != 0u32) { colorRgba8 } else { palette.textPrimary }
     val viewbox = Rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
-    val vertices = ctrlIconTriangles(effectiveWidth, effectiveHeight)
     val svgBytes = svgData.utf8
 
-    val propertiesHash = ctrlHash2(nodeId, pathId.toU64())
+    var propertiesHash = ctrlHash2(nodeId, pathId.toU64())
+    propertiesHash = widgetIdMixBytes(propertiesHash, svgBytes)
+    propertiesHash = ctrlHashU32x3(
+      propertiesHash,
+      if (isStroke) { 1u32 } else { 0u32 },
+      f32ToBits(strokeWidth),
+      f32ToBits(effectiveWidth)
+    )
+    propertiesHash = ctrlHash2(propertiesHash, f32ToBits(effectiveHeight).toU64())
     val appearanceHash = color.toU64()
 
     val spanStart = beginSceneSpan()
     val opened = beginPaintNode(nodeId, bounds, id.utf8)
-    paintVectorPath(pathId, viewbox, svgBytes, bounds, isStroke, strokeWidth, color, vertices)
+    if (isGpuMode()) {
+      val triangulated = svgTriangulateForBounds(svgData, bounds, isStroke, strokeWidth)
+      if (
+        triangulated.vertices.len > 0u64 && triangulated.bounds.width > 0.0f32 &&
+          triangulated.bounds.height > 0.0f32
+      ) {
+        paintVectorPath(
+          pathId,
+          viewbox,
+          svgBytes,
+          triangulated.bounds,
+          isStroke,
+          strokeWidth,
+          color,
+          triangulated.vertices
+        )
+      }
+    } else {
+      paintVectorPath(
+        pathId,
+        viewbox,
+        svgBytes,
+        bounds,
+        isStroke,
+        strokeWidth,
+        color,
+        Buf<PathVertexCmd>()
+      )
+    }
     if (opened) { endPaintNode() }
     val finalSpan = endSceneSpan(spanStart)
     markFullRebuild()

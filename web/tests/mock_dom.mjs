@@ -21,6 +21,7 @@ export class MockElement {
     this.autocomplete = '';
     this.selectionStart = 0;
     this.selectionEnd = 0;
+    this.selectionDirection = 'none';
     this.width = 0;
     this.height = 0;
     this.src = '';
@@ -152,9 +153,10 @@ export class MockElement {
     return !event.defaultPrevented;
   }
 
-  setSelectionRange(start, end) {
+  setSelectionRange(start, end, direction = 'none') {
     this.selectionStart = start;
     this.selectionEnd = end;
+    this.selectionDirection = direction ?? 'none';
   }
 
   get _focusable() {

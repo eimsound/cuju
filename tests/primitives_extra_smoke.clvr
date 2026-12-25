@@ -1168,6 +1168,153 @@ private fun smokeP0PureReadsAndNativeIme(): U32 {
   }
   if (!preeditContractPassed) { return 618u32 }
 
+  // 1. Scoped `withDesignTokenBytes` must not leak a version slot when previously absent,
+  // `setForegroundColors` must advance `envEpoch()`, `setSystemEnv` must preserve `effectiveScale()`,
+  // `setThemeMode` override must resist `InputEvent.Appearance`, and `Ui.repeat` must auto-scope IDs.
+  var auditRuntime = uiRuntimeNew(400u32, 300u32, 2.0f32, ThemeMode.Light)
+  val freshNamespace = "audit.fresh.ns"
+  {
+    val _ = peStepFastGpu(auditRuntime, Bytes()) {
+      withDesignTokenBytes(freshNamespace, "tok", b"val") {}
+    }
+  }
+  if (auditRuntime.slotTable.entries.len != 0u64) { return 619u32 }
+
+  var repeatIdsDistinct = false
+  var foregroundAdvancedEpoch = false
+  var scalePreserved = false
+  {
+    val _ = peStepFastGpu(auditRuntime, Bytes()) {
+      val epochBeforeForeground = envEpoch()
+      val previousForeground =
+        setForegroundColors(Some(ForegroundColors(0x11u32, 0x22u32, 0x33u32)))
+      val epochAfterSetForeground = envEpoch()
+      val clearedForeground = setForegroundColors(null)
+      val epochAfterClearForeground = envEpoch()
+      foregroundAdvancedEpoch =
+        previousForeground == null && clearedForeground != null &&
+        epochAfterSetForeground != epochBeforeForeground &&
+        epochAfterClearForeground != epochAfterSetForeground
+
+      val customEnvironment = SystemEnv(
+        themeMode = ThemeMode.Dark,
+        accentColorRgba8 = 0x1122_33ffu32,
+        reducedMotion = false,
+        highContrast = false,
+        scale = 1.0f32,
+        isRtl = false,
+        localeVersion = 2u32,
+        localeTag = "en-US"
+      )
+      setSystemEnv(customEnvironment)
+      scalePreserved = effectiveScale() == 2.0f32 && systemEnv().scale == 2.0f32
+
+      var repeatedIds = Buf<U64>()
+      repeat(3u32) {
+        repeatedIds.push(childId("rep_item"))
+      }
+      repeatIdsDistinct =
+        repeatedIds.len == 3u64 && repeatedIds[0u64] != repeatedIds[1u64] &&
+        repeatedIds[1u64] != repeatedIds[2u64] && repeatedIds[0u64] != repeatedIds[2u64]
+    }
+  }
+  if (!foregroundAdvancedEpoch || !scalePreserved || !repeatIdsDistinct) { return 620u32 }
+
+  // `setSystemEnv` / `setThemeMode` set `themeModeOverridden = true`, so OS `Appearance(Light)` keeps `Dark`
+  val lightAppearance = peEvent(InputEvent.Appearance(0u32, 0u32, 0u32, 0x4455_66ffu32))
+  var keptOverriddenDark = false
+  {
+    val _ = peStepFastGpu(auditRuntime, lightAppearance) {
+      keptOverriddenDark =
+        themeMode() == ThemeMode.Dark && systemThemeMode() == ThemeMode.Light &&
+        hasThemeModeOverride()
+    }
+  }
+  if (!keptOverriddenDark) { return 621u32 }
+
+  // 2. Ordered per-frame `[Backspace, TextInput("a")]` and `ImeDeleteSurrounding` in `textField`
+  var orderRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var fieldText = "x"
+  var focusTargetId = 0u64
+  {
+    val _ = peStepFastGpu(orderRuntime, Bytes()) {
+      focusTargetId = childId("ord_tf")
+      fieldText = textField("ord_tf", fieldText.share())
+      requestFocus(focusTargetId)
+    }
+  }
+  var backspaceThenA = Bytes()
+  encodeInputEvent(backspaceThenA, InputEvent.KeyDown(KEY_BACKSPACE, 0u32, 0u32))
+  encodeInputEvent(backspaceThenA, InputEvent.TextInput(b"a"))
+  {
+    val _ = peStepFastGpu(orderRuntime, backspaceThenA) {
+      fieldText = textField("ord_tf", fieldText.share())
+    }
+  }
+  if (fieldText.utf8 != b"a") { return 622u32 }
+
+  var insertMultiByteAndDeleteSurrounding = Bytes()
+  encodeInputEvent(insertMultiByteAndDeleteSurrounding, InputEvent.TextInput(x"e4b8ad62"))
+  encodeInputEvent(
+    insertMultiByteAndDeleteSurrounding,
+    InputEvent.KeyDown(KEY_ARROW_LEFT, 0u32, 0u32)
+  )
+  encodeInputEvent(
+    insertMultiByteAndDeleteSurrounding,
+    InputEvent.ImeDeleteSurrounding(1u32, 1u32)
+  )
+  {
+    val _ = peStepFastGpu(orderRuntime, insertMultiByteAndDeleteSurrounding) {
+      fieldText = textField("ord_tf", fieldText.share())
+    }
+  }
+  if (fieldText.utf8 != b"a") { return 623u32 }
+
+  // Same-frame `NativeTextFieldEvent(Replace)` + `Blur` in PaintSink mode must not drop the edit
+  var nativeOrderRuntime = uiRuntimeNew(400u32, 300u32, 1.0f32, ThemeMode.Light)
+  var nativeOrderSink = Bytes()
+  var nativeText = "old"
+  var nativeFieldId = 0u64
+  {
+    val _ = peStepPaintSink(nativeOrderRuntime, Bytes(), nativeOrderSink) {
+      nativeFieldId = childId("nat_tf")
+      nativeText = textField("nat_tf", nativeText.share())
+      requestFocus(nativeFieldId)
+    }
+  }
+  {
+    val _ = peStepPaintSink(nativeOrderRuntime, Bytes(), nativeOrderSink) {
+      nativeText = textField("nat_tf", nativeText.share())
+    }
+  }
+  var replaceAndBlur = Bytes()
+  encodeInputEvent(
+    replaceAndBlur,
+    InputEvent.NativeTextFieldEvent(
+      nativeFieldId,
+      NativeTextEventKind.Replace,
+      5u32,
+      5u32,
+      b"saved"
+    )
+  )
+  encodeInputEvent(
+    replaceAndBlur,
+    InputEvent.NativeTextFieldEvent(
+      nativeFieldId,
+      NativeTextEventKind.Blur,
+      5u32,
+      5u32,
+      Bytes()
+    )
+  )
+  {
+    val _ = peStepPaintSink(nativeOrderRuntime, replaceAndBlur, nativeOrderSink) {
+      nativeText = textField("nat_tf", nativeText.share())
+    }
+  }
+  if (nativeText.utf8 != b"saved") { return 624u32 }
+
   0u32
 }
 

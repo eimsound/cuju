@@ -954,6 +954,13 @@ fn protocol_schema_matches_rust_constants_and_live_tlv_opcodes() {
         ),
         ("BoldAdvances", InputEvent::BoldAdvances(vec![500])),
         ("RegularAdvances", InputEvent::RegularAdvances(vec![500])),
+        (
+            "ImeDeleteSurrounding",
+            InputEvent::ImeDeleteSurrounding {
+                before_bytes: 3,
+                after_bytes: 6,
+            },
+        ),
     ];
     let input_schema = schema.int_table("opcodes.input_event");
     assert_eq!(input_samples.len(), input_schema.len());

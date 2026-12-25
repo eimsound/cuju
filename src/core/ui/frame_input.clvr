@@ -15,6 +15,8 @@ internal data FrameSession(
   val scaleBits: U32,
   val userScaleBits: U32,
   val themeMode: ThemeMode,
+  val systemThemeMode: ThemeMode,
+  val themeModeOverridden: Bool,
   val themeEpoch: U32,
   val accentRgba8: U32,
   val reducedMotion: Bool,
@@ -68,6 +70,8 @@ internal fun frameSessionStart(runtime: &UiRuntime): FrameSession {
     scaleBits = runtime.scaleBits,
     userScaleBits = currentUserScaleBits,
     themeMode = runtime.themeMode,
+    systemThemeMode = runtime.systemThemeMode,
+    themeModeOverridden = runtime.themeModeOverridden,
     themeEpoch = runtime.themeEpoch,
     accentRgba8 = runtime.accentRgba8,
     reducedMotion = runtime.reducedMotion,
@@ -201,11 +205,14 @@ private fun applyKeyDown(
     lastInputWasKeyboard = true,
     focusVisible = session.focusVisible || isFocusNavigationKey(keyCode, modifiers)
   )
+  var ordered = input.textEvents.share()
+  ordered.push(FrameTextEvent.KeyDown(keyCode, modifiers, repeat))
   input = input.copy(
     keyDown = true,
     keyDownCode = keyCode,
     keyDownModifiers = modifiers,
-    keyRepeat = repeat
+    keyRepeat = repeat,
+    textEvents = ordered
   )
 }
 
@@ -222,13 +229,15 @@ private fun applyAppearance(
   accentRgba8: U32,
   reducedMotion: Bool
 ) {
+  val effectiveMode = if (session.themeModeOverridden) { session.themeMode } else { nextMode }
   if (
-    nextMode != session.themeMode || accentRgba8 != session.accentRgba8 ||
-      reducedMotion != session.reducedMotion || accentRgba8 != session.systemAccentRgba8 ||
-      reducedMotion != session.systemReducedMotion
+    effectiveMode != session.themeMode || nextMode != session.systemThemeMode ||
+      accentRgba8 != session.accentRgba8 || reducedMotion != session.reducedMotion ||
+      accentRgba8 != session.systemAccentRgba8 || reducedMotion != session.systemReducedMotion
   ) {
     session = session.copy(
-      themeMode = nextMode,
+      themeMode = effectiveMode,
+      systemThemeMode = nextMode,
       accentRgba8 = accentRgba8,
       reducedMotion = reducedMotion,
       systemAccentRgba8 = accentRgba8,
@@ -334,14 +343,34 @@ private fun applyInputEvent(
     is InputEvent.TextInput -> {
       var merged = uiCopyBytes(input.textInput)
       merged.append(event.utf8)
-      input = input.copy(hasTextInput = true, textInput = merged)
+      var ordered = input.textEvents.share()
+      ordered.push(FrameTextEvent.TextInput(uiCopyBytes(event.utf8)))
+      input = input.copy(hasTextInput = true, textInput = merged, textEvents = ordered)
     }
     is InputEvent.ImePreedit -> {
+      val preeditCopy = uiCopyBytes(event.utf8)
+      var ordered = input.textEvents.share()
+      ordered.push(FrameTextEvent.ImePreedit(
+        event.cursorStart,
+        event.cursorEnd,
+        preeditCopy.share()
+      ))
       input = input.copy(
         hasImePreedit = true,
-        imePreedit = uiCopyBytes(event.utf8),
+        imePreedit = preeditCopy,
         imeCursorStart = event.cursorStart,
-        imeCursorEnd = event.cursorEnd
+        imeCursorEnd = event.cursorEnd,
+        textEvents = ordered
+      )
+    }
+    is InputEvent.ImeDeleteSurrounding -> {
+      var ordered = input.textEvents.share()
+      ordered.push(FrameTextEvent.ImeDeleteSurrounding(event.beforeBytes, event.afterBytes))
+      input = input.copy(
+        hasImeDeleteSurrounding = true,
+        imeDeleteBeforeBytes = event.beforeBytes,
+        imeDeleteAfterBytes = event.afterBytes,
+        textEvents = ordered
       )
     }
     is InputEvent.Resize -> {
@@ -360,20 +389,39 @@ private fun applyInputEvent(
         event.reducedMotion != 0u32
       )
     is InputEvent.ClipboardData -> {
-      val decodedText = String.fromUtf8(uiCopyBytes(event.utf8))
+      val clipboardBytes = uiCopyBytes(event.utf8)
+      val decodedText = String.fromUtf8(clipboardBytes.share())
       if (decodedText != null) {
         clipboardText = decodedText
       }
-      input = input.copy(hasClipboardData = true, clipboardData = uiCopyBytes(event.utf8))
+      var ordered = input.textEvents.share()
+      ordered.push(FrameTextEvent.ClipboardData(clipboardBytes.share()))
+      input = input.copy(
+        hasClipboardData = true,
+        clipboardData = clipboardBytes,
+        textEvents = ordered
+      )
     }
     is InputEvent.NativeTextFieldEvent -> {
+      val utf8Copy = uiCopyBytes(event.utf8)
+      var orderedNative = input.nativeTextEvents.share()
+      orderedNative.push(
+        NativeTextEventItem(
+          event.fieldId,
+          event.kind,
+          event.selectionStart,
+          event.selectionEnd,
+          utf8Copy.share()
+        )
+      )
       input = input.copy(
         hasNativeTextEvent = true,
         nativeTextFieldId = event.fieldId,
         nativeTextKind = event.kind,
         nativeTextSelectionStart = event.selectionStart,
         nativeTextSelectionEnd = event.selectionEnd,
-        nativeTextUtf8 = uiCopyBytes(event.utf8)
+        nativeTextUtf8 = utf8Copy,
+        nativeTextEvents = orderedNative
       )
       if (event.kind == NativeTextEventKind.Focus) { focusNode(session, event.fieldId) }
       if (event.kind == NativeTextEventKind.Blur) { blurNode(session, event.fieldId) }

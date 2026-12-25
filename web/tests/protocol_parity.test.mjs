@@ -805,6 +805,7 @@ describe('protocol/schema.toml cross-language JS parity', () => {
       { type: 'FontMetrics', regular: 500, regularWide: 1000, bold: 500, boldWide: 1000, emoji: 1000 },
       { type: 'BoldAdvances', milli: [500] },
       { type: 'RegularAdvances', milli: [500] },
+      { type: 'ImeDeleteSurrounding', beforeBytes: 0, afterBytes: 0 },
     ];
     assert.equal(inputSamples.length, Object.keys(schema['opcodes.input_event']).length);
     for (const event of inputSamples) {

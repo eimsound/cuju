@@ -475,9 +475,8 @@ name = "cuju-ios"
 version = "0.1.0"
 dependencies = [
  "accesskit",
- "bytemuck",
+ "cuju-metal",
  "cuju-platform",
- "naga",
  "resvg",
  "tiny-skia",
 ]
@@ -487,12 +486,20 @@ name = "cuju-macos"
 version = "0.1.0"
 dependencies = [
  "accesskit",
- "bytemuck",
+ "cuju-metal",
  "cuju-platform",
  "cuju-services",
- "naga",
  "resvg",
  "tiny-skia",
+]
+
+[[package]]
+name = "cuju-metal"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cuju-platform",
+ "naga",
 ]
 
 [[package]]
@@ -1677,7 +1684,6 @@ checksum = "d09b73ee83641d390ad7ffd9000f347b16eb128e437675b6ff277ea5c7fcf22c"
 dependencies = [
  "base64",
  "data-url",
- "flate2",
  "fontdb",
  "harfrust 0.12.0",
  "imagesize",

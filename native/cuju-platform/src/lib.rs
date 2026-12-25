@@ -89,6 +89,9 @@ pub use types::{
 /// Platform ABI contract version exported by `cuju-platform`.
 pub const PLATFORM_ABI_VERSION: u32 = 1;
 
+/// Canonical Cuju wire protocol version alias (`protocol/schema.toml` `[wire].protocol_version`).
+pub const CUJU_PROTOCOL_VERSION: u32 = PROTOCOL_VERSION;
+
 /// Logical or physical surface dimensions in pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]

@@ -1,7 +1,8 @@
 //! Content-hash keys, package source discovery, toolchain fingerprint, and pruning for the `.so` build cache.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use std::{env, fs};
@@ -71,11 +72,192 @@ fn find_nearest_clever_pkg_root(entry_clever_file: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
+pub(crate) fn current_effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes no arguments, is thread-safe, and always succeeds on POSIX.
+    unsafe { geteuid() }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn current_effective_uid() -> u32 {
+    0
+}
+
+pub(crate) fn resolve_fallback_so_cache_dir_with_env(
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    temporary_root: &Path,
+    uid: u32,
+) -> PathBuf {
+    if let Some(raw_xdg) = xdg_cache_home {
+        let trimmed = raw_xdg.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("cuju").join("so_cache");
+        }
+    }
+    if let Some(raw_home) = home {
+        let trimmed = raw_home.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".cache")
+                .join("cuju")
+                .join("so_cache");
+        }
+    }
+    temporary_root.join(format!("cuju_so_cache_{uid}"))
+}
+
+/// Validates that `directory` is a real directory (never a symlink) owned by `expected_uid` with
+/// private `0700`-compatible permissions (`(mode & 0o077) == 0` on Unix).
+pub fn validate_private_directory_for_uid(
+    directory: &Path,
+    expected_uid: u32,
+) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(directory)
+        .map_err(|error| format!("failed to stat directory {}: {error}", directory.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink directory {}",
+            directory.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!("{} is not a directory", directory.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != expected_uid {
+            return Err(format!(
+                "directory {} is owned by uid {}, expected uid {}",
+                directory.display(),
+                metadata.uid(),
+                expected_uid
+            ));
+        }
+        if (metadata.mode() & 0o077) != 0 {
+            return Err(format!(
+                "directory {} has non-private mode {:04o} (group/other bits must be 0)",
+                directory.display(),
+                metadata.mode() & 0o777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    Ok(())
+}
+
+/// Validates that `directory` is a real, non-symlink directory owned by the current effective UID
+/// with private `0700` permissions on Unix.
+pub fn validate_private_directory(directory: &Path) -> Result<(), String> {
+    validate_private_directory_for_uid(directory, current_effective_uid())
+}
+
+/// Creates `directory` with mode `0700` on Unix if missing, then verifies ownership and private
+/// permissions via [`validate_private_directory`].
+pub fn ensure_private_directory(directory: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(directory).map_err(|create_error| {
+                    format!(
+                        "failed to create private directory {}: {create_error}",
+                        directory.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(directory).map_err(|create_error| {
+                    format!(
+                        "failed to create private directory {}: {create_error}",
+                        directory.display()
+                    )
+                })?;
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to stat directory {}: {error}",
+                directory.display()
+            ));
+        }
+    }
+    validate_private_directory(directory)
+}
+
+/// Creates a brand-new private directory (`0700` on Unix, failing if `directory` already exists)
+/// and verifies ownership and private permissions via [`validate_private_directory`].
+pub fn create_new_private_directory(directory: &Path) -> Result<(), String> {
+    if let Some(parent) = directory.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create parent directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(directory).map_err(|error| {
+            format!(
+                "failed to create new private directory {}: {error}",
+                directory.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(directory).map_err(|error| {
+            format!(
+                "failed to create new private directory {}: {error}",
+                directory.display()
+            )
+        })?;
+    }
+    validate_private_directory(directory)
+}
+
+pub(super) fn validate_cached_library_file(file_path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(file_path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == current_effective_uid() && (metadata.mode() & 0o022) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub(super) fn resolve_so_cache_dir(entry_clever_file: &Path) -> PathBuf {
     if let Ok(explicit) = env::var("CUJU_SO_CACHE_DIR")
         && !explicit.trim().is_empty()
     {
-        return PathBuf::from(explicit);
+        return PathBuf::from(explicit.trim());
     }
     let canonical_entry =
         fs::canonicalize(entry_clever_file).unwrap_or_else(|_| entry_clever_file.to_path_buf());
@@ -90,7 +272,12 @@ pub(super) fn resolve_so_cache_dir(entry_clever_file: &Path) -> PathBuf {
     if let Some(package_root) = find_nearest_clever_pkg_root(&canonical_entry) {
         return package_root.join(".cuju").join("cache").join("so");
     }
-    env::temp_dir().join("cuju_so_cache")
+    resolve_fallback_so_cache_dir_with_env(
+        env::var_os("XDG_CACHE_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+        &env::temp_dir(),
+        current_effective_uid(),
+    )
 }
 
 fn parse_clever_toml_path_deps(toml_text: &str) -> Vec<String> {
@@ -363,5 +550,96 @@ mod tests {
         let baseline_hex = baseline.hex();
         assert_ne!(baseline_hex, with_extra_required.hex());
         assert_ne!(baseline_hex, with_extra_optional.hex());
+    }
+
+    #[test]
+    fn fallback_so_cache_dir_prefers_xdg_then_home_then_per_uid_never_shared_tmp() {
+        let temporary_root = Path::new("/tmp");
+        assert_eq!(
+            resolve_fallback_so_cache_dir_with_env(
+                Some(OsStr::new("/run/user/1000/xdg-cache")),
+                Some(OsStr::new("/home/alice")),
+                temporary_root,
+                1000,
+            ),
+            PathBuf::from("/run/user/1000/xdg-cache/cuju/so_cache")
+        );
+        assert_eq!(
+            resolve_fallback_so_cache_dir_with_env(
+                Some(OsStr::new("   ")),
+                Some(OsStr::new("/home/alice")),
+                temporary_root,
+                1000,
+            ),
+            PathBuf::from("/home/alice/.cache/cuju/so_cache")
+        );
+        let uid_fallback =
+            resolve_fallback_so_cache_dir_with_env(None, None, temporary_root, 4242);
+        assert_eq!(uid_fallback, PathBuf::from("/tmp/cuju_so_cache_4242"));
+        assert_ne!(uid_fallback, PathBuf::from("/tmp/cuju_so_cache"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_validation_enforces_mode_0700_uid_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::SystemTime;
+
+        let nanoseconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sandbox = env::temp_dir().join(format!(
+            "cuju_so_cache_sec_test_{}_{nanoseconds}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sandbox).expect("create sandbox");
+
+        let private_directory = sandbox.join("private_cache");
+        ensure_private_directory(&private_directory).expect("create 0700 cache dir");
+        validate_private_directory(&private_directory).expect("0700 dir owned by uid must pass");
+
+        // Wrong expected UID must be rejected.
+        let wrong_uid = current_effective_uid().wrapping_add(1);
+        assert!(
+            validate_private_directory_for_uid(&private_directory, wrong_uid).is_err(),
+            "directory owned by another uid must fail validation"
+        );
+
+        // Symlink pointing to a valid 0700 directory must still be rejected.
+        let symlink_directory = sandbox.join("symlink_cache");
+        symlink(&private_directory, &symlink_directory).expect("create symlink");
+        assert!(
+            validate_private_directory(&symlink_directory).is_err(),
+            "symlink cache directory must be rejected"
+        );
+        assert!(
+            ensure_private_directory(&symlink_directory).is_err(),
+            "ensure_private_directory must refuse existing symlink"
+        );
+
+        // World-readable/writable (0755 and 0777) directories must be rejected.
+        let world_directory = sandbox.join("world_cache");
+        fs::create_dir(&world_directory).expect("create world dir");
+        for mode in [0o755, 0o775, 0o777] {
+            fs::set_permissions(&world_directory, fs::Permissions::from_mode(mode))
+                .expect("chmod world dir");
+            assert!(
+                validate_private_directory(&world_directory).is_err(),
+                "mode {mode:04o} must be rejected"
+            );
+            assert!(
+                ensure_private_directory(&world_directory).is_err(),
+                "ensure_private_directory must refuse pre-existing mode {mode:04o}"
+            );
+        }
+
+        // Pre-existing path must fail `create_new_private_directory`.
+        assert!(create_new_private_directory(&private_directory).is_err());
+        let fresh_staging = sandbox.join("fresh_staging");
+        create_new_private_directory(&fresh_staging).expect("create_new_private_directory");
+        validate_private_directory(&fresh_staging).expect("fresh staging dir is valid 0700");
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

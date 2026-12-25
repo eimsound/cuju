@@ -489,6 +489,10 @@ pub enum WindowEvent {
         cursor_end: u32,
         text: String,
     },
+    ImeDeleteSurrounding {
+        before_bytes: u32,
+        after_bytes: u32,
+    },
     Focus {
         focused: bool,
     },
@@ -541,6 +545,7 @@ impl WindowEvent {
             | Self::KeyUp { .. }
             | Self::TextInput { .. }
             | Self::ImePreedit { .. }
+            | Self::ImeDeleteSurrounding { .. }
             | Self::ClipboardData { .. }
             | Self::NativeTextFieldEvent { .. } => self.text_input_event(),
             Self::Frame { .. }
@@ -637,6 +642,13 @@ impl WindowEvent {
                 cursor_start: *cursor_start,
                 cursor_end: *cursor_end,
                 text: text.clone(),
+            }),
+            Self::ImeDeleteSurrounding {
+                before_bytes,
+                after_bytes,
+            } => Some(InputEvent::ImeDeleteSurrounding {
+                before_bytes: *before_bytes,
+                after_bytes: *after_bytes,
             }),
             Self::ClipboardData { text } => Some(InputEvent::ClipboardData { text: text.clone() }),
             Self::NativeTextFieldEvent {

@@ -223,7 +223,7 @@ private fun gridViewTile(
   val origin = ui.peekNextOriginForWidth(tiles.itemWidth)
   val tileBounds = Rect(origin.x, origin.y, tiles.itemWidth, tiles.itemHeight)
   val hovered =
-    tiles.pointer.hovering && rectContains(tileBounds, ui.st.pointerX, ui.st.pointerY)
+    tiles.pointer.hovering && rectContains(tileBounds, ui.pointerX(), ui.pointerY())
   val clicked =
     tiles.pointer.pressedInside && rectContains(tileBounds, ui.input.pointerX, ui.input.pointerY)
   if (clicked) {
@@ -234,7 +234,7 @@ private fun gridViewTile(
 
   val selected = selectionModelIsSelected(selection, index)
   val active = selection.activeIndex == index
-  val pressed = clicked || (hovered && (ui.st.pointerButtons & 1u32) != 0u32)
+  val pressed = clicked || (hovered && (ui.pointerButtons() & 1u32) != 0u32)
   val inset = GRID_VIEW_SELECTION_BORDER_THICKNESS
   val contentBounds = Rect(
     tileBounds.x + inset,

@@ -77,7 +77,7 @@ impl Ui {
     val spanStart = beginSceneSpan()
     val opened = beginPaintNode(nodeId, bounds, id.utf8)
     { val _ = paintQuad(track, colors.track, colors.border, palette.borderWidth, 10.0f32) }
-    val thumb = switchThumbRect(track, nextChecked, this.st.isRtl)
+    val thumb = switchThumbRect(track, nextChecked, isRtl())
     { val _ = paintQuad(thumb, colors.thumb, 0u32, 0.0f32, 7.0f32) }
     if (press.focusVisible) { paintFocusRing(track, 10.0f32, palette.focusRingOuter) }
     ctrlPaintLabel(this, palette, label, bounds, track, disabled)

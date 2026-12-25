@@ -59,14 +59,33 @@ export function isRtlLocale(locale) {
   if (parts.length === 0 || !parts[0]) {
     return false;
   }
-  // Check for explicit 4-letter ISO 15924 script subtag
-  for (let i = 1; i < parts.length; i++) {
-    const segment = parts[i];
-    if (segment.length === 4 && /^[a-z]{4}$/.test(segment)) {
-      return RTL_SCRIPTS.has(segment);
+  const primaryLanguage = parts[0];
+  if (primaryLanguage.length < 2) {
+    return false;
+  }
+  // Per BCP-47, an ISO 15924 4-letter script subtag can only appear immediately after
+  // the primary language subtag (or after up to three 3-letter extlang subtags), never
+  // after a region, variant, or 1-character singleton extension/private-use subtag.
+  let index = 1;
+  if (primaryLanguage.length === 2 || primaryLanguage.length === 3) {
+    let extlangCount = 0;
+    while (
+      index < parts.length &&
+      extlangCount < 3 &&
+      parts[index].length === 3 &&
+      /^[a-z]{3}$/.test(parts[index])
+    ) {
+      index++;
+      extlangCount++;
     }
   }
-  return RTL_LANGUAGES.has(parts[0]);
+  if (index < parts.length) {
+    const candidateScript = parts[index];
+    if (candidateScript.length === 4 && /^[a-z]{4}$/.test(candidateScript)) {
+      return RTL_SCRIPTS.has(candidateScript);
+    }
+  }
+  return RTL_LANGUAGES.has(primaryLanguage);
 }
 
 function stableOptionsKey(locale, options) {

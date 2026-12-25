@@ -15,7 +15,7 @@ pub const NATIVE_TEXT_EVENT_SELECTION: u32 = 2;
 pub const NATIVE_TEXT_EVENT_FOCUS: u32 = 3;
 pub const NATIVE_TEXT_EVENT_BLUR: u32 = 4;
 
-/// Host-to-core batched input event (`op` 1..=22).
+/// Host-to-core batched input event (`op` 1..=24).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     PointerMove {
@@ -112,6 +112,11 @@ pub enum InputEvent {
     BoldAdvances(Vec<u32>),
     /// Proportional regular advances in 1/1000 em, see [`crate::GlyphAtlas::regular_advances`].
     RegularAdvances(Vec<u32>),
+    /// Deletes `before_bytes` UTF-8 bytes before the caret and `after_bytes` UTF-8 bytes after it.
+    ImeDeleteSurrounding {
+        before_bytes: u32,
+        after_bytes: u32,
+    },
 }
 
 /// Encodes `events` into a new framed byte buffer.
@@ -140,7 +145,8 @@ fn encode_input_event(event: &InputEvent, output: &mut Vec<u8>) {
         InputEvent::KeyDown { .. }
         | InputEvent::KeyUp { .. }
         | InputEvent::TextInput { .. }
-        | InputEvent::ImePreedit { .. } => encode_text_event(event, output),
+        | InputEvent::ImePreedit { .. }
+        | InputEvent::ImeDeleteSurrounding { .. } => encode_text_event(event, output),
         InputEvent::Resize { .. }
         | InputEvent::Focus { .. }
         | InputEvent::Appearance { .. }
@@ -208,7 +214,7 @@ fn encode_pointer_event(event: &InputEvent, output: &mut Vec<u8>) {
     }
 }
 
-/// Encodes keyboard, text, and IME events (`op` 7..=10).
+/// Encodes keyboard, text, and IME events (`op` 7..=10, 24).
 fn encode_text_event(event: &InputEvent, output: &mut Vec<u8>) {
     match event {
         InputEvent::KeyDown {
@@ -238,6 +244,13 @@ fn encode_text_event(event: &InputEvent, output: &mut Vec<u8>) {
             push_u32(payload, *cursor_start);
             push_u32(payload, *cursor_end);
             push_str(payload, text);
+        }),
+        InputEvent::ImeDeleteSurrounding {
+            before_bytes,
+            after_bytes,
+        } => write_record(output, 24, 0, |payload| {
+            push_u32(payload, *before_bytes);
+            push_u32(payload, *after_bytes);
         }),
         _ => unreachable!("`encode_input_event` dispatches other variants elsewhere"),
     }
@@ -366,7 +379,7 @@ fn decode_input_event(
 ) -> Result<InputEvent, CodecError> {
     match opcode {
         1..=6 => decode_pointer_event(opcode, payload),
-        7..=10 => decode_text_event(opcode, payload),
+        7..=10 | 24 => decode_text_event(opcode, payload),
         11..=13 | 21 | 22 | 23 => decode_window_event(opcode, payload),
         14..=20 => decode_host_event(opcode, payload),
         _ => Err(CodecError::UnknownOpcode {
@@ -437,7 +450,7 @@ fn decode_pointer_event(
     Ok(event)
 }
 
-/// Decodes keyboard, text, and IME events (`op` 7..=10).
+/// Decodes keyboard, text, and IME events (`op` 7..=10, 24).
 fn decode_text_event(
     opcode: u8,
     payload: &mut PayloadReader<'_>,
@@ -472,6 +485,13 @@ fn decode_text_event(
                 cursor_start,
                 cursor_end,
                 text,
+            }
+        }
+        24 => {
+            payload.expect_len(STREAM, opcode, 8)?;
+            InputEvent::ImeDeleteSurrounding {
+                before_bytes: payload.read_u32()?,
+                after_bytes: payload.read_u32()?,
             }
         }
         _ => {

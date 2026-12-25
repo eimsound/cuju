@@ -79,6 +79,24 @@ data ImageDecodeOutcome(
   val succeeded: Bool
 )
 
+@derive(Eq)
+data NativeTextEventItem(
+  val fieldId: U64,
+  val kind: NativeTextEventKind,
+  val selectionStart: U32,
+  val selectionEnd: U32,
+  val utf8: Bytes
+)
+
+@derive(Eq)
+enum FrameTextEvent {
+  KeyDown(val keyCode: U32, val modifiers: U32, val repeat: Bool),
+  TextInput(val utf8: Bytes),
+  ImePreedit(val cursorStart: U32, val cursorEnd: U32, val utf8: Bytes),
+  ImeDeleteSurrounding(val beforeBytes: U32, val afterBytes: U32),
+  ClipboardData(val utf8: Bytes)
+}
+
 data FrameInput(
   val pointerMoved: Bool,
   val pointerDown: Bool,
@@ -108,6 +126,9 @@ data FrameInput(
   val imePreedit: Bytes,
   val imeCursorStart: U32,
   val imeCursorEnd: U32,
+  val hasImeDeleteSurrounding: Bool,
+  val imeDeleteBeforeBytes: U32,
+  val imeDeleteAfterBytes: U32,
   val hasClipboardData: Bool,
   val clipboardData: Bytes,
   val hasNativeTextEvent: Bool,
@@ -125,7 +146,9 @@ data FrameInput(
   val hadAnyEvent: Bool,
   // Every result that arrived this frame, oldest first.
   val fileDialogResults: Buf<FileDialogOutcome>,
-  val imageDecodeResults: Buf<ImageDecodeOutcome>
+  val imageDecodeResults: Buf<ImageDecodeOutcome>,
+  val nativeTextEvents: Buf<NativeTextEventItem> = Buf<NativeTextEventItem>(),
+  val textEvents: Buf<FrameTextEvent> = Buf<FrameTextEvent>()
 )
 
 data AbsoluteContainerData(
@@ -297,7 +320,9 @@ data UiRuntime(
   val prevFontEpoch: U32,
   val fontConfigSynced: Bool,
   val monoAdvances: MonoAdvances,
-  // Last values the host reported; `accentRgba8` and `reducedMotion` may be app overrides.
+  // Last values the host reported; `themeMode`, `accentRgba8` and `reducedMotion` may be app overrides.
+  val systemThemeMode: ThemeMode = ThemeMode.Light,
+  val themeModeOverridden: Bool = false,
   val systemAccentRgba8: U32 = 0u32,
   val systemReducedMotion: Bool = false,
   // Focus the last frame started with; scroll views have shown it.
@@ -402,6 +427,8 @@ data UiState(
   val frameStartFontEpoch: U32,
   val fontConfigurationSynchronized: Bool,
   val monospaceAdvances: MonoAdvances,
+  val systemThemeMode: ThemeMode = ThemeMode.Light,
+  val themeModeOverridden: Bool = false,
   val systemAccentRgba8: U32,
   val systemReducedMotion: Bool,
   // Parts built so far this frame that a memo cannot replay: overlays, and window chrome that works

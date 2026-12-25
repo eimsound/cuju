@@ -169,6 +169,19 @@ pub const SYM_CUJU_HOST_POLL_READ: &CStr = c"cuju_host_poll_read";
 pub const SYM_CUJU_HOST_PRESENT: &CStr = c"cuju_host_present";
 pub const SYM_CUJU_HOST_CLOSE: &CStr = c"cuju_host_close";
 
+/// Canonical C ABI function pointer signatures shared by `cuju-host` and `cuju-host-bridge`.
+///
+/// Both crates assert `const _: FnCujuHost* = cuju_host_*;` so any parameter or return-type
+/// drift fails compilation immediately.
+pub type FnCujuHostOpen = unsafe extern "C" fn(*const u8, u64) -> u64;
+pub type FnCujuHostLoadStateLen = extern "C" fn(u64) -> u64;
+pub type FnCujuHostLoadState = unsafe extern "C" fn(u64, *mut u8, u64) -> u64;
+pub type FnCujuHostSaveState = unsafe extern "C" fn(u64, *const u8, u64) -> u64;
+pub type FnCujuHostPollLen = extern "C" fn(u64) -> u64;
+pub type FnCujuHostPollRead = unsafe extern "C" fn(u64, *mut u8, u64) -> u64;
+pub type FnCujuHostPresent = unsafe extern "C" fn(u64, *const u8, u64) -> u64;
+pub type FnCujuHostClose = extern "C" fn(u64) -> u64;
+
 #[cfg(test)]
 mod tests {
     use super::*;

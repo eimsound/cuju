@@ -48,6 +48,7 @@ mod unix_sys {
     unsafe extern "C" {
         pub(crate) fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub(crate) fn dlclose(handle: *mut c_void) -> c_int;
         pub(crate) fn dlerror() -> *const c_char;
         pub(crate) fn getenv(name: *const c_char) -> *const c_char;
 
@@ -85,6 +86,8 @@ mod windows_sys {
 
     pub(crate) const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
     pub(crate) const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    pub(crate) const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    pub(crate) const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
     #[repr(C)]
     pub(crate) struct InitOnce {
@@ -109,17 +112,22 @@ mod windows_sys {
             parameter: *mut c_void,
             context: *mut *mut c_void,
         ) -> i32;
-        pub(crate) fn GetEnvironmentVariableA(
-            name: *const c_char,
-            buffer: *mut c_char,
+        pub(crate) fn GetEnvironmentVariableW(
+            name: *const u16,
+            buffer: *mut u16,
             size: u32,
         ) -> u32;
-        pub(crate) fn GetModuleFileNameA(
+        pub(crate) fn GetModuleFileNameW(
             module: ModuleHandle,
-            filename: *mut c_char,
+            filename: *mut u16,
             size: u32,
         ) -> u32;
-        pub(crate) fn LoadLibraryA(library_file_name: *const c_char) -> ModuleHandle;
+        pub(crate) fn LoadLibraryExW(
+            library_file_name: *const u16,
+            reserved_file: Handle,
+            flags: u32,
+        ) -> ModuleHandle;
+        pub(crate) fn FreeLibrary(module: ModuleHandle) -> i32;
         pub(crate) fn GetProcAddress(
             module: ModuleHandle,
             procedure_name: *const c_char,

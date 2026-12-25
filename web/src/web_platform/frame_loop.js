@@ -3,6 +3,7 @@
 import {
   CUJU_NO_NEXT_FRAME,
   FRAME_FLAG_QUIT_REQUESTED,
+  RENDER_FLAG_FORCE_FULL_REBUILD,
   RENDER_MODE_PAINT_SINK,
   decodePlatformCmds,
   encodeInputEvents,
@@ -17,6 +18,7 @@ const INTERACTIVE_INPUT_TYPES = new Set([
   'KeyUp',
   'TextInput',
   'ImePreedit',
+  'ImeDeleteSurrounding',
   'NativeTextFieldEvent',
   'ClipboardData',
   'FileDialogResult',
@@ -146,8 +148,13 @@ export class FrameLoopMethods {
     }
     const hadInteractiveInput = events.some((event) => INTERACTIVE_INPUT_TYPES.has(event?.type));
 
+    const effectiveRenderMode = this._forceFullRebuildNextFrame
+      ? renderMode | RENDER_FLAG_FORCE_FULL_REBUILD
+      : renderMode;
+
     const inputBytes = events.length > 0 ? encodeInputEvents(events) : new Uint8Array(0);
-    const stepResult = this._stepWasmReportingTraps(inputBytes, renderMode);
+    const stepResult = this._stepWasmReportingTraps(inputBytes, effectiveRenderMode);
+    this._forceFullRebuildNextFrame = false;
     if (stepResult.recovered && stepResult.trapInfo) {
       if (stepResult.trapInfo.restoredFromSnapshot) {
         this._trappedAnswers.afterTrap(events);
@@ -173,11 +180,21 @@ export class FrameLoopMethods {
       }
     }
 
-    // 1. Apply retained DOM PaintOps
-    const paintStatistics = this._paintSink.applyBytes(stepResult.paintSinkBytes);
-
-    // 2. Apply incremental ARIA A11y diffs
-    const a11yApplied = this._paintSink.applyA11yBytes(stepResult.a11yBytes);
+    // 1. Apply retained DOM PaintOps & 2. Apply incremental ARIA A11y diffs
+    let paintStatistics = { beginCount: 0, retainCount: 0, dropCount: 0, opCount: 0 };
+    let a11yApplied = 0;
+    let paintError = null;
+    let paintRecoveryScheduled = false;
+    try {
+      paintStatistics = this._paintSink.applyBytes(stepResult.paintSinkBytes);
+      a11yApplied = this._paintSink.applyA11yBytes(stepResult.a11yBytes);
+    } catch (caughtPaintError) {
+      paintError = caughtPaintError;
+      paintRecoveryScheduled = true;
+      this._forceFullRebuildNextFrame = true;
+      this._paintSink.reset();
+      this._reportPaintError(caughtPaintError);
+    }
 
     // 3. Execute remaining PlatformCmds
     this._suppressNextRequestClipboardInCurrentFrame = deliveredContainerPasteInFrame;
@@ -195,7 +212,7 @@ export class FrameLoopMethods {
     this._frameCount++;
 
     // 4. Smart frame scheduling (ZERO idle busy loop)
-    this._scheduleAfterFrame(stepResult.header, hadInteractiveInput);
+    this._scheduleAfterFrame(stepResult.header, hadInteractiveInput, paintRecoveryScheduled);
 
     const frameResult = {
       header: stepResult.header,
@@ -204,6 +221,7 @@ export class FrameLoopMethods {
       platformCmds: platformCommands,
       recovered: stepResult.recovered,
       trapInfo: stepResult.trapInfo,
+      paintError,
     };
 
     if (this._onFrame) {
@@ -262,7 +280,31 @@ export class FrameLoopMethods {
     }
   }
 
-  _scheduleAfterFrame(header, hadInteractiveInput) {
+  _reportPaintError(paintError) {
+    const message = paintError instanceof Error ? paintError.message : String(paintError);
+    if (this._onPaintError) {
+      try {
+        this._onPaintError(paintError);
+      } catch {
+        // Ignore error callback failures during self-healing recovery
+      }
+    } else if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error('[cuju-web] Paint/A11y apply failed; resetting sink for full rebuild:', paintError);
+    }
+    if (this._developmentMode) {
+      this._showDevelopmentErrorOverlay({
+        trapStatus: 0,
+        operation: 'paint/a11y',
+        message,
+        description: message,
+        restoredFromSnapshot: false,
+        recoveryCount: 0,
+        recovered: true,
+      });
+    }
+  }
+
+  _scheduleAfterFrame(header, hadInteractiveInput, forceImmediateFrame = false) {
     if ((header.flags & FRAME_FLAG_QUIT_REQUESTED) !== 0) {
       this._quitting = true;
       this._cancelScheduledFrame();
@@ -270,7 +312,10 @@ export class FrameLoopMethods {
         this._onCloseRequested();
       }
     } else if (this._autoSchedule) {
-      if (header.nextFrameDelayMs === CUJU_NO_NEXT_FRAME && hadInteractiveInput) {
+      if (
+        forceImmediateFrame ||
+        (header.nextFrameDelayMs === CUJU_NO_NEXT_FRAME && hadInteractiveInput)
+      ) {
         // Immediate-mode widgets can mutate app state after earlier siblings painted;
         // clear any stale delayed timer before scheduling a single settle frame on the next vsync.
         if (this._delayTimerId !== null) {

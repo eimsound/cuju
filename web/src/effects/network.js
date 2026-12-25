@@ -204,6 +204,25 @@ export class NetworkMethods {
     Promise.resolve()
       .then(() => this._fetch(validated.url, requestOptions))
       .then(async (response) => {
+        if (this._allowedOrigins && typeof response?.url === 'string' && response.url.length > 0) {
+          const finalUrl = validateHttpUrl(response.url, this._location?.origin ?? null);
+          if (!finalUrl || !this._allowedOrigins.includes(finalUrl.parsed.origin)) {
+            try {
+              response.body?.cancel?.();
+            } catch {
+              // Ignore stream cancel errors on rejected redirect
+            }
+            this._pending.delete(taskId);
+            if (entry.cancelled || this._disposed) return;
+            this.pushEvent({
+              type: 'TaskError',
+              taskId,
+              errorCode: 403,
+              message: `Redirected origin not permitted by allowedOrigins policy: ${response.url}`,
+            });
+            return;
+          }
+        }
         const buffer = await response.arrayBuffer();
         this._pending.delete(taskId);
         if (entry.cancelled || this._disposed) return;

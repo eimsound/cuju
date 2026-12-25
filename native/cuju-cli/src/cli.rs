@@ -134,6 +134,10 @@ pub enum CliCommand {
     Test(TestArgs),
     Build(BuildArgs),
     Doctor(DoctorArgs),
+    /// Internal pre-build codegen refresh (`cuju dev --refresh-codegen [dir]` / `cuju codegen [dir]`).
+    RefreshCodegen {
+        project_directory: PathBuf,
+    },
 }
 
 /// Arguments for `cuju new <name> [--dir <path>] [--cuju-path <path>] [--app-id <id>]`.

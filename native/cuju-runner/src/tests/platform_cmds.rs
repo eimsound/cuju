@@ -172,3 +172,52 @@ fn e2e_window_action_and_image_decode_valid_and_corrupt() {
 
     host.shutdown();
 }
+
+#[test]
+fn host_engine_submit_effect_wire_propagates_codec_error_on_malformed_batch() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use cuju_platform::{RenderMode, SurfaceSize, SystemAppearance, TitleBarStyle, WindowState};
+    use cuju_testing::HeadlessWindow;
+
+    use crate::{HostEngine, HostEngineConfig};
+
+    let platform = HeadlessPlatform::new();
+    let waker = platform.waker();
+    let services = ServicesBridge::new_headless(Some(Arc::clone(&waker)));
+    let mut engine: HostEngine<HeadlessWindow, SoftwareRenderer> = HostEngine::new(
+        HostEngineConfig {
+            base_render_mode: RenderMode::GpuScene,
+            disable_memo: false,
+            disable_patch: false,
+            offscreen_render: true,
+            performance_hud: false,
+            initial_title: String::from("Effect Error Test"),
+            surface_size: SurfaceSize {
+                width: 64,
+                height: 64,
+            },
+            scale_factor: 1.0,
+            title_bar: TitleBarStyle::System,
+            resizable: true,
+            window_state: WindowState::Normal,
+            initial_appearance: SystemAppearance::default(),
+            forced_dark: None,
+            log_prefix: "cuju-runner",
+        },
+        Some(SoftwareRenderer::default()),
+        None,
+        services,
+        waker,
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::new(Mutex::new(VecDeque::new())),
+    );
+
+    assert_eq!(engine.submit_effect_wire(&[]), Ok(0));
+    assert!(
+        engine.submit_effect_wire(b"MALFORMED_CJEF").is_err(),
+        "malformed effect command batch must return Err(CodecError)"
+    );
+    engine.begin_shutdown();
+}

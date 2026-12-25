@@ -6,15 +6,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cli::{DevArgs, HotReloadMode, NewArgs};
+use crate::cli::{CliCommand, DevArgs, HotReloadMode, NewArgs, parse_args};
 use crate::codegen::{
-    derive_app_import_module, detect_cuju_repo_root, generate_abi_shim, project_has_clever_main,
+    CLEVER_TOOLCHAIN_VERSION, derive_app_import_module, detect_cuju_repo_root, generate_abi_shim,
+    project_has_clever_main,
 };
 use crate::commands::{
     LINUX_HOST_SYSTEM_LIBRARIES, LINUX_MATH_LIBRARY, LinuxSystemLibrary,
     LinuxSystemLibraryEnvironment, NativeLinkInputs, ProjectMetadataTracker,
     apply_host_runtime_env, build_direct_dev_command, build_interactive_hot_reload_command,
-    cmd_new, locate_linux_system_library, parse_host_headless_summary,
+    cmd_new, cmd_refresh_codegen, dev_build_shell_command_with_cuju, locate_linux_system_library,
+    parse_host_headless_summary, refresh_codegen_and_touch_watched,
     resolve_cuju_host_bridge_lib_for_profile, resolve_cuju_host_lib_for_profile,
     resolve_cuju_host_static_lib_for_profile,
 };
@@ -905,5 +907,258 @@ fn dynamic_bridge_link_inputs_keep_libm_first_and_need_no_trailing_libraries() {
     assert_eq!(
         without_libm.ordered_paths().collect::<Vec<_>>(),
         [bridge_archive.as_path()]
+    );
+}
+
+#[test]
+fn clever_toolchain_version_matches_repo_clever_toolchain_ssot() {
+    let repo_root = detect_cuju_repo_root().expect("detect local Cuju repo root");
+    let expected = fs::read_to_string(repo_root.join("clever-toolchain"))
+        .expect("read repo clever-toolchain")
+        .trim()
+        .to_owned();
+    assert!(!CLEVER_TOOLCHAIN_VERSION.is_empty());
+    assert_eq!(CLEVER_TOOLCHAIN_VERSION, expected);
+}
+
+#[test]
+fn hot_reload_pre_build_refresh_hook_single_file_cuju_watches_grace_and_asset_locale_touch() {
+    use std::time::{Duration, SystemTime};
+
+    let cuju_repository = detect_cuju_repo_root().expect("detect local Cuju repo root");
+    let temporary_directory = make_temp_dir("hr_refresh_hook");
+    let project_directory = temporary_directory.0.join("proj");
+    fs::create_dir_all(project_directory.join("src")).unwrap();
+    fs::create_dir_all(project_directory.join("assets")).unwrap();
+    fs::create_dir_all(project_directory.join("locales")).unwrap();
+    fs::write(
+        project_directory.join("clever.toml"),
+        format!(
+            "[package]\nname = \"hr_refresh\"\n[deps]\ncuju = {{ path = \"{}\" }}\n",
+            escape_toml_string(&cuju_repository.to_string_lossy())
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project_directory.join("cuju.toml"),
+        "[app]\nname = \"hr-refresh\"\ntitle = \"Initial Title\"\n[assets]\nembed = true\n",
+    )
+    .unwrap();
+    fs::write(
+        project_directory.join("src/main.clvr"),
+        "package hr_refresh\nfun main(): U8 = 0u8\n",
+    )
+    .unwrap();
+    let asset_logo = project_directory.join("assets/logo.svg");
+    fs::write(&asset_logo, b"<svg width='8' height='8'/>").unwrap();
+    let locale_en = project_directory.join("locales/en.ftl");
+    fs::write(&locale_en, "hello = Hello\n").unwrap();
+
+    // 1. CLI parses both `cuju dev --refresh-codegen <dir>` and `cuju codegen <dir>`
+    assert_eq!(
+        parse_args(["dev", "--refresh-codegen", "./proj"]).unwrap(),
+        CliCommand::RefreshCodegen {
+            project_directory: PathBuf::from("./proj"),
+        }
+    );
+    assert_eq!(
+        parse_args(["codegen", "./proj"]).unwrap(),
+        CliCommand::RefreshCodegen {
+            project_directory: PathBuf::from("./proj"),
+        }
+    );
+
+    // 2. `cmd_refresh_codegen` generates `.cuju/app_config.clvr` and `.cuju/assets.clvr`.
+    let resolved = cmd_refresh_codegen(&project_directory).expect("initial cmd_refresh_codegen");
+    assert!(resolved.app_config_file.is_file());
+    let assets_file = resolved.assets_file.expect("generated .cuju/assets.clvr");
+    assert!(assets_file.is_file());
+
+    // 3. `build_interactive_hot_reload_command` passes `--grace 5000` and explicit single-file
+    //    `-w .cuju/app_config.clvr` and `-w .cuju/assets.clvr` watch roots, and
+    //    `dev_build_shell_command_with_cuju` prepends `cuju dev --refresh-codegen` before `clever c`.
+    let manifest = CujuManifest::load_from_project(&project_directory).unwrap();
+    let link_inputs = NativeLinkInputs {
+        leading_system_libraries: Vec::new(),
+        primary_archive: PathBuf::from("/opt/cuju/libcuju_host_bridge.a"),
+        trailing_system_libraries: Vec::new(),
+    };
+    let output_binary = project_directory.join(".cuju/dev/hr_refresh");
+    let command = build_interactive_hot_reload_command(
+        Path::new("/usr/bin/clever-hot-reload"),
+        &project_directory,
+        &manifest,
+        &link_inputs,
+        &output_binary,
+        &resolved.entry_file,
+        resolved.used_entry_shim,
+        Path::new("/opt/cuju/libcuju_host.so"),
+        &project_directory.join(".cuju/dev/hot_reload_state.bin"),
+        &DevArgs::default(),
+    );
+    let arguments = command_arguments(&command);
+    assert!(
+        arguments
+            .windows(2)
+            .any(|window| window[0] == "--grace" && window[1] == "5000"),
+        "expected `--grace 5000` in {arguments:?}"
+    );
+    let app_config_text = project_directory
+        .join(".cuju/app_config.clvr")
+        .to_string_lossy()
+        .into_owned();
+    let assets_clvr_text = project_directory
+        .join(".cuju/assets.clvr")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        arguments
+            .windows(2)
+            .any(|window| window[0] == "-w" && window[1] == app_config_text),
+        "expected `-w .cuju/app_config.clvr` in {arguments:?}"
+    );
+    assert!(
+        arguments
+            .windows(2)
+            .any(|window| window[0] == "-w" && window[1] == assets_clvr_text),
+        "expected `-w .cuju/assets.clvr` in {arguments:?}"
+    );
+
+    let shell_command = dev_build_shell_command_with_cuju(
+        Some(Path::new("/usr/bin/cuju")),
+        &project_directory,
+        "clever",
+        &resolved.entry_file,
+        &link_inputs,
+        &output_binary,
+    );
+    let refresh_prefix = format!(
+        "'/usr/bin/cuju' dev --refresh-codegen '{}' && 'clever' c ",
+        project_directory.display()
+    );
+    assert!(
+        shell_command.starts_with(&refresh_prefix),
+        "expected pre-build refresh hook in --build-cmd, got: {shell_command}"
+    );
+
+    // 4. Editing `assets/logo.svg` (`embed = true`, identical asset path so `.cuju/assets.clvr`
+    //    source text is unchanged) MUST still advance `.cuju/app_config.clvr` & `.cuju/assets.clvr`
+    //    modification times via `refresh_codegen_and_touch_watched`.
+    let old_time = SystemTime::now() - Duration::from_secs(10);
+    for path in [&resolved.app_config_file, &assets_file] {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(old_time).unwrap();
+    }
+    fs::write(&asset_logo, b"<svg width='16' height='16'/>").unwrap();
+    refresh_codegen_and_touch_watched(
+        &project_directory,
+        &manifest,
+        std::slice::from_ref(&asset_logo),
+    )
+    .expect("refresh after embedded asset edit");
+    assert!(
+        fs::metadata(&resolved.app_config_file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            > old_time,
+        "embedded asset edit must bump .cuju/app_config.clvr mtime"
+    );
+    assert!(
+        fs::metadata(&assets_file).unwrap().modified().unwrap() > old_time,
+        "embedded asset edit must bump .cuju/assets.clvr mtime"
+    );
+
+    // 5. Editing `locales/en.ftl` also bumps `.cuju/app_config.clvr` mtime.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&resolved.app_config_file)
+        .unwrap();
+    file.set_modified(old_time).unwrap();
+    fs::write(&locale_en, "hello = Hello Updated\n").unwrap();
+    refresh_codegen_and_touch_watched(
+        &project_directory,
+        &manifest,
+        std::slice::from_ref(&locale_en),
+    )
+    .expect("refresh after locale .ftl edit");
+    assert!(
+        fs::metadata(&resolved.app_config_file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            > old_time,
+        "locale .ftl edit must bump watched .cuju/app_config.clvr mtime"
+    );
+}
+
+#[test]
+fn find_any_host_artifact_selects_newest_mtime_between_release_and_debug() {
+    use std::time::{Duration, SystemTime};
+
+    if std::env::var_os("CUJU_HOST_LIB").is_some() {
+        return;
+    }
+    let temporary_directory = make_temp_dir("newest_mtime_host_lib");
+    let fake_cuju = temporary_directory.0.join("fake_cuju");
+    let project_directory = temporary_directory.0.join("app");
+    fs::create_dir_all(fake_cuju.join("native/target/debug")).unwrap();
+    fs::create_dir_all(fake_cuju.join("native/target/release")).unwrap();
+    fs::create_dir_all(&project_directory).unwrap();
+
+    let host_lib_name = cuju_host_abi::CUJU_HOST_LIB_NAME;
+    let debug_library = fake_cuju.join("native/target/debug").join(host_lib_name);
+    let release_library = fake_cuju.join("native/target/release").join(host_lib_name);
+    fs::write(
+        fake_cuju.join("clever.toml"),
+        "[package]\nname = \"cuju\"\n",
+    )
+    .unwrap();
+    fs::write(&debug_library, b"fresh-debug-so").unwrap();
+    fs::write(&release_library, b"stale-release-so").unwrap();
+    fs::write(
+        project_directory.join("clever.toml"),
+        format!(
+            "[package]\nname = \"mtime_test\"\n[deps]\ncuju = {{ path = \"{}\" }}\n",
+            escape_toml_string(&fake_cuju.to_string_lossy())
+        ),
+    )
+    .unwrap();
+    let clever_manifest = CleverManifest::load_from_project(&project_directory).unwrap();
+
+    let base_time = SystemTime::now() - Duration::from_secs(60);
+    let newer_time = base_time + Duration::from_secs(30);
+
+    // Case 1: `debug` is newer than stale `release` -> `prefer_release = false` (`find_any`) picks `debug`!
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&release_library)
+        .unwrap()
+        .set_modified(base_time)
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&debug_library)
+        .unwrap()
+        .set_modified(newer_time)
+        .unwrap();
+    let resolved_debug =
+        resolve_cuju_host_lib_for_profile(&project_directory, &clever_manifest, false, false)
+            .expect("find_any must resolve newest artifact");
+    assert_eq!(resolved_debug, fs::canonicalize(&debug_library).unwrap());
+
+    // Case 2: `release` is rebuilt more recently than `debug` -> `find_any` picks `release`!
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&release_library)
+        .unwrap()
+        .set_modified(newer_time + Duration::from_secs(10))
+        .unwrap();
+    let resolved_release =
+        resolve_cuju_host_lib_for_profile(&project_directory, &clever_manifest, false, false)
+            .expect("find_any must resolve newer release artifact");
+    assert_eq!(
+        resolved_release,
+        fs::canonicalize(&release_library).unwrap()
     );
 }

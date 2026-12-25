@@ -18,8 +18,8 @@ private fun sliderValueAtPointer(
   trackWidth: F32,
   range: SliderRange
 ): F32 {
-  val raw = clampF32((ui.st.pointerX - (bounds.x + SLIDER_TRACK_PAD)) / trackWidth, 0.0f32, 1.0f32)
-  val ratio = if (ui.st.isRtl) { 1.0f32 - raw } else { raw }
+  val raw = clampF32((ui.pointerX() - (bounds.x + SLIDER_TRACK_PAD)) / trackWidth, 0.0f32, 1.0f32)
+  val ratio = if (ui.isRtl()) { 1.0f32 - raw } else { raw }
   sliderValueFromRatio(ratio, range.minimum, range.maximum, range.step)
 }
 
@@ -48,7 +48,7 @@ private fun sliderAdjust(
       stepThousandths
     }
   var next = value
-  if (focused && ui.input.keyDown && !ui.st.keyConsumed && sliderIsAdjustKey(ui.input.keyDownCode)) {
+  if (focused && ui.input.keyDown && !ui.keyConsumed() && sliderIsAdjustKey(ui.input.keyDownCode)) {
     val valueThousandths = f32Round(next * 1000.0f32).truncI32()
     val nextThousandths = adjustableHandleKey(
       valueThousandths,
@@ -57,7 +57,7 @@ private fun sliderAdjust(
       stepThousandths,
       pageThousandths,
       ui.input.keyDownCode,
-      ui.st.isRtl
+      ui.isRtl()
     )
     next = nextThousandths.toF32() * 0.001f32
     ui.markKeyConsumed()
@@ -113,9 +113,9 @@ private fun sliderPaint(
   val trackY = bounds.y + (bounds.height - SLIDER_TRACK_H) * 0.5f32
   val trackBounds = Rect(bounds.x + SLIDER_TRACK_PAD, trackY, trackWidth, SLIDER_TRACK_H)
   val fillWidth = trackWidth * normalized
-  val fillX = if (ui.st.isRtl) { trackBounds.x + trackWidth - fillWidth } else { trackBounds.x }
+  val fillX = if (ui.isRtl()) { trackBounds.x + trackWidth - fillWidth } else { trackBounds.x }
   val thumbCenterX =
-    if (ui.st.isRtl) { trackBounds.x + trackWidth - fillWidth } else { trackBounds.x + fillWidth }
+    if (ui.isRtl()) { trackBounds.x + trackWidth - fillWidth } else { trackBounds.x + fillWidth }
   val thumbSize = SLIDER_THUMB_R * 2.0f32
   val thumbBounds = Rect(
     thumbCenterX - SLIDER_THUMB_R,

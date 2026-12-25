@@ -12,7 +12,10 @@ pub use app::{
     dynamic_library_filename,
 };
 #[doc(hidden)]
-pub use app::{absolutize_clever_env, clever_command, clever_command_in, clever_program};
+pub use app::{
+    absolutize_clever_env, clever_command, clever_command_in, clever_program,
+    create_new_private_directory, ensure_private_directory, validate_private_directory,
+};
 
 // Clever `--trap=return` maintains per-linked-unit runtime and trap state (`clv_heap_live` and
 // `clv_trapped`). Serialize all access and track a per-unit `clv_reset()` generation keyed by each

@@ -116,9 +116,9 @@ impl Ui {
     var nextSelection = if (groupSelected < optionCount) { groupSelected } else { INDEX_NONE }
     if (clickable.clicked && !disabled) {
       nextSelection = radioGroupSelect(nextSelection, optionIndex, optionCount, disabled)
-    } else if (clickable.focused && !disabled && this.input.keyDown && !this.st.keyConsumed) {
+    } else if (clickable.focused && !disabled && this.input.keyDown && !keyConsumed()) {
       val stepped =
-        radioGroupKeyStep(optionIndex, optionCount, this.input.keyDownCode, this.st.isRtl)
+        radioGroupKeyStep(optionIndex, optionCount, this.input.keyDownCode, isRtl())
       if (stepped != optionIndex && stepped < optionCount) {
         nextSelection = radioGroupSelect(nextSelection, stepped, optionCount, false)
         markKeyConsumed()

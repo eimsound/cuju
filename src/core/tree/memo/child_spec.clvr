@@ -73,7 +73,8 @@ fun computeChildPropsHash(
   hasUnderline: Bool,
   hasShadow: Bool,
   shadowSigma: F32,
-  shadowColor: ColorF32
+  shadowColor: ColorF32,
+  radii: CornerRadii = cornerRadiiZero()
 ): U64 {
   var hash = widgetIdMixU64(nodeId, kind.discriminant.toU64() | (flags.toU64() << 32u64))
   hash = widgetIdMixBytes(hash, testId)
@@ -87,6 +88,7 @@ fun computeChildPropsHash(
   if (hasShadow) {
     hash = widgetIdMixU64(hash, f32ToBits(shadowSigma).toU64())
     hash = hashColorF32(hash, shadowColor)
+    hash = hashRadii(hash, radii)
   }
   hash
 }
@@ -153,7 +155,8 @@ fun retainedChildSpecNew(
     hasUnderline,
     hasShadow,
     shadowSigma,
-    shadowColor
+    shadowColor,
+    radii
   )
   val appearanceHash = computeChildAppearanceHash(
     background,

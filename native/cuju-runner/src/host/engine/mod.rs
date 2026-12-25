@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cuju_platform::{
-    A11yDiffOp, DecodedImage, EffectEvent, FRAME_DELAY_NONE, FrameFlags, FrameHeader, GlyphAtlas,
-    InputEvent, PlatformCmd, PlatformError, PlatformPopup, PlatformWaker, RenderMode, Renderer,
-    SurfaceSize, SystemAppearance, TitleBarStyle, WindowEvent, WindowState,
+    A11yDiffOp, CodecError, DecodedImage, EffectEvent, FRAME_DELAY_NONE, FrameFlags, FrameHeader,
+    GlyphAtlas, InputEvent, PlatformCmd, PlatformError, PlatformPopup, PlatformWaker, RenderMode,
+    Renderer, SurfaceSize, SystemAppearance, TitleBarStyle, WindowEvent, WindowState,
     encode_effect_event_batch, encode_input_events_into,
 };
 use cuju_testing::PaintSinkRecorder;
@@ -397,13 +397,12 @@ impl<W: HostWindow, R: Renderer> HostEngine<W, R> {
         }
     }
 
-    /// Submits a `CJEF` wire effect command batch via `ServicesBridge`, logging warnings on failure.
-    pub fn submit_effect_wire(&mut self, wire_bytes: &[u8]) {
-        if !wire_bytes.is_empty()
-            && let Err(error) = self.services.submit_effect_wire(wire_bytes)
-        {
-            eprintln!("{}: effect command batch warning: {error}", self.log_prefix);
+    /// Submits a `CJEF` wire effect command batch via `ServicesBridge`, propagating decode errors.
+    pub fn submit_effect_wire(&mut self, wire_bytes: &[u8]) -> Result<usize, CodecError> {
+        if wire_bytes.is_empty() {
+            return Ok(0);
         }
+        self.services.submit_effect_wire(wire_bytes)
     }
 
     /// Executes a batch of [`PlatformCmd`]s against this engine, wiring async popup-close,

@@ -19,6 +19,7 @@ use super::launch::apply_host_runtime_env;
 pub(crate) const CUJU_HOT_RELOAD_BIN_ENV: &str = "CUJU_HOT_RELOAD_BIN";
 
 const HOT_RELOAD_BINARY_NAME: &str = "clever-hot-reload";
+const HOT_RELOAD_GRACE_MILLISECONDS: &str = "5000";
 
 /// The outcome of looking for `clever-hot-reload`.
 #[derive(Debug)]
@@ -150,8 +151,15 @@ pub(crate) fn build_interactive_hot_reload_command(
     arguments: &DevArgs,
 ) -> Command {
     let clever_binary = clever_binary();
-    let build_command =
-        dev_build_shell_command(&clever_binary, entry_file, link_inputs, output_binary);
+    let cuju_binary = resolve_self_cuju_binary();
+    let build_command = dev_build_shell_command_with_cuju(
+        cuju_binary.as_deref(),
+        project_directory,
+        &clever_binary,
+        entry_file,
+        link_inputs,
+        output_binary,
+    );
 
     let mut hot_reload_command = Command::new(hot_reload_binary);
     hot_reload_command
@@ -162,6 +170,8 @@ pub(crate) fn build_interactive_hot_reload_command(
     }
     hot_reload_command
         .arg("--dev")
+        .arg("--grace")
+        .arg(HOT_RELOAD_GRACE_MILLISECONDS)
         .arg("--build-cmd")
         .arg(&build_command)
         .arg("-o")
@@ -169,7 +179,6 @@ pub(crate) fn build_interactive_hot_reload_command(
     add_watch_paths(
         &mut hot_reload_command,
         project_directory,
-        manifest,
         used_entry_shim,
     );
     hot_reload_command.arg(entry_file);
@@ -189,14 +198,46 @@ pub(crate) fn build_interactive_hot_reload_command(
     hot_reload_command
 }
 
-/// The shell-quoted `clever c --exe --split-units --dev` line `clever-hot-reload` rebuilds with.
-fn dev_build_shell_command(
+/// Locates the `cuju` CLI binary so `--build-cmd` can invoke `cuju dev --refresh-codegen`
+/// synchronously before `clever c` compiles `.cuju/` sources.
+fn resolve_self_cuju_binary() -> Option<PathBuf> {
+    let current = env::current_exe().ok()?;
+    if current
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == "cuju")
+        && current.is_file()
+    {
+        return Some(fs::canonicalize(&current).unwrap_or(current));
+    }
+    // When running inside `target/<profile>/deps/cuju_cli-<hash>`, check `target/<profile>/cuju`.
+    let binary_name = if cfg!(windows) { "cuju.exe" } else { "cuju" };
+    let sibling = current.parent()?.parent()?.join(binary_name);
+    sibling
+        .is_file()
+        .then(|| fs::canonicalize(&sibling).unwrap_or(sibling))
+}
+
+/// The shell-quoted `--build-cmd` line `clever-hot-reload` rebuilds with: refreshes `.cuju/` and
+/// `[i18n]` codegen first (when `cuju_binary` is available), then runs
+/// `clever c --exe --split-units --dev`.
+pub(crate) fn dev_build_shell_command_with_cuju(
+    cuju_binary: Option<&Path>,
+    project_directory: &Path,
     clever_binary: &str,
     entry_file: &Path,
     link_inputs: &NativeLinkInputs,
     output_binary: &Path,
 ) -> String {
-    let mut build_command_parts = vec![
+    let mut build_command_parts = Vec::new();
+    if let Some(cuju_path) = cuju_binary {
+        build_command_parts.push(shell_single_quote(&cuju_path.to_string_lossy()));
+        build_command_parts.push(String::from("dev"));
+        build_command_parts.push(String::from("--refresh-codegen"));
+        build_command_parts.push(shell_single_quote(&project_directory.to_string_lossy()));
+        build_command_parts.push(String::from("&&"));
+    }
+    build_command_parts.extend([
         shell_single_quote(clever_binary),
         String::from("c"),
         shell_single_quote(&entry_file.to_string_lossy()),
@@ -205,7 +246,7 @@ fn dev_build_shell_command(
         String::from("--caps=host"),
         String::from("--dev"),
         String::from("--no-opt"),
-    ];
+    ]);
     for link_path in link_inputs.ordered_paths() {
         build_command_parts.push(String::from("--link"));
         build_command_parts.push(shell_single_quote(&link_path.to_string_lossy()));
@@ -215,12 +256,12 @@ fn dev_build_shell_command(
     build_command_parts.join(" ")
 }
 
-/// `-w` for the inputs `clever-hot-reload` cannot see through the entry's imports: `src/` when
-/// the entry is the generated shim, plus assets, locales, and `cuju.toml` when they exist.
+/// `-w` single-file and directory watch roots for inputs `clever-hot-reload` cannot discover via
+/// package imports alone: `src/` when the entry is `.cuju/entry_shim/src/main.clvr`, plus explicit
+/// `.cuju/app_config.clvr`, `.cuju/assets.clvr`, `cuju.toml`, and `clever-i18n.toml` file watches.
 fn add_watch_paths(
     hot_reload_command: &mut Command,
     project_directory: &Path,
-    manifest: &CujuManifest,
     used_entry_shim: bool,
 ) {
     if used_entry_shim {
@@ -229,16 +270,17 @@ fn add_watch_paths(
             hot_reload_command.arg("-w").arg(&source_directory);
         }
     }
-    let assets_directory = project_directory.join(&manifest.assets.directory);
-    if assets_directory.is_dir() {
-        hot_reload_command.arg("-w").arg(&assets_directory);
+    let cuju_directory = project_directory.join(".cuju");
+    for generated_name in ["app_config.clvr", "assets.clvr"] {
+        let generated_file = cuju_directory.join(generated_name);
+        if generated_file.is_file() {
+            hot_reload_command.arg("-w").arg(&generated_file);
+        }
     }
-    let locales_directory = project_directory.join(&manifest.i18n.locales_directory);
-    if locales_directory.is_dir() {
-        hot_reload_command.arg("-w").arg(&locales_directory);
-    }
-    let cuju_toml = project_directory.join("cuju.toml");
-    if cuju_toml.is_file() {
-        hot_reload_command.arg("-w").arg(&cuju_toml);
+    for config_name in ["cuju.toml", "clever-i18n.toml"] {
+        let config_file = project_directory.join(config_name);
+        if config_file.is_file() {
+            hot_reload_command.arg("-w").arg(&config_file);
+        }
     }
 }

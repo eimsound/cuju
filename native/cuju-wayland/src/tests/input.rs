@@ -99,22 +99,19 @@ fn cursor_shape_mapping_covers_all_variants() {
 #[test]
 fn ime_preedit_and_commit_sequence() {
     let mut text_input = WaylandTextInput::new(std::ptr::null_mut());
+    let active_rect = cuju_platform::TextInputRect {
+        enabled: true,
+        x: 10.0,
+        y: 20.0,
+        width: 2.0,
+        height: 16.0,
+    };
     unsafe {
-        text_input.on_enter(
-            7,
-            7,
-            cuju_platform::TextInputRect {
-                enabled: true,
-                x: 10.0,
-                y: 20.0,
-                width: 2.0,
-                height: 16.0,
-            },
-            [0.0, 0.0],
-        );
+        text_input.on_enter(7, 7, active_rect, [0.0, 0.0]);
         text_input.on_preedit_string(c"ni".as_ptr(), 0, 2);
     }
-    let first_events = text_input.on_done(1, true);
+    assert_eq!(text_input.commits(), 1);
+    let first_events = text_input.on_done(text_input.commits(), true);
     assert_eq!(
         first_events,
         vec![(
@@ -130,7 +127,7 @@ fn ime_preedit_and_commit_sequence() {
     unsafe {
         text_input.on_commit_string(c"你".as_ptr());
     }
-    let second_events = text_input.on_done(2, true);
+    let second_events = text_input.on_done(text_input.commits(), true);
     assert_eq!(
         second_events,
         vec![
@@ -151,11 +148,12 @@ fn ime_preedit_and_commit_sequence() {
         ]
     );
 
-    // Surrounding text deletion clears active preedit and caps taps at 64.
+    // Surrounding text deletion clears active preedit and emits exact UTF-8 byte lengths
+    // via `WindowEvent::ImeDeleteSurrounding` (converting to `InputEvent::ImeDeleteSurrounding`).
     unsafe {
         text_input.on_preedit_string(c"abc".as_ptr(), 9, 1);
     }
-    let third_events = text_input.on_done(3, true);
+    let third_events = text_input.on_done(text_input.commits(), true);
     assert_eq!(
         third_events,
         vec![(
@@ -168,19 +166,102 @@ fn ime_preedit_and_commit_sequence() {
         )]
     );
 
-    text_input.on_delete_surrounding_text(2, 1);
-    let fourth_events = text_input.on_done(4, true);
-    assert_eq!(fourth_events.len(), 1 + 4 + 2);
+    text_input.on_delete_surrounding_text(100, 70);
+    unsafe {
+        text_input.on_commit_string(c"好".as_ptr());
+    }
+    let fourth_events = text_input.on_done(text_input.commits(), true);
     assert_eq!(
-        fourth_events[0],
-        (
+        fourth_events,
+        vec![
+            (
+                7,
+                WindowEvent::ImePreedit {
+                    cursor_start: 0,
+                    cursor_end: 0,
+                    text: String::new(),
+                }
+            ),
+            (
+                7,
+                WindowEvent::ImeDeleteSurrounding {
+                    before_bytes: 100,
+                    after_bytes: 70,
+                }
+            ),
+            (
+                7,
+                WindowEvent::TextInput {
+                    text: String::from("好"),
+                }
+            ),
+        ]
+    );
+    assert_eq!(
+        fourth_events[1].1.to_input_event(),
+        Some(cuju_platform::InputEvent::ImeDeleteSurrounding {
+            before_bytes: 100,
+            after_bytes: 70,
+        })
+    );
+
+    // Advancing commit epoch (`update`) causes stale `done(old_serial)` to ignore stale
+    // `commit_string` and `delete_surrounding_text` while still updating current preedit!
+    let stale_serial = text_input.commits();
+    unsafe {
+        text_input.update(7, active_rect, [0.0, 0.0]);
+    }
+    assert_eq!(text_input.commits(), stale_serial + 1);
+
+    text_input.on_delete_surrounding_text(6, 3);
+    unsafe {
+        text_input.on_commit_string(c"stale".as_ptr());
+        text_input.on_preedit_string(c"fresh".as_ptr(), 0, 5);
+    }
+    let stale_done_events = text_input.on_done(stale_serial, true);
+    assert_eq!(
+        stale_done_events,
+        vec![(
             7,
             WindowEvent::ImePreedit {
                 cursor_start: 0,
-                cursor_end: 0,
-                text: String::new(),
+                cursor_end: 5,
+                text: String::from("fresh"),
             }
-        )
+        )]
+    );
+
+    // Once compositor catches up to `text_input.commits()`, surrounding delete + commit succeed.
+    text_input.on_delete_surrounding_text(3, 0);
+    unsafe {
+        text_input.on_commit_string(c"ok".as_ptr());
+    }
+    let synced_events = text_input.on_done(text_input.commits(), true);
+    assert_eq!(
+        synced_events,
+        vec![
+            (
+                7,
+                WindowEvent::ImePreedit {
+                    cursor_start: 0,
+                    cursor_end: 0,
+                    text: String::new(),
+                }
+            ),
+            (
+                7,
+                WindowEvent::ImeDeleteSurrounding {
+                    before_bytes: 3,
+                    after_bytes: 0,
+                }
+            ),
+            (
+                7,
+                WindowEvent::TextInput {
+                    text: String::from("ok"),
+                }
+            ),
+        ]
     );
 }
 

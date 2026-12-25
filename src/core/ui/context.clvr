@@ -58,6 +58,12 @@ impl Ui {
 
   fun prevOpenPopupId(&this): U64 = this.st.previousOpenPopupId
 
+  fun overlayDepth(&this): U32 = this.st.overlayDepth
+
+  /// Whether an open popup blocks pointer interaction for non-overlay base content.
+  fun isBlockedByOpenPopup(&this): Bool =
+    this.st.openPopupId != 0u64 && this.st.overlayDepth == 0u32
+
   /// Clears the currently tracked open popup id (`0`) on `UiState`.
   fun clearOpenPopup(&mut this) {
     uiPutOpenPopup(this.st, 0u64)
@@ -125,15 +131,25 @@ impl Ui {
     }
   }
 
-  /// Marks the currently active container arena node as interactive and attaches `semanticTag`
-  /// to its `propsHash` (used by hit-testable wrappers such as drag sources and drop targets).
-  fun markCurrentContainerInteractive(&mut this, semanticTag: U64) {
+  /// Marks the currently active container arena node as interactive without altering its `propsHash`.
+  fun markCurrentContainerInteractive(&mut this) {
+    val index = currentArenaParent()
+    val nodePosition = index.toU64()
+    if (index != NODE_NONE && nodePosition < this.arena.nodes.len) {
+      val current = this.arena.nodes[nodePosition]
+      this.arena.nodes[nodePosition] = current.copy(flags = current.flags | NODE_FLAG_INTERACTIVE)
+    }
+  }
+
+  /// Marks the currently active container arena node as an interactive drag-and-drop target
+  /// (`NODE_FLAG_INTERACTIVE | NODE_FLAG_DROP_TARGET`) without overwriting its `propsHash`.
+  fun markCurrentContainerDropTarget(&mut this) {
     val index = currentArenaParent()
     val nodePosition = index.toU64()
     if (index != NODE_NONE && nodePosition < this.arena.nodes.len) {
       val current = this.arena.nodes[nodePosition]
       this.arena.nodes[nodePosition] =
-        current.copy(flags = current.flags | NODE_FLAG_INTERACTIVE, propsHash = semanticTag)
+        current.copy(flags = current.flags | NODE_FLAG_INTERACTIVE | NODE_FLAG_DROP_TARGET)
     }
   }
 
@@ -249,6 +265,12 @@ impl Ui {
       uiSetState(this, this.st.copy(reducedMotion = reducedMotion, hasChanges = true))
     }
   }
+
+  // Theme mode the host reported via `InputEvent.Appearance`, whatever `setThemeMode` overrode.
+  fun systemThemeMode(&this): ThemeMode = this.st.systemThemeMode
+
+  // Whether `setThemeMode` is currently overriding host `InputEvent.Appearance` theme updates.
+  fun hasThemeModeOverride(&this): Bool = this.st.themeModeOverridden
 
   // Reduced-motion setting the host reported, whatever the app set with `setReducedMotion`.
   fun systemReducedMotion(&this): Bool = this.st.systemReducedMotion
@@ -405,6 +427,7 @@ impl Ui {
     val themeFieldsChanged =
       this.st.themeMode != mode || this.st.accentRgba8 != accentRgba8 ||
       this.st.reducedMotion != reducedMotion
+    val nextOverridden = this.st.themeModeOverridden || (changed && this.st.themeMode != mode)
     if (changed) {
       val nextThemeEpoch =
         if (themeFieldsChanged) { uiNextVersionU32(this.st.themeEpoch) } else { this.st.themeEpoch }
@@ -414,6 +437,7 @@ impl Ui {
         this,
         this.st.copy(
           themeMode = mode,
+          themeModeOverridden = nextOverridden,
           themeEpoch = nextThemeEpoch,
           clearColorRgba8 = nextClear,
           accentRgba8 = accentRgba8,
@@ -432,6 +456,7 @@ impl Ui {
         this,
         this.st.copy(
           themeMode = mode,
+          themeModeOverridden = nextOverridden,
           clearColorRgba8 = nextClear,
           accentRgba8 = accentRgba8,
           reducedMotion = reducedMotion,
@@ -628,6 +653,7 @@ impl Ui {
         this,
         this.st.copy(
           themeMode = mode,
+          themeModeOverridden = true,
           themeEpoch = this.st.themeEpoch +% 1u32,
           clearColorRgba8 = nextClear,
           environmentEpoch = this.st.environmentEpoch +% 1u64,
@@ -636,6 +662,39 @@ impl Ui {
           hasChanges = true
         )
       )
+    } else if (!this.st.themeModeOverridden) {
+      uiSetState(this, this.st.copy(themeModeOverridden = true))
+    }
+  }
+
+  /// Clears any programmatic `setThemeMode` override so `themeMode` resumes tracking host
+  /// `InputEvent.Appearance` updates.
+  fun clearThemeModeOverride(&mut this) {
+    if (!this.st.themeModeOverridden) { return }
+    val targetMode = this.st.systemThemeMode
+    if (this.st.themeMode != targetMode) {
+      val disabledConfiguration =
+        RetainedConfig(useMemo = false, usePatch = false, forceFullRebuild = true)
+      val nextClear = if (this.st.clearColorRgba8 == defaultClearColorForMode(this.st.themeMode)) {
+        defaultClearColorForMode(targetMode)
+      } else {
+        this.st.clearColorRgba8
+      }
+      uiSetState(
+        this,
+        this.st.copy(
+          themeMode = targetMode,
+          themeModeOverridden = false,
+          themeEpoch = this.st.themeEpoch +% 1u32,
+          clearColorRgba8 = nextClear,
+          environmentEpoch = this.st.environmentEpoch +% 1u64,
+          isBoundary = true,
+          retainedConfiguration = disabledConfiguration,
+          hasChanges = true
+        )
+      )
+    } else {
+      uiSetState(this, this.st.copy(themeModeOverridden = false))
     }
   }
 

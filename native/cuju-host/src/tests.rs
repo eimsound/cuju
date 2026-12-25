@@ -23,12 +23,14 @@ use crate::env_overrides::{ResolvedEnvConfig, resolve_env_config};
 use crate::ffi::{
     bytes_from_raw, bytes_from_raw_mut, cuju_host_close, cuju_host_load_state,
     cuju_host_load_state_len, cuju_host_open, cuju_host_poll_len, cuju_host_poll_read,
-    cuju_host_present, cuju_host_save_state,
+    cuju_host_present, cuju_host_save_state, simulate_session_panic_for_test,
 };
 use crate::native::NativeCore;
-use crate::reload::{reset_reload_for_test, trigger_reload_for_test};
+#[cfg(unix)]
+use crate::reload::is_sigterm_handler_installed;
+use crate::reload::{is_reload_requested, reset_reload_for_test, trigger_reload_for_test};
 use crate::runner::BackendRunner;
-use crate::session::{HostBackend, HostSession};
+use crate::session::{HostBackend, HostSession, prev_state_file_path};
 use crate::{CUJU_HOST_CONFIG_VERSION, CUJU_HOST_ERR, CUJU_HOST_RELOAD};
 
 static ENV_LOCK: StdMutex<()> = StdMutex::new(());
@@ -1075,4 +1077,276 @@ fn coalesced_pointer_moves_deferred_resize_and_unchanged_frame_skip() {
     );
 
     runner.shutdown();
+}
+
+#[test]
+fn prev_double_buffered_state_recovers_when_reloaded_session_crashes_before_frame_1() {
+    let _guard = ENV_LOCK.lock().expect("lock env");
+    reset_reload_for_test();
+
+    let state_file = temp_path("double_buf_state.bin");
+    let prev_file = prev_state_file_path(&state_file);
+
+    unsafe {
+        env::set_var("CUJU_HEADLESS", "1");
+        env::set_var("CUJU_FRAMES", "2");
+        env::set_var("CUJU_STATE_FILE", &state_file);
+        env::remove_var("CUJU_SCREENSHOT");
+    }
+
+    let config_bytes = encode_host_app_config(&HostAppConfig::default());
+    let scene_bytes = encode_scene(&SceneData::default());
+    let valid_header = FrameHeader {
+        frame_id: 1,
+        next_frame_delay_ms: FRAME_DELAY_NONE,
+        protocol_version: PROTOCOL_VERSION,
+        render_mode: RenderMode::GpuScene.as_u32(),
+        flags: FrameFlags::HAS_FRAME_CHANGES.bits() | FrameFlags::FULL_REDRAW.bits(),
+        clear_color_rgba8: 0x1020_30FF,
+        ..FrameHeader::default()
+    };
+    let mut valid_present = Vec::new();
+    encode_present_payload_into(
+        &mut valid_present,
+        &PresentPayload {
+            header: valid_header,
+            scene_bytes: &scene_bytes,
+            paint_sink_bytes: &[],
+            platform_commands_bytes: &[],
+            a11y_bytes: &[],
+            effect_commands_bytes: &[],
+        },
+    );
+
+    // Session 1: save user state `"user-precious-state-v1"` on reload exit.
+    let session1 = unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(session1, 0);
+    let snapshot = b"user-precious-state-v1";
+    assert_eq!(
+        unsafe { cuju_host_save_state(session1, snapshot.as_ptr(), snapshot.len() as u64) },
+        0
+    );
+    assert_eq!(cuju_host_close(session1), 0);
+    assert!(state_file.is_file());
+    assert!(!prev_file.exists());
+
+    // Session 2: loads state (rotating `state_file` -> `state_file.prev`), then traps/crashes
+    // BEFORE presenting Frame 1!
+    let session2 = unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(session2, 0);
+    let length2 = cuju_host_load_state_len(session2);
+    assert_eq!(length2, snapshot.len() as u64);
+    let mut restored2 = vec![0u8; length2 as usize];
+    assert_eq!(
+        unsafe { cuju_host_load_state(session2, restored2.as_mut_ptr(), restored2.len() as u64) },
+        length2
+    );
+    assert_eq!(&restored2, snapshot);
+    assert!(
+        !state_file.exists() && prev_file.is_file(),
+        "load_state must rotate state_file to .prev until Frame 1 succeeds"
+    );
+    // Simulate crash/exit before presenting Frame 1 (close without present or save_state).
+    assert_eq!(cuju_host_close(session2), 0);
+    assert!(
+        prev_file.is_file(),
+        ".prev must survive when reloaded session crashes before Frame 1"
+    );
+
+    // Session 3: loads state from `.prev`, then fails Frame 1 (`present` fails due to bad protocol
+    // version) — `.prev` must STILL survive!
+    let session3 = unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(session3, 0);
+    let length3 = cuju_host_load_state_len(session3);
+    assert_eq!(length3, snapshot.len() as u64);
+    let mut restored3 = vec![0u8; length3 as usize];
+    assert_eq!(
+        unsafe { cuju_host_load_state(session3, restored3.as_mut_ptr(), restored3.len() as u64) },
+        length3
+    );
+    assert_eq!(&restored3, snapshot);
+
+    let mut bad_proto_present = Vec::new();
+    encode_present_payload_into(
+        &mut bad_proto_present,
+        &PresentPayload {
+            header: FrameHeader {
+                protocol_version: PROTOCOL_VERSION + 99,
+                ..valid_header
+            },
+            scene_bytes: &scene_bytes,
+            paint_sink_bytes: &[],
+            platform_commands_bytes: &[],
+            a11y_bytes: &[],
+            effect_commands_bytes: &[],
+        },
+    );
+    assert_eq!(
+        unsafe {
+            cuju_host_present(
+                session3,
+                bad_proto_present.as_ptr(),
+                bad_proto_present.len() as u64,
+            )
+        },
+        CUJU_HOST_ERR
+    );
+    assert_eq!(cuju_host_close(session3), 0);
+    assert!(
+        prev_file.is_file(),
+        ".prev must remain intact when Frame 1 present fails"
+    );
+
+    // Session 4: user fixes the bug -> recovers `"user-precious-state-v1"` from `.prev` and
+    // successfully presents Frame 1, which finally removes `.prev`!
+    let session4 = unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(session4, 0);
+    let length4 = cuju_host_load_state_len(session4);
+    assert_eq!(length4, snapshot.len() as u64);
+    let mut restored4 = vec![0u8; length4 as usize];
+    assert_eq!(
+        unsafe { cuju_host_load_state(session4, restored4.as_mut_ptr(), restored4.len() as u64) },
+        length4
+    );
+    assert_eq!(&restored4, snapshot);
+    assert!(prev_file.is_file());
+
+    let _ = cuju_host_poll_len(session4);
+    assert_eq!(
+        unsafe {
+            cuju_host_present(
+                session4,
+                valid_present.as_ptr(),
+                valid_present.len() as u64,
+            )
+        },
+        0
+    );
+    assert!(
+        !prev_file.exists(),
+        ".prev must be removed once Frame 1 presents cleanly"
+    );
+    assert_eq!(cuju_host_close(session4), 0);
+
+    let _ = fs::remove_file(&state_file);
+    let _ = fs::remove_file(&prev_file);
+    unsafe {
+        env::remove_var("CUJU_HEADLESS");
+        env::remove_var("CUJU_FRAMES");
+        env::remove_var("CUJU_STATE_FILE");
+    }
+}
+
+#[test]
+fn malformed_effect_batch_and_protocol_mismatch_fail_present_and_panic_poisons_session() {
+    let _guard = ENV_LOCK.lock().expect("lock env");
+    unsafe {
+        env::set_var("CUJU_HEADLESS", "1");
+        env::set_var("CUJU_FRAMES", "4");
+        env::remove_var("CUJU_STATE_FILE");
+        env::remove_var("CUJU_SCREENSHOT");
+    }
+
+    // 1. Pre-set `RELOAD_REQUESTED = true` before `cuju_host_open` without `CUJU_STATE_FILE`:
+    //    `cuju_host_open` must reset `RELOAD_REQUESTED` AND leave OS SIGTERM handler uninstalled!
+    trigger_reload_for_test();
+    assert!(is_reload_requested());
+    let config_bytes = encode_host_app_config(&HostAppConfig::default());
+    let handle = unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(handle, 0);
+    assert!(
+        !is_reload_requested(),
+        "cuju_host_open must clear stale RELOAD_REQUESTED flag"
+    );
+    #[cfg(unix)]
+    assert!(
+        !is_sigterm_handler_installed(),
+        "standalone session without CUJU_STATE_FILE must not install SIGTERM-as-reload handler"
+    );
+
+    // 2. Malformed `effect_commands_bytes` must fail `cuju_host_present` and latch fatal error.
+    let _ = cuju_host_poll_len(handle);
+    let scene_bytes = encode_scene(&SceneData::default());
+    let header = FrameHeader {
+        frame_id: 1,
+        next_frame_delay_ms: FRAME_DELAY_NONE,
+        protocol_version: PROTOCOL_VERSION,
+        render_mode: RenderMode::GpuScene.as_u32(),
+        flags: FrameFlags::FULL_REDRAW.bits(),
+        clear_color_rgba8: 0x0000_00FF,
+        ..FrameHeader::default()
+    };
+    let mut bad_effect_present = Vec::new();
+    encode_present_payload_into(
+        &mut bad_effect_present,
+        &PresentPayload {
+            header,
+            scene_bytes: &scene_bytes,
+            paint_sink_bytes: &[],
+            platform_commands_bytes: &[],
+            a11y_bytes: &[],
+            effect_commands_bytes: b"NOT_CJEF_MAGIC",
+        },
+    );
+    assert_eq!(
+        unsafe {
+            cuju_host_present(
+                handle,
+                bad_effect_present.as_ptr(),
+                bad_effect_present.len() as u64,
+            )
+        },
+        CUJU_HOST_ERR
+    );
+    assert_eq!(cuju_host_poll_len(handle), CUJU_HOST_ERR);
+    assert_eq!(cuju_host_close(handle), 0);
+
+    // 3. Panic caught across FFI poisons the session for all calls except `cuju_host_close`.
+    let poison_handle =
+        unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(poison_handle, 0);
+    assert_eq!(simulate_session_panic_for_test(poison_handle), CUJU_HOST_ERR);
+
+    let mut scratch = [0u8; 16];
+    assert_eq!(cuju_host_poll_len(poison_handle), CUJU_HOST_ERR);
+    assert_eq!(
+        unsafe { cuju_host_poll_read(poison_handle, scratch.as_mut_ptr(), scratch.len() as u64) },
+        CUJU_HOST_ERR
+    );
+    assert_eq!(cuju_host_load_state_len(poison_handle), CUJU_HOST_ERR);
+    assert_eq!(
+        unsafe { cuju_host_load_state(poison_handle, scratch.as_mut_ptr(), scratch.len() as u64) },
+        CUJU_HOST_ERR
+    );
+    assert_eq!(
+        unsafe { cuju_host_save_state(poison_handle, scratch.as_ptr(), scratch.len() as u64) },
+        CUJU_HOST_ERR
+    );
+    assert_eq!(
+        unsafe { cuju_host_present(poison_handle, scratch.as_ptr(), scratch.len() as u64) },
+        CUJU_HOST_ERR
+    );
+    assert_eq!(cuju_host_close(poison_handle), 0);
+    assert_eq!(cuju_host_close(poison_handle), CUJU_HOST_ERR);
+
+    // 4. With `CUJU_STATE_FILE` configured, `cuju_host_open` installs the SIGTERM handler.
+    let state_file = temp_path("sigterm_state.bin");
+    unsafe {
+        env::set_var("CUJU_STATE_FILE", &state_file);
+    }
+    let reload_handle =
+        unsafe { cuju_host_open(config_bytes.as_ptr(), config_bytes.len() as u64) };
+    assert_ne!(reload_handle, 0);
+    #[cfg(unix)]
+    assert!(
+        is_sigterm_handler_installed(),
+        "hot-reload session with CUJU_STATE_FILE must install SIGTERM handler"
+    );
+    assert_eq!(cuju_host_close(reload_handle), 0);
+
+    unsafe {
+        env::remove_var("CUJU_HEADLESS");
+        env::remove_var("CUJU_FRAMES");
+        env::remove_var("CUJU_STATE_FILE");
+    }
 }
