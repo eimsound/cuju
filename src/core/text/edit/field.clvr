@@ -94,6 +94,30 @@ fun textEditDeleteForward(state: &mut TextEditState) {
   textEditReplaceRange(state, current, next, empty)
 }
 
+/// Deletes the UTF-8 byte range `[utf8FloorBoundary(selLow - beforeBytes) .. utf8CeilBoundary(selHigh + afterBytes)]`
+/// around the active caret or selection, clamped cleanly to `[0, state.text.len]` and valid UTF-8 boundaries.
+/// Returns true when at least one byte was deleted.
+fun textEditDeleteSurrounding(
+  state: &mut TextEditState,
+  beforeBytes: U32,
+  afterBytes: U32
+): Bool {
+  val totalLength = state.text.len
+  if (totalLength == 0u64) { return false }
+  val selectionLow = utf8FloorBoundary(state.text, textEditSelectionStart(state))
+  val selectionHigh = utf8FloorBoundary(state.text, textEditSelectionEnd(state))
+  val before = beforeBytes.toU64()
+  val after = afterBytes.toU64()
+  val rawStart = if (selectionLow > before) { selectionLow -% before } else { 0u64 }
+  val maxRemaining = totalLength -% selectionHigh
+  val rawEnd = if (after < maxRemaining) { selectionHigh +% after } else { totalLength }
+  val deleteStart = utf8FloorBoundary(state.text, rawStart)
+  val deleteEnd = utf8CeilBoundary(state.text, rawEnd)
+  if (deleteEnd <= deleteStart) { return false }
+  val empty = Bytes()
+  textEditReplaceRange(state, deleteStart, deleteEnd, empty)
+}
+
 fun textEditMoveLeft(state: &mut TextEditState, extendSelection: Bool) {
   val current = utf8ClampBoundary(state.text, state.cursor)
   val anchor = utf8ClampBoundary(state.text, state.anchor)
@@ -610,5 +634,20 @@ fun textEditSmoke(): U32 {
     val _ = textEditPointerDown(shiftState, shiftDrag, 4u64, 1u32, true, true, false, true)
   }
   if (shiftState.anchor != 2u64 || shiftState.cursor != 4u64) { return 51u32 }
+
+  // Byte-accurate UTF-8 surrounding deletion (`ImeDeleteSurrounding`)
+  // "A" (0..1) + "é" (1..3) + "中" (3..6) + "😀" (6..10) + "B" (10..11)
+  var surroundingState = TextEditState(x"41c3a9e4b8adf09f988042", 6u64, 6u64)
+  if (!textEditDeleteSurrounding(surroundingState, 1u32, 2u32)) { return 52u32 }
+  if (
+    surroundingState.text != x"41c3a942" || surroundingState.cursor != 3u64 ||
+      surroundingState.anchor != 3u64 || !isValidUtf8(surroundingState.text)
+  ) {
+    return 53u32
+  }
+  if (!textEditDeleteSurrounding(surroundingState, 999u32, 999u32)) { return 54u32 }
+  if (surroundingState.text.len != 0u64 || surroundingState.cursor != 0u64) { return 60u32 }
+  if (textEditDeleteSurrounding(surroundingState, 0u32, 0u32)) { return 61u32 }
+
   1u32
 }

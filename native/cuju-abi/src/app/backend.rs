@@ -118,6 +118,16 @@ impl DynamicBackend {
         shared_library_path: &Path,
         generations: &mut RuntimeGenerations,
     ) -> Result<Self, AbiError> {
+        #[cfg(unix)]
+        let library = {
+            use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
+            unsafe { UnixLibrary::open(Some(shared_library_path), RTLD_NOW | RTLD_LOCAL) }
+                .map(Library::from)
+        }
+        .map_err(|error| {
+            AbiError::LibraryLoad(format!("{}: {error}", shared_library_path.display()))
+        })?;
+        #[cfg(not(unix))]
         let library = unsafe { Library::new(shared_library_path) }.map_err(|error| {
             AbiError::LibraryLoad(format!("{}: {error}", shared_library_path.display()))
         })?;

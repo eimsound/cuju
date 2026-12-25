@@ -681,6 +681,10 @@ pub(crate) fn parse_args(arguments: &[String], version: &str) -> Result<CliComma
                 let project_directory = PathBuf::from(reader.read_lp_string()?);
                 Ok(CliCommand::Doctor(DoctorArgs { project_directory }))
             }
+            7 => {
+                let project_directory = PathBuf::from(reader.read_lp_string()?);
+                Ok(CliCommand::RefreshCodegen { project_directory })
+            }
             other => Err(format!("invalid Clever CliCommand tag {other}")),
         }
     };

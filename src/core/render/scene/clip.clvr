@@ -235,6 +235,65 @@ fun sceneTransformDescendantClips(
   }
 }
 
+/// Composes an enclosing Viewbox's `(scale, translateX, translateY)` transform onto any physical-space
+/// `LayerCmd`s recorded under clips `[startClipIndex, endClipIndex)` during the Viewbox body pass.
+fun sceneTransformDescendantLayers(
+  scene: &mut GpuScene,
+  startClipIndex: U32,
+  endClipIndex: U32,
+  scale: F32,
+  translateX: F32,
+  translateY: F32
+) {
+  val clipLimit = minU32(endClipIndex, scene.clips.len.truncU32())
+  for (i in 0u64 until scene.layers.len) {
+    val layer = scene.layers[i]
+    if (layer.clip >= startClipIndex && layer.clip < clipLimit) {
+      val clip = scene.clips[layer.clip.toU64()]
+      if ((clip.clipFlags & CLIP_FLAG_OVERLAY) == 0u32) {
+        val contentWidth = bitsToF32(layer.contentBoundsWidth)
+        val contentHeight = bitsToF32(layer.contentBoundsHeight)
+        val hasContentBounds = contentWidth > 0.0f32 && contentHeight > 0.0f32
+        scene.layers[i] = layer.copy(
+          boundsX = f32ToBits(bitsToF32(layer.boundsX) * scale + translateX),
+          boundsY = f32ToBits(bitsToF32(layer.boundsY) * scale + translateY),
+          boundsWidth = f32ToBits(bitsToF32(layer.boundsWidth) * scale),
+          boundsHeight = f32ToBits(bitsToF32(layer.boundsHeight) * scale),
+          radiusTopLeft = f32ToBits(bitsToF32(layer.radiusTopLeft) * scale),
+          radiusTopRight = f32ToBits(bitsToF32(layer.radiusTopRight) * scale),
+          radiusBottomRight = f32ToBits(bitsToF32(layer.radiusBottomRight) * scale),
+          radiusBottomLeft = f32ToBits(bitsToF32(layer.radiusBottomLeft) * scale),
+          contentBoundsX =
+            if (hasContentBounds) {
+          f32ToBits(bitsToF32(layer.contentBoundsX) * scale + translateX)
+        } else {
+          layer.contentBoundsX
+        },
+          contentBoundsY =
+            if (hasContentBounds) {
+          f32ToBits(bitsToF32(layer.contentBoundsY) * scale + translateY)
+        } else {
+          layer.contentBoundsY
+        },
+          contentBoundsWidth =
+            if (hasContentBounds) {
+          f32ToBits(contentWidth * scale)
+        } else {
+          layer.contentBoundsWidth
+        },
+          contentBoundsHeight =
+            if (hasContentBounds) {
+          f32ToBits(contentHeight * scale)
+        } else {
+          layer.contentBoundsHeight
+        },
+          backdropSigma = f32ToBits(bitsToF32(layer.backdropSigma) * scale)
+        )
+      }
+    }
+  }
+}
+
 fun scenePopClip(scene: &mut GpuScene): Bool {
   if (scene.clipStack.len <= 1u64) { return false }
   scene.clipStack.truncate(scene.clipStack.len - 1u64)

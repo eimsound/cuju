@@ -116,6 +116,21 @@ fun utf8ClampBoundary(bytes: &Bytes, position: U64): U64 {
   i
 }
 
+fun utf8FloorBoundary(bytes: &Bytes, position: U64): U64 =
+  utf8ClampBoundary(bytes, position)
+
+fun utf8CeilBoundary(bytes: &Bytes, position: U64): U64 {
+  if (position >= bytes.len) { return bytes.len }
+  var i = position
+  while (i < bytes.len && (bytes[i] & 0xc0u8) == 0x80u8)
+    invariant (position <= i && i <= bytes.len)
+    decreases (bytes.len -% i)
+  {
+    i = i + 1u64
+  }
+  i
+}
+
 fun isValidUtf8(bytes: &Bytes): Bool {
   var i = 0u64
   while (i < bytes.len) decreases (bytes.len - i) {
@@ -172,4 +187,10 @@ law utf8ClampBoundary_bounds(bytes: Bytes, position: U64):
   utf8ClampBoundary(bytes, position) <= bytes.len &&
   utf8ClampBoundary(bytes, position) <= position &&
   isUtf8Boundary(bytes, utf8ClampBoundary(bytes, position))
+  proof by simp
+
+law utf8CeilBoundary_bounds(bytes: Bytes, position: U64):
+  utf8CeilBoundary(bytes, position) <= bytes.len &&
+  (position > bytes.len || position <= utf8CeilBoundary(bytes, position)) &&
+  isUtf8Boundary(bytes, utf8CeilBoundary(bytes, position))
   proof by simp

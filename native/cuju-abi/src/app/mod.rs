@@ -30,6 +30,11 @@ pub use compile::{
 };
 pub use error::AbiError;
 pub use output::StepOutput;
+#[doc(hidden)]
+pub use so_cache::{
+    create_new_private_directory, ensure_private_directory, validate_private_directory,
+    validate_private_directory_for_uid,
+};
 
 /// Safe Rust wrapper around a Clever UI module supporting static linking and `.so` hot-reload.
 pub struct CleverApp {
@@ -243,12 +248,10 @@ impl CleverApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let saved_state = self.inner.snapshot_state_for_reload_locked(&mut guard)?;
+        let new_backend = DynamicBackend::load(new_shared_library_path.as_ref(), &mut guard)?;
         self.inner.unload_backend_locked(&guard);
-        self.inner.load_replacement_locked(
-            new_shared_library_path.as_ref(),
-            &saved_state,
-            &mut guard,
-        )?;
+        self.inner
+            .install_replacement_locked(new_backend, &saved_state, &mut guard)?;
         drop(guard);
         Ok(())
     }

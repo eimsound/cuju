@@ -338,6 +338,7 @@ private fun inputEventSmoke(): U32 {
   regularAdvances.push(260u32)
   regularAdvances.push(550u32)
   encodeInputEvent(inputBuffer, InputEvent.RegularAdvances(regularAdvances))
+  encodeInputEvent(inputBuffer, InputEvent.ImeDeleteSurrounding(3u32, 6u32))
 
   var offset = 0u64
   var inputCount = 0u32
@@ -346,7 +347,7 @@ private fun inputEventSmoke(): U32 {
     offset = decoded.nextOffset
     inputCount = inputCount + 1u32
   }
-  if (inputCount != 23u32 || offset != inputBuffer.len) { return 41u32 }
+  if (inputCount != 24u32 || offset != inputBuffer.len) { return 41u32 }
   1u32
 }
 
@@ -381,7 +382,7 @@ private fun paintOpSmoke(): U32 {
     paintBuffer,
     PaintOp.DrawGlyphSpan(4.0f32, 16.0f32, 1u32, 14.0f32, 0xffff_ffffu32, 0u32, b"hi", advances)
   )
-  encodePaintOp(paintBuffer, PaintOp.DefinePath(7u32, 1u32, bounds, b"M0 0L10 10Z"))
+  encodePaintOp(paintBuffer, PaintOp.DefinePath(7u32, 2u32, bounds, b"M0 0L10 10Z"))
   encodePaintOp(paintBuffer, PaintOp.DrawPath(7u32, bounds, 1u32, 2.0f32, 0x00ff_00ffu32))
   encodePaintOp(paintBuffer, PaintOp.DrawImage(5u32, bounds, bounds, radii, 0xffff_ffffu32, 1u32))
   encodePaintOp(paintBuffer, PaintOp.ReleaseBitmap(5u32))

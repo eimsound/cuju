@@ -73,7 +73,11 @@ impl Ui {
 
   fun repeat(&mut this, count: U32, body: (&mut Ui).(U32) -> Unit) {
     for (i in 0u32 until count) {
+      var ids = this.idStack.share()
+      val _ = idStackPushIndex(ids, i)
+      uiSetIdStack(this, ids)
       body(this, i)
+      uiPopId(this)
     }
   }
 
@@ -269,9 +273,29 @@ impl Ui {
     // to the previous editor (emitImeChange resets the host IME this frame), so never adopt it.
     val inheritsForeignComposition =
       this.st.previousImeActive && this.st.previousFocusedId != nodeId
-    val nowComposing =
-      focused && !inheritsForeignComposition &&
-      (if (this.input.hasImePreedit) { this.input.imePreedit.len > 0u64 } else { wasComposing })
+    val foldedComposing = if (this.input.textEvents.len > 0u64) {
+      var composing = wasComposing
+      for (index in 0u64 until this.input.textEvents.len) {
+        val event = this.input.textEvents[index].share()
+        when (event) {
+          is FrameTextEvent.ImePreedit -> {
+            composing = event.utf8.len > 0u64
+          }
+          is FrameTextEvent.TextInput -> {
+            if (event.utf8.len > 0u64) { composing = false }
+          }
+          else -> {}
+        }
+      }
+      composing
+    } else if (this.input.hasImePreedit) {
+      this.input.imePreedit.len > 0u64
+    } else if (this.input.hasTextInput && this.input.textInput.len > 0u64) {
+      false
+    } else {
+      wasComposing
+    }
+    val nowComposing = focused && !inheritsForeignComposition && foldedComposing
     if (nowComposing != wasComposing) {
       saveBoolById(slotId, nowComposing)
     }
@@ -310,6 +334,21 @@ impl Ui {
       this.st.previousImeActive && this.st.previousFocusedId != nodeId
     val candidateBytes = if (!canCompose || inheritsForeignComposition) {
       Bytes()
+    } else if (this.input.textEvents.len > 0u64) {
+      var folded = previousBytes.share()
+      for (index in 0u64 until this.input.textEvents.len) {
+        val event = this.input.textEvents[index].share()
+        when (event) {
+          is FrameTextEvent.ImePreedit -> {
+            folded = uiCopyBytes(event.utf8)
+          }
+          is FrameTextEvent.TextInput -> {
+            if (event.utf8.len > 0u64) { folded = Bytes() }
+          }
+          else -> {}
+        }
+      }
+      folded
     } else if (this.input.hasImePreedit) {
       uiCopyBytes(this.input.imePreedit)
     } else if (this.input.hasTextInput) {

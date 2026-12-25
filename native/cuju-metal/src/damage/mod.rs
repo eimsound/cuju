@@ -1,11 +1,15 @@
 //! `CAMetalLayer` reusable drawable frame-number tracker and partial damage-rect redraw planner.
 //!
-//! Metal's `CAMetalLayer` cycles through a small pool of reusable drawable textures (typically 2-3)
-//! whose contents persist across presents. By recording which monotonic frame ID each drawable
-//! texture pointer last rendered, [`DrawableDamageTracker`] computes the exact union of damage
-//! rectangles since that drawable was last presented, enabling zero-copy in-place partial redraws
-//! (`MTLLoadActionLoad` + per-rect scissor clear and draw) while falling back cleanly to a full
-//! redraw on resize, clear-color change, unseen drawable, backdrop-blur expansion, or >85% area.
+//! Because `CAMetalLayer.nextDrawable` does NOT guarantee preserved pixel contents across frames
+//! and a deallocated `MTLTexture*` virtual address can be reused for a fresh backing allocation,
+//! `MetalRenderer` defaults to full redraw unless the caller explicitly opts into preserved-
+//! drawable mode. When enabled, [`DrawableDamageTracker`] keys each drawable by a [`DrawableKey`]
+//! combining the texture pointer, its backing-surface ID (such as `IOSurfaceGetID`), and an
+//! invalidation generation incremented on every resize, layer switch, clear-color change, or
+//! explicit reset—preventing stale freed-pointer false hits.
+
+#[cfg(test)]
+mod tests;
 
 use cuju_platform::{DamageRect, LayerComposite, SurfaceSize};
 
@@ -65,7 +69,7 @@ impl PxRect {
 
     /// Smallest integer pixel rectangle covering floating-point `[x, y, width, height]`.
     pub fn cover(bounds: [f32; 4]) -> Self {
-        if bounds[2] <= 0.0 || bounds[3] <= 0.0 {
+        if !bounds.iter().all(|value| value.is_finite()) || bounds[2] <= 0.0 || bounds[3] <= 0.0 {
             return Self::default();
         }
         let left = bounds[0].floor().clamp(-1e7, 1e7) as i32;
@@ -83,16 +87,18 @@ impl PxRect {
         if self.is_empty() || other.is_empty() {
             return Self::default();
         }
-        let left = (self.x as i64).max(other.x as i64);
-        let top = (self.y as i64).max(other.y as i64);
-        let right = (self.x as i64 + self.width as i64).min(other.x as i64 + other.width as i64);
-        let bottom = (self.y as i64 + self.height as i64).min(other.y as i64 + other.height as i64);
+        let left = i64::from(self.x).max(i64::from(other.x));
+        let top = i64::from(self.y).max(i64::from(other.y));
+        let right = (i64::from(self.x) + i64::from(self.width))
+            .min(i64::from(other.x) + i64::from(other.width));
+        let bottom = (i64::from(self.y) + i64::from(self.height))
+            .min(i64::from(other.y) + i64::from(other.height));
         if right > left && bottom > top {
             Self::new(
-                left.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                top.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                (right - left).min(i32::MAX as i64) as i32,
-                (bottom - top).min(i32::MAX as i64) as i32,
+                left.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                top.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                (right - left).min(i64::from(i32::MAX)) as i32,
+                (bottom - top).min(i64::from(i32::MAX)) as i32,
             )
         } else {
             Self::default()
@@ -103,20 +109,22 @@ impl PxRect {
         if self.is_empty() {
             return Self::default();
         }
-        let amount_i64 = amount as i64;
-        let mut left = (self.x as i64 - amount_i64).clamp(i32::MIN as i64, i32::MAX as i64);
-        let mut top = (self.y as i64 - amount_i64).clamp(i32::MIN as i64, i32::MAX as i64);
-        let mut right = (self.x as i64 + self.width as i64 + amount_i64)
-            .clamp(i32::MIN as i64, i32::MAX as i64);
-        let mut bottom = (self.y as i64 + self.height as i64 + amount_i64)
-            .clamp(i32::MIN as i64, i32::MAX as i64);
+        let amount_i64 = i64::from(amount);
+        let mut left = (i64::from(self.x) - amount_i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        let mut top = (i64::from(self.y) - amount_i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        let mut right = (i64::from(self.x) + i64::from(self.width) + amount_i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        let mut bottom = (i64::from(self.y) + i64::from(self.height) + amount_i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
 
         const HALF_MAX: i64 = (i32::MAX / 2) as i64;
-        if right - left > i32::MAX as i64 {
+        if right - left > i64::from(i32::MAX) {
             left = left.max(-HALF_MAX);
             right = right.min(HALF_MAX);
         }
-        if bottom - top > i32::MAX as i64 {
+        if bottom - top > i64::from(i32::MAX) {
             top = top.max(-HALF_MAX);
             bottom = bottom.min(HALF_MAX);
         }
@@ -145,6 +153,28 @@ impl PxRect {
             width: clamped.width.max(0) as usize,
             height: clamped.height.max(0) as usize,
         })
+    }
+}
+
+/// Drawable texture identity pairing a raw `MTLTexture*` address with a non-zero backing-surface
+/// token (such as `IOSurfaceGetID([texture iosurface])`) to prevent raw freed-pointer ABA hits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DrawableKey {
+    pub texture_pointer: usize,
+    pub backing_id: u64,
+}
+
+impl DrawableKey {
+    pub const fn new(texture_pointer: usize, backing_id: u64) -> Self {
+        Self {
+            texture_pointer,
+            backing_id,
+        }
+    }
+
+    /// Returns `true` only when both the texture pointer and backing-surface identity are non-zero.
+    pub const fn is_valid(self) -> bool {
+        self.texture_pointer != 0 && self.backing_id != 0
     }
 }
 
@@ -187,7 +217,7 @@ impl Default for DamageHistory {
 }
 
 impl DamageHistory {
-    /// Clears all frame history (e.g. on surface resize or explicit reset).
+    /// Clears all frame history (e.g. on surface resize, layer switch, or explicit reset).
     pub fn reset(&mut self) {
         self.last_clear_rgba = None;
         for entry in &mut self.entries {
@@ -276,15 +306,10 @@ impl DamageHistory {
             return DamagePlan::Partial;
         }
 
-        // Expand damage rects that touch any layer-0 backdrop blur so the blur's sampling reach
-        // stays consistent with a full-frame render.
         expand_for_backdrop_blurs(out_rects, layer0_composites, viewport);
-
-        // Merge overlapping/touching rectangles and cap at MAX_DAMAGE_RECTS.
         merge_rects(out_rects, viewport);
 
-        // Fall back to full redraw if merged area exceeds 85% of the viewport.
-        let viewport_area = (size.width as u64).saturating_mul(size.height as u64);
+        let viewport_area = u64::from(size.width).saturating_mul(u64::from(size.height));
         let damaged_area: u64 = out_rects
             .iter()
             .map(|rectangle| {
@@ -305,16 +330,22 @@ impl DamageHistory {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DrawableSlot {
-    texture_key: usize,
+    key: DrawableKey,
+    generation: u64,
     frame_id: u64,
+    last_used_sequence: u64,
 }
 
-/// Tracks reusable `CAMetalLayer` drawable texture pointers alongside a [`DamageHistory`] ring
-/// buffer to plan zero-copy partial redraws across triple-buffered Metal drawables.
+/// Tracks reusable `CAMetalLayer` drawable identities alongside a [`DamageHistory`] ring buffer
+/// to plan partial redraws when preserved-drawable mode is explicitly enabled.
 #[derive(Default)]
 pub struct DrawableDamageTracker {
     history: DamageHistory,
+    layer_identity: usize,
+    generation: u64,
+    tracked_size: SurfaceSize,
     drawables: Vec<DrawableSlot>,
+    use_sequence: u64,
 }
 
 impl DrawableDamageTracker {
@@ -322,10 +353,30 @@ impl DrawableDamageTracker {
         Self::default()
     }
 
-    /// Resets both damage history and remembered drawable texture frame IDs.
+    /// Resets damage history, clears all remembered drawable identities, and increments the
+    /// invalidation epoch so no prior drawable slot can match again.
     pub fn reset(&mut self) {
         self.history.reset();
         self.drawables.clear();
+        self.tracked_size = SurfaceSize {
+            width: 0,
+            height: 0,
+        };
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Associates this tracker with a `CAMetalLayer` identity (e.g. its raw pointer). If the layer
+    /// changed since the previous call, invalidates all history and remembered drawable slots.
+    pub fn set_layer_identity(&mut self, layer_identity: usize) {
+        if self.layer_identity != layer_identity {
+            self.layer_identity = layer_identity;
+            self.reset();
+        }
+    }
+
+    /// Returns the current invalidation generation counter.
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns the number of currently tracked drawable textures.
@@ -333,77 +384,90 @@ impl DrawableDamageTracker {
         self.drawables.len()
     }
 
-    /// Returns the last-rendered frame ID remembered for `texture_key` (`0` if unseen).
-    pub fn drawable_frame_id(&self, texture_key: usize) -> u64 {
+    /// Returns the last-rendered frame ID remembered for `key` in the current generation (`0` if
+    /// unseen, invalid, or if the pointer's backing surface changed).
+    pub fn drawable_frame_id(&self, key: DrawableKey) -> u64 {
+        if !key.is_valid() {
+            return 0;
+        }
         self.drawables
             .iter()
-            .find(|slot| slot.texture_key == texture_key)
+            .find(|slot| slot.key == key && slot.generation == self.generation)
             .map_or(0, |slot| slot.frame_id)
     }
 
     /// Records the incoming frame's damage list and returns its new monotonic `frame_id`.
-    /// When the surface size or clear color changed, clears remembered drawable frame IDs.
+    /// When the surface size or clear color changed, invalidates all remembered drawables.
     pub fn begin_frame(
         &mut self,
         size: SurfaceSize,
         clear_rgba: [f32; 4],
         damage_rects: &[DamageRect],
     ) -> u64 {
-        let (frame_id, invalidated) = self.history.record_frame(size, clear_rgba, damage_rects);
-        if invalidated {
+        let size_changed = self.tracked_size != size;
+        let (frame_id, history_invalidated) =
+            self.history.record_frame(size, clear_rgba, damage_rects);
+        if size_changed || history_invalidated {
             self.drawables.clear();
+            self.generation = self.generation.wrapping_add(1);
+            self.tracked_size = size;
         }
         frame_id
     }
 
-    /// Plans a full or partial redraw for `texture_key` (typically `drawable.texture as usize`).
+    /// Plans a full or partial redraw for `key`.
     ///
-    /// When returning [`DamagePlan::Partial`], `out_rects` contains up to [`MAX_DAMAGE_RECTS`]
-    /// disjoint physical-pixel rectangles clamped to `size`.
+    /// Always returns [`DamagePlan::Full`] if `key` lacks a valid backing-surface ID, if the
+    /// surface size does not match the last recorded frame, or if `key.texture_pointer` was
+    /// previously bound to a different `backing_id` (preventing raw freed-pointer reuse hits).
     pub fn plan_for_drawable(
         &self,
-        texture_key: usize,
+        key: DrawableKey,
         size: SurfaceSize,
         layer0_composites: &[LayerComposite],
         out_rects: &mut Vec<PxRect>,
     ) -> DamagePlan {
-        if texture_key == 0 {
+        if !key.is_valid() || self.tracked_size != size {
             out_rects.clear();
             return DamagePlan::Full;
         }
-        let last_frame = self.drawable_frame_id(texture_key);
+        let last_frame = self.drawable_frame_id(key);
         self.history
             .plan_for_target(last_frame, size, layer0_composites, out_rects)
     }
 
-    /// Records that `texture_key` now holds the rendered contents of `frame_id`.
-    pub fn mark_drawable_rendered(&mut self, texture_key: usize, frame_id: u64) {
-        if texture_key == 0 {
+    /// Records that `key` now holds the rendered contents of `frame_id`.
+    ///
+    /// Overwrites any existing slot with the same `texture_pointer` so a reused virtual address
+    /// immediately supersedes any stale `backing_id` record.
+    pub fn mark_drawable_rendered(&mut self, key: DrawableKey, frame_id: u64) {
+        if !key.is_valid() {
             return;
         }
-        if let Some(slot) = self
+        self.use_sequence = self.use_sequence.wrapping_add(1);
+        let new_slot = DrawableSlot {
+            key,
+            generation: self.generation,
+            frame_id,
+            last_used_sequence: self.use_sequence,
+        };
+        if let Some(existing) = self
             .drawables
             .iter_mut()
-            .find(|slot| slot.texture_key == texture_key)
+            .find(|slot| slot.key.texture_pointer == key.texture_pointer)
         {
-            slot.frame_id = frame_id;
+            *existing = new_slot;
             return;
         }
-        if self.drawables.len() >= MAX_TRACKED_DRAWABLES {
-            // Evict the oldest tracked drawable slot.
-            if let Some((oldest_index, _)) = self
-                .drawables
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.frame_id)
-            {
-                self.drawables.swap_remove(oldest_index);
-            }
+        if self.drawables.len() < MAX_TRACKED_DRAWABLES {
+            self.drawables.push(new_slot);
+        } else if let Some(oldest) = self
+            .drawables
+            .iter_mut()
+            .min_by_key(|slot| slot.last_used_sequence)
+        {
+            *oldest = new_slot;
         }
-        self.drawables.push(DrawableSlot {
-            texture_key,
-            frame_id,
-        });
     }
 
     /// Converts physical-pixel damage rects into clamped Metal scissor rectangles.
@@ -419,18 +483,18 @@ fn clamp_damage_rect(rectangle: DamageRect, viewport: PxRect) -> PxRect {
     if rectangle.width == 0 || rectangle.height == 0 || viewport.is_empty() {
         return PxRect::default();
     }
-    let left = (rectangle.x as i64).max(viewport.x as i64);
-    let top = (rectangle.y as i64).max(viewport.y as i64);
-    let right = (rectangle.x as i64 + rectangle.width as i64)
-        .min(viewport.x as i64 + viewport.width as i64);
-    let bottom = (rectangle.y as i64 + rectangle.height as i64)
-        .min(viewport.y as i64 + viewport.height as i64);
+    let left = i64::from(rectangle.x).max(i64::from(viewport.x));
+    let top = i64::from(rectangle.y).max(i64::from(viewport.y));
+    let right = (i64::from(rectangle.x) + i64::from(rectangle.width))
+        .min(i64::from(viewport.x) + i64::from(viewport.width));
+    let bottom = (i64::from(rectangle.y) + i64::from(rectangle.height))
+        .min(i64::from(viewport.y) + i64::from(viewport.height));
     if right > left && bottom > top {
         PxRect::new(
-            left.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            top.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            (right - left).min(i32::MAX as i64) as i32,
-            (bottom - top).min(i32::MAX as i64) as i32,
+            left.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            top.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (right - left).min(i64::from(i32::MAX)) as i32,
+            (bottom - top).min(i64::from(i32::MAX)) as i32,
         )
     } else {
         PxRect::default()
@@ -469,15 +533,15 @@ fn expand_for_backdrop_blurs(
 
             let mut touches = false;
             let mut already_covers = false;
-            let blur_right = blur_reach.x as i64 + blur_reach.width as i64;
-            let blur_bottom = blur_reach.y as i64 + blur_reach.height as i64;
+            let blur_right = i64::from(blur_reach.x) + i64::from(blur_reach.width);
+            let blur_bottom = i64::from(blur_reach.y) + i64::from(blur_reach.height);
             for rectangle in rects.iter() {
                 if !rectangle.intersect(blur_reach).is_empty() {
                     touches = true;
-                    if (rectangle.x as i64) <= (blur_reach.x as i64)
-                        && (rectangle.y as i64) <= (blur_reach.y as i64)
-                        && (rectangle.x as i64 + rectangle.width as i64) >= blur_right
-                        && (rectangle.y as i64 + rectangle.height as i64) >= blur_bottom
+                    if i64::from(rectangle.x) <= i64::from(blur_reach.x)
+                        && i64::from(rectangle.y) <= i64::from(blur_reach.y)
+                        && i64::from(rectangle.x) + i64::from(rectangle.width) >= blur_right
+                        && i64::from(rectangle.y) + i64::from(rectangle.height) >= blur_bottom
                     {
                         already_covers = true;
                     }
@@ -493,33 +557,33 @@ fn expand_for_backdrop_blurs(
 }
 
 fn rects_overlap_or_touch(first: PxRect, second: PxRect) -> bool {
-    (first.x as i64) <= (second.x as i64 + second.width as i64)
-        && (second.x as i64) <= (first.x as i64 + first.width as i64)
-        && (first.y as i64) <= (second.y as i64 + second.height as i64)
-        && (second.y as i64) <= (first.y as i64 + first.height as i64)
+    i64::from(first.x) <= i64::from(second.x) + i64::from(second.width)
+        && i64::from(second.x) <= i64::from(first.x) + i64::from(first.width)
+        && i64::from(first.y) <= i64::from(second.y) + i64::from(second.height)
+        && i64::from(second.y) <= i64::from(first.y) + i64::from(first.height)
 }
 
 fn rect_union(first: PxRect, second: PxRect) -> PxRect {
-    let mut left = (first.x as i64).min(second.x as i64);
-    let mut top = (first.y as i64).min(second.y as i64);
-    let mut right =
-        (first.x as i64 + first.width as i64).max(second.x as i64 + second.width as i64);
-    let mut bottom =
-        (first.y as i64 + first.height as i64).max(second.y as i64 + second.height as i64);
+    let mut left = i64::from(first.x).min(i64::from(second.x));
+    let mut top = i64::from(first.y).min(i64::from(second.y));
+    let mut right = (i64::from(first.x) + i64::from(first.width))
+        .max(i64::from(second.x) + i64::from(second.width));
+    let mut bottom = (i64::from(first.y) + i64::from(first.height))
+        .max(i64::from(second.y) + i64::from(second.height));
     const HALF_MAX: i64 = (i32::MAX / 2) as i64;
-    if right - left > i32::MAX as i64 {
+    if right - left > i64::from(i32::MAX) {
         left = left.max(-HALF_MAX);
         right = right.min(HALF_MAX);
     }
-    if bottom - top > i32::MAX as i64 {
+    if bottom - top > i64::from(i32::MAX) {
         top = top.max(-HALF_MAX);
         bottom = bottom.min(HALF_MAX);
     }
     PxRect::new(
-        left.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        top.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        (right - left).clamp(0, i32::MAX as i64) as i32,
-        (bottom - top).clamp(0, i32::MAX as i64) as i32,
+        left.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        top.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        (right - left).clamp(0, i64::from(i32::MAX)) as i32,
+        (bottom - top).clamp(0, i64::from(i32::MAX)) as i32,
     )
 }
 
@@ -569,215 +633,5 @@ fn merge_rects(rects: &mut Vec<PxRect>, viewport: PxRect) {
         rects[first_index] = rect_union(rects[first_index], rects[second_index]);
         rects.swap_remove(second_index);
         merge_overlapping_only(rects);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn triple_buffered_drawable_tracker_merges_per_drawable_damage() {
-        let size = SurfaceSize {
-            width: 400,
-            height: 300,
-        };
-        let clear = [0.1, 0.1, 0.12, 1.0];
-        let mut tracker = DrawableDamageTracker::new();
-        let mut rectangles = Vec::new();
-
-        let texture_a: usize = 0x1000;
-        let texture_b: usize = 0x2000;
-        let texture_c: usize = 0x3000;
-
-        // Frame 1 on texture_a: unseen drawable -> Full
-        let frame_1 = tracker.begin_frame(size, clear, &[]);
-        assert_eq!(
-            tracker.plan_for_drawable(texture_a, size, &[], &mut rectangles),
-            DamagePlan::Full
-        );
-        tracker.mark_drawable_rendered(texture_a, frame_1);
-
-        // Frame 2 on texture_b: unseen drawable -> Full even though damage is partial
-        let frame_2 = tracker.begin_frame(
-            size,
-            clear,
-            &[DamageRect {
-                x: 10,
-                y: 10,
-                width: 30,
-                height: 20,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(texture_b, size, &[], &mut rectangles),
-            DamagePlan::Full
-        );
-        tracker.mark_drawable_rendered(texture_b, frame_2);
-
-        // Frame 3 on texture_a (which still holds frame_1): must merge frame_2 + frame_3!
-        let frame_3 = tracker.begin_frame(
-            size,
-            clear,
-            &[DamageRect {
-                x: 200,
-                y: 150,
-                width: 40,
-                height: 30,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(texture_a, size, &[], &mut rectangles),
-            DamagePlan::Partial
-        );
-        assert_eq!(rectangles.len(), 2);
-        let scissors = DrawableDamageTracker::to_mtl_scissors(&rectangles, size);
-        assert_eq!(scissors.len(), 2);
-        tracker.mark_drawable_rendered(texture_a, frame_3);
-
-        // Frame 4 on texture_c: unseen -> Full
-        let frame_4 = tracker.begin_frame(
-            size,
-            clear,
-            &[DamageRect {
-                x: 12,
-                y: 12,
-                width: 10,
-                height: 10,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(texture_c, size, &[], &mut rectangles),
-            DamagePlan::Full
-        );
-        tracker.mark_drawable_rendered(texture_c, frame_4);
-
-        // Clear color change invalidates all drawables
-        let _frame_5 = tracker.begin_frame(
-            size,
-            [0.2, 0.2, 0.2, 1.0],
-            &[DamageRect {
-                x: 0,
-                y: 0,
-                width: 10,
-                height: 10,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(texture_a, size, &[], &mut rectangles),
-            DamagePlan::Full
-        );
-        assert_eq!(tracker.tracked_drawable_count(), 0);
-    }
-
-    #[test]
-    fn backdrop_blur_overlap_expands_damage_and_caps_at_16_rects() {
-        let size = SurfaceSize {
-            width: 800,
-            height: 600,
-        };
-        let clear = [0.0, 0.0, 0.0, 1.0];
-        let mut tracker = DrawableDamageTracker::new();
-        let mut rectangles = Vec::new();
-        let texture: usize = 0x4200;
-
-        let frame_1 = tracker.begin_frame(size, clear, &[]);
-        tracker.mark_drawable_rendered(texture, frame_1);
-
-        // Damage overlapping a backdrop blur composite expands to cover blur reach
-        let blur_composite = LayerComposite {
-            layer: 0,
-            bounds: [100.0, 100.0, 80.0, 60.0],
-            backdrop_sigma: 6.0,
-            flags: LayerComposite::BACKDROP_FLAG,
-            ..LayerComposite::default()
-        };
-        let frame_2 = tracker.begin_frame(
-            size,
-            clear,
-            &[DamageRect {
-                x: 110,
-                y: 110,
-                width: 10,
-                height: 10,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(texture, size, &[blur_composite], &mut rectangles),
-            DamagePlan::Partial
-        );
-        assert_eq!(rectangles.len(), 1);
-        assert!(rectangles[0].x <= 80 && rectangles[0].width >= 120);
-        tracker.mark_drawable_rendered(texture, frame_2);
-
-        // 24 disjoint small damage rects must merge down to <= MAX_DAMAGE_RECTS (16)
-        let many: Vec<DamageRect> = (0..24)
-            .map(|index| DamageRect {
-                x: (index % 6) * 100,
-                y: (index / 6) * 100,
-                width: 10,
-                height: 10,
-            })
-            .collect();
-        let frame_3 = tracker.begin_frame(size, clear, &many);
-        assert_eq!(
-            tracker.plan_for_drawable(texture, size, &[], &mut rectangles),
-            DamagePlan::Partial
-        );
-        assert!(rectangles.len() <= MAX_DAMAGE_RECTS);
-        tracker.mark_drawable_rendered(texture, frame_3);
-
-        // Damage > 85% falls back to Full
-        let _frame_4 = tracker.begin_frame(
-            size,
-            clear,
-            &[DamageRect {
-                x: 0,
-                y: 0,
-                width: 780,
-                height: 580,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(texture, size, &[], &mut rectangles),
-            DamagePlan::Full
-        );
-    }
-
-    #[test]
-    fn extreme_damage_rects_do_not_overflow_and_eviction_bounds_drawables() {
-        let size = SurfaceSize {
-            width: 100,
-            height: 70,
-        };
-        let clear = [0.0, 0.0, 0.0, 1.0];
-        let mut tracker = DrawableDamageTracker::new();
-        let mut rectangles = Vec::new();
-
-        let frame_1 = tracker.begin_frame(size, clear, &[]);
-        tracker.mark_drawable_rendered(0x100, frame_1);
-
-        let _frame_2 = tracker.begin_frame(
-            size,
-            clear,
-            &[DamageRect {
-                x: -10,
-                y: -10,
-                width: u32::MAX,
-                height: u32::MAX,
-            }],
-        );
-        assert_eq!(
-            tracker.plan_for_drawable(0x100, size, &[], &mut rectangles),
-            DamagePlan::Full
-        );
-
-        // Tracking more than 8 drawables evicts oldest slots cleanly.
-        for index in 1usize..=12 {
-            let frame_id = tracker.begin_frame(size, clear, &[]);
-            tracker.mark_drawable_rendered(index * 0x100, frame_id);
-        }
-        assert!(tracker.tracked_drawable_count() <= MAX_TRACKED_DRAWABLES);
-        assert_eq!(tracker.drawable_frame_id(0), 0);
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "cuju-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Build script translates Fuju-derived `shaders/wgsl/cuju.wgsl` and `storage.wgsl` (Apache-2.0)
+# to Metal Shading Language, and blur/target-pool helpers port functions from Fuju (Apache-2.0).
+# Cuju's own code in this crate is MIT; see THIRD-PARTY-NOTICES.md, sections 1.1 and 1.5.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+cuju-platform.workspace = true
+bytemuck.workspace = true
+
+[build-dependencies]
+# Note: naga must NEVER appear in [dependencies]; build-time WGSL -> MSL only.
+naga = { workspace = true, features = ["wgsl-in", "msl-out"] }

@@ -9,8 +9,6 @@ import self.core.ui.*
 
 // The `selectionArea` container: cross-paragraph drag, keyboard and copy handling.
 
-const NODE_FLAG_SELECTION_AREA: U32 = 1024u32
-
 private fun selIsPointerOverInteractiveChild(arena: &UiArena, pointerX: F32, pointerY: F32): Bool {
   val hitIndex = arenaHitTestInteractive(arena, pointerX, pointerY)
   if (hitIndex == NODE_NONE || hitIndex.toU64() >= arena.nodes.len) { return false }

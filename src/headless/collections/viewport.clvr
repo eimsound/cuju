@@ -51,7 +51,7 @@ fun collectionTakesWheel(
   viewport: CollectionViewport,
   disabled: Bool
 ): Bool =
-  !disabled && ui.input.hasScroll && !ui.st.scrollConsumed &&
+  !disabled && ui.input.hasScroll && !ui.scrollConsumed() &&
   rectContains(
     ui.previousVisibleRect(viewport.nodeId) ?: viewport.bounds,
     ui.input.scrollX,
@@ -147,15 +147,15 @@ internal fun collectionPointer(
   scrollbar: &InteractiveScrollBarStep,
   disabled: Bool
 ): CollectionPointer {
-  val overlayBlocked = ui.st.openPopupId != 0u64 && ui.st.overlayDepth == 0u32
-  val overScrollbar = ui.st.hoveredId == scrollbar.barNodeId || scrollbar.isDragging
+  val overlayBlocked = ui.isBlockedByOpenPopup()
+  val overScrollbar = ui.hoveredId() == scrollbar.barNodeId || scrollbar.isDragging
   val pressed =
-    !disabled && !overlayBlocked && !scrollbar.isDragging && !ui.st.pointerConsumed &&
+    !disabled && !overlayBlocked && !scrollbar.isDragging && !ui.pointerConsumed() &&
     ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary
   CollectionPointer(
     hovering =
       !disabled && !overlayBlocked && !overScrollbar && !ui.input.pointerLeave &&
-      !ui.input.pointerCancel && rectContains(viewport.bounds, ui.st.pointerX, ui.st.pointerY),
+      !ui.input.pointerCancel && rectContains(viewport.bounds, ui.pointerX(), ui.pointerY()),
     pressedInside =
       pressed && rectContains(viewport.bounds, ui.input.pointerX, ui.input.pointerY),
     modifiers = ui.input.pointerModifiers,

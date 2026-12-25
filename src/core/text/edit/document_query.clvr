@@ -161,6 +161,16 @@ fun textDocClampOffset(document: &TextDocument, offset: U64): U64 {
   textDocLineStart(document, position.line) +% safeColumn
 }
 
+fun textDocFloorOffset(document: &TextDocument, offset: U64): U64 =
+  textDocClampOffset(document, offset)
+
+fun textDocCeilOffset(document: &TextDocument, offset: U64): U64 {
+  val position = textDocPosOf(document, offset)
+  val lineBytes = textDocGetLineBytes(document, position.line)
+  val safeColumn = utf8CeilBoundary(lineBytes, position.column)
+  textDocLineStart(document, position.line) +% safeColumn
+}
+
 fun textDocPrevChar(document: &TextDocument, offset: U64): U64 {
   if (offset == 0u64) { return 0u64 }
   val position = textDocPosOf(document, offset)

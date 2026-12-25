@@ -3,24 +3,16 @@ name = "cuju-ios"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-# Not the workspace's "MIT": its build script translates the Fuju-derived
-# `shaders/wgsl/cuju.wgsl` and `storage.wgsl` (Apache-2.0) to Metal (embedded as source and,
-# when built on macOS with the Metal toolchain, a precompiled library), and its blur and
-# path-packing helpers port functions from Fuju (Apache-2.0). Cuju's own code in this crate
-# stays MIT; see THIRD-PARTY-NOTICES.md, sections 1.1 and 1.5.
-license = "MIT AND Apache-2.0"
+# Fuju-derived WGSL/MSL shaders, blur, and target-pool helpers live in `cuju-metal`
+# (`MIT AND Apache-2.0`); this iOS shell crate itself is offered under the workspace MIT license.
+license.workspace = true
 publish.workspace = true
-build = "build.rs"
 
 [dependencies]
+cuju-metal.workspace = true
 cuju-platform.workspace = true
-bytemuck.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 accesskit.workspace = true
 resvg.workspace = true
 tiny-skia.workspace = true
-
-[build-dependencies]
-# Note: naga is strictly build-time only (WGSL -> MSL). Never add naga to [dependencies].
-naga = { workspace = true, features = ["wgsl-in", "msl-out"] }

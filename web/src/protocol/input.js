@@ -1,4 +1,4 @@
-// Host-to-core `InputEvent` stream codec (op 1..=22).
+// Host-to-core `InputEvent` stream codec (op 1..=24).
 
 import {
   OP_INPUT_POINTER_MOVE,
@@ -24,6 +24,7 @@ import {
   OP_INPUT_FONT_METRICS,
   OP_INPUT_BOLD_ADVANCES,
   OP_INPUT_REGULAR_ADVANCES,
+  OP_INPUT_IME_DELETE_SURROUNDING,
   POINTER_BTN_PRIMARY,
 } from './constants.js';
 import { CodecError, asUint8Array, ByteWriter, StreamReader } from './bytes.js';
@@ -131,6 +132,12 @@ function encodeTextEvent(writer, event) {
         payload.writeUint32(event.cursorStart ?? 0);
         payload.writeUint32(event.cursorEnd ?? 0);
         payload.writeString(event.text ?? '');
+      });
+      return true;
+    case 'ImeDeleteSurrounding':
+      writer.writeRecord(OP_INPUT_IME_DELETE_SURROUNDING, 0, (payload) => {
+        payload.writeUint32((event.beforeBytes ?? 0) >>> 0);
+        payload.writeUint32((event.afterBytes ?? 0) >>> 0);
       });
       return true;
     case 'ClipboardData':
@@ -340,6 +347,13 @@ function decodeTextEvent(opcode, payload) {
       payload.expectEmpty(STREAM, opcode);
       return { type: 'ImePreedit', cursorStart, cursorEnd, text };
     }
+    case OP_INPUT_IME_DELETE_SURROUNDING:
+      payload.expectLength(STREAM, opcode, 8);
+      return {
+        type: 'ImeDeleteSurrounding',
+        beforeBytes: payload.readUint32(),
+        afterBytes: payload.readUint32(),
+      };
     case OP_INPUT_CLIPBOARD_DATA: {
       const text = payload.readString(STREAM, opcode);
       payload.expectEmpty(STREAM, opcode);

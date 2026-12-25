@@ -65,7 +65,11 @@ impl Ui {
     payload: &Bytes,
     body: once(&mut Ui).() -> Unit
   ) {
-    withTemporarySlot(slotId, SlotKind.DesignToken, payload, body)
+    val scopedHash = widgetIdMixBytes(widgetIdMixU64(DESIGN_SYSTEM_SLOT_SEED, slotId), payload)
+    val savedSlot = saveSlotSnapshot(slotId)
+    putSlot(slotId, SlotKind.DesignToken, payload)
+    withScopedEnvironmentEpoch(scopedHash, body)
+    restoreSlotSnapshot(slotId, savedSlot)
   }
 
   /// Pure read of the monotonic version counter for `namespaceTag` (`1` when not yet written).
@@ -142,29 +146,50 @@ impl Ui {
     payload: &Bytes,
     body: once(&mut Ui).() -> Unit
   ) {
-    val slotId = designSlotId(namespaceTag, slotKey)
-    val versionSlot = designNamespaceVersionSlotId(namespaceTag)
-    val previousVersion = dsReadVersion(this, versionSlot)
+    dsWithDesignTokenBytesMixed(this, namespaceTag, slotKey, payload, 0u64, body)
+  }
+}
 
-    val scopedHash = widgetIdMixBytes(widgetIdMixU64(slotId, previousVersion.toU64()), payload)
-    val rawScopedVersion = scopedHash.truncU32()
-    val scopedVersion = if (rawScopedVersion == 0u32 || rawScopedVersion == previousVersion) {
-      dsNextVersionU32(previousVersion)
-    } else {
-      rawScopedVersion
-    }
-    dsWriteVersion(this, versionSlot, scopedVersion)
-    val savedSlot = saveSlotSnapshot(slotId)
-    putSlot(slotId, SlotKind.DesignToken, payload)
-    withScopedEnvironmentEpoch(scopedHash, body)
-    restoreSlotSnapshot(slotId, savedSlot)
+internal fun dsWithDesignTokenBytesMixed(
+  ui: &mut Ui,
+  namespaceTag: &String,
+  slotKey: &String,
+  payload: &Bytes,
+  extraEpochMix: U64,
+  body: once(&mut Ui).() -> Unit
+) {
+  val slotId = designSlotId(namespaceTag, slotKey)
+  val versionSlot = designNamespaceVersionSlotId(namespaceTag)
+  val savedVersionSlot = ui.saveSlotSnapshot(versionSlot)
+  val previousVersion = dsReadVersion(ui, versionSlot)
 
-    // Only restore versionSlot if body did not perform a persistent mutation
-    val afterVersion = dsReadVersion(this, versionSlot)
-    if (afterVersion == scopedVersion) {
-      dsWriteVersion(this, versionSlot, previousVersion)
-    } else if (afterVersion == previousVersion) {
-      dsWriteVersion(this, versionSlot, dsNextVersionU32(previousVersion))
+  val baseHash = widgetIdMixBytes(widgetIdMixU64(slotId, previousVersion.toU64()), payload)
+  val scopedHash =
+    if (extraEpochMix == 0u64) { baseHash } else { widgetIdMixU64(baseHash, extraEpochMix) }
+  val rawScopedVersion = scopedHash.truncU32()
+  val scopedVersion = if (rawScopedVersion == 0u32 || rawScopedVersion == previousVersion) {
+    dsNextVersionU32(previousVersion)
+  } else {
+    rawScopedVersion
+  }
+  dsWriteVersion(ui, versionSlot, scopedVersion)
+  val savedSlot = ui.saveSlotSnapshot(slotId)
+  ui.putSlot(slotId, SlotKind.DesignToken, payload)
+  ui.withScopedEnvironmentEpoch(scopedHash, body)
+  ui.restoreSlotSnapshot(slotId, savedSlot)
+
+  // Restore versionSlot snapshot (avoiding permanent slot leaks when previously absent)
+  // unless `body` performed a persistent token mutation, in which case advance monotonically.
+  val afterVersion = dsReadVersion(ui, versionSlot)
+  if (afterVersion == scopedVersion) {
+    ui.restoreSlotSnapshot(versionSlot, savedVersionSlot)
+  } else {
+    val delta = afterVersion -% scopedVersion
+    val step = if (delta == 0u32) { 1u32 } else { delta }
+    var monotonicNext = previousVersion +% step
+    if (monotonicNext == 0u32 || monotonicNext == previousVersion) {
+      monotonicNext = dsNextVersionU32(previousVersion)
     }
+    dsWriteVersion(ui, versionSlot, monotonicNext)
   }
 }

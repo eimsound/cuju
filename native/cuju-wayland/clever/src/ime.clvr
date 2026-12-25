@@ -1,7 +1,5 @@
 package cuju.wayland.clever
 
-const IME_MAX_DELETE_TAPS: U32 = 64u32
-
 private fun u32Min(first: U32, second: U32): U32 = if (first < second) { first } else { second }
 
 private fun u32Max(first: U32, second: U32): U32 = if (first > second) { first } else { second }
@@ -18,6 +16,9 @@ fun ime_cursor_rect(input: ImeCursorRectInput): ImeCursorRectOut {
 }
 
 // Plans the exact WaylandTextInput.on_done event emission sequence and cursor clamping.
+// When `serialMatches == 0` (`zwp_text_input_v3.done(serial)` != client commit count), stale
+// `delete_surrounding_text` and `commit_string` from a previous epoch are ignored while current
+// `preedit_string` updates (or clears) cleanly.
 fun ime_plan_done(input: ImeDoneInput): ImeDonePlan {
   if (input.hasWindow == 0u32 || input.imeActive == 0u32) {
     return ImeDonePlan(
@@ -34,26 +35,32 @@ fun ime_plan_done(input: ImeDoneInput): ImeDonePlan {
     )
   }
 
+  val applyCommitEpoch = input.serialMatches != 0u32
+  val effectiveDeleteBefore = if (applyCommitEpoch) { input.deleteBefore } else { 0u32 }
+  val effectiveDeleteAfter = if (applyCommitEpoch) { input.deleteAfter } else { 0u32 }
+  val effectiveHasCommit = applyCommitEpoch && input.hasCommit != 0u32
+
   var currentHadPreedit = if (input.hadPreedit != 0u32) { 1u32 } else { 0u32 }
   var clearBeforeDelete = 0u32
-  var backspaceCount = 0u32
-  var deleteCount = 0u32
+  var deleteBeforeBytes = 0u32
+  var deleteAfterBytes = 0u32
+  var preeditCleared = 0u32
 
-  if (input.deleteBefore > 0u32 || input.deleteAfter > 0u32) {
+  if (effectiveDeleteBefore > 0u32 || effectiveDeleteAfter > 0u32) {
     if (currentHadPreedit != 0u32) {
       clearBeforeDelete = 1u32
       currentHadPreedit = 0u32
+      preeditCleared = 1u32
     }
-    backspaceCount = u32Min(input.deleteBefore, IME_MAX_DELETE_TAPS)
-    deleteCount = u32Min(input.deleteAfter, IME_MAX_DELETE_TAPS)
+    deleteBeforeBytes = effectiveDeleteBefore
+    deleteAfterBytes = effectiveDeleteAfter
   }
 
   val hasPreedit = if (input.hasPreedit != 0u32) { 1u32 } else { 0u32 }
-  var preeditCleared = 0u32
   var clearBeforeCommit = 0u32
   var emitCommit = 0u32
 
-  if (input.hasCommit != 0u32) {
+  if (effectiveHasCommit) {
     if (currentHadPreedit != 0u32 && hasPreedit == 0u32) {
       clearBeforeCommit = 1u32
       preeditCleared = 1u32
@@ -88,8 +95,8 @@ fun ime_plan_done(input: ImeDoneInput): ImeDonePlan {
 
   ImeDonePlan(
     clearBeforeDelete,
-    backspaceCount,
-    deleteCount,
+    deleteBeforeBytes,
+    deleteAfterBytes,
     clearBeforeCommit,
     emitCommit,
     emitPreedit,
@@ -114,40 +121,55 @@ test "ime_cursor_rect offsets and clamps cursor geometry" {
   checkEq(rectangle, ImeCursorRectOut(80i32, 39i32, 1i32, 17i32))
 }
 
-test "ime_plan_done orders preedit clear, surrounding deletes, commit, and clamped preedit" {
+test "ime_plan_done orders preedit clear, exact surrounding byte deletes, commit, stale serial, and clamped preedit" {
   // Inactive IME leaves hadPreedit untouched and emits nothing.
   val inactive = ime_plan_done(
-    ImeDoneInput(1u32, 0u32, 1u32, 2u32, 1u32, 1u32, 0u32, 0u32, 0i32, 0i32)
+    ImeDoneInput(1u32, 0u32, 1u32, 1u32, 2u32, 1u32, 1u32, 0u32, 0u32, 0i32, 0i32)
   )
   checkEq(inactive, ImeDonePlan(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32))
 
   // Preedit with reversed/out-of-bounds cursors clamps and orders properly.
   val preedit = ime_plan_done(
-    ImeDoneInput(1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32, 5u32, 9i32, 2i32)
+    ImeDoneInput(1u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32, 5u32, 9i32, 2i32)
   )
   checkEq(preedit, ImeDonePlan(0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 2u32, 5u32, 0u32, 1u32))
 
   // Negative begin/end puts cursor at end of preedit.
   val negativeCursor = ime_plan_done(
-    ImeDoneInput(1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32, 4u32, -1i32, -1i32)
+    ImeDoneInput(1u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 1u32, 4u32, -1i32, -1i32)
   )
   checkEq(negativeCursor, ImeDonePlan(0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 4u32, 4u32, 0u32, 1u32))
 
   // Commit after preedit clears preedit first, then emits commit.
   val commit = ime_plan_done(
-    ImeDoneInput(1u32, 1u32, 1u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0i32, 0i32)
+    ImeDoneInput(1u32, 1u32, 1u32, 1u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0i32, 0i32)
   )
   checkEq(commit, ImeDonePlan(0u32, 0u32, 0u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32))
 
-  // Surrounding deletes cap at 64 and clear active preedit first.
+  // Surrounding deletes preserve exact UTF-8 byte lengths (> 64) and clear active preedit first.
   val deletePlan = ime_plan_done(
-    ImeDoneInput(1u32, 1u32, 1u32, 100u32, 70u32, 0u32, 0u32, 0u32, 0i32, 0i32)
+    ImeDoneInput(1u32, 1u32, 1u32, 1u32, 100u32, 70u32, 0u32, 0u32, 0u32, 0i32, 0i32)
   )
-  checkEq(deletePlan, ImeDonePlan(1u32, 64u32, 64u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32))
+  checkEq(deletePlan, ImeDonePlan(1u32, 100u32, 70u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32))
+
+  // Stale serial ignores delete_surrounding_text and commit_string while updating preedit.
+  val staleWithPreedit = ime_plan_done(
+    ImeDoneInput(1u32, 1u32, 0u32, 1u32, 12u32, 6u32, 1u32, 1u32, 3u32, 0i32, 3i32)
+  )
+  checkEq(
+    staleWithPreedit,
+    ImeDonePlan(0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 3u32, 0u32, 1u32)
+  )
+
+  // Stale serial without new preedit ignores stale commit/delete and clears active preedit.
+  val staleClear = ime_plan_done(
+    ImeDoneInput(1u32, 1u32, 0u32, 1u32, 12u32, 6u32, 1u32, 0u32, 0u32, 0i32, 0i32)
+  )
+  checkEq(staleClear, ImeDonePlan(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32))
 
   // Clearing preedit without commit emits clearAfter.
   val clearOnly = ime_plan_done(
-    ImeDoneInput(1u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0i32, 0i32)
+    ImeDoneInput(1u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0i32, 0i32)
   )
   checkEq(clearOnly, ImeDonePlan(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32))
 }

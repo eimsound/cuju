@@ -302,3 +302,91 @@ fn i18n_synthesized_config_single_file_ftl_relative_root_and_cache_bust() {
         "editing a .rs source file in clever-i18n must bust the cache dir hash"
     );
 }
+
+#[test]
+fn i18n_prebuilt_discovery_picks_newest_mtime_between_target_release_and_debug() {
+    use std::time::{Duration, SystemTime};
+
+    let temporary_directory = make_temp_dir("i18n_mtime");
+    let app_directory = temporary_directory.0.join("app");
+    let clever_i18n_repository = temporary_directory.0.join("clever-i18n");
+    fs::create_dir_all(&app_directory).unwrap();
+    fs::create_dir_all(clever_i18n_repository.join("target/release")).unwrap();
+    fs::create_dir_all(clever_i18n_repository.join("target/debug")).unwrap();
+
+    fs::write(
+        app_directory.join("clever.toml"),
+        "[package]\nname = \"demo_app\"\n[deps]\ni18n = { path = \"../clever-i18n\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        clever_i18n_repository.join("clever.toml"),
+        "[package]\nname = \"i18n\"\n",
+    )
+    .unwrap();
+
+    let binary_name = if cfg!(windows) {
+        "clever-i18n.exe"
+    } else {
+        "clever-i18n"
+    };
+    let release_binary = clever_i18n_repository
+        .join("target/release")
+        .join(binary_name);
+    let debug_binary = clever_i18n_repository
+        .join("target/debug")
+        .join(binary_name);
+    write_fake_executable(&release_binary);
+    write_fake_executable(&debug_binary);
+
+    let older = SystemTime::now() - Duration::from_secs(60);
+    let newer = older + Duration::from_secs(30);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&release_binary)
+        .unwrap()
+        .set_modified(older)
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&debug_binary)
+        .unwrap()
+        .set_modified(newer)
+        .unwrap();
+
+    let manifest = CujuManifest::parse_str(
+        "[app]\nname = \"demo\"\n[i18n]\nenabled = true\n",
+        Path::new("cuju.toml"),
+    )
+    .unwrap();
+
+    let resolved_debug = resolve_clever_i18n_generator_with_env(
+        &app_directory,
+        &manifest,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("resolve newer debug clever-i18n");
+    assert_eq!(
+        resolved_debug.binary_path,
+        Some(fs::canonicalize(&debug_binary).unwrap())
+    );
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&release_binary)
+        .unwrap()
+        .set_modified(newer + Duration::from_secs(10))
+        .unwrap();
+    let resolved_release = resolve_clever_i18n_generator_with_env(
+        &app_directory,
+        &manifest,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("resolve newer release clever-i18n");
+    assert_eq!(
+        resolved_release.binary_path,
+        Some(fs::canonicalize(&release_binary).unwrap())
+    );
+}

@@ -64,3 +64,59 @@ fn clipboard_read_pipe_isolates_nonblock_to_read_end() {
     assert_ne!(read_fd_flags & libc::FD_CLOEXEC, 0);
     assert_ne!(write_fd_flags & libc::FD_CLOEXEC, 0);
 }
+
+#[test]
+fn clipboard_read_pipe_discards_truncated_partial_bytes_on_timeout_without_eof() {
+    use std::time::Duration;
+
+    // 1. Peer writes partial bytes ("truncated-") and stalls WITHOUT closing `write_fd`:
+    //    `read_pipe_bounded` must return `Ok(None)` instead of truncated partial text.
+    let (read_fd, write_fd) =
+        clipboard::create_clipboard_read_pipe().expect("create_clipboard_read_pipe");
+    let partial = b"truncated-";
+    let written = unsafe {
+        libc::write(
+            write_fd,
+            partial.as_ptr().cast::<libc::c_void>(),
+            partial.len(),
+        )
+    };
+    assert_eq!(written, partial.len() as isize);
+
+    let timed_out_result =
+        clipboard::read_pipe_bounded(read_fd, Duration::from_millis(25)).expect("bounded read");
+    unsafe {
+        libc::close(read_fd);
+        libc::close(write_fd);
+    }
+    assert_eq!(
+        timed_out_result, None,
+        "timed-out clipboard read without EOF must not return truncated partial bytes"
+    );
+
+    // 2. Peer writes complete UTF-8 payload and closes `write_fd` (EOF): returns full text.
+    let (read_fd_complete, write_fd_complete) =
+        clipboard::create_clipboard_read_pipe().expect("create_clipboard_read_pipe");
+    let complete = "你好 Wayland clipboard".as_bytes();
+    let written_complete = unsafe {
+        libc::write(
+            write_fd_complete,
+            complete.as_ptr().cast::<libc::c_void>(),
+            complete.len(),
+        )
+    };
+    assert_eq!(written_complete, complete.len() as isize);
+    unsafe {
+        libc::close(write_fd_complete);
+    }
+    let complete_result =
+        clipboard::read_pipe_bounded(read_fd_complete, Duration::from_millis(100))
+            .expect("complete bounded read");
+    unsafe {
+        libc::close(read_fd_complete);
+    }
+    assert_eq!(
+        complete_result.as_deref(),
+        Some("你好 Wayland clipboard")
+    );
+}

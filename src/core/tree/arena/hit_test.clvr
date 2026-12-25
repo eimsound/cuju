@@ -15,23 +15,70 @@ private fun arenaHasOverlay(arena: &UiArena): Bool {
   false
 }
 
-// Whether the containers around an overlay node, up to the popup it is in, leave (`x`, `y`) visible.
-private fun overlayShowsAt(arena: &UiArena, index: U64, x: F32, y: F32): Bool {
-  var node = arena.nodes[index]
-  var steps = node.depth
-  while (node.parent != NODE_NONE && node.kind != NodeKind.Popup && steps > 0u32) decreases (steps) {
-    val parent = arena.nodes[node.parent.toU64()]
-    if ((parent.flags & NODE_FLAG_OVERLAY) == 0u32) { return true }
+// Whether the containers around an overlay node leave it visible and unclipped, mapping `(x, y)`
+// top-down through any enclosing overlay transforms into the overlay node's local space.
+private fun overlayHitsAt(
+  arena: &UiArena,
+  index: U64,
+  layer: U32,
+  x: F32,
+  y: F32,
+  overlayChain: &mut Buf<U32>
+): Bool {
+  overlayChain.clear()
+  val total = arena.nodes.len
+  var currentIndex = index.truncU32()
+  var current = arena.nodes[index]
+  var inOverlayPopupScope = true
+  var remaining = total
+  while (
+    current.parent != NODE_NONE && current.parent.toU64() < total &&
+      current.parent != currentIndex && remaining > 0u64
+  ) decreases (remaining) {
+    val parentIndex = current.parent
+    val parent = arena.nodes[parentIndex.toU64()]
+    if ((parent.flags & NODE_FLAG_VISIBLE) == 0u32) { return false }
+    if (inOverlayPopupScope) {
+      if (
+        current.kind == NodeKind.Popup || (parent.flags & NODE_FLAG_OVERLAY) == 0u32 ||
+          (parent.flags >> NODE_OVERLAY_LAYER_SHIFT) != layer
+      ) {
+        inOverlayPopupScope = false
+      } else {
+        overlayChain.push(parentIndex)
+      }
+    }
+    currentIndex = parentIndex
+    current = parent
+    remaining = remaining - 1u64
+  }
+  var localX = x
+  var localY = y
+  var k = overlayChain.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    val ancestor = arena.nodes[overlayChain[k].toU64()]
     if (
-      (parent.flags & NODE_FLAG_CLIP) != 0u32 &&
-        !rectContains(rectFromBits(parent.boundsBits), x, y)
+      (ancestor.flags & NODE_FLAG_CLIP) != 0u32 &&
+        !rectContains(rectFromBits(ancestor.boundsBits), localX, localY)
     ) {
       return false
     }
-    node = parent
-    steps = steps -% 1u32
+    if ((ancestor.flags & NODE_FLAG_TRANSFORM) != 0u32) {
+      val scale = bitsToF32(ancestor.transformScaleBits)
+      val translateX = bitsToF32(ancestor.transformTranslateXBits)
+      val translateY = bitsToF32(ancestor.transformTranslateYBits)
+      if (
+        !f32IsFinite(scale) || !(scale > 0.0f32) || !f32IsFinite(translateX) ||
+          !f32IsFinite(translateY)
+      ) {
+        return false
+      }
+      localX = (localX - translateX) / scale
+      localY = (localY - translateY) / scale
+    }
   }
-  true
+  rectContains(rectFromBits(arena.nodes[index].boundsBits), localX, localY)
 }
 
 // Overlay nodes always sit strictly above normal page content and escape
@@ -42,6 +89,7 @@ private fun hitTestOverlays(arena: &UiArena, x: F32, y: F32, requireInteractive:
   if (!arenaHasOverlay(arena)) { return NODE_NONE }
   var order = Buf<U32>()
   arenaCollectPreorder(arena, arena.root, order)
+  var overlayChain = Buf<U32>()
   var hit = NODE_NONE
   var hitLayer = 0u32
   for (k in 0u64 until order.len) {
@@ -52,8 +100,8 @@ private fun hitTestOverlays(arena: &UiArena, x: F32, y: F32, requireInteractive:
       if (
         layer >= hitLayer && (node.flags & NODE_FLAG_OVERLAY) != 0u32 &&
           (node.flags & NODE_FLAG_VISIBLE) != 0u32 &&
-          rectContains(rectFromBits(node.boundsBits), x, y) &&
-          isHitCandidate(node, requireInteractive) && overlayShowsAt(arena, index, x, y)
+          isHitCandidate(node, requireInteractive) &&
+          overlayHitsAt(arena, index, layer, x, y, overlayChain)
       ) {
         hit = order[k]
         hitLayer = layer

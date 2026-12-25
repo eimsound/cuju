@@ -103,7 +103,14 @@ export class CujuWebRuntime {
     this._onCloseRequested =
       typeof options.onCloseRequested === 'function' ? options.onCloseRequested : null;
     this._onTrap = typeof options.onTrap === 'function' ? options.onTrap : null;
+    this._onPaintError = typeof options.onPaintError === 'function' ? options.onPaintError : null;
     this._onFrame = typeof options.onFrame === 'function' ? options.onFrame : null;
+    this._maxImageSize =
+      typeof options.maxImageSize === 'number' &&
+      Number.isFinite(options.maxImageSize) &&
+      options.maxImageSize > 0
+        ? Math.floor(options.maxImageSize)
+        : 16384;
   }
 
   _prepareContainer(container) {
@@ -239,6 +246,7 @@ export class CujuWebRuntime {
     this._lastTrapInformation = null;
     this._errorOverlayElement = null;
     this._frameCount = 0;
+    this._forceFullRebuildNextFrame = false;
 
     // Event listener & observer cleanup list
     this._cleanups = [];

@@ -163,17 +163,15 @@ impl HostArtifact {
         found.ok_or_else(|| self.not_found_error())
     }
 
-    /// Lookup without a project: override, next to the running executable, then the local Cuju
-    /// workspace. Never builds.
+    /// Lookup without a project: override, newest existing build in the local Cuju workspace,
+    /// then next to the running executable. Never builds.
     fn resolve_default(&self) -> Result<PathBuf, CliError> {
         if let Some(Ok(explicit)) = self.explicit_override() {
             return Ok(explicit);
         }
-        if let Some(found) = exe_sibling_artifact(self.file_name) {
-            return Ok(found);
-        }
         let repository_roots: Vec<PathBuf> = detect_cuju_repo_root().into_iter().collect();
-        self.workspace_artifact(&repository_roots, &["release", "debug"])
+        self.newest_workspace_artifact(&repository_roots, &["release", "debug"])
+            .or_else(|| exe_sibling_artifact(self.file_name))
             .ok_or_else(|| self.not_found_error())
     }
 
@@ -202,15 +200,18 @@ impl HostArtifact {
             .or_else(|| self.workspace_artifact(search_roots, &["debug"])))
     }
 
-    /// The copy next to the running executable, else any workspace build, else a fresh release
-    /// build (if allowed).
+    /// The newest existing workspace build (comparing `release` and `debug` modification times so
+    /// a freshly rebuilt `debug` artifact wins over a stale `release` artifact, even when `cuju`
+    /// itself runs from `target/release` or `target/debug`), else the copy next to a packaged
+    /// executable, else a fresh release build (if allowed).
     fn find_any(
         &self,
         search_roots: &[PathBuf],
         build_if_missing: bool,
     ) -> Result<Option<PathBuf>, CliError> {
-        if let Some(found) = exe_sibling_artifact(self.file_name)
-            .or_else(|| self.workspace_artifact(search_roots, &["release", "debug"]))
+        if let Some(found) = self
+            .newest_workspace_artifact(search_roots, &["release", "debug"])
+            .or_else(|| exe_sibling_artifact(self.file_name))
         {
             return Ok(Some(found));
         }
@@ -218,6 +219,46 @@ impl HostArtifact {
             return self.build_workspace_release(search_roots);
         }
         Ok(None)
+    }
+
+    /// Within the first `search_roots` entry that contains at least one built artifact across
+    /// `profiles` and `target_directories`, returns the candidate with the newest modification
+    /// time (`mtime`), breaking ties in favor of earlier `profiles` (so `release` wins on tie).
+    fn newest_workspace_artifact(
+        &self,
+        search_roots: &[PathBuf],
+        profiles: &[&str],
+    ) -> Option<PathBuf> {
+        for root in search_roots {
+            let mut best: Option<(Option<std::time::SystemTime>, PathBuf)> = None;
+            for profile in profiles {
+                for target_directory in self.target_directories(root) {
+                    let candidate = target_directory.join(profile).join(self.file_name);
+                    let Ok(metadata) = fs::metadata(&candidate) else {
+                        continue;
+                    };
+                    if !metadata.is_file() {
+                        continue;
+                    }
+                    let modified = metadata.modified().ok();
+                    let should_replace = match &best {
+                        None => true,
+                        Some((best_modified, _)) => match (modified, *best_modified) {
+                            (Some(current_time), Some(best_time)) => current_time > best_time,
+                            (Some(_), None) => true,
+                            _ => false,
+                        },
+                    };
+                    if should_replace {
+                        best = Some((modified, candidate));
+                    }
+                }
+            }
+            if let Some((_, chosen)) = best {
+                return Some(canonical_or_original(chosen));
+            }
+        }
+        None
     }
 
     /// First `<target_directory>/<profile>/<file_name>` that exists, roots before profiles before

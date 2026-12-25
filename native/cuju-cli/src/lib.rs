@@ -38,8 +38,8 @@ pub use commands::{
     ALL_KNOWN_RUST_TARGETS, BuildSummary, CrossPlatformEnvironmentSnapshot, DevSummary,
     DoctorCheck, DoctorReport, HostOperatingSystem, NewSummary, PackageHostLinkage,
     PlatformPackageSummary, PlatformReadinessReport, TargetReadiness, TestSummary,
-    build_cross_platform_checks, cmd_build, cmd_dev, cmd_doctor, cmd_new, cmd_test,
-    evaluate_cross_platform_readiness, format_platform_readiness_section,
+    build_cross_platform_checks, cmd_build, cmd_dev, cmd_doctor, cmd_new, cmd_refresh_codegen,
+    cmd_test, evaluate_cross_platform_readiness, format_platform_readiness_section,
     parse_rustup_installed_targets, resolve_clever_hot_reload_bin, resolve_cuju_host_bridge_lib,
     resolve_cuju_host_lib, resolve_cuju_host_static_lib,
 };
@@ -169,6 +169,10 @@ where
         CliCommand::Doctor(doctor_arguments) => {
             let report = cmd_doctor(&doctor_arguments);
             print!("{report}");
+            Ok(())
+        }
+        CliCommand::RefreshCodegen { project_directory } => {
+            let _ = cmd_refresh_codegen(&project_directory)?;
             Ok(())
         }
     }

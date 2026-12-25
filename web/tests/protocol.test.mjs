@@ -20,6 +20,7 @@ import {
   KEY_MOD_CONTROL,
   KEY_MOD_SHIFT,
   NATIVE_TEXT_EVENT_REPLACE,
+  OP_INPUT_IME_DELETE_SURROUNDING,
   POINTER_BTN_PRIMARY,
   RENDER_FLAG_FORCE_FULL_REBUILD,
   RENDER_MODE_PAINT_SINK,
@@ -74,7 +75,7 @@ describe('protocol binary codecs', () => {
     );
   });
 
-  it('round-trips all 22 InputEvent variants and web aliases', () => {
+  it('round-trips all 24 InputEvent variants and web aliases', () => {
     const events = [
       { type: 'PointerMove', x: 12.5, y: 34.25, mods: KEY_MOD_SHIFT },
       { type: 'PointerDown', x: 1, y: 2, button: POINTER_BTN_PRIMARY, clickCount: 2, mods: 0 },
@@ -112,6 +113,7 @@ describe('protocol binary codecs', () => {
       { type: 'FontMetrics', regular: 500, regularWide: 1000, bold: 510, boldWide: 1010, emoji: 1245 },
       { type: 'BoldAdvances', milli: [260, 591] },
       { type: 'RegularAdvances', milli: [260, 550] },
+      { type: 'ImeDeleteSurrounding', beforeBytes: 3, afterBytes: 5 },
     ];
     const encoded = encodeInputEvents(events);
     const decoded = decodeInputEvents(encoded);
@@ -316,6 +318,22 @@ describe('protocol binary codecs', () => {
     assert.throws(
       () => decodeInputEvents(new Uint8Array([9, 0, 6, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xfe])),
       (error) => error instanceof CodecError && error.code === 'INVALID_UTF8'
+    );
+
+    // Invalid payload length for ImeDeleteSurrounding (must be exact 8 bytes)
+    assert.throws(
+      () =>
+        decodeInputEvents(
+          new Uint8Array([OP_INPUT_IME_DELETE_SURROUNDING, 0, 4, 0, 0, 0, 1, 0, 0, 0])
+        ),
+      (error) => error instanceof CodecError && error.code === 'INVALID_PAYLOAD_LENGTH'
+    );
+    assert.throws(
+      () =>
+        decodeInputEvents(
+          new Uint8Array([OP_INPUT_IME_DELETE_SURROUNDING, 0, 9, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0])
+        ),
+      (error) => error instanceof CodecError && error.code === 'INVALID_PAYLOAD_LENGTH'
     );
 
     // CJEF wrong batch tag

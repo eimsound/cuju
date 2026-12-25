@@ -101,11 +101,38 @@ fn input_event_all_variants_roundtrip_and_reject_malformed() {
         }),
         InputEvent::BoldAdvances(vec![260, 591]),
         InputEvent::RegularAdvances(vec![260, 550]),
+        InputEvent::ImeDeleteSurrounding {
+            before_bytes: 6,
+            after_bytes: 3,
+        },
     ];
 
     let encoded = encode_input_events(&events);
     let decoded = decode_input_events(&encoded).expect("input decode must succeed");
     assert_eq!(decoded, events);
+
+    // Exact wire encoding check for ImeDeleteSurrounding (opcode = 24, len = 8, [before_bytes LE][after_bytes LE])
+    let delete_wire = encode_input_events(&[InputEvent::ImeDeleteSurrounding {
+        before_bytes: 0x0102_0304,
+        after_bytes: 0x0506_0708,
+    }]);
+    assert_eq!(
+        delete_wire,
+        vec![
+            24, 0, 8, 0, 0, 0, // TLV header: op=24, flags=0, payload_len=8
+            0x04, 0x03, 0x02, 0x01, // before_bytes u32 LE
+            0x08, 0x07, 0x06, 0x05, // after_bytes u32 LE
+        ]
+    );
+    assert_eq!(
+        decode_input_events(&[24, 0, 4, 0, 0, 0, 1, 0, 0, 0]),
+        Err(CodecError::InvalidPayloadLength {
+            stream: "InputEvent",
+            opcode: 24,
+            expected: 8,
+            actual: 4,
+        })
+    );
 
     // Unknown opcode
     let mut bad_opcode = encoded.clone();

@@ -206,6 +206,54 @@ private fun bidiRunsSmoke(): U32 {
   if (mixedRuns[0u64].startByte != 0u64 || mixedRuns[0u64].level != 0u8) { return 46u32 }
   if (mixedRuns[1u64].startByte != 8u64 || mixedRuns[1u64].level != 2u8) { return 47u32 }
   if (mixedRuns[2u64].startByte != 3u64 || mixedRuns[2u64].level != 1u8) { return 48u32 }
+
+  // UAX #9 X5c: FSI (E2 81 A8) .. PDI (E2 81 A9) first-strong lookahead
+  // LTR paragraph: "a " + FSI + "ב 1" + PDI + " c"
+  // Codepoints: 0:'a'(0), 1:' '(0), 2:FSI(0), 3:'ב'(1), 4:' '(1), 5:'1'(2), 6:PDI(0), 7:' '(0), 8:'c'(0)
+  val fsiRtlBytes = x"6120e281a8d7912031e281a92063"
+  val fsiRtlLevels = bidiResolveLevels(fsiRtlBytes, BidiDirection.Ltr)
+  if (
+    fsiRtlLevels.len != 9u64 || fsiRtlLevels[3u64] != 1u8 || fsiRtlLevels[4u64] != 1u8 ||
+      fsiRtlLevels[5u64] != 2u8
+  ) {
+    return 49u32
+  }
+
+  // UAX #9 N1 over BD13 isolating run sequences:
+  // LTR paragraph: "א " + LRI(E2 81 A6) + "b" + PDI(E2 81 A9) + " ג"
+  // Outer sequence is ['א'(R), ' ', LRI, PDI, ' ', 'ג'(R)] -> neutrals & isolate markers flanked by R..R get level 1,
+  // while 'b' inside LRI..PDI gets even level 2!
+  val isolateSkipBytes = x"d79020e281a662e281a920d792"
+  val isolateSkipLevels = bidiResolveLevels(isolateSkipBytes, BidiDirection.Ltr)
+  if (
+    isolateSkipLevels.len != 7u64 || isolateSkipLevels[0u64] != 1u8 ||
+      isolateSkipLevels[1u64] != 1u8 || isolateSkipLevels[2u64] != 1u8 ||
+      isolateSkipLevels[3u64] != 2u8 || isolateSkipLevels[4u64] != 1u8 ||
+      isolateSkipLevels[5u64] != 1u8 || isolateSkipLevels[6u64] != 1u8
+  ) {
+    return 149u32
+  }
+
+  // Neutrals inside RLI + "(ב)" + PDI must use isolate sos/eos (R -> level 1), not leak to outer 'a'/'c' (L)
+  val innerNeutralBytes = x"6120e281a728d79129e281a92063"
+  val innerNeutralLevels = bidiResolveLevels(innerNeutralBytes, BidiDirection.Ltr)
+  if (
+    innerNeutralLevels.len != 9u64 || innerNeutralLevels[3u64] != 1u8 ||
+      innerNeutralLevels[4u64] != 1u8 || innerNeutralLevels[5u64] != 1u8
+  ) {
+    return 150u32
+  }
+
+  // graphemeFloorBoundary clamps >= len and snaps mid-UTF-8 byte offsets to valid codepoint starts
+  val multiByteSample = x"61c3a9f09f9880" // 'a' (0..1), 'é' (1..3), '😀' (3..7)
+  if (
+    graphemeFloorBoundary(multiByteSample, 0u64, 2u64) != 1u64 ||
+      graphemeFloorBoundary(multiByteSample, 0u64, 5u64) != 3u64 ||
+      graphemeFloorBoundary(multiByteSample, 0u64, 999u64) != 7u64 ||
+      graphemeFloorBoundary(multiByteSample, 2u64, 2u64) != 1u64
+  ) {
+    return 151u32
+  }
   1u32
 }
 

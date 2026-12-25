@@ -259,32 +259,79 @@ private fun hlLoadTextHistory(
   (edit, history)
 }
 
-private fun hlApplyNativeSelection(ui: &Ui, edit: &mut TextEditState) {
-  val selectionEnd = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionEnd.toU64())
-  val selectionStart = utf8ClampBoundary(edit.text, ui.input.nativeTextSelectionStart.toU64())
+private fun hlApplyNativeSelectionItem(
+  selectionStartRaw: U32,
+  selectionEndRaw: U32,
+  edit: &mut TextEditState
+) {
+  val selectionEnd = utf8ClampBoundary(edit.text, selectionEndRaw.toU64())
+  val selectionStart = utf8ClampBoundary(edit.text, selectionStartRaw.toU64())
   edit = edit.copy(cursor = selectionEnd, anchor = selectionStart)
 }
 
 // Mirrors an edit made in the host's native text field. Returns true when the text changed.
-private fun hlApplyNativeTextEvent(
+private fun hlApplyNativeTextItem(
+  ui: &mut Ui,
+  nodeId: U64,
+  readOnly: Bool,
+  item: &NativeTextEventItem,
+  edit: &mut TextEditState,
+  history: &mut UndoHistory
+): Bool {
+  if (item.kind == NativeTextEventKind.Replace && !readOnly) {
+    if (textEditReplaceRange(edit, 0u64, edit.text.len, item.utf8)) {
+      hlApplyNativeSelectionItem(item.selectionStart, item.selectionEnd, edit)
+      undoHistoryPushState(history, edit)
+      return true
+    }
+  } else if (item.kind == NativeTextEventKind.Selection) {
+    hlApplyNativeSelectionItem(item.selectionStart, item.selectionEnd, edit)
+  } else if (item.kind == NativeTextEventKind.Focus) {
+    ui.requestFocus(nodeId)
+  } else if (item.kind == NativeTextEventKind.Blur) {
+    if (ui.isFocused(nodeId)) { ui.setFocus(0u64) }
+  }
+  false
+}
+
+private fun hlSyncNativeTextEvents(
   ui: &mut Ui,
   nodeId: U64,
   readOnly: Bool,
   edit: &mut TextEditState,
-  history: &mut UndoHistory
+  history: &mut UndoHistory,
+  drag: &mut TextEditDragState
 ): Bool {
-  if (ui.input.nativeTextKind == NativeTextEventKind.Replace && !readOnly) {
-    if (textEditReplaceRange(edit, 0u64, edit.text.len, ui.input.nativeTextUtf8)) {
-      hlApplyNativeSelection(ui, edit)
-      undoHistoryPushState(history, edit)
-      return true
+  var changed = false
+  if (ui.input.nativeTextEvents.len > 0u64) {
+    for (index in 0u64 until ui.input.nativeTextEvents.len) {
+      val item = ui.input.nativeTextEvents[index].share()
+      if (item.fieldId == nodeId) {
+        drag = drag.copy(dragging = false)
+        if (hlApplyNativeTextItem(ui, nodeId, readOnly, item, edit, history)) {
+          changed = true
+        }
+      }
     }
-  } else if (ui.input.nativeTextKind == NativeTextEventKind.Selection) {
-    hlApplyNativeSelection(ui, edit)
-  } else if (ui.input.nativeTextKind == NativeTextEventKind.Focus) {
-    ui.requestFocus(nodeId)
+    return changed
   }
-  false
+  if (ui.input.hasNativeTextEvent && ui.input.nativeTextFieldId == nodeId) {
+    val kind = ui.input.nativeTextKind
+    if (kind != null) {
+      drag = drag.copy(dragging = false)
+      val fallbackItem = NativeTextEventItem(
+        ui.input.nativeTextFieldId,
+        kind,
+        ui.input.nativeTextSelectionStart,
+        ui.input.nativeTextSelectionEnd,
+        ui.input.nativeTextUtf8.share()
+      )
+      if (hlApplyNativeTextItem(ui, nodeId, readOnly, fallbackItem, edit, history)) {
+        changed = true
+      }
+    }
+  }
+  changed
 }
 
 private fun hlRestoreHistoryEntry(edit: &mut TextEditState, entry: &TextEditSnapshot?): Bool {
@@ -312,14 +359,15 @@ private fun hlCopyToClipboard(ui: &mut Ui, selected: Bytes) {
 // Returns true when the text changed.
 private fun hlHandleEditorKey(
   ui: &mut Ui,
+  keyCode: U32,
+  modifiers: U32,
   readOnly: Bool,
   canCopy: Bool,
   edit: &mut TextEditState,
   history: &mut UndoHistory
 ): Bool {
-  val keyCode = ui.input.keyDownCode
-  val hasPrimary = (ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32
-  val hasShift = (ui.input.keyDownModifiers & MOD_SHIFT) != 0u32
+  val hasPrimary = (modifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  val hasShift = (modifiers & MOD_SHIFT) != 0u32
   var changed = false
   if (hasPrimary && keyCode == HEADLESS_KEY_Z && !hasShift && !readOnly) {
     changed = hlRestoreHistoryEntry(edit, undoHistoryUndo(history))
@@ -396,7 +444,8 @@ private fun hlCaretImeBounds(
   Rect(caretX, bounds.y, 1.0f32, bounds.height)
 }
 
-// Typing, paste and key handling while the editor owns focus. Returns true when the text changed.
+// Typing, paste, IME surrounding deletion and key handling while the editor owns focus.
+// Processes ordered per-frame events in arrival order. Returns true when the text changed.
 private fun hlHandleFocusedEditor(
   ui: &mut Ui,
   readOnly: Bool,
@@ -405,6 +454,53 @@ private fun hlHandleFocusedEditor(
   history: &mut UndoHistory
 ): Bool {
   var changed = false
+  val keyAlreadyConsumed = ui.keyConsumed()
+  if (ui.input.textEvents.len > 0u64) {
+    for (index in 0u64 until ui.input.textEvents.len) {
+      val event = ui.input.textEvents[index].share()
+      when (event) {
+        is FrameTextEvent.TextInput -> {
+          if (!readOnly && event.utf8.len > 0u64 && textEditInsert(edit, event.utf8)) {
+            undoHistoryPushState(history, edit)
+            changed = true
+          }
+        }
+        is FrameTextEvent.ClipboardData -> {
+          if (!readOnly && event.utf8.len > 0u64 && textEditInsert(edit, event.utf8)) {
+            undoHistoryPushState(history, edit)
+            changed = true
+          }
+        }
+        is FrameTextEvent.ImeDeleteSurrounding -> {
+          if (
+            !readOnly &&
+              textEditDeleteSurrounding(edit, event.beforeBytes, event.afterBytes)
+          ) {
+            undoHistoryPushState(history, edit)
+            changed = true
+          }
+        }
+        is FrameTextEvent.KeyDown -> {
+          if (
+            !keyAlreadyConsumed &&
+              hlHandleEditorKey(
+                ui,
+                event.keyCode,
+                event.modifiers,
+                readOnly,
+                canCopy,
+                edit,
+                history
+              )
+          ) {
+            changed = true
+          }
+        }
+        is FrameTextEvent.ImePreedit -> {}
+      }
+    }
+    return changed
+  }
   if (ui.input.hasTextInput && !readOnly && ui.input.textInput.len > 0u64) {
     if (textEditInsert(edit, ui.input.textInput)) {
       undoHistoryPushState(history, edit)
@@ -417,8 +513,31 @@ private fun hlHandleFocusedEditor(
       changed = true
     }
   }
-  if (ui.input.keyDown && !ui.st.keyConsumed) {
-    if (hlHandleEditorKey(ui, readOnly, canCopy, edit, history)) { changed = true }
+  if (
+    ui.input.hasImeDeleteSurrounding && !readOnly &&
+      textEditDeleteSurrounding(
+        edit,
+        ui.input.imeDeleteBeforeBytes,
+        ui.input.imeDeleteAfterBytes
+      )
+  ) {
+    undoHistoryPushState(history, edit)
+    changed = true
+  }
+  if (ui.input.keyDown && !keyAlreadyConsumed) {
+    if (
+      hlHandleEditorKey(
+        ui,
+        ui.input.keyDownCode,
+        ui.input.keyDownModifiers,
+        readOnly,
+        canCopy,
+        edit,
+        history
+      )
+    ) {
+      changed = true
+    }
   }
   changed
 }
@@ -440,16 +559,16 @@ private fun hlHandleEditorPointer(
     drag = drag.copy(dragging = false)
     return false
   }
-  if (!ui.st.pointerConsumed && rectContains(effectiveHitBounds, ui.st.pointerX, ui.st.pointerY)) {
+  if (!ui.pointerConsumed() && rectContains(effectiveHitBounds, ui.pointerX(), ui.pointerY())) {
     ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Text))
   }
   val primaryUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
   if (
-    ui.input.pointerDown && !ui.st.pointerConsumed &&
+    ui.input.pointerDown && !ui.pointerConsumed() &&
       ui.input.pointerButton == PointerButton.Primary &&
       rectContains(effectiveHitBounds, ui.input.pointerX, ui.input.pointerY)
   ) {
-    val wasFocused = ui.st.previousFocusedId == nodeId
+    val wasFocused = ui.prevFocusedId() == nodeId
     ui.requestFocus(nodeId)
     ui.markPointerConsumed()
     val hitOffset =
@@ -475,7 +594,7 @@ private fun hlHandleEditorPointer(
   }
   if (
     drag.dragging && !ui.input.pointerDown && (ui.input.pointerMoved || primaryUp) &&
-      !ui.input.pointerCancel && ui.isFocused(nodeId) && ui.st.windowFocused
+      !ui.input.pointerCancel && ui.isFocused(nodeId) && ui.windowFocused()
   ) {
     val hitOffset =
       textEditHitTestX(
@@ -490,7 +609,7 @@ private fun hlHandleEditorPointer(
   if (
     drag.dragging &&
       (ui.input.pointerCancel || ui.input.pointerDown || !ui.isFocused(nodeId) ||
-          !ui.st.windowFocused)
+          !ui.windowFocused())
   ) {
     drag = drag.copy(dragging = false)
   }
@@ -550,13 +669,11 @@ impl Ui {
       edit,
       drag
     )
-    val focused = !disabled && isFocused(nodeId)
-
     var changed = false
-    if (!disabled && this.input.hasNativeTextEvent && this.input.nativeTextFieldId == nodeId) {
-      drag = drag.copy(dragging = false)
-      changed = hlApplyNativeTextEvent(this, nodeId, readOnly, edit, history)
+    if (!disabled) {
+      changed = hlSyncNativeTextEvents(this, nodeId, readOnly, edit, history, drag)
     }
+    val focused = !disabled && isFocused(nodeId)
     if (
       !disabled && !readOnly && hlHasA11yAction(this, nodeId, A11yAction.SetValue) &&
         textEditReplaceRange(edit, 0u64, edit.text.len, this.input.a11yValue)

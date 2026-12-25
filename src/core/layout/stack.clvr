@@ -132,26 +132,38 @@ fun distributeFlex(
   val count = weights.len
   if (count == 0u64) { return }
   val safeScale = validScale(scale)
-  val free = roundToDevicePixel(f32Max(0.0f32, freeSpace), safeScale)
+  val safeFreeSpace =
+    if (f32IsFinite(freeSpace) && freeSpace > 0.0f32) { freeSpace } else { 0.0f32 }
+  val free = roundToDevicePixel(safeFreeSpace, safeScale)
   var minBounds = Buf<F32>.withCapacity(count)
   var maxBounds = Buf<F32>.withCapacity(count)
+  var safeWeights = Buf<F32>.withCapacity(count)
   var frozen = Buf<Bool>.withCapacity(count)
   for (i in 0u64 until count) {
-    val minBound =
-      if (i < minimums.len) {
-        roundToDevicePixel(f32Max(0.0f32, minimums[i]), safeScale)
+    val rawMinimum =
+      if (i < minimums.len && f32IsFinite(minimums[i]) && minimums[i] > 0.0f32) {
+        minimums[i]
       } else {
         0.0f32
       }
+    val minBound = roundToDevicePixel(rawMinimum, safeScale)
     val maxRaw = if (i < maximums.len) { maximums[i] } else { f32PosInf() }
     val maxBound =
       if (f32IsFinite(maxRaw)) {
         f32Max(minBound, roundToDevicePixel(maxRaw, safeScale))
+      } else if (f32IsNaN(maxRaw)) {
+        f32PosInf()
+      } else if (maxRaw < 0.0f32) {
+        minBound
       } else {
         f32PosInf()
       }
+    val weightRaw = weights[i]
+    val safeWeight =
+      if (f32IsFinite(weightRaw) && weightRaw > 0.0f32) { weightRaw } else { 0.0f32 }
     minBounds.push(minBound)
     maxBounds.push(maxBound)
+    safeWeights.push(safeWeight)
     outputShares.push(0.0f32)
     frozen.push(false)
   }
@@ -162,10 +174,10 @@ fun distributeFlex(
       if (frozen[i]) {
         remaining = remaining - outputShares[i]
       } else {
-        totalWeight = totalWeight + f32Max(0.0f32, weights[i])
+        totalWeight = totalWeight + safeWeights[i]
       }
     }
-    if (totalWeight <= 0.0f32) {
+    if (!(totalWeight > 0.0f32) || !f32IsFinite(totalWeight)) {
       for (i in 0u64 until count) {
         if (!frozen[i]) {
           outputShares[i] = minBounds[i]
@@ -174,16 +186,19 @@ fun distributeFlex(
       break
     }
     var violation = 0.0f32
+    val safeRemaining =
+      if (f32IsFinite(remaining) && remaining > 0.0f32) { remaining } else { 0.0f32 }
     for (i in 0u64 until count) {
       if (!frozen[i]) {
-        val weight = f32Max(0.0f32, weights[i])
-        val raw = f32Max(0.0f32, remaining) * weight / totalWeight
+        val weight = safeWeights[i]
+        val rawCandidate = safeRemaining * weight / totalWeight
+        val raw = if (f32IsFinite(rawCandidate)) { rawCandidate } else { minBounds[i] }
         val clamped = clampF32(raw, minBounds[i], maxBounds[i])
         violation = violation + (clamped - raw)
         outputShares[i] = raw
       }
     }
-    if (violation == 0.0f32) {
+    if (violation == 0.0f32 || !f32IsFinite(violation)) {
       for (i in 0u64 until count) {
         if (!frozen[i]) {
           outputShares[i] = clampF32(outputShares[i], minBounds[i], maxBounds[i])
@@ -192,17 +207,28 @@ fun distributeFlex(
       break
     }
     val freezeMinimum = violation > 0.0f32
+    var anyFrozen = false
     for (i in 0u64 until count) {
       if (!frozen[i]) {
         val raw = outputShares[i]
-        if (freezeMinimum && raw < minBounds[i]) {
+        if (freezeMinimum && !(raw >= minBounds[i])) {
           outputShares[i] = minBounds[i]
           frozen[i] = true
-        } else if (!freezeMinimum && raw > maxBounds[i]) {
+          anyFrozen = true
+        } else if (!freezeMinimum && !(raw <= maxBounds[i])) {
           outputShares[i] = maxBounds[i]
           frozen[i] = true
+          anyFrozen = true
         }
       }
+    }
+    if (!anyFrozen) {
+      for (i in 0u64 until count) {
+        if (!frozen[i]) {
+          outputShares[i] = clampF32(outputShares[i], minBounds[i], maxBounds[i])
+        }
+      }
+      break
     }
   }
   val safeScale64 = safeScale.toF64()

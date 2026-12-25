@@ -10,15 +10,44 @@
   "exports": {
     ".": {
       "types": "./types/cuju-web.d.ts",
-      "import": "./src/index.js"
+      "import": "./src/index.js",
+      "default": "./src/index.js"
     },
-    "./protocol": "./src/protocol.js",
-    "./wasm-host": "./src/wasm_host.js",
-    "./dom-paint-sink": "./src/dom_paint_sink.js",
-    "./native-text-field": "./src/native_text_field.js",
-    "./effects": "./src/effects.js",
-    "./intl-bridge": "./src/intl_bridge.js",
-    "./web-platform": "./src/web_platform.js"
+    "./protocol": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/protocol.js",
+      "default": "./src/protocol.js"
+    },
+    "./wasm-host": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/wasm_host.js",
+      "default": "./src/wasm_host.js"
+    },
+    "./dom-paint-sink": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/dom_paint_sink.js",
+      "default": "./src/dom_paint_sink.js"
+    },
+    "./native-text-field": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/native_text_field.js",
+      "default": "./src/native_text_field.js"
+    },
+    "./effects": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/effects.js",
+      "default": "./src/effects.js"
+    },
+    "./intl-bridge": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/intl_bridge.js",
+      "default": "./src/intl_bridge.js"
+    },
+    "./web-platform": {
+      "types": "./types/cuju-web.d.ts",
+      "import": "./src/web_platform.js",
+      "default": "./src/web_platform.js"
+    }
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs"

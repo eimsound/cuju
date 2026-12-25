@@ -257,7 +257,20 @@ private fun effectSmokeSessionDelivery(): U32 {
 private fun effectSmokeSessionReload(): U32 {
   var saved = Bytes()
   effectSessionSave(effectSessionNew(), b"app", saved)
-  if (saved != b"app") { return 80u32 }
+  if (readU32Le(saved, 0u64) != Some(0x434a_4553u32)) { return 80u32 }
+  val framedIdle = effectSessionLoad(saved) ?: return 80u32
+  if (framedIdle.appState != b"app" || framedIdle.session.queue.nextTaskId != TASK_ID_FIRST) {
+    return 80u32
+  }
+  var collidingSaved = Bytes()
+  effectSessionSave(effectSessionNew(), b"CJES_raw_app_payload", collidingSaved)
+  val collidingLoaded = effectSessionLoad(collidingSaved) ?: return 80u32
+  if (
+    collidingLoaded.appState != b"CJES_raw_app_payload" ||
+      collidingLoaded.session.queue.nextTaskId != TASK_ID_FIRST
+  ) {
+    return 80u32
+  }
   val plain = effectSessionLoad(b"app") ?: return 81u32
   if (plain.appState != b"app" || plain.session.queue.nextTaskId != TASK_ID_FIRST) {
     return 82u32

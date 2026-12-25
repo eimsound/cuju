@@ -56,7 +56,9 @@ pub use effects::{
 };
 #[cfg(target_os = "linux")]
 pub use fontconfig::{FallbackFontSet, FontMatch, FontconfigCatalog};
-pub use imaging::{LinuxImageDecoder, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS};
+pub use imaging::{
+    LinuxImageDecoder, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, decode_svg_with_fontdb,
+};
 pub use kv_storage::{
     AppDataDirectoryEnvironment, FileKvStorage, KV_FILE_MAGIC, KV_FILE_VERSION, KV_MAX_ENTRIES,
     KV_MAX_KEY_BYTES, MemoryKvStorage, app_kv_storage_path, app_kv_storage_path_for_os,

@@ -182,11 +182,11 @@ impl Ui {
     val pointerOver = !disabled && !canceled && isPointerOver(nodeId, bounds)
     val focused = !disabled && isFocused(nodeId)
     val wasPressed =
-      this.st.activeId == nodeId || rememberBoolById(hlSlotKey(nodeId, 0x1001u64), false)
+      activeId() == nodeId || rememberBoolById(hlSlotKey(nodeId, 0x1001u64), false)
     val keyActivate = focused && activationKeyPressed()
     val a11yClick = !disabled && hlHasA11yAction(this, nodeId, A11yAction.Click)
     val pointerDown =
-      this.input.pointerDown && !this.st.pointerConsumed &&
+      this.input.pointerDown && !pointerConsumed() &&
       this.input.pointerButton == PointerButton.Primary
     val pointerUp =
       canceled ||

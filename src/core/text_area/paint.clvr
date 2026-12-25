@@ -56,7 +56,7 @@ internal fun taPaintFrame(ui: &mut Ui, bounds: Rect, style: &TextAreaStyle, look
   }
 }
 
-/// Paints the clipped text region and reports the caret rect to the IME.
+/// Paints the clipped text region, IME preedit composition, and reports the caret rect to the IME.
 internal fun taPaintContent(
   ui: &mut Ui,
   document: &TextDocument,
@@ -66,7 +66,8 @@ internal fun taPaintContent(
   style: &TextAreaStyle,
   visible: &TaVisibleWindow,
   look: &TaPaintState,
-  placeholder: String
+  placeholder: String,
+  preeditText: &String
 ) {
   val rtlBarInset = taRtlBarInset(ui, metrics, extent)
   val clipOpened = taPushClip(
@@ -75,7 +76,8 @@ internal fun taPaintContent(
     f32Max(0.0f32, f32Max(0.0f32, style.radius) - 1.0f32)
   )
   val contentX = metrics.bounds.x + rtlBarInset + metrics.paddingX
-  if (document.totalLength == 0u64 && placeholder.len > 0u64) {
+  val hasPreedit = look.focused && !metrics.readOnly && preeditText.len > 0u64
+  if (document.totalLength == 0u64 && !hasPreedit && placeholder.len > 0u64) {
     val placeholderY =
       metrics.bounds.y + metrics.paddingY + (metrics.lineHeight - metrics.fontSize) * 0.5f32
     uiPaintTextAtSize(
@@ -101,7 +103,17 @@ internal fun taPaintContent(
       taPaintRowText(ui, metrics, look, row, lineBytes, originX, rowTop)
       if (look.focused && !caretPainted && taRowHasCaret(row, viewState.cursor)) {
         caretBounds =
-          taPaintCaret(ui, viewState.cursor, metrics, look, row, lineBytes, originX, rowTop)
+          taPaintCaret(
+            ui,
+            viewState.cursor,
+            metrics,
+            look,
+            row,
+            lineBytes,
+            originX,
+            rowTop,
+            preeditText
+          )
         caretPainted = true
       }
     }
@@ -110,6 +122,87 @@ internal fun taPaintContent(
     ui.claimIme(caretBounds)
   }
   taPopClip(ui, clipOpened)
+}
+
+/// PaintSink / Web native multiline `<textarea>` placement with underlying placeholder fallback.
+internal fun taPaintNative(
+  ui: &mut Ui,
+  nodeId: U64,
+  document: &TextDocument,
+  viewState: &TaViewState,
+  metrics: &TaMetrics,
+  extent: &TaExtent,
+  style: &TextAreaStyle,
+  visible: &TaVisibleWindow,
+  look: &TaPaintState,
+  placeholder: &String,
+  composing: Bool
+) {
+  val rtlBarInset = taRtlBarInset(ui, metrics, extent)
+  val contentX = metrics.bounds.x + rtlBarInset + metrics.paddingX
+  if (document.totalLength == 0u64 && !composing && placeholder.len > 0u64) {
+    val clipOpened = taPushClip(
+      ui,
+      taTextClipRect(metrics, extent, rtlBarInset),
+      f32Max(0.0f32, f32Max(0.0f32, style.radius) - 1.0f32)
+    )
+    val placeholderY =
+      metrics.bounds.y + metrics.paddingY + (metrics.lineHeight - metrics.fontSize) * 0.5f32
+    uiPaintTextAtSize(
+      ui,
+      contentX,
+      placeholderY,
+      placeholder,
+      metrics.fontSize,
+      look.colors.placeholderColor,
+      false
+    )
+    taPopClip(ui, clipOpened)
+  }
+  if (look.focused && !metrics.readOnly) {
+    val originX = contentX - viewState.scrollX
+    val originY = metrics.bounds.y + metrics.paddingY - viewState.scrollY + visible.firstRowY
+    var caretBounds = Rect(contentX, metrics.bounds.y + metrics.paddingY, 1.5f32, metrics.fontSize)
+    for (rowIndex in 0u64 until visible.rows.len) {
+      val row = visible.rows[rowIndex]
+      val rowTop = originY + rowIndex.toF32() * metrics.lineHeight
+      if (taRowHasCaret(row, viewState.cursor)) {
+        val lineBytes = textDocGetLineBytes(document, row.logicalLine)
+        val currentColumn =
+          row.byteStart +% (viewState.cursor -% (row.lineStartOffset +% row.byteStart))
+        val caretX = originX + textDocMeasureSliceWidth(
+          lineBytes,
+          row.byteStart,
+          currentColumn,
+          metrics.fontSize,
+          metrics.face.share()
+        )
+        caretBounds =
+          Rect(caretX, rowTop + 2.0f32, 1.5f32, f32Max(2.0f32, metrics.lineHeight - 4.0f32))
+        break
+      }
+    }
+    ui.claimIme(caretBounds)
+  }
+  var fieldFlags = TEXT_FIELD_FLAG_MULTILINE
+  if (metrics.readOnly) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_READ_ONLY }
+  if (metrics.disabled) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_DISABLED }
+  if (look.focused) { fieldFlags = fieldFlags | TEXT_FIELD_FLAG_FOCUSED }
+  val selectionLow =
+    if (viewState.cursor < viewState.anchor) { viewState.cursor } else { viewState.anchor }
+  val selectionHigh =
+    if (viewState.cursor > viewState.anchor) { viewState.cursor } else { viewState.anchor }
+  val textBytes = textDocToBytes(document)
+  ui.placeNativeTextField(
+    nodeId,
+    metrics.bounds,
+    fieldFlags,
+    selectionLow.truncU32(),
+    selectionHigh.truncU32(),
+    style.fontSize,
+    look.text,
+    textBytes
+  )
 }
 
 /// Highlights the part of a multi-line selection that falls on this visual row.
@@ -199,7 +292,8 @@ private fun taPaintCaret(
   row: TaVisualRow,
   lineBytes: &Bytes,
   originX: F32,
-  rowTop: F32
+  rowTop: F32,
+  preeditText: &String
 ): Rect {
   val currentColumn = row.byteStart +% (cursor -% (row.lineStartOffset +% row.byteStart))
   val caretX = originX + textDocMeasureSliceWidth(
@@ -212,6 +306,18 @@ private fun taPaintCaret(
   val caretBounds =
     Rect(caretX, rowTop + 2.0f32, 1.5f32, f32Max(2.0f32, metrics.lineHeight - 4.0f32))
   val _ = ui.paintQuad(caretBounds, look.colors.caretColor, 0u32, 0.0f32, 0.0f32)
+  if (!metrics.readOnly && preeditText.len > 0u64) {
+    val textY = rowTop + (metrics.lineHeight - metrics.fontSize) * 0.5f32
+    uiPaintTextAtSize(ui, caretX + 2.0f32, textY, preeditText, metrics.fontSize, look.text, false)
+    val preeditWidth = uiMeasureTextAtSize(ui, preeditText, metrics.fontSize, false).width
+    val underlineBounds = Rect(
+      caretX + 2.0f32,
+      textY + metrics.fontSize + 1.0f32,
+      f32Max(4.0f32, preeditWidth),
+      2.0f32
+    )
+    ui.paintUnderline(underlineBounds, look.border, 2.0f32, 1u32)
+  }
   caretBounds
 }
 
@@ -225,10 +331,12 @@ internal fun taPushNode(
   metrics: &TaMetrics,
   extent: &TaExtent,
   look: &TaPaintState,
+  preeditText: &String,
   quadStart: U32
 ): U32 {
   val propertiesHash =
-    widgetIdMixTag(nodeId, id) ^ (document.version *% 0x9e37_79b9_7f4a_7c15u64) ^
+    widgetIdMixBytes(widgetIdMixTag(nodeId, id), preeditText.utf8) ^
+    (document.version *% 0x9e37_79b9_7f4a_7c15u64) ^
     (viewState.cursor << 16u64) ^ viewState.anchor ^ (if (look.focused) { 1u64 } else { 0u64 })
   val appearanceHash =
     (look.background.toU64() << 32u64) ^ look.border.toU64() ^ (look.text.toU64() << 16u64)

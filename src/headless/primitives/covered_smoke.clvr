@@ -45,7 +45,7 @@ private fun hlList(ui: &mut Ui, lightDismiss: Bool, row: &mut U32, x: &mut F32) 
     100.0f32,
     lightDismiss = lightDismiss
   ) {
-    x = this.st.pointerX
+    x = pointerX()
     row = row + hlClicks(this, "row", 110.0f32)
   }
 }
@@ -59,13 +59,13 @@ private fun hlCover(ui: &mut Ui, cover: HlCover, seen: &mut HlCoverSeen) {
     HlCover.Plain -> {
       val anchor = Rect(100.0f32, 90.0f32, 10.0f32, 8.0f32)
       val _ = ui.popup("plain", true, anchor, 200.0f32, 100.0f32) {
-        x = this.st.pointerX
+        x = pointerX()
         row = row + hlClicks(this, "row", 110.0f32)
       }
     }
     HlCover.Loose -> {
       ui.beginOverlay()
-      x = ui.st.pointerX
+      x = ui.pointerX()
       row = row + hlClicks(ui, "row", 110.0f32)
       ui.endOverlay()
     }
@@ -106,7 +106,7 @@ private fun hlCoverFrame(run: &mut HlCoverRun, input: &Bytes) {
     commandBytes,
     a11yBytes
   ) {
-    val pageX = this.st.pointerX
+    val pageX = pointerX()
     val firstButton = headlessClickable("early", Rect(100.0f32, 110.0f32, 200.0f32, 30.0f32))
     val early = (if (firstButton.clicked) { 1u32 } else { 0u32 }) + hlClicks(
       this,

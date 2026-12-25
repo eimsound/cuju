@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cli::{BuildTarget, DevArgs, HotReloadMode};
-use crate::codegen::resolve_native_entry;
+use crate::codegen::{ResolvedNativeEntry, resolve_native_entry};
 use crate::error::CliError;
 use crate::i18n_tool::run_i18n_codegen_if_enabled;
 use crate::manifest::{CleverManifest, CujuManifest, sanitize_clever_package_name};
@@ -32,6 +32,16 @@ pub struct DevSummary {
     pub frames_rendered: u64,
     pub last_title: String,
     pub web: Option<WebDevSummary>,
+}
+
+/// Synchronously runs `[i18n]` codegen (when enabled) and refreshes `.cuju/app_config.clvr`,
+/// `.cuju/assets.clvr`, and `.cuju/entry_shim/` before `clever c` compiles the project.
+pub fn cmd_refresh_codegen(project_directory: &Path) -> Result<ResolvedNativeEntry, CliError> {
+    let project_directory = canonical_project_dir(project_directory)?;
+    let manifest = CujuManifest::load_from_project(&project_directory)?;
+    let clever_manifest = CleverManifest::load_from_project(&project_directory)?;
+    let _ = run_i18n_codegen_if_enabled(&project_directory, &manifest)?;
+    resolve_native_entry(&project_directory, &manifest, &clever_manifest)
 }
 
 /// Runs a Cuju pure-Clever app in development mode using CleverLang's 3-tier split-unit
@@ -323,17 +333,26 @@ impl NativeDevSession {
     }
 }
 
-/// Removes a hot-reload snapshot left behind by a prior aborted `cuju dev` session.
+/// Removes any hot-reload snapshot (including `.prev` backup) left behind by a prior aborted
+/// `cuju dev` session.
 fn clear_stale_state_file(state_file: &Path) -> Result<(), CliError> {
-    match fs::remove_file(state_file) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CliError::io(
-            format!(
-                "failed to clear stale hot-reload state {}",
-                state_file.display()
-            ),
-            error,
-        )),
+    let mut previous_os_string = state_file.as_os_str().to_os_string();
+    previous_os_string.push(".prev");
+    let previous_state_file = PathBuf::from(previous_os_string);
+    for candidate in [state_file, previous_state_file.as_path()] {
+        match fs::remove_file(candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CliError::io(
+                    format!(
+                        "failed to clear stale hot-reload state {}",
+                        candidate.display()
+                    ),
+                    error,
+                ));
+            }
+        }
     }
+    Ok(())
 }

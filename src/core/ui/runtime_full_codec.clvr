@@ -798,7 +798,7 @@ fun decodeUiRuntimeFull(bytes: &Bytes, offset: U64): UiRuntime? {
   }
 
   val snapshotBytes = takeBytes(bytes, cursor) ?: return null
-  val baseRuntime = decodeUiRuntime(snapshotBytes, 0u64) ?: return null
+  val baseRuntime = decodeUiRuntime(snapshotBytes, 0u64, sameHost = true) ?: return null
 
   val environmentFrameId = takeU64(bytes, cursor) ?: return null
   val environmentWidthPixels = takeU32(bytes, cursor) ?: return null
@@ -896,6 +896,8 @@ fun decodeUiRuntimeFull(bytes: &Bytes, offset: U64): UiRuntime? {
       prevFontEpoch = previousFontEpoch,
       fontConfigSynced = fontConfigurationSynchronized,
       monoAdvances = baseRuntime.monoAdvances,
+      systemThemeMode = baseRuntime.systemThemeMode,
+      themeModeOverridden = baseRuntime.themeModeOverridden,
       systemAccentRgba8 = baseRuntime.systemAccentRgba8,
       systemReducedMotion = baseRuntime.systemReducedMotion,
       settledFocusId = settledFocusId,

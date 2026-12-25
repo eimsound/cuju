@@ -185,6 +185,67 @@ describe('WebEffectExecutor (CJEF)', () => {
     assert.equal(blockedEvent.type, 'TaskError');
     assert.equal(blockedEvent.errorCode, 403);
     allowedExecutor.dispose();
+
+    // 3. HTTP redirect to disallowed origin is blocked with 403 before reading body
+    let disallowedBodyRead = false;
+    let disallowedBodyCancelled = false;
+    const redirectExecutor = new WebEffectExecutor({
+      storage: new MemoryStorageAdapter(),
+      allowNetwork: true,
+      allowedOrigins: ['https://api.example.com'],
+      fetch: async (url) => {
+        if (url === 'https://api.example.com/evil-redirect') {
+          return {
+            status: 200,
+            url: 'https://evil.example.net/exfil',
+            body: {
+              cancel() {
+                disallowedBodyCancelled = true;
+              },
+            },
+            async arrayBuffer() {
+              disallowedBodyRead = true;
+              return new TextEncoder().encode('secret').buffer;
+            },
+          };
+        }
+        return {
+          status: 200,
+          url: 'https://api.example.com/v2/items',
+          async arrayBuffer() {
+            return new TextEncoder().encode('ok-redirect').buffer;
+          },
+        };
+      },
+    });
+    redirectExecutor.submit({
+      type: 'HttpRequest',
+      taskId: 30n,
+      method: 'GET',
+      url: 'https://api.example.com/evil-redirect',
+      headers: '',
+      body: new Uint8Array(0),
+    });
+    redirectExecutor.submit({
+      type: 'HttpRequest',
+      taskId: 31n,
+      method: 'GET',
+      url: 'https://api.example.com/safe-redirect',
+      headers: '',
+      body: new Uint8Array(0),
+    });
+    await sleep(10);
+    const redirectEvents = redirectExecutor.pollEvents();
+    const evilRedirectEvent = redirectEvents.find((event) => event.taskId === 30n);
+    const safeRedirectEvent = redirectEvents.find((event) => event.taskId === 31n);
+    assert.equal(evilRedirectEvent.type, 'TaskError');
+    assert.equal(evilRedirectEvent.errorCode, 403);
+    assert.equal(disallowedBodyRead, false, 'redirected disallowed response body must not be read');
+    assert.equal(disallowedBodyCancelled, true);
+    assert.equal(safeRedirectEvent.type, 'HttpResponse');
+    assert.equal(safeRedirectEvent.statusCode, 200);
+    assert.equal(new TextDecoder().decode(safeRedirectEvent.body), 'ok-redirect');
+    redirectExecutor.dispose();
   });
 
   it('strictly enforces URL control-char rejection, protocol-relative blocking, and scheme allowlists on OpenUrl & HttpRequest', async () => {
@@ -975,6 +1036,18 @@ describe('WebIntlBridge', () => {
     assert.equal(isRtlLocale('ber-Tfng'), true);
     assert.equal(isRtlLocale('zgh-Tfng'), true);
     assert.equal(isRtlLocale('tfng'), false);
+
+    // BCP-47 strict script position: never match 4-letter subtags after regions or singletons (-u-/-x-)
+    assert.equal(isRtlLocale('ar-EG-x-unix'), true);
+    assert.equal(isRtlLocale('ar-u-ca-copt'), true);
+    assert.equal(isRtlLocale('ar-x-test'), true);
+    assert.equal(isRtlLocale('ar-419-x-latn'), true);
+    assert.equal(isRtlLocale('en-x-arab'), false);
+    assert.equal(isRtlLocale('en-US-x-hebr'), false);
+    assert.equal(isRtlLocale('x-arab'), false);
+    assert.equal(isRtlLocale('zh-yue-Hant'), false);
+    assert.equal(isRtlLocale('ar-afb-Latn'), false);
+    assert.equal(isRtlLocale('ar-aao-Arab-DZ'), true);
 
     const document = new MockDocument();
     const container = document.createElement('div');

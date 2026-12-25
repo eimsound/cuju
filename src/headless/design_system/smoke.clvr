@@ -125,7 +125,7 @@ private fun dsSmokeTokenScopes(ui: &mut Ui): Bool {
 
   ui.putDesignTokenBytes(namespaceTag, paletteKey, b"v1-light")
   val versionAfterPut = ui.designTokenVersion(namespaceTag)
-  val epochAfterPut = ui.st.environmentEpoch
+  val epochAfterPut = ui.envEpoch()
   if (
     versionAfterPut <= baseVersion ||
       ui.getDesignTokenBytes(namespaceTag, paletteKey) != b"v1-light"
@@ -137,7 +137,7 @@ private fun dsSmokeTokenScopes(ui: &mut Ui): Bool {
   ui.putDesignTokenBytes(namespaceTag, paletteKey, b"v1-light")
   if (
     ui.designTokenVersion(namespaceTag) != versionAfterPut ||
-      ui.st.environmentEpoch != epochAfterPut
+      ui.envEpoch() != epochAfterPut
   ) {
     passed = false
   }
@@ -149,7 +149,7 @@ private fun dsSmokeTokenScopes(ui: &mut Ui): Bool {
   var blueEpoch = 0u64
   ui.withDesignTokenBytes(namespaceTag, paletteKey, b"v2-dark") {
     darkVersion = designTokenVersion(namespaceTag)
-    darkEpoch = this.st.environmentEpoch
+    darkEpoch = envEpoch()
     if (
       darkVersion == versionAfterPut || darkEpoch == epochAfterPut ||
         getDesignTokenBytes(namespaceTag, paletteKey) != b"v2-dark"
@@ -163,13 +163,13 @@ private fun dsSmokeTokenScopes(ui: &mut Ui): Bool {
   }
   ui.withDesignTokenBytes(namespaceTag, paletteKey, b"v2-blue") {
     blueVersion = designTokenVersion(namespaceTag)
-    blueEpoch = this.st.environmentEpoch
+    blueEpoch = envEpoch()
   }
   if (darkVersion == blueVersion || darkEpoch == blueEpoch) { passed = false }
   if (
     ui.getDesignTokenBytes(namespaceTag, paletteKey) != b"v1-light" ||
       ui.designTokenVersion(namespaceTag) != versionAfterPut ||
-      ui.st.environmentEpoch != epochAfterPut
+      ui.envEpoch() != epochAfterPut
   ) {
     passed = false
   }
@@ -198,6 +198,20 @@ private fun dsSmokeForeground(ui: &mut Ui): Bool {
   var dark: U32? = null
   ui.withTheme(ThemeMode.Dark) { dark = foregroundColor() }
   if (dark != Some(2u32)) { return false }
+  val epochBeforeScope = ui.envEpoch()
+  val scopedColors = ForegroundColors(10u32, 20u32, 30u32)
+  var scopedLight: U32? = null
+  var scopedEpoch = 0u64
+  ui.withForegroundColors(Some(scopedColors)) {
+    scopedLight = foregroundColor()
+    scopedEpoch = envEpoch()
+  }
+  if (
+    scopedLight != Some(10u32) || scopedEpoch == epochBeforeScope ||
+      ui.envEpoch() != epochBeforeScope || ui.foregroundColor() != Some(1u32)
+  ) {
+    return false
+  }
   val former = ui.setForegroundColors(null)
   former == Some(colors) && ui.foregroundColor() == null
 }
@@ -241,20 +255,20 @@ private fun dsSmokeScopedEnv(ui: &mut Ui, environment: &SystemEnv): Bool {
 // Persistent `setSystemEnv` + live `withTheme` override (MUST_FIX-3)
 private fun dsSmokePersistentEnv(ui: &mut Ui, environment: &SystemEnv): Bool {
   var passed = true
-  val themeEpochBeforeHighContrast = ui.st.themeEpoch
-  val environmentEpochBeforeHighContrast = ui.st.environmentEpoch
+  val themeEpochBeforeHighContrast = ui.themeEpoch()
+  val environmentEpochBeforeHighContrast = ui.envEpoch()
   ui.setSystemEnv(environment.share().copy(highContrast = true))
   val afterHighContrastSet = ui.readSystemEnv()
-  val themeEpochAfterHighContrast = ui.st.themeEpoch
-  val environmentEpochAfterHighContrast = ui.st.environmentEpoch
+  val themeEpochAfterHighContrast = ui.themeEpoch()
+  val environmentEpochAfterHighContrast = ui.envEpoch()
   if (
     !afterHighContrastSet.highContrast ||
       afterHighContrastSet.themeMode != ThemeMode.HighContrast ||
-      ui.st.themeMode != ThemeMode.HighContrast ||
-      ui.st.accentRgba8 != 0x2266_ccffu32 ||
+      ui.themeMode() != ThemeMode.HighContrast ||
+      ui.accentRgba8() != 0x2266_ccffu32 ||
       themeEpochAfterHighContrast == themeEpochBeforeHighContrast ||
       environmentEpochAfterHighContrast == environmentEpochBeforeHighContrast ||
-      ui.st.clearColorRgba8 != DEFAULT_CLEAR_COLOR_HC
+      ui.clearColor() != DEFAULT_CLEAR_COLOR_HC
   ) {
     passed = false
   }
@@ -268,11 +282,11 @@ private fun dsSmokePersistentEnv(ui: &mut Ui, environment: &SystemEnv): Bool {
   if (
     afterSet.themeMode != ThemeMode.Dark || !afterSet.isRtl ||
       afterSet.localeVersion != 7u32 || afterSet.localeTag.utf8 != b"ar-SA" ||
-      ui.st.themeMode != ThemeMode.Dark ||
-      ui.st.accentRgba8 != 0x2266_ccffu32 ||
-      ui.st.themeEpoch == themeEpochAfterHighContrast ||
-      ui.st.environmentEpoch == environmentEpochAfterHighContrast ||
-      ui.st.clearColorRgba8 != DEFAULT_CLEAR_COLOR_DARK
+      ui.themeMode() != ThemeMode.Dark ||
+      ui.accentRgba8() != 0x2266_ccffu32 ||
+      ui.themeEpoch() == themeEpochAfterHighContrast ||
+      ui.envEpoch() == environmentEpochAfterHighContrast ||
+      ui.clearColor() != DEFAULT_CLEAR_COLOR_DARK
   ) {
     passed = false
   }

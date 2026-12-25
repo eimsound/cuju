@@ -24,7 +24,7 @@ internal fun ctrlPress(ui: &mut Ui, nodeId: U64, enterActivates: Bool, disabled:
     (enterActivates || ui.input.keyDownCode == KEY_SPACE)
   val a11yClick = !disabled && ui.hasA11yAction(nodeId, A11yAction.Click)
   val step = clickableStep(
-    wasPressed = ui.st.activeId == nodeId,
+    wasPressed = ui.activeId() == nodeId,
     hovered = hovered,
     pointerDown = ui.input.pointerDown && ui.input.pointerButton == PointerButton.Primary,
     pointerUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary,
@@ -61,7 +61,7 @@ internal fun ctrlGlyphRect(
   glyphHeight: F32
 ): Rect {
   val x =
-    if (ui.st.isRtl && label.len > 0u64) { bounds.x + bounds.width - glyphWidth } else { bounds.x }
+    if (ui.isRtl() && label.len > 0u64) { bounds.x + bounds.width - glyphWidth } else { bounds.x }
   Rect(x, bounds.y + (bounds.height - glyphHeight) * 0.5f32, glyphWidth, glyphHeight)
 }
 
@@ -75,7 +75,7 @@ internal fun ctrlPaintLabel(
 ) {
   if (label.len == 0u64) { return }
   val fontSize = palette.fontSizeBody
-  val x = if (ui.st.isRtl) { bounds.x } else { glyph.x + glyph.width + CTRL_LABEL_GAP }
+  val x = if (ui.isRtl()) { bounds.x } else { glyph.x + glyph.width + CTRL_LABEL_GAP }
   val y = bounds.y + (bounds.height - fontSize) * 0.5f32
   ui.paintText(
     x,

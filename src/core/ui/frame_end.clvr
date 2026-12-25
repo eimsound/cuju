@@ -290,6 +290,8 @@ fun uiEndFrame(
     fontEpoch = ui.st.fontEpoch,
     prevFontEpoch = ui.st.frameStartFontEpoch,
     fontConfigSynced = ui.st.fontConfigurationSynchronized,
+    systemThemeMode = ui.st.systemThemeMode,
+    themeModeOverridden = ui.st.themeModeOverridden,
     systemAccentRgba8 = ui.st.systemAccentRgba8,
     systemReducedMotion = ui.st.systemReducedMotion,
     monoAdvances = ui.st.monospaceAdvances,

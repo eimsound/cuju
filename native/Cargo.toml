@@ -6,6 +6,7 @@ members = [
     "cuju-platform",
     "cuju-abi",
     "cuju-vulkan",
+    "cuju-metal",
     "cuju-wayland",
     "cuju-windows",
     "cuju-macos",
@@ -94,6 +95,16 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.atspi-proxies]
 opt-level = "s"
+# Cold SVG `<text>`-only parser/shaper stack pulled transitively by `resvg`/`usvg` (main UI text
+# shaping uses workspace `harfrust 0.16` / `skrifa 0.50` at `opt-level = 3`).
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package."harfrust:0.12.0"]
+opt-level = "s"
+[profile.release.package."skrifa:0.44.0"]
+opt-level = "s"
+[profile.release.package."read-fonts:0.41.0"]
+opt-level = "s"
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -103,6 +114,7 @@ cuju-host-abi = { path = "cuju-host-abi" }
 cuju-platform = { path = "cuju-platform" }
 cuju-abi = { path = "cuju-abi" }
 cuju-vulkan = { path = "cuju-vulkan" }
+cuju-metal = { path = "cuju-metal" }
 cuju-wayland = { path = "cuju-wayland" }
 cuju-windows = { path = "cuju-windows" }
 cuju-macos = { path = "cuju-macos" }
@@ -134,7 +146,7 @@ xkbcommon = { version = "0.8", default-features = false, features = ["wayland"] 
 # Typography, vector/raster imaging, D-Bus, accessibility
 harfrust = "0.16.2"
 skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
-resvg = "0.49.0"
+resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 png = "0.18.1"
 zune-jpeg = "0.5.15"

@@ -14,6 +14,9 @@ private const CUJU_HOST_MAX_FRAMES: U64 = 18446744073709551615u64
 const CUJU_HOST_CONFIG_MAGIC: U32 = 0x434a_4843u32
 const CUJU_HOST_CONFIG_VERSION: U32 = 2u32
 
+const CUJU_HOST_RELOAD_MAGIC: U32 = 0x434a_4852u32 // "CJHR"
+const CUJU_HOST_RELOAD_VERSION: U32 = 1u32
+
 @derive(Eq, Show)
 enum CujuTitleBarStyle: U32 { System = 0, Custom = 1 }
 
@@ -233,7 +236,10 @@ fun cujuHostOpen(host: &mut CujuHost, configuration: &CujuAppConfig): CujuHostAp
   } else {
     ThemeMode.Light
   }
-  val runtime = uiRuntimeNew(configuration.width, configuration.height, 1.0f32, themeMode)
+  var runtime = uiRuntimeNew(configuration.width, configuration.height, 1.0f32, themeMode)
+  if (configuration.themeMode != CujuThemeMode.System) {
+    uiRuntimeSetThemeModeOverride(runtime, true)
+  }
   CujuHostApp(
     handle = handle,
     runtime = runtime,
@@ -304,6 +310,62 @@ private fun hostAppWithEffects(app: &CujuHostApp, effects: EffectSession): CujuH
     effectCommandsBuffer = app.effectCommandsBuffer.share(),
     presentBuffer = app.presentBuffer.share()
   )
+
+private fun hostAppWithRuntimeAndEffects(
+  app: &CujuHostApp,
+  runtime: UiRuntime,
+  effects: EffectSession
+): CujuHostApp = CujuHostApp(
+  handle = app.handle,
+  runtime = runtime,
+  effects = effects,
+  pollBuffer = app.pollBuffer.share(),
+  sceneBuffer = app.sceneBuffer.share(),
+  paintSinkBuffer = app.paintSinkBuffer.share(),
+  platformCommandsBuffer = app.platformCommandsBuffer.share(),
+  a11yBuffer = app.a11yBuffer.share(),
+  effectCommandsBuffer = app.effectCommandsBuffer.share(),
+  presentBuffer = app.presentBuffer.share()
+)
+
+internal data DecodedHostReload(val runtimeBytes: Bytes, val modelBytes: Bytes)
+
+internal fun encodeHostReloadPayload(
+  runtime: &UiRuntime,
+  modelBytes: &Bytes,
+  output: &mut Buf<U8>
+) {
+  output.clear()
+  var runtimeBytes = Bytes()
+  encodeUiRuntime(runtimeBytes, runtime, sameHost = false)
+  writeU32Le(output, CUJU_HOST_RELOAD_MAGIC)
+  writeU32Le(output, CUJU_HOST_RELOAD_VERSION)
+  writeBytesPrefixed(output, runtimeBytes)
+  writeBytesPrefixed(output, modelBytes)
+}
+
+internal fun decodeHostReloadPayload(appState: &Bytes): DecodedHostReload? {
+  if (appState.len < 16u64 || readU32Le(appState, 0u64) != Some(CUJU_HOST_RELOAD_MAGIC)) {
+    return Some(DecodedHostReload(Bytes(), sliceBytes(appState, ByteSpan(0u64, appState.len))))
+  }
+  if (readU32Le(appState, 4u64) != Some(CUJU_HOST_RELOAD_VERSION)) {
+    return null
+  }
+  val runtimeSpan = readBytesPrefixed(appState, 8u64) ?: return null
+  val modelSpan =
+    readBytesPrefixed(appState, runtimeSpan.offset + runtimeSpan.length) ?: return null
+  if (modelSpan.offset + modelSpan.length != appState.len) { return null }
+  val runtimeBytes = sliceBytes(appState, runtimeSpan)
+  val modelBytes = sliceBytes(appState, modelSpan)
+  Some(DecodedHostReload(runtimeBytes, modelBytes))
+}
+
+internal fun restoreHostReloadRuntime(runtimeBytes: &Bytes): UiRuntime? =
+  if (runtimeBytes.len > 0u64) {
+    decodeUiRuntime(runtimeBytes, 0u64, sameHost = false)
+  } else {
+    null
+  }
 
 private fun hostAppWithHandle(app: &CujuHostApp, handle: U64): CujuHostApp = CujuHostApp(
   handle = handle,
@@ -529,10 +591,15 @@ fun <M> cujuHostRunWithEffects(
   if (saved != null) {
     val snapshot = effectSessionLoad(saved)
     if (snapshot != null) {
-      val restored = onRestore(snapshot.appState)
-      if (restored != null) {
-        model = restored
-        app = hostAppWithEffects(app, snapshot.session.share())
+      val reloadPayload = decodeHostReloadPayload(snapshot.appState)
+      if (reloadPayload != null) {
+        val restored = onRestore(reloadPayload.modelBytes)
+        if (restored != null) {
+          model = restored
+          val nextRuntime =
+            restoreHostReloadRuntime(reloadPayload.runtimeBytes) ?: app.runtime.share()
+          app = hostAppWithRuntimeAndEffects(app, nextRuntime, snapshot.session.share())
+        }
       }
     }
   }
@@ -560,8 +627,10 @@ fun <M> cujuHostRunWithEffects(
       is HostPollStatus.Reload -> {
         var modelOutput = Bytes()
         onSave(model, modelOutput)
+        var reloadPayload = Bytes()
+        encodeHostReloadPayload(app.runtime, modelOutput, reloadPayload)
         var stateOutput = Bytes()
-        effectSessionSave(app.effects, modelOutput, stateOutput)
+        effectSessionSave(app.effects, reloadPayload, stateOutput)
         val _ = cujuHostSaveState(host, app, stateOutput)
         break
       }
@@ -619,6 +688,92 @@ fun hostSmoke(): U32 {
   val closeStatus = model.close(handle)
   if (closeStatus != 0u64) { return 0u32 }
   if (model.operationCount != 3u64) { return 0u32 }
+
+  // Plan 2A Hot-Reload: UiRuntime + model + EffectSession roundtrip & prevImeActive reset
+  var liveRuntime = uiRuntimeNew(960u32, 640u32, 1.5f32, ThemeMode.Dark)
+  uiRuntimeSetThemeModeOverride(liveRuntime, true)
+  liveRuntime.putSlot(0x1234u64, SlotKind.Bytes, b"undo-stack-v1")
+  liveRuntime.putSlot(0x5678u64, SlotKind.DesignToken, b"fluent-dark-accent")
+  var scrollPayload = Bytes.withCapacity(24u64)
+  writeF32Bits(scrollPayload, 142.5f32)
+  writeF32Bits(scrollPayload, 1200.0f32)
+  writeF32Bits(scrollPayload, 0.0f32)
+  writeF32Bits(scrollPayload, 400.0f32)
+  writeF32Bits(scrollPayload, 400.0f32)
+  writeF32Bits(scrollPayload, 300.0f32)
+  liveRuntime.putSlot(0x9abcu64, SlotKind.Scroll, scrollPayload)
+  liveRuntime = liveRuntime.copy(
+    slotTable = liveRuntime.slotTable.share(),
+    memoTable = liveRuntime.memoTable.share(),
+    prevArena = liveRuntime.prevArena.share(),
+    prevScene = liveRuntime.prevScene.share(),
+    prevPaintSink = liveRuntime.prevPaintSink.share(),
+    prevA11y = liveRuntime.prevA11y.share(),
+    focusedId = 0xfeed_0001u64,
+    prevImeActive = true,
+    isRtl = true,
+    localeVersion = 19u32
+  )
+  var effectSession = effectSessionNew()
+  var queue = effectSession.queue.share()
+  val pendingDelayTask = queueDelay(queue, 250u64)
+  effectSession = EffectSession(queue, effectSession.inFlight.share(), effectSession.ready.share())
+
+  var reloadPayload = Bytes()
+  encodeHostReloadPayload(liveRuntime, b"CJES_model_state", reloadPayload)
+  var fullSaved = Bytes()
+  effectSessionSave(effectSession, reloadPayload, fullSaved)
+
+  val loadedSession = effectSessionLoad(fullSaved) ?: return 0u32
+  if (loadedSession.session.queue.pending.len != 1u64) { return 0u32 }
+  if (loadedSession.session.queue.pending[0u64].taskId != pendingDelayTask) { return 0u32 }
+  val decodedReload = decodeHostReloadPayload(loadedSession.appState) ?: return 0u32
+  if (decodedReload.modelBytes != b"CJES_model_state") { return 0u32 }
+  val restoredRuntime = restoreHostReloadRuntime(decodedReload.runtimeBytes) ?: return 0u32
+  if (
+    restoredRuntime.focusedId != 0xfeed_0001u64 || restoredRuntime.prevImeActive ||
+      !restoredRuntime.isRtl || restoredRuntime.localeVersion != 19u32 ||
+      restoredRuntime.themeMode != ThemeMode.Dark || !restoredRuntime.themeModeOverridden
+  ) {
+    return 0u32
+  }
+  val undoRecord = slotTableGet(restoredRuntime.slotTable, 0x1234u64) ?: return 0u32
+  val tokenRecord = slotTableGet(restoredRuntime.slotTable, 0x5678u64) ?: return 0u32
+  val scrollRecord = slotTableGet(restoredRuntime.slotTable, 0x9abcu64) ?: return 0u32
+  val restoredScrollY = readF32Bits(scrollRecord.payload, 0u64) ?: 0.0f32
+  if (
+    undoRecord.payload != b"undo-stack-v1" || tokenRecord.payload != b"fluent-dark-accent" ||
+      restoredScrollY != 142.5f32
+  ) {
+    return 0u32
+  }
+
+  // Version-mismatched UiRuntime bytes fall back gracefully to `null` while keeping model
+  var badRuntimeBytes = Bytes()
+  writeU32Le(badRuntimeBytes, 0x434a_5549u32)
+  writeU32Le(badRuntimeBytes, 999u32)
+  var mismatchedPayload = Bytes()
+  writeU32Le(mismatchedPayload, CUJU_HOST_RELOAD_MAGIC)
+  writeU32Le(mismatchedPayload, CUJU_HOST_RELOAD_VERSION)
+  writeBytesPrefixed(mismatchedPayload, badRuntimeBytes)
+  writeBytesPrefixed(mismatchedPayload, b"keep_model")
+  val fallbackReload = decodeHostReloadPayload(mismatchedPayload) ?: return 0u32
+  if (
+    restoreHostReloadRuntime(fallbackReload.runtimeBytes) != null ||
+      fallbackReload.modelBytes != b"keep_model"
+  ) {
+    return 0u32
+  }
+
+  // Legacy unframed model bytes also restore cleanly
+  val legacyReload = decodeHostReloadPayload(b"legacy_model") ?: return 0u32
+  if (
+    restoreHostReloadRuntime(legacyReload.runtimeBytes) != null ||
+      legacyReload.modelBytes != b"legacy_model"
+  ) {
+    return 0u32
+  }
+
   1u32
 }
 

@@ -321,5 +321,48 @@ internal fun formatterSmokeHostCache(): I32 {
   ) {
     return 61i32
   }
+
+  // Normalized cache keys: trailing fractional zeros, -0 vs +0, currency casing, unused flags
+  if (
+    hostNumberCacheKey("en-US", decimalValue(false, 12u64, 5u64, 1u8), decimalOptions) !=
+      hostNumberCacheKey("en-US", decimalValue(false, 12u64, 500u64, 3u8), decimalOptions)
+  ) {
+    return 62i32
+  }
+  if (
+    hostNumberCacheKey("en-US", DecimalValue(true, 0u64, 0u64, 2u8), decimalOptions) !=
+      hostNumberCacheKey("en-US", DecimalValue(false, 0u64, 0u64, 0u8), decimalOptions)
+  ) {
+    return 63i32
+  }
+  if (
+    hostNumberCacheKey(
+      "en-US",
+      price,
+      decimalOptions.copy(style = NumberStyle.Currency, currency = " usd ")
+    ) !=
+      hostNumberCacheKey(
+        "en-US",
+        price,
+        decimalOptions.copy(style = NumberStyle.Currency, currency = "USD")
+      )
+  ) {
+    return 64i32
+  }
+
+  // Bounded eviction cap (`HOST_FORMAT_CACHE_MAX_ENTRIES == 256`)
+  var boundedCache = hostFormatCacheEmpty()
+  for (index in 0u64 until 300u64) {
+    boundedCache.put("k_$index", "v_$index")
+  }
+  if (boundedCache.len() != HOST_FORMAT_CACHE_MAX_ENTRIES) { return 65i32 }
+  if (boundedCache.lookup("k_0") != null || boundedCache.lookup("k_43") != null) {
+    return 66i32
+  }
+  val hit44 = boundedCache.lookup("k_44")
+  val hit299 = boundedCache.lookup("k_299")
+  if (hit44 == null || hit44 != "v_44" || hit299 == null || hit299 != "v_299") {
+    return 67i32
+  }
   1i32
 }

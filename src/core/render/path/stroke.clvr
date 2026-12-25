@@ -34,11 +34,18 @@ private fun emitPositivePoly(output: &mut PathContours, polygon: &Buf<Point>) {
 
 private fun roundStepCount(sweepRadians: F64, radius: F32): U32 {
   val radiusDouble = radius.toF64()
-  if (radiusDouble <= 1.0e-4f64 || sweepRadians <= 1.0e-5f64) { return 2u32 }
+  if (!(radiusDouble > 1.0e-4f64) || !(sweepRadians > 1.0e-5f64)) { return 2u32 }
   // Chord error <= tolerance: step <= 2 * sqrt(2 * tolerance / radius)
   val maxStep = 2.0f64 * (2.0f64 * PATH_FLATTEN_TOLERANCE.toF64() / radiusDouble).sqrt()
-  val raw = if (maxStep <= 1.0e-5f64) { 32.0f64 } else { (sweepRadians / maxStep).ceil() }
-  val clamped = if (raw < 2.0f64) { 2u32 } else if (raw > 48.0f64) { 48u32 } else { raw.truncU32() }
+  val raw = if (!(maxStep > 1.0e-5f64)) { 32.0f64 } else { (sweepRadians / maxStep).ceil() }
+  val clamped =
+    if (!(raw >= 2.0f64)) {
+      2u32
+    } else if (!(raw <= 48.0f64)) {
+      48u32
+    } else {
+      raw.truncU32()
+    }
   arcSegmentCount(clamped, 48u32)
 }
 

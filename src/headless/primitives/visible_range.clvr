@@ -35,6 +35,62 @@ fun virtualListVisibleRange(
   clampVisibleRange(rawStart, rawEnd, itemCount)
 }
 
+/// Computes the visible row index window `[startIndex, endIndex)` directly in `F32` so fractional
+/// row heights / strides never accumulate drift across large item counts.
+fun visibleRangeF32(
+  itemCount: U32,
+  strideY: F32,
+  scrollY: F32,
+  viewportHeight: F32,
+  overscan: U32
+): VisibleRange {
+  if (itemCount == 0u32 || !f32IsFinite(strideY) || !(strideY > 0.0f32)) {
+    return VisibleRange(0u32, 0u32)
+  }
+  val safeScrollY = if (f32IsFinite(scrollY) && scrollY > 0.0f32) { scrollY } else { 0.0f32 }
+  val safeViewportHeight =
+    if (f32IsFinite(viewportHeight) && viewportHeight > 0.0f32) { viewportHeight } else { 0.0f32 }
+  val itemCountFloat = itemCount.toF32()
+  val firstFloat = f32Floor(safeScrollY / strideY)
+  val rawFirst =
+    if (!(firstFloat >= 1.0f32)) {
+      0u32
+    } else if (!(firstFloat < itemCountFloat)) {
+      itemCount
+    } else {
+      firstFloat.truncU32()
+    }
+  val firstVisible =
+    if (rawFirst > 0u32 && rawFirst.toF32() * strideY > safeScrollY) {
+      rawFirst -% 1u32
+    } else {
+      rawFirst
+    }
+  val rawStart = if (firstVisible > overscan) { firstVisible -% overscan } else { 0u32 }
+
+  val bottomEdge = safeScrollY + safeViewportHeight
+  val endFloat = f32Ceil(bottomEdge / strideY)
+  val rawLast =
+    if (!(endFloat >= 1.0f32)) {
+      if (firstVisible < itemCount) { firstVisible +% 1u32 } else { itemCount }
+    } else if (!(endFloat < itemCountFloat)) {
+      itemCount
+    } else {
+      endFloat.truncU32()
+    }
+  val adjustedLast =
+    if (rawLast < itemCount && rawLast.toF32() * strideY < bottomEdge) {
+      rawLast +% 1u32
+    } else if (rawLast <= firstVisible && firstVisible < itemCount) {
+      firstVisible +% 1u32
+    } else {
+      rawLast
+    }
+  val rawEndU64 = adjustedLast.toU64() +% overscan.toU64()
+  val rawEnd = if (rawEndU64 < itemCount.toU64()) { rawEndU64.truncU32() } else { itemCount }
+  clampVisibleRange(rawStart, rawEnd, itemCount)
+}
+
 law clampVisibleRange_bounds(rawStart: U32, rawEnd: U32, itemCount: U32):
   clampVisibleRange(rawStart, rawEnd, itemCount).startIndex <=
   clampVisibleRange(rawStart, rawEnd, itemCount).endIndex &&

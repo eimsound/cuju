@@ -17,6 +17,7 @@ const WIC_BITMAP_DITHER_TYPE_NONE: i32 = 0;
 const WIC_BITMAP_PALETTE_TYPE_CUSTOM: i32 = 0;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_DECODE_BYTES: usize = 256 * 1024 * 1024;
 
 #[link(name = "ole32")]
 unsafe extern "system" {
@@ -262,51 +263,73 @@ impl ImageDecoder for WicImageDecoder {
         width_pixels: u32,
         height_pixels: u32,
     ) -> Result<DecodedImage, PlatformError> {
-        if svg_bytes.is_empty() {
-            return Err(PlatformError::DecodeFailed(String::from(
-                "cannot decode empty SVG buffer",
-            )));
-        }
-        let _ = validate_dimensions(width_pixels, height_pixels)?;
-
-        let options = resvg::usvg::Options {
-            fontdb: self.fontdb(),
-            ..Default::default()
-        };
-        let tree = resvg::usvg::Tree::from_data(svg_bytes, &options)
-            .map_err(|error| PlatformError::DecodeFailed(format!("SVG parse error: {error}")))?;
-        let size = tree.size();
-        if !size.width().is_finite()
-            || !size.height().is_finite()
-            || size.width() <= 0.0
-            || size.height() <= 0.0
-        {
-            return Err(PlatformError::DecodeFailed(format!(
-                "SVG has invalid dimensions: {}x{}",
-                size.width(),
-                size.height()
-            )));
-        }
-        let mut pixmap = tiny_skia::Pixmap::new(width_pixels, height_pixels).ok_or_else(|| {
-            PlatformError::DecodeFailed(format!(
-                "failed to allocate {width_pixels}x{height_pixels} SVG pixmap"
-            ))
-        })?;
-        let scale_x = (width_pixels as f32) / size.width();
-        let scale_y = (height_pixels as f32) / size.height();
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_scale(scale_x, scale_y),
-            &mut pixmap.as_mut(),
-        );
-
-        Ok(DecodedImage {
-            width: width_pixels,
-            height: height_pixels,
-            format: TextureFormat::Rgba8Premultiplied,
-            pixels: pixmap.take(),
-        })
+        decode_svg_with_fontdb(svg_bytes, width_pixels, height_pixels, self.fontdb())
     }
+}
+
+/// Parses an SVG/SVGZ document and rasterizes it to `(width_pixels, height_pixels)` premultiplied
+/// RGBA8, blocking all local filesystem, UNC, and external URL `<image href="..."/>` references
+/// while preserving bounded inline `data:` image decoding and `<text>` shaping.
+fn decode_svg_with_fontdb(
+    svg_bytes: &[u8],
+    width_pixels: u32,
+    height_pixels: u32,
+    font_database: Arc<resvg::usvg::fontdb::Database>,
+) -> Result<DecodedImage, PlatformError> {
+    if svg_bytes.is_empty() {
+        return Err(PlatformError::DecodeFailed(String::from(
+            "cannot decode empty SVG buffer",
+        )));
+    }
+    let _ = validate_dimensions(width_pixels, height_pixels)?;
+
+    let default_data_resolver = resvg::usvg::ImageHrefResolver::default_data_resolver();
+    let options = resvg::usvg::Options {
+        fontdb: font_database,
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, opts| {
+                if data.len() > MAX_DECODE_BYTES {
+                    return None;
+                }
+                default_data_resolver(mime, data, opts)
+            }),
+            resolve_string: Box::new(|_href, _opts| None),
+        },
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &options)
+        .map_err(|error| PlatformError::DecodeFailed(format!("SVG parse error: {error}")))?;
+    let size = tree.size();
+    let source_width = size.width();
+    let source_height = size.height();
+    if !source_width.is_finite()
+        || !source_height.is_finite()
+        || source_width <= 0.0
+        || source_height <= 0.0
+    {
+        return Err(PlatformError::DecodeFailed(format!(
+            "SVG has invalid root dimensions: {source_width}x{source_height}"
+        )));
+    }
+    let mut pixmap = tiny_skia::Pixmap::new(width_pixels, height_pixels).ok_or_else(|| {
+        PlatformError::DecodeFailed(format!(
+            "failed to allocate {width_pixels}x{height_pixels} SVG pixmap"
+        ))
+    })?;
+    let scale_x = (width_pixels as f32) / source_width;
+    let scale_y = (height_pixels as f32) / source_height;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale_x, scale_y),
+        &mut pixmap.as_mut(),
+    );
+
+    Ok(DecodedImage {
+        width: width_pixels,
+        height: height_pixels,
+        format: TextureFormat::Rgba8Premultiplied,
+        pixels: pixmap.take(),
+    })
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<usize, PlatformError> {

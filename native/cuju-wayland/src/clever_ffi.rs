@@ -100,8 +100,8 @@ pub(crate) struct CsdUpResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ImeDonePlan {
     pub(crate) clear_before_delete: bool,
-    pub(crate) backspace_count: u32,
-    pub(crate) delete_count: u32,
+    pub(crate) delete_before_bytes: u32,
+    pub(crate) delete_after_bytes: u32,
     pub(crate) clear_before_commit: bool,
     pub(crate) emit_commit: bool,
     pub(crate) emit_preedit: bool,
@@ -498,6 +498,7 @@ pub(crate) fn ime_cursor_rect(
 pub(crate) fn ime_plan_done(
     has_window: bool,
     ime_active: bool,
+    serial_matches: bool,
     had_preedit: bool,
     delete_before: u32,
     delete_after: u32,
@@ -510,6 +511,7 @@ pub(crate) fn ime_plan_done(
     let mut input = ffi::ImeDoneInput {
         hasWindow: u32::from(has_window),
         imeActive: u32::from(ime_active),
+        serialMatches: u32::from(serial_matches),
         hadPreedit: u32::from(had_preedit),
         deleteBefore: delete_before,
         deleteAfter: delete_after,
@@ -528,8 +530,8 @@ pub(crate) fn ime_plan_done(
         } else {
             ffi::ImeDonePlan {
                 clearBeforeDelete: 0,
-                backspaceCount: 0,
-                deleteCount: 0,
+                deleteBeforeBytes: 0,
+                deleteAfterBytes: 0,
                 clearBeforeCommit: 0,
                 emitCommit: 0,
                 emitPreedit: 0,
@@ -543,8 +545,8 @@ pub(crate) fn ime_plan_done(
     });
     ImeDonePlan {
         clear_before_delete: plan.clearBeforeDelete != 0,
-        backspace_count: plan.backspaceCount,
-        delete_count: plan.deleteCount,
+        delete_before_bytes: plan.deleteBeforeBytes,
+        delete_after_bytes: plan.deleteAfterBytes,
         clear_before_commit: plan.clearBeforeCommit != 0,
         emit_commit: plan.emitCommit != 0,
         emit_preedit: plan.emitPreedit != 0,

@@ -66,8 +66,8 @@ impl Ui {
   }
 
   fun setSystemEnv(&mut this, environment: &SystemEnv) {
-    val normalized = normalizeSystemEnv(environment)
     val currentEnvironment = systemEnv()
+    val normalized = normalizeSystemEnv(environment).copy(scale = effectiveScale())
     val changed = !systemEnvEq(currentEnvironment, normalized)
 
     if (changed || !hasSlotOfKind(DESIGN_ENV_SLOT_ID, SlotKind.DesignToken)) {
@@ -91,7 +91,7 @@ impl Ui {
   }
 
   fun withSystemEnv(&mut this, environment: &SystemEnv, body: once(&mut Ui).() -> Unit) {
-    val normalized = normalizeSystemEnv(environment)
+    val normalized = normalizeSystemEnv(environment).copy(scale = effectiveScale())
 
     var encoded = Bytes()
     encodeSystemEnv(encoded, normalized)

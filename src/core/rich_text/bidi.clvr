@@ -67,14 +67,13 @@ internal fun rtPaintBidiText(
     val segmentWidth =
       textDocMeasureSliceWidth(bytes, run.startByte, run.endByte, fontSize, ui.textFace(bold))
     if (run.endByte > run.startByte && run.endByte <= bytes.len) {
+      // Emit each visual run's logical UTF-8 slice so native shapers (HarfBuzz / DirectWrite /
+      // CoreText via `GlyphAtlas::resolve_scene_glyphs`) and `PaintSink` hosts shape and join RTL
+      // runs once without double-reversing.
       val segmentText =
-        if (isRtlLevel(run.level)) {
-          rtReverseGraphemes(bytes, run.startByte, run.endByte)
-        } else {
-          String.fromUtf8(
-            sliceBytes(bytes, ByteSpan(run.startByte, run.endByte -% run.startByte))
-          ) ?: ""
-        }
+        String.fromUtf8(
+          sliceBytes(bytes, ByteSpan(run.startByte, run.endByte -% run.startByte))
+        ) ?: ""
       if (segmentText.len > 0u64) {
         uiPaintTextAtSize(ui, currentX, y, segmentText, fontSize, colorRgba8, bold)
       }

@@ -3,7 +3,7 @@
 mod backend;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "android")]
@@ -24,7 +24,7 @@ use cuju_windows::{D3D11Renderer, WindowsPlatform};
 
 use crate::CUJU_HOST_RELOAD;
 use crate::env_overrides::resolve_env_config;
-use crate::reload::is_reload_requested;
+use crate::reload::{configure_reload_signal, is_reload_requested};
 use crate::runner::BackendRunner;
 #[cfg(target_os = "android")]
 use crate::session::backend::build_android_backend;
@@ -64,6 +64,12 @@ pub(super) enum HostBackend {
     Ios(BackendRunner<IosPlatform, IosMetalRenderer>),
 }
 
+pub(crate) fn prev_state_file_path(state_file: &Path) -> PathBuf {
+    let mut os_string = state_file.as_os_str().to_os_string();
+    os_string.push(".prev");
+    PathBuf::from(os_string)
+}
+
 pub(super) struct HostSession {
     pub(super) backend: HostBackend,
     is_headless: bool,
@@ -71,12 +77,15 @@ pub(super) struct HostSession {
     screenshot_path: Option<PathBuf>,
     state_file: Option<PathBuf>,
     loaded_state: Option<Vec<u8>>,
+    state_checked_on_disk: bool,
+    first_frame_presented: bool,
     prepared_poll: Vec<u8>,
 }
 
 impl HostSession {
     pub(super) fn open(app_config: &HostAppConfig) -> Result<Self, String> {
         let environment_config = resolve_env_config(app_config);
+        configure_reload_signal(environment_config.state_file.is_some());
         let minimum_size = min_window_size(
             environment_config.minimum_width,
             environment_config.minimum_height,
@@ -156,24 +165,59 @@ impl HostSession {
             screenshot_path: environment_config.screenshot_path,
             state_file: environment_config.state_file,
             loaded_state: None,
+            state_checked_on_disk: false,
+            first_frame_presented: false,
             prepared_poll: Vec::new(),
         })
     }
 
-    pub(super) fn load_state_len(&mut self) -> Result<u64, String> {
+    fn ensure_state_loaded_from_disk(&mut self) -> Result<(), String> {
+        if self.state_checked_on_disk {
+            return Ok(());
+        }
         let Some(ref path) = self.state_file else {
             self.loaded_state = None;
-            return Ok(0);
+            self.state_checked_on_disk = true;
+            return Ok(());
         };
+        let previous_path = prev_state_file_path(path);
         match fs::read(path) {
             Ok(bytes) => {
-                let length = bytes.len() as u64;
+                if let Err(rename_error) = fs::rename(path, &previous_path) {
+                    let _ = fs::remove_file(&previous_path);
+                    fs::rename(path, &previous_path).map_err(|retry_error| {
+                        format!(
+                            "failed to rotate state file {} to {} ({rename_error}): {retry_error}",
+                            path.display(),
+                            previous_path.display()
+                        )
+                    })?;
+                }
                 self.loaded_state = Some(bytes);
-                Ok(length)
+                self.state_checked_on_disk = true;
+                Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.loaded_state = None;
-                Ok(0)
+                match fs::read(&previous_path) {
+                    Ok(bytes) => {
+                        // Recovered from `<state_file>.prev` after a prior reload crashed before
+                        // presenting Frame 1. Keep `.prev` intact on disk until Frame 1 succeeds.
+                        self.loaded_state = Some(bytes);
+                        self.state_checked_on_disk = true;
+                        Ok(())
+                    }
+                    Err(previous_error)
+                        if previous_error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        self.loaded_state = None;
+                        self.state_checked_on_disk = true;
+                        Ok(())
+                    }
+                    Err(previous_error) => Err(format!(
+                        "failed to read fallback state file {}: {previous_error}",
+                        previous_path.display()
+                    )),
+                }
             }
             Err(error) => Err(format!(
                 "failed to read state file {}: {error}",
@@ -182,7 +226,16 @@ impl HostSession {
         }
     }
 
+    pub(super) fn load_state_len(&mut self) -> Result<u64, String> {
+        self.ensure_state_loaded_from_disk()?;
+        Ok(self
+            .loaded_state
+            .as_ref()
+            .map_or(0, |bytes| bytes.len() as u64))
+    }
+
     pub(super) fn load_state(&mut self, output: &mut [u8]) -> Result<u64, String> {
+        self.ensure_state_loaded_from_disk()?;
         let Some(data) = self.loaded_state.take() else {
             return Ok(0);
         };
@@ -191,9 +244,7 @@ impl HostSession {
             return Err(String::from("output buffer too small for saved state"));
         }
         output[..data.len()].copy_from_slice(&data);
-        if let Some(ref path) = self.state_file {
-            let _ = fs::remove_file(path);
-        }
+        // Do NOT delete `<state_file>.prev` here: it is retained until Frame 1 presents cleanly.
         Ok(data.len() as u64)
     }
 
@@ -209,14 +260,9 @@ impl HostSession {
             })?;
         }
         let sequence = STATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("state.bin");
-        let temporary_path = path.with_file_name(format!(
-            ".{file_name}.tmp.{}.{sequence}",
-            std::process::id()
-        ));
+        let mut temporary_os_string = path.as_os_str().to_os_string();
+        temporary_os_string.push(format!(".tmp.{}.{sequence}", std::process::id()));
+        let temporary_path = PathBuf::from(temporary_os_string);
         fs::write(&temporary_path, data).map_err(|error| {
             format!(
                 "failed to write temp state {}: {error}",
@@ -346,7 +392,7 @@ impl HostSession {
     }
 
     pub(super) fn present(&mut self, frame_bytes: &[u8]) -> Result<(), String> {
-        match &mut self.backend {
+        let result = match &mut self.backend {
             HostBackend::HeadlessSoftware(runner) => runner.present(frame_bytes),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             HostBackend::HeadlessVulkan(runner) => runner.present(frame_bytes),
@@ -360,7 +406,15 @@ impl HostSession {
             HostBackend::Android(runner) => runner.present(frame_bytes),
             #[cfg(target_os = "ios")]
             HostBackend::Ios(runner) => runner.present(frame_bytes),
+        };
+        result?;
+        if !self.first_frame_presented {
+            self.first_frame_presented = true;
+            if let Some(ref path) = self.state_file {
+                let _ = fs::remove_file(prev_state_file_path(path));
+            }
         }
+        Ok(())
     }
 
     pub(super) fn close(&mut self) {

@@ -83,7 +83,17 @@ private fun remapLayerId(oldLayer: U32, map: &ReplayLayerMap, fallbackLayer: U32
   fallbackLayer
 }
 
+private fun replayParentScale(destination: &GpuScene, clipId: U32): F32 =
+  if (clipId.toU64() < destination.clips.len) {
+    sceneClipEffectiveScale(destination.clips[clipId.toU64()])
+  } else {
+    destination.scale
+  }
+
 private fun replayClips(previous: &GpuScene, destination: &mut GpuScene, target: &ReplayTarget) {
+  val parentScale = replayParentScale(destination, target.clipId)
+  val physicalDx = target.dx * parentScale
+  val physicalDy = target.dy * parentScale
   val currentBucket = sceneOverlayBucket(destination.overlayDepth)
   val clipEnd = minU32(target.span.clipEnd, previous.clips.len.truncU32())
   for (i in target.span.clipStart.toU64() until clipEnd.toU64()) {
@@ -91,14 +101,27 @@ private fun replayClips(previous: &GpuScene, destination: &mut GpuScene, target:
     val shape = previous.clipShapes.get(i) ?: ClipShape(target.clipId, clipCmdBounds(clip))
     val bounds = shape.bounds
     val deeperOverlay = sceneOverlayBucket(shape.overlayDepth) > currentBucket
+    val replayedClip = if (deeperOverlay || (target.dx == 0.0f32 && target.dy == 0.0f32)) {
+      clip
+    } else {
+      val clipScale = sceneClipEffectiveScale(clip)
+      val adjustedTranslateX =
+        bitsToF32(clip.transformTranslateX) + target.dx * (parentScale - clipScale)
+      val adjustedTranslateY =
+        bitsToF32(clip.transformTranslateY) + target.dy * (parentScale - clipScale)
+      clip.copy(
+        transformTranslateX = f32ToBits(adjustedTranslateX),
+        transformTranslateY = f32ToBits(adjustedTranslateY)
+      )
+    }
     val replayedBounds = if (deeperOverlay) {
       bounds
     } else {
-      Rect(bounds.x + target.dx, bounds.y + target.dy, bounds.width, bounds.height)
+      Rect(bounds.x + physicalDx, bounds.y + physicalDy, bounds.width, bounds.height)
     }
     sceneAppendClip(
       destination,
-      clip,
+      replayedClip,
       ClipShape(
         remapOverlayClipId(shape.around, target, deeperOverlay),
         replayedBounds,
@@ -355,8 +378,19 @@ private fun replayAllocOrders(
       )
     }
     val next = kind ?: break
+    val destinationLayer = remapLayerId(layer, map, target.layerId)
+    val baseAllocatedOrder = sceneAllocOrder(destination, destinationLayer, next)
+    val sourceBucket = order >> 30u32
+    val destinationBucket = baseAllocatedOrder >> 30u32
     val allocatedOrder =
-      sceneAllocOrder(destination, remapLayerId(layer, map, target.layerId), next)
+      if (
+        layer == SCENE_LAYER_ROOT && destinationLayer == SCENE_LAYER_ROOT &&
+          sourceBucket > destinationBucket
+      ) {
+        (sourceBucket << 30u32) | (baseAllocatedOrder & 0x3fff_ffffu32)
+      } else {
+        baseAllocatedOrder
+      }
     val span = target.span
     when (next) {
       PrimRank.Shadow ->
@@ -565,13 +599,17 @@ private fun replayLayers(
   target: &ReplayTarget,
   map: &ReplayLayerMap
 ) {
+  val parentScale = replayParentScale(destination, target.clipId)
   val currentBucket = sceneOverlayBucket(destination.overlayDepth)
   val start = target.span.layerStart.toU64()
   for (i in 0u64 until orders.len) {
     val layer = previous.layers[start + i]
     val deeperOverlay = isDeeperOverlayPrimitive(layer.layer, layer.order, currentBucket)
-    val dx = if (deeperOverlay) { 0.0f32 } else { target.dx }
-    val dy = if (deeperOverlay) { 0.0f32 } else { target.dy }
+    val physicalDx = if (deeperOverlay) { 0.0f32 } else { target.dx * parentScale }
+    val physicalDy = if (deeperOverlay) { 0.0f32 } else { target.dy * parentScale }
+    val hasContentBounds =
+      bitsToF32(layer.contentBoundsWidth) > 0.0f32 &&
+      bitsToF32(layer.contentBoundsHeight) > 0.0f32
     val destinationLayer = remapLayerId(layer.layer, map, target.layerId)
     destination.layers.push(
       layer.copy(
@@ -579,10 +617,20 @@ private fun replayLayers(
         clip = remapOverlayClipId(layer.clip, target, deeperOverlay),
         layer = destinationLayer,
         source = remapLayerId(layer.source, map, layer.source),
-        boundsX = shiftBitsF32(layer.boundsX, dx),
-        boundsY = shiftBitsF32(layer.boundsY, dy),
-        contentBoundsX = shiftBitsF32(layer.contentBoundsX, dx),
-        contentBoundsY = shiftBitsF32(layer.contentBoundsY, dy)
+        boundsX = shiftBitsF32(layer.boundsX, physicalDx),
+        boundsY = shiftBitsF32(layer.boundsY, physicalDy),
+        contentBoundsX =
+          if (hasContentBounds) {
+      shiftBitsF32(layer.contentBoundsX, physicalDx)
+    } else {
+      layer.contentBoundsX
+    },
+        contentBoundsY =
+          if (hasContentBounds) {
+      shiftBitsF32(layer.contentBoundsY, physicalDy)
+    } else {
+      layer.contentBoundsY
+    }
       )
     )
   }

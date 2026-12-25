@@ -245,6 +245,21 @@ fun scenePushLayerComposite(
 ): U32 {
   val clipId = sceneCurrentClip(scene)
   if (sceneIsCulledByClip(scene, bounds, clipId)) { return NODE_NONE }
+  val clipTransform = sceneClipTransform(scene, clipId)
+  val physicalBounds = sceneMapRectToClipSpace(scene, clipId, bounds)
+  val physicalRadii = CornerRadii(
+    radii.topLeft * clipTransform.scale,
+    radii.topRight * clipTransform.scale,
+    radii.bottomRight * clipTransform.scale,
+    radii.bottomLeft * clipTransform.scale
+  )
+  val physicalContentBounds =
+    if (contentBounds.width > 0.0f32 && contentBounds.height > 0.0f32) {
+      sceneMapRectToClipSpace(scene, clipId, contentBounds)
+    } else {
+      rectZero()
+    }
+  val physicalBackdropSigma = backdropSigma * clipTransform.scale
   val layerId = sceneCurrentLayer(scene)
   val order = sceneAllocOrder(scene, layerId, PrimRank.Layer)
   val index = scene.layers.len.truncU32()
@@ -254,20 +269,20 @@ fun scenePushLayerComposite(
       clip = clipId,
       layer = layerId,
       source = sourceLayer,
-      boundsX = f32ToBits(bounds.x),
-      boundsY = f32ToBits(bounds.y),
-      boundsWidth = f32ToBits(bounds.width),
-      boundsHeight = f32ToBits(bounds.height),
-      radiusTopLeft = f32ToBits(radii.topLeft),
-      radiusTopRight = f32ToBits(radii.topRight),
-      radiusBottomRight = f32ToBits(radii.bottomRight),
-      radiusBottomLeft = f32ToBits(radii.bottomLeft),
-      contentBoundsX = f32ToBits(contentBounds.x),
-      contentBoundsY = f32ToBits(contentBounds.y),
-      contentBoundsWidth = f32ToBits(contentBounds.width),
-      contentBoundsHeight = f32ToBits(contentBounds.height),
+      boundsX = f32ToBits(physicalBounds.x),
+      boundsY = f32ToBits(physicalBounds.y),
+      boundsWidth = f32ToBits(physicalBounds.width),
+      boundsHeight = f32ToBits(physicalBounds.height),
+      radiusTopLeft = f32ToBits(physicalRadii.topLeft),
+      radiusTopRight = f32ToBits(physicalRadii.topRight),
+      radiusBottomRight = f32ToBits(physicalRadii.bottomRight),
+      radiusBottomLeft = f32ToBits(physicalRadii.bottomLeft),
+      contentBoundsX = f32ToBits(physicalContentBounds.x),
+      contentBoundsY = f32ToBits(physicalContentBounds.y),
+      contentBoundsWidth = f32ToBits(physicalContentBounds.width),
+      contentBoundsHeight = f32ToBits(physicalContentBounds.height),
       opacity = f32ToBits(opacity),
-      backdropSigma = f32ToBits(backdropSigma),
+      backdropSigma = f32ToBits(physicalBackdropSigma),
       flags = flags,
       reserved0 = 0u32
     )

@@ -181,9 +181,9 @@ private fun splitPanelTrackDrag(
   val wasDragging = ui.rememberBoolById(dragSlot, false)
   val previousPosition = ui.rememberI32ById(lastPositionSlot, 0i32)
   val currentPosition =
-    f32Round(if (vertical) { ui.st.pointerY } else { ui.st.pointerX }).truncI32()
+    f32Round(if (vertical) { ui.pointerY() } else { ui.pointerX() }).truncI32()
   val pointerDown =
-    ui.input.pointerDown && !ui.st.pointerConsumed &&
+    ui.input.pointerDown && !ui.pointerConsumed() &&
     ui.input.pointerButton == PointerButton.Primary
   val pointerUp = ui.input.pointerUp && ui.input.pointerButton == PointerButton.Primary
 
@@ -278,7 +278,7 @@ impl Ui {
     )
     val currentHandle =
       splitPanelRects(bounds, currentSizes, effectiveHandlePixels, vertical).handle
-    val hovered = !disabled && rectContains(currentHandle, this.st.pointerX, this.st.pointerY)
+    val hovered = !disabled && rectContains(currentHandle, pointerX(), pointerY())
     val drag = splitPanelTrackDrag(this, nodeId, hovered, vertical, disabled)
     val move = splitPanelMove(this, nodeId, currentRatio, drag.deltaPixels, disabled)
     val nextRatio = if (move.ratioPermille != currentRatio || move.deltaPixels != 0i32) {

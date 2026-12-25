@@ -151,10 +151,21 @@ private fun gridViewLoadScroll(ui: &Ui, nodeId: U64): F32 {
   scrollY
 }
 
-private fun gridViewSaveScroll(ui: &mut Ui, nodeId: U64, scrollY: F32, contentHeight: F32) {
-  var payload = Bytes()
+private fun gridViewSaveScroll(
+  ui: &mut Ui,
+  nodeId: U64,
+  scrollY: F32,
+  contentHeight: F32,
+  viewportWidth: F32,
+  viewportHeight: F32
+) {
+  var payload = Bytes.withCapacity(24u64)
   writeF32Bits(payload, scrollY)
   writeF32Bits(payload, contentHeight)
+  writeF32Bits(payload, 0.0f32)
+  writeF32Bits(payload, viewportWidth)
+  writeF32Bits(payload, viewportWidth)
+  writeF32Bits(payload, viewportHeight)
   ui.putSlot(nodeId, SlotKind.Scroll, payload)
 }
 
@@ -204,7 +215,7 @@ private fun gridViewHandleKey(
         f32Floor((viewportHeight + metrics.spacing) / f32Max(1.0f32, metrics.strideY))
       ).truncU32()
     val nextIndex =
-      gridViewNavStep(currentActive, itemCount, metrics.columns, pageRows, keyCode, ui.st.isRtl)
+      gridViewNavStep(currentActive, itemCount, metrics.columns, pageRows, keyCode, ui.isRtl())
     if (nextIndex >= itemCount) { return scrollY }
     if (selectionModelReach(selection, nextIndex, modifiers)) {
       actions = actions.copy(selectionChanged = true)
@@ -254,20 +265,8 @@ private fun gridViewVisibleRows(
   scrollY: F32,
   viewportHeight: F32,
   overscanRows: U32
-): VisibleRange {
-  val itemHeightPixels = f32Max(1.0f32, f32Round(metrics.itemHeight)).truncU32()
-  val spacingPixels = f32Max(0.0f32, f32Round(metrics.spacing)).truncU32()
-  val scrollYPixels = f32Max(0.0f32, f32Floor(scrollY)).truncU32()
-  val viewportHeightPixels = f32Max(1.0f32, f32Ceil(viewportHeight)).truncU32()
-  gridViewVisibleRowRange(
-    metrics.rows,
-    itemHeightPixels,
-    spacingPixels,
-    scrollYPixels,
-    viewportHeightPixels,
-    overscanRows
-  )
-}
+): VisibleRange =
+  visibleRangeF32(metrics.rows, metrics.strideY, scrollY, viewportHeight, overscanRows)
 
 impl Ui {
   /// Fuju-parity virtualized `GridView`:
@@ -316,7 +315,7 @@ impl Ui {
     registerFocusable(viewport.nodeId, disabled)
     var actions = GridViewActions(INDEX_NONE, false)
     val gridFocused = isFocused(viewport.nodeId) && !disabled
-    if (gridFocused && !this.st.keyConsumed) {
+    if (gridFocused && !keyConsumed()) {
       scrollY = gridViewHandleTyping(
         this,
         viewport.nodeId,
@@ -330,10 +329,10 @@ impl Ui {
     } else {
       headlessTypeAheadReset(viewport.nodeId)
     }
-    if (gridFocused && this.input.keyDown && !this.st.keyConsumed && itemCount > 0u32) {
+    if (gridFocused && this.input.keyDown && !keyConsumed() && itemCount > 0u32) {
       scrollY =
         gridViewHandleKey(this, itemCount, metrics, viewport.height, scrollY, selection, actions)
-      if (this.st.keyConsumed) { headlessTypeAheadReset(viewport.nodeId) }
+      if (keyConsumed()) { headlessTypeAheadReset(viewport.nodeId) }
     }
 
     val visibleRows =
@@ -347,10 +346,10 @@ impl Ui {
       itemHeight = metrics.itemHeight,
       spacing = metrics.spacing,
       radius = f32Max(0.0f32, resolvedStyle.tileRadius),
-      colors = gridViewColors(resolvedStyle, this.st.themeMode, this.st.accentRgba8),
+      colors = gridViewColors(resolvedStyle, themeMode(), accentRgba8()),
       pointer = collectionPointer(this, viewport, scrollbar, disabled),
       showFocus = isFocusVisible(viewport.nodeId),
-      isRtl = this.st.isRtl,
+      isRtl = isRtl(),
       disabled = disabled
     )
     scrollContainer(
@@ -375,7 +374,14 @@ impl Ui {
       // Phase 2: paint the scrollbar on top of the rows, right before the container closes
       interactiveScrollBarPaint(scrollbar, viewport.bounds, scrollY, metrics.contentHeight)
     }
-    gridViewSaveScroll(this, viewport.nodeId, scrollY, metrics.contentHeight)
+    gridViewSaveScroll(
+      this,
+      viewport.nodeId,
+      scrollY,
+      metrics.contentHeight,
+      viewport.width,
+      viewport.height
+    )
 
     GridViewResult(
       columnCount = metrics.columns,

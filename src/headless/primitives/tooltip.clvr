@@ -95,7 +95,7 @@ impl Ui {
     val nodeId = childId(id)
     val slotId = hlSlotKey(nodeId, 0x1005u64)
     val previous = hlDecodeTooltip(rememberBytesById(slotId, Bytes()))
-    val hovered = !disabled && rectContains(anchorBounds, this.st.pointerX, this.st.pointerY)
+    val hovered = !disabled && rectContains(anchorBounds, pointerX(), pointerY())
     val next = toolTipStep(
       previous,
       hovered,

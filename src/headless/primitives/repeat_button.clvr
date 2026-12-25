@@ -266,7 +266,7 @@ impl Ui {
     val focused = !disabled && isFocused(nodeId)
     val previous = hlDecodeRepeat(rememberBytesById(slotId, Bytes()))
     val pointerDown =
-      this.input.pointerDown && !this.st.pointerConsumed &&
+      this.input.pointerDown && !pointerConsumed() &&
       this.input.pointerButton == PointerButton.Primary
     val pointerUp = this.input.pointerUp && this.input.pointerButton == PointerButton.Primary
     val keyHold = focused && activationKeyPressed()

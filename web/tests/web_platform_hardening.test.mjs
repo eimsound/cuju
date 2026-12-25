@@ -10,9 +10,11 @@ import {
   FILE_DIALOG_MODE_SAVE_FILE,
   IMAGE_DECODE_KIND_RASTER,
   IMAGE_DECODE_KIND_SVG,
+  RENDER_FLAG_FORCE_FULL_REBUILD,
   RENDER_MODE_PAINT_SINK,
   decodeInputEvents,
   encodeFrameHeader,
+  encodePaintOps,
   encodePlatformCmds,
 } from '../src/protocol.js';
 import { CujuWasmHost } from '../src/wasm_host.js';
@@ -27,7 +29,13 @@ function createMinimalMockWasmInstance() {
   let bump = 1024;
   const blocks = new Map();
   const receivedInputs = [];
-  const state = { nextPlatformCommands: [] };
+  const receivedRenderModes = [];
+  const state = {
+    nextPlatformCommands: [],
+    nextPaintSinkBytes: null,
+    nextA11yBytes: null,
+    nextFrameDelayMs: CUJU_NO_NEXT_FRAME,
+  };
 
   const allocate = (bytes) => {
     const length = bytes.byteLength;
@@ -91,15 +99,16 @@ function createMinimalMockWasmInstance() {
           _stateLength,
           inputPointer,
           inputLength,
-          _renderMode,
+          renderMode,
           headerPointer,
           stateOutputPointer,
           _sceneOutputPointer,
-          _paintSinkOutputPointer,
-          _platformCommandsOutputPointer,
-          _a11yOutputPointer,
+          paintSinkOutputPointer,
+          platformCommandsOutputPointer,
+          a11yOutputPointer,
           returnValuePointer
         ) {
+          receivedRenderModes.push(renderMode >>> 0);
           const byteLength = Number(inputLength);
           if (byteLength > 0) {
             const bytes = new Uint8Array(memory.buffer).slice(
@@ -113,15 +122,25 @@ function createMinimalMockWasmInstance() {
             protocolVersion: CUJU_PROTOCOL_VERSION,
             renderMode: RENDER_MODE_PAINT_SINK,
             flags: 0,
-            nextFrameDelayMs: CUJU_NO_NEXT_FRAME,
+            nextFrameDelayMs: state.nextFrameDelayMs,
           });
           new Uint8Array(memory.buffer).set(headerBytes, headerPointer >>> 0);
           const dataView = new DataView(memory.buffer);
           dataView.setUint32(stateOutputPointer >>> 0, allocate(new Uint8Array([1, 2, 3, 4])), true);
+          if (state.nextPaintSinkBytes !== null) {
+            const paintBytes = state.nextPaintSinkBytes;
+            state.nextPaintSinkBytes = null;
+            dataView.setUint32(paintSinkOutputPointer >>> 0, allocate(paintBytes), true);
+          }
+          if (state.nextA11yBytes !== null) {
+            const a11yBytes = state.nextA11yBytes;
+            state.nextA11yBytes = null;
+            dataView.setUint32(a11yOutputPointer >>> 0, allocate(a11yBytes), true);
+          }
           if (state.nextPlatformCommands.length > 0) {
             const commandBytes = encodePlatformCmds(state.nextPlatformCommands);
             state.nextPlatformCommands = [];
-            dataView.setUint32(_platformCommandsOutputPointer >>> 0, allocate(commandBytes), true);
+            dataView.setUint32(platformCommandsOutputPointer >>> 0, allocate(commandBytes), true);
           }
           dataView.setUint32(returnValuePointer >>> 0, 0, true);
           return 0;
@@ -129,8 +148,18 @@ function createMinimalMockWasmInstance() {
       },
     },
     receivedInputs,
+    receivedRenderModes,
     setNextPlatformCommands(commands) {
       state.nextPlatformCommands = commands;
+    },
+    setNextPaintSinkBytes(bytes) {
+      state.nextPaintSinkBytes = bytes;
+    },
+    setNextA11yBytes(bytes) {
+      state.nextA11yBytes = bytes;
+    },
+    setNextFrameDelayMs(delayMs) {
+      state.nextFrameDelayMs = delayMs;
     },
   };
 }
@@ -953,6 +982,261 @@ describe('Platform commands hardening: file dialog, SVG fallback, and clipboard 
       type: 'ClipboardData',
       text: 'fallback text',
     });
+
+    runtime.dispose();
+  });
+
+  it('rejects SVG decode dimensions exceeding maxImageSize or 64M total pixels cleanly', async (testContext) => {
+    const document = new MockDocument();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    const revokedUrls = [];
+    let nextUrlId = 1;
+    let canvasCreated = 0;
+    let createImageBitmapCalls = 0;
+    let fakeNaturalWidth = 20000;
+    let fakeNaturalHeight = 100;
+
+    class FakeImage {
+      constructor() {
+        this.naturalWidth = fakeNaturalWidth;
+        this.naturalHeight = fakeNaturalHeight;
+        this.width = fakeNaturalWidth;
+        this.height = fakeNaturalHeight;
+        this.onload = null;
+        this.onerror = null;
+      }
+      set src(_value) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+
+    class FakeOffscreenCanvas {
+      constructor(width, height) {
+        canvasCreated++;
+        this.width = width;
+        this.height = height;
+      }
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData: (_x, _y, width, height) => ({
+            width,
+            height,
+            data: new Uint8ClampedArray(width * height * 4),
+          }),
+        };
+      }
+    }
+
+    const customWindow = {
+      ...document.defaultView,
+      URL: {
+        createObjectURL: () => `blob:cuju-svg-limit-${nextUrlId++}`,
+        revokeObjectURL: (url) => revokedUrls.push(url),
+      },
+      Image: FakeImage,
+      OffscreenCanvas: FakeOffscreenCanvas,
+      addEventListener: document.defaultView.addEventListener.bind(document.defaultView),
+      removeEventListener: document.defaultView.removeEventListener.bind(document.defaultView),
+    };
+
+    const originalCreateImageBitmap = globalThis.createImageBitmap;
+    testContext.after(() => {
+      if (originalCreateImageBitmap === undefined) {
+        delete globalThis.createImageBitmap;
+      } else {
+        globalThis.createImageBitmap = originalCreateImageBitmap;
+      }
+    });
+
+    globalThis.createImageBitmap = async () => {
+      createImageBitmapCalls++;
+      throw new Error('SVG blob unsupported');
+    };
+
+    const { runtime } = createRuntime({ document, container, window: customWindow });
+
+    // 1. Requested width exceeds default 16384 -> rejected immediately without calling createImageBitmap
+    runtime._executePlatformCommand({
+      type: 'RequestImageDecode',
+      reqId: 201,
+      kind: IMAGE_DECODE_KIND_SVG,
+      widthPx: 20000,
+      heightPx: 100,
+      data: new TextEncoder().encode('<svg/>'),
+    });
+    await sleep(10);
+    assert.deepEqual(runtime._pendingInputs.pop(), {
+      type: 'ImageDecoded',
+      reqId: 201,
+      bitmapId: 0,
+      width: 0,
+      height: 0,
+      ok: false,
+    });
+
+    // 2. Requested 10000x10000 (each <= 16384, but 100M > 64M total pixels) -> rejected immediately
+    runtime._executePlatformCommand({
+      type: 'RequestImageDecode',
+      reqId: 202,
+      kind: IMAGE_DECODE_KIND_SVG,
+      widthPx: 10000,
+      heightPx: 10000,
+      data: new TextEncoder().encode('<svg/>'),
+    });
+    await sleep(10);
+    assert.deepEqual(runtime._pendingInputs.pop(), {
+      type: 'ImageDecoded',
+      reqId: 202,
+      bitmapId: 0,
+      width: 0,
+      height: 0,
+      ok: false,
+    });
+    assert.equal(createImageBitmapCalls, 0);
+    assert.equal(canvasCreated, 0);
+
+    // 3. Fallback intrinsic size (20000x100) exceeds default 16384 -> revokes URL, never allocates canvas
+    runtime._executePlatformCommand({
+      type: 'RequestImageDecode',
+      reqId: 203,
+      kind: IMAGE_DECODE_KIND_SVG,
+      widthPx: 0,
+      heightPx: 0,
+      data: new TextEncoder().encode('<svg viewBox="0 0 20000 100"/>'),
+    });
+    await sleep(10);
+    assert.deepEqual(runtime._pendingInputs.pop(), {
+      type: 'ImageDecoded',
+      reqId: 203,
+      bitmapId: 0,
+      width: 0,
+      height: 0,
+      ok: false,
+    });
+    assert.equal(revokedUrls.length, 1);
+    assert.equal(canvasCreated, 0);
+
+    // 4. Custom maxImageSize option (512) rejects 600x100 cleanly
+    const { runtime: boundedRuntime } = createRuntime({
+      document,
+      container,
+      window: customWindow,
+      maxImageSize: 512,
+    });
+    boundedRuntime._executePlatformCommand({
+      type: 'RequestImageDecode',
+      reqId: 204,
+      kind: IMAGE_DECODE_KIND_SVG,
+      widthPx: 600,
+      heightPx: 100,
+      data: new TextEncoder().encode('<svg/>'),
+    });
+    await sleep(10);
+    assert.deepEqual(boundedRuntime._pendingInputs.pop(), {
+      type: 'ImageDecoded',
+      reqId: 204,
+      bitmapId: 0,
+      width: 0,
+      height: 0,
+      ok: false,
+    });
+
+    boundedRuntime.dispose();
+    runtime.dispose();
+  });
+
+  it('self-heals on paint and A11y batch errors by resetting sink, executing PlatformCmds, and forcing full rebuild on next frame', () => {
+    const document = new MockDocument();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    const animationFrameQueue = [];
+    const customWindow = {
+      ...document.defaultView,
+      requestAnimationFrame: (callback) => {
+        animationFrameQueue.push(callback);
+        return animationFrameQueue.length;
+      },
+      cancelAnimationFrame: () => {},
+      addEventListener: document.defaultView.addEventListener.bind(document.defaultView),
+      removeEventListener: document.defaultView.removeEventListener.bind(document.defaultView),
+    };
+
+    const reportedErrors = [];
+    const { runtime, mock } = createRuntime({
+      document,
+      container,
+      window: customWindow,
+      autoSchedule: true,
+      devMode: true,
+      onPaintError: (error) => reportedErrors.push(error),
+    });
+
+    // Frame 1: healthy initial render with node #1
+    mock.setNextPaintSinkBytes(
+      encodePaintOps([
+        { type: 'BeginNode', nodeId: 1n, x: 0, y: 0, width: 100, height: 40, testId: 'initial' },
+        { type: 'EndNode' },
+      ])
+    );
+    runtime.init();
+    assert.equal(runtime.paintSink.holdsNode(1n), true);
+    // Drain init's settle RAF so _animationFrameId is cleared before testing recovery scheduling
+    assert.equal(animationFrameQueue.length, 1);
+    animationFrameQueue.shift()(0);
+    assert.equal(animationFrameQueue.length, 0);
+
+    // Frame 2: malformed PaintOp stream + PlatformCmd(SetTitle) + slow delay (5000ms)
+    mock.setNextPaintSinkBytes(new Uint8Array([99, 0, 0, 0, 0, 0])); // unknown opcode -> CodecError
+    mock.setNextPlatformCommands([{ type: 'SetTitle', title: 'Survived Paint Error' }]);
+    mock.setNextFrameDelayMs(5000n);
+    const errorResult = runtime.stepOnce();
+
+    assert.ok(errorResult.paintError instanceof Error);
+    assert.equal(reportedErrors.length, 1);
+    assert.equal(runtime.paintSink.holdsNode(1n), false, 'paintSink.reset() must clear stale retained DOM');
+    assert.equal(runtime.title, 'Survived Paint Error', 'remaining PlatformCmds must still run');
+    assert.ok(runtime.errorOverlayElement !== null, 'devMode should surface error overlay');
+    assert.equal(animationFrameQueue.length, 1, 'must immediately schedule a recovery frame');
+
+    // Frame 3: recovery RAF runs with RENDER_FLAG_FORCE_FULL_REBUILD and rebuilds cleanly
+    mock.setNextFrameDelayMs(CUJU_NO_NEXT_FRAME);
+    mock.setNextPaintSinkBytes(
+      encodePaintOps([
+        { type: 'BeginNode', nodeId: 2n, x: 0, y: 0, width: 100, height: 40, testId: 'rebuilt' },
+        { type: 'EndNode' },
+      ])
+    );
+    const recoveryCallback = animationFrameQueue.shift();
+    recoveryCallback(16);
+
+    const recoveryRenderMode = mock.receivedRenderModes[mock.receivedRenderModes.length - 1];
+    assert.notEqual(
+      recoveryRenderMode & RENDER_FLAG_FORCE_FULL_REBUILD,
+      0,
+      'recovery frame must force full rebuild'
+    );
+    assert.equal(runtime.paintSink.holdsNode(2n), true);
+
+    // Frame 4: subsequent normal frame clears RENDER_FLAG_FORCE_FULL_REBUILD
+    runtime.stepOnce();
+    const normalRenderMode = mock.receivedRenderModes[mock.receivedRenderModes.length - 1];
+    assert.equal(normalRenderMode & RENDER_FLAG_FORCE_FULL_REBUILD, 0);
+
+    // Frame 5: malformed A11y stream also triggers self-healing without throwing
+    animationFrameQueue.length = 0;
+    mock.setNextA11yBytes(new Uint8Array([99, 0, 0, 0, 0, 0]));
+    mock.setNextPlatformCommands([{ type: 'SetTitle', title: 'Survived A11y Error' }]);
+    const a11yErrorResult = runtime.stepOnce();
+
+    assert.ok(a11yErrorResult.paintError instanceof Error);
+    assert.equal(reportedErrors.length, 2);
+    assert.equal(runtime.paintSink.holdsNode(2n), false);
+    assert.equal(runtime.title, 'Survived A11y Error');
+    assert.equal(animationFrameQueue.length, 1);
 
     runtime.dispose();
   });

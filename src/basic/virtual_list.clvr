@@ -30,16 +30,7 @@ impl Ui {
     val viewport = collectionViewport(this, id, viewportWidth, viewportHeight)
     scrollY = collectionWheelOffset(this, viewport, scrollY, maxScroll, false)
 
-    val rowHeightPixels = f32Max(1.0f32, f32Round(rowHeight)).truncU32()
-    val scrollYPixels = f32Max(0.0f32, f32Floor(scrollY)).truncU32()
-    val viewportHeightPixels = f32Max(1.0f32, f32Ceil(viewportHeight)).truncU32()
-    val range = virtualListVisibleRange(
-      itemCount,
-      rowHeightPixels,
-      scrollYPixels,
-      viewportHeightPixels,
-      overscan
-    )
+    val range = visibleRangeF32(itemCount, rowHeight, scrollY, viewport.height, overscan)
 
     val palette = theme()
     val listId = id.share()
@@ -67,10 +58,14 @@ impl Ui {
       }
     }
 
-    // Persist scroll state in SlotTable
-    var payload = Bytes()
+    // Persist scroll state in canonical 24-byte `SlotKind.Scroll` format (`savedScrollState`)
+    var payload = Bytes.withCapacity(24u64)
     writeF32Bits(payload, scrollY)
     writeF32Bits(payload, totalHeight)
+    writeF32Bits(payload, 0.0f32)
+    writeF32Bits(payload, viewport.width)
+    writeF32Bits(payload, viewport.width)
+    writeF32Bits(payload, viewport.height)
     putSlot(nodeId, SlotKind.Scroll, payload)
     range
   }

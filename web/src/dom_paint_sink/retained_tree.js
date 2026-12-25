@@ -218,19 +218,31 @@ export class RetainedTreeMethods {
   }
 
   /** The accessibility node, if any, stays until its own `RemoveNode`: it gets a stand-in. */
-  _markSubtreeDead(nodeId) {
+  _markSubtreeDead(nodeId, currentFrameId = null, frame = null) {
     const record = this._nodes.get(nodeId);
     if (!record) return;
+    if (currentFrameId !== null && record.lastVisitedFrame === currentFrameId) {
+      return;
+    }
     const children = record.children.slice();
     record.alive = false;
+    record.parentNodeId = 0n;
     record.children = [];
     record.previousChildren = [];
     for (const fieldId of record.textFieldIds) {
-      this._textFieldHost.remove(fieldId);
+      if (frame) {
+        frame.candidateRemovedFieldIds.add(fieldId);
+      } else {
+        this._textFieldHost.remove(fieldId);
+      }
     }
     record.textFieldIds.clear();
     for (const fieldId of record.previousTextFieldIds) {
-      this._textFieldHost.remove(fieldId);
+      if (frame) {
+        frame.candidateRemovedFieldIds.add(fieldId);
+      } else {
+        this._textFieldHost.remove(fieldId);
+      }
     }
     record.previousTextFieldIds.clear();
     this._clearScopePool(record.scopePool);
@@ -239,7 +251,7 @@ export class RetainedTreeMethods {
     }
     this._nodes.delete(nodeId);
     for (let i = 0; i < children.length; i++) {
-      this._markSubtreeDead(children[i]);
+      this._markSubtreeDead(children[i], currentFrameId, frame);
     }
   }
 

@@ -276,6 +276,7 @@ ImageDecoded = 20
 FontMetrics = 21
 BoldAdvances = 22
 RegularAdvances = 23
+ImeDeleteSurrounding = 24
 
 [opcodes.paint_op]
 Reset = 1

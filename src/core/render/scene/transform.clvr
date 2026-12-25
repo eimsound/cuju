@@ -228,16 +228,37 @@ private fun shiftSpanGlyphs(scene: &mut GpuScene, span: PrimitiveSpan, dx: F32, 
 }
 
 private fun shiftSpanLayersAndPaths(scene: &mut GpuScene, span: PrimitiveSpan, dx: F32, dy: F32) {
+  val parentClipId = sceneCurrentClip(scene)
+  val parentScale = if (parentClipId.toU64() < scene.clips.len) {
+    sceneClipEffectiveScale(scene.clips[parentClipId.toU64()])
+  } else {
+    scene.scale
+  }
+  val physicalDx = dx * parentScale
+  val physicalDy = dy * parentScale
   val currentBucket = sceneOverlayBucket(scene.overlayDepth)
   val layerEnd = minU32(span.layerEnd, scene.layers.len.truncU32())
   for (i in span.layerStart.toU64() until layerEnd.toU64()) {
     val layer = scene.layers[i]
     if (!isDeeperOverlayPrimitive(layer.layer, layer.order, currentBucket)) {
+      val hasContentBounds =
+        bitsToF32(layer.contentBoundsWidth) > 0.0f32 &&
+        bitsToF32(layer.contentBoundsHeight) > 0.0f32
       scene.layers[i] = layer.copy(
-        boundsX = f32ToBits(bitsToF32(layer.boundsX) + dx),
-        boundsY = f32ToBits(bitsToF32(layer.boundsY) + dy),
-        contentBoundsX = f32ToBits(bitsToF32(layer.contentBoundsX) + dx),
-        contentBoundsY = f32ToBits(bitsToF32(layer.contentBoundsY) + dy)
+        boundsX = f32ToBits(bitsToF32(layer.boundsX) + physicalDx),
+        boundsY = f32ToBits(bitsToF32(layer.boundsY) + physicalDy),
+        contentBoundsX =
+          if (hasContentBounds) {
+        f32ToBits(bitsToF32(layer.contentBoundsX) + physicalDx)
+      } else {
+        layer.contentBoundsX
+      },
+        contentBoundsY =
+          if (hasContentBounds) {
+        f32ToBits(bitsToF32(layer.contentBoundsY) + physicalDy)
+      } else {
+        layer.contentBoundsY
+      }
       )
     }
   }

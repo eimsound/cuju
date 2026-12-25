@@ -31,9 +31,6 @@ enum DragPhase: U8 {
   Dragging = 2
 }
 
-internal const DSK_DRAG_SOURCE_NODE_TAG: U64 = 0x4452_4147_5352_4331u64
-internal const DSK_DROP_TARGET_NODE_TAG: U64 = 0x4452_4f50_5447_5431u64
-
 internal fun dskArenaIsSelfOrDescendant(
   arena: &UiArena,
   ancestorIndex: U32,
@@ -61,7 +58,7 @@ internal fun dskArenaFindDeepestDropTarget(arena: &UiArena, hitIndex: U32): U32 
   while (current != NODE_NONE && steps > 0u32) decreases (steps) {
     val nodeOption = arena.nodes.get(current.toU64())
     if (nodeOption == null) { break }
-    if (nodeOption.propsHash == DSK_DROP_TARGET_NODE_TAG) { return current }
+    if ((nodeOption.flags & NODE_FLAG_DROP_TARGET) != 0u32) { return current }
     val parent = nodeOption.parent
     if (parent == current) { break }
     current = parent

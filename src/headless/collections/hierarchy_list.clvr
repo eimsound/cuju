@@ -155,7 +155,7 @@ private fun hierarchyMoveActive(
   val previousNodeIndex = visibleRows.get(cursor.activeRow.toU64()) ?: INDEX_NONE
   val wasExpanded = hierarchyNodeExpanded(nodes, previousNodeIndex)
   val nextRow =
-    treeHandleKey(nodes, visibleRows, cursor.activeRow, ui.input.keyDownCode, ui.st.isRtl)
+    treeHandleKey(nodes, visibleRows, cursor.activeRow, ui.input.keyDownCode, ui.isRtl())
   if (hierarchyNodeExpanded(nodes, previousNodeIndex) != wasExpanded) {
     cursor = cursor.copy(toggledNodeIndex = previousNodeIndex)
     visibleRows = treeProjectVisible(nodes)
@@ -259,18 +259,8 @@ private fun hierarchyVisibleRange(
   scrollY: F32,
   viewportHeight: F32,
   overscanRows: U32
-): VisibleRange {
-  val stridePixels = f32Max(1.0f32, f32Round(metrics.strideY)).truncU32()
-  val scrollYPixels = f32Max(0.0f32, f32Floor(scrollY)).truncU32()
-  val viewportHeightPixels = f32Max(1.0f32, f32Ceil(viewportHeight)).truncU32()
-  virtualListVisibleRange(
-    visibleCount,
-    stridePixels,
-    scrollYPixels,
-    viewportHeightPixels,
-    overscanRows
-  )
-}
+): VisibleRange =
+  visibleRangeF32(visibleCount, metrics.strideY, scrollY, viewportHeight, overscanRows)
 
 impl Ui {
   /// Virtualized `HierarchyList`:
@@ -302,7 +292,7 @@ impl Ui {
 
     registerFocusable(viewport.nodeId, disabled)
     val listFocused = isFocused(viewport.nodeId) && !disabled
-    if (listFocused && !this.st.keyConsumed) {
+    if (listFocused && !keyConsumed()) {
       scrollY = hierarchyHandleTyping(
         this,
         viewport.nodeId,
@@ -316,10 +306,10 @@ impl Ui {
     } else {
       headlessTypeAheadReset(viewport.nodeId)
     }
-    if (listFocused && this.input.keyDown && !this.st.keyConsumed && visibleRows.len > 0u64) {
+    if (listFocused && this.input.keyDown && !keyConsumed() && visibleRows.len > 0u64) {
       scrollY =
         hierarchyHandleKey(this, nodes, visibleRows, metrics, viewport.height, scrollY, cursor)
-      if (this.st.keyConsumed) { headlessTypeAheadReset(viewport.nodeId) }
+      if (keyConsumed()) { headlessTypeAheadReset(viewport.nodeId) }
     }
 
     val visibleCount = visibleRows.len.truncU32()
@@ -344,10 +334,10 @@ impl Ui {
       viewportWidth = viewport.width,
       radius = resolvedStyle.rowRadius,
       metrics = metrics,
-      colors = hierarchyColors(resolvedStyle, this.st.themeMode, this.st.accentRgba8),
+      colors = hierarchyColors(resolvedStyle, themeMode(), accentRgba8()),
       pointer = collectionPointer(this, viewport, scrollbar, disabled),
       showFocus = isFocusVisible(viewport.nodeId),
-      isRtl = this.st.isRtl,
+      isRtl = isRtl(),
       disabled = disabled
     )
     scrollContainer(

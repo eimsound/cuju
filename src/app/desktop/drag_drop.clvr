@@ -76,13 +76,12 @@ private fun dndRegion(
   DndRegion(nodeId, previousIndex, bounds)
 }
 
-private fun dndOverlayBlocked(ui: &Ui): Bool =
-  ui.st.openPopupId != 0u64 && ui.st.overlayDepth == 0u32
+private fun dndOverlayBlocked(ui: &Ui): Bool = ui.isBlockedByOpenPopup()
 
 private fun dndAccentColor(ui: &Ui): U32 =
-  if (ui.st.accentRgba8 != 0u32) {
-    ui.st.accentRgba8
-  } else if (ui.st.themeMode == ThemeMode.Dark) {
+  if (ui.accentRgba8() != 0u32) {
+    ui.accentRgba8()
+  } else if (ui.themeMode() == ThemeMode.Dark) {
     0x60cd_ffffu32
   } else {
     0x005f_b8ffu32
@@ -133,7 +132,7 @@ private fun dragSourceCursor(ui: &mut Ui, region: DndRegion, dragging: Bool) {
     ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grabbing))
   } else if (
     !ui.input.pointerLeave && !ui.input.pointerCancel &&
-      dragSourceHitAt(ui, region, ui.st.pointerX, ui.st.pointerY)
+      dragSourceHitAt(ui, region, ui.pointerX(), ui.pointerY())
   ) {
     ui.emitPlatformCmd(PlatformCmd.SetCursor(CursorShape.Grab))
   }
@@ -229,7 +228,7 @@ private fun dropTargetBoxStyle(
   isDragOver: Bool,
   refusing: Bool
 ): Style {
-  val dark = ui.st.themeMode == ThemeMode.Dark
+  val dark = ui.themeMode() == ThemeMode.Dark
   val background = if (isDragOver) {
     if (style.dragOverBackground != 0u32) {
       style.dragOverBackground
@@ -294,7 +293,7 @@ impl Ui {
     val effect = if (completed) { state.completedEffect } else { DRAG_EFFECT_NONE }
     val cancelled = if (completed) { state.completedCancelled } else { false }
     if (
-      state.phase == DragPhase.Idle && !this.st.pointerConsumed && this.input.pointerDown &&
+      state.phase == DragPhase.Idle && !pointerConsumed() && this.input.pointerDown &&
         this.input.pointerButton == PointerButton.Primary &&
         dragSourceHitAt(this, region, this.input.pointerX, this.input.pointerY)
     ) {
@@ -315,7 +314,7 @@ impl Ui {
       )
     ) {
       body(this, dragging)
-      markCurrentContainerInteractive(DSK_DRAG_SOURCE_NODE_TAG)
+      markCurrentContainerInteractive()
     }
     DragSourceResult(
       isDragging = dragging,
@@ -348,7 +347,7 @@ impl Ui {
 
     box(id, dropTargetBoxStyle(this, resolvedStyle, isDragOver, refusing)) {
       body(this, state, isDragOver)
-      markCurrentContainerInteractive(DSK_DROP_TARGET_NODE_TAG)
+      markCurrentContainerDropTarget()
     }
     result
   }

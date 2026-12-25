@@ -57,15 +57,92 @@ private fun taReplaceSpan(
   }
 }
 
-/// Assistive technology replaced the whole value.
-internal fun taApplyA11ySetValue(
-  ui: &Ui,
+private fun taApplyNativeTextItem(
+  ui: &mut Ui,
+  nodeId: U64,
+  item: &NativeTextEventItem,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  metrics: &TaMetrics
+) {
+  if (item.kind == NativeTextEventKind.Replace) {
+    if (!metrics.disabled && !metrics.readOnly && isValidUtf8(item.utf8)) {
+      val normalized = taNormalizeNewlines(item.utf8)
+      val currentBytes = textDocToBytes(document)
+      if (currentBytes != normalized) {
+        val all = ByteSpan(0u64, document.totalLength)
+        taReplaceSpan(
+          document,
+          viewState,
+          effects,
+          all,
+          normalized,
+          TextDocEditKind.Other,
+          normalized.len
+        )
+      }
+      val nextAnchor = textDocClampOffset(document, item.selectionStart.toU64())
+      val nextCursor = textDocClampOffset(document, item.selectionEnd.toU64())
+      viewState = viewState.copy(
+        anchor = nextAnchor,
+        cursor = nextCursor,
+        preferredX = -1.0f32,
+        dragging = false
+      )
+    }
+  } else if (item.kind == NativeTextEventKind.Selection) {
+    if (!metrics.disabled) {
+      val nextAnchor = textDocClampOffset(document, item.selectionStart.toU64())
+      val nextCursor = textDocClampOffset(document, item.selectionEnd.toU64())
+      if (nextAnchor != viewState.anchor || nextCursor != viewState.cursor) {
+        viewState = viewState.copy(
+          anchor = nextAnchor,
+          cursor = nextCursor,
+          preferredX = -1.0f32,
+          dragging = false
+        )
+        ui.markChanged()
+      }
+    }
+  } else if (item.kind == NativeTextEventKind.Focus) {
+    if (!metrics.disabled) { ui.requestFocus(nodeId) }
+  } else if (item.kind == NativeTextEventKind.Blur) {
+    if (ui.isFocused(nodeId)) { ui.setFocus(0u64) }
+  }
+}
+
+/// Applies external native `<textarea>` events and assistive technology `SetValue` actions.
+internal fun taApplyExternalInput(
+  ui: &mut Ui,
   nodeId: U64,
   document: &mut TextDocument,
   viewState: &mut TaViewState,
   effects: &mut TaEditEffects,
   metrics: &TaMetrics
 ) {
+  if (!metrics.disabled) {
+    if (ui.input.nativeTextEvents.len > 0u64) {
+      for (index in 0u64 until ui.input.nativeTextEvents.len) {
+        val item = ui.input.nativeTextEvents[index].share()
+        if (item.fieldId == nodeId) {
+          taApplyNativeTextItem(ui, nodeId, item, document, viewState, effects, metrics)
+        }
+      }
+    } else if (ui.input.hasNativeTextEvent && ui.input.nativeTextFieldId == nodeId) {
+      val kind = ui.input.nativeTextKind
+      if (kind != null) {
+        val fallbackItem = NativeTextEventItem(
+          ui.input.nativeTextFieldId,
+          kind,
+          ui.input.nativeTextSelectionStart,
+          ui.input.nativeTextSelectionEnd,
+          ui.input.nativeTextUtf8.share()
+        )
+        taApplyNativeTextItem(ui, nodeId, fallbackItem, document, viewState, effects, metrics)
+      }
+    }
+  }
   if (
     !metrics.disabled && !metrics.readOnly && ui.input.hasA11yAction &&
       ui.input.a11yTargetId == nodeId &&
@@ -108,7 +185,61 @@ private fun taInsertText(
   )
 }
 
-/// Typed text, pasted text and keys, in that order. Call only while the editor has focus.
+/// Deletes the UTF-8 byte range `[utf8FloorBoundary(selLow - beforeBytes) .. utf8CeilBoundary(selHigh + afterBytes)]`
+/// around the active caret or selection, clamped to valid document UTF-8 boundaries.
+private fun taDeleteSurrounding(
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  beforeBytes: U32,
+  afterBytes: U32
+) {
+  if (document.totalLength == 0u64) { return }
+  val selection = taSelectionSpan(viewState)
+  val selectionLow = textDocFloorOffset(document, selection.offset)
+  val selectionHigh = textDocFloorOffset(document, selection.offset +% selection.length)
+  val before = beforeBytes.toU64()
+  val after = afterBytes.toU64()
+  val rawStart = if (selectionLow > before) { selectionLow -% before } else { 0u64 }
+  val maxRemaining = document.totalLength -% selectionHigh
+  val rawEnd = if (after < maxRemaining) { selectionHigh +% after } else { document.totalLength }
+  val deleteStart = textDocFloorOffset(document, rawStart)
+  val deleteEnd = textDocCeilOffset(document, rawEnd)
+  if (deleteEnd <= deleteStart) { return }
+  taReplaceSpan(
+    document,
+    viewState,
+    effects,
+    ByteSpan(deleteStart, deleteEnd -% deleteStart),
+    Bytes(),
+    TextDocEditKind.Other,
+    deleteStart
+  )
+}
+
+private fun taHandleSingleKey(
+  ui: &mut Ui,
+  document: &mut TextDocument,
+  viewState: &mut TaViewState,
+  effects: &mut TaEditEffects,
+  metrics: &TaMetrics,
+  code: U32,
+  modifiers: U32
+) {
+  val key = TaKeyPress(
+    code = code,
+    shift = (modifiers & MOD_SHIFT) != 0u32,
+    control = (modifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  )
+  if (key.control && taHandleShortcut(ui, document, viewState, effects, metrics, key)) { return }
+  if (!metrics.readOnly && taHandleEditKey(ui, document, viewState, effects, key)) { return }
+  if (taIsNavigationKey(key.code)) {
+    taNavigate(ui, document, viewState, metrics, key)
+    effects = effects.copy(revealCaret = true)
+  }
+}
+
+/// Typed text, pasted text, IME surrounding deletion and keys in exact arrival order while focused.
 internal fun taHandleEditingInput(
   ui: &mut Ui,
   document: &mut TextDocument,
@@ -116,24 +247,75 @@ internal fun taHandleEditingInput(
   effects: &mut TaEditEffects,
   metrics: &TaMetrics
 ) {
+  val keyAlreadyConsumed = ui.keyConsumed()
+  if (ui.input.textEvents.len > 0u64) {
+    for (index in 0u64 until ui.input.textEvents.len) {
+      val event = ui.input.textEvents[index].share()
+      when (event) {
+        is FrameTextEvent.TextInput -> {
+          if (!metrics.readOnly && event.utf8.len > 0u64) {
+            taInsertText(document, viewState, effects, event.utf8, TextDocEditKind.Typing)
+          }
+        }
+        is FrameTextEvent.ClipboardData -> {
+          if (!metrics.readOnly && event.utf8.len > 0u64) {
+            taInsertText(document, viewState, effects, event.utf8, TextDocEditKind.Other)
+          }
+        }
+        is FrameTextEvent.ImeDeleteSurrounding -> {
+          if (!metrics.readOnly) {
+            taDeleteSurrounding(
+              document,
+              viewState,
+              effects,
+              event.beforeBytes,
+              event.afterBytes
+            )
+          }
+        }
+        is FrameTextEvent.KeyDown -> {
+          if (!keyAlreadyConsumed) {
+            taHandleSingleKey(
+              ui,
+              document,
+              viewState,
+              effects,
+              metrics,
+              event.keyCode,
+              event.modifiers
+            )
+          }
+        }
+        is FrameTextEvent.ImePreedit -> {}
+      }
+    }
+    return
+  }
   if (ui.input.hasTextInput && !metrics.readOnly && ui.input.textInput.len > 0u64) {
     taInsertText(document, viewState, effects, ui.input.textInput, TextDocEditKind.Typing)
   }
   if (ui.input.hasClipboardData && !metrics.readOnly && ui.input.clipboardData.len > 0u64) {
     taInsertText(document, viewState, effects, ui.input.clipboardData, TextDocEditKind.Other)
   }
-  if (ui.input.keyDown && !ui.st.keyConsumed) {
-    val key = TaKeyPress(
-      code = ui.input.keyDownCode,
-      shift = (ui.input.keyDownModifiers & MOD_SHIFT) != 0u32,
-      control = (ui.input.keyDownModifiers & (MOD_CONTROL | MOD_META)) != 0u32
+  if (ui.input.hasImeDeleteSurrounding && !metrics.readOnly) {
+    taDeleteSurrounding(
+      document,
+      viewState,
+      effects,
+      ui.input.imeDeleteBeforeBytes,
+      ui.input.imeDeleteAfterBytes
     )
-    if (key.control && taHandleShortcut(ui, document, viewState, effects, metrics, key)) { return }
-    if (!metrics.readOnly && taHandleEditKey(ui, document, viewState, effects, key)) { return }
-    if (taIsNavigationKey(key.code)) {
-      taNavigate(ui, document, viewState, metrics, key)
-      effects = effects.copy(revealCaret = true)
-    }
+  }
+  if (ui.input.keyDown && !keyAlreadyConsumed) {
+    taHandleSingleKey(
+      ui,
+      document,
+      viewState,
+      effects,
+      metrics,
+      ui.input.keyDownCode,
+      ui.input.keyDownModifiers
+    )
   }
 }
 

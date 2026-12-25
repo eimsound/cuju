@@ -39,6 +39,8 @@ const FILE_DIALOG_FOCUS_FALLBACK_DELAY_MILLISECONDS = 300;
 const MAX_GRANTED_SAVE_FILE_HANDLES = 64;
 const DEFAULT_SVG_WIDTH_PIXELS = 300;
 const DEFAULT_SVG_HEIGHT_PIXELS = 150;
+const DEFAULT_MAX_IMAGE_DIMENSION = 16384;
+const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
 
 const CURSOR_CSS_MAP = new Map([
   [CURSOR_DEFAULT, 'default'],
@@ -651,30 +653,49 @@ export class PlatformCommandMethods {
   }
 
   async _decodeImageBlob(blob, isSvg, requestedWidthPixels, requestedHeightPixels, rawData) {
+    const maxDimension =
+      typeof this._maxImageSize === 'number' &&
+      Number.isFinite(this._maxImageSize) &&
+      this._maxImageSize > 0
+        ? Math.floor(this._maxImageSize)
+        : DEFAULT_MAX_IMAGE_DIMENSION;
+    const bitmapOptions = isSvg
+      ? buildImageBitmapResizeOptions(requestedWidthPixels, requestedHeightPixels, maxDimension)
+      : null;
+
+    let decodedBitmap = null;
     if (typeof createImageBitmap === 'function') {
       try {
-        const bitmapOptions = isSvg
-          ? buildImageBitmapResizeOptions(requestedWidthPixels, requestedHeightPixels)
-          : null;
         const bitmap = bitmapOptions
           ? await createImageBitmap(blob, bitmapOptions)
           : await createImageBitmap(blob);
         if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
-          return {
-            width: bitmap.width,
-            height: bitmap.height,
-            bitmap,
-          };
-        }
-        bitmap?.close?.();
-        if (!isSvg) {
-          throw new Error('Decoded raster bitmap has zero dimensions');
+          decodedBitmap = bitmap;
+        } else {
+          bitmap?.close?.();
+          if (!isSvg) {
+            throw new Error('Decoded raster bitmap has zero dimensions');
+          }
         }
       } catch (primaryError) {
         if (!isSvg) {
           throw primaryError;
         }
       }
+    }
+
+    if (decodedBitmap) {
+      try {
+        validateImageDimensions(decodedBitmap.width, decodedBitmap.height, maxDimension);
+      } catch (dimensionError) {
+        decodedBitmap.close?.();
+        throw dimensionError;
+      }
+      return {
+        width: decodedBitmap.width,
+        height: decodedBitmap.height,
+        bitmap: decodedBitmap,
+      };
     }
 
     if (!isSvg) {
@@ -685,7 +706,8 @@ export class PlatformCommandMethods {
       blob,
       requestedWidthPixels,
       requestedHeightPixels,
-      rawData
+      rawData,
+      maxDimension
     );
   }
 
@@ -693,7 +715,8 @@ export class PlatformCommandMethods {
     blob,
     requestedWidthPixels,
     requestedHeightPixels,
-    rawData
+    rawData,
+    maxDimension = DEFAULT_MAX_IMAGE_DIMENSION
   ) {
     const UrlConstructor = this._window?.URL ?? globalThis.URL;
     const ImageConstructor = this._window?.Image ?? globalThis.Image;
@@ -712,7 +735,8 @@ export class PlatformCommandMethods {
         imageElement,
         requestedWidthPixels,
         requestedHeightPixels,
-        rawData
+        rawData,
+        maxDimension
       );
 
       if (!(imageElement.width > 0)) {
@@ -792,16 +816,59 @@ function extractDirectoryName(file) {
   return typeof file.name === 'string' ? file.name : '';
 }
 
-function buildImageBitmapResizeOptions(requestedWidthPixels, requestedHeightPixels) {
+function validateImageDimensions(width, height, maxDimension = DEFAULT_MAX_IMAGE_DIMENSION) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error(`Invalid image dimensions: ${width}x${height}`);
+  }
+  if (width > maxDimension || height > maxDimension) {
+    throw new Error(
+      `Image dimensions ${width}x${height} exceed maximum dimension ${maxDimension}`
+    );
+  }
+  if (width * height > MAX_IMAGE_PIXELS) {
+    throw new Error(`Image pixel count ${width * height} exceeds maximum ${MAX_IMAGE_PIXELS}`);
+  }
+}
+
+function buildImageBitmapResizeOptions(
+  requestedWidthPixels,
+  requestedHeightPixels,
+  maxDimension = DEFAULT_MAX_IMAGE_DIMENSION
+) {
+  if (
+    (requestedWidthPixels !== undefined &&
+      (!Number.isFinite(requestedWidthPixels) || requestedWidthPixels < 0)) ||
+    (requestedHeightPixels !== undefined &&
+      (!Number.isFinite(requestedHeightPixels) || requestedHeightPixels < 0))
+  ) {
+    throw new Error(
+      `Invalid requested SVG dimensions: ${requestedWidthPixels}x${requestedHeightPixels}`
+    );
+  }
   const options = {};
   let hasOption = false;
   if (requestedWidthPixels > 0) {
-    options.resizeWidth = Math.round(requestedWidthPixels);
+    const resizeWidth = Math.round(requestedWidthPixels);
+    if (resizeWidth <= 0 || resizeWidth > maxDimension) {
+      throw new Error(
+        `Requested SVG width ${resizeWidth} exceeds maximum dimension ${maxDimension}`
+      );
+    }
+    options.resizeWidth = resizeWidth;
     hasOption = true;
   }
   if (requestedHeightPixels > 0) {
-    options.resizeHeight = Math.round(requestedHeightPixels);
+    const resizeHeight = Math.round(requestedHeightPixels);
+    if (resizeHeight <= 0 || resizeHeight > maxDimension) {
+      throw new Error(
+        `Requested SVG height ${resizeHeight} exceeds maximum dimension ${maxDimension}`
+      );
+    }
+    options.resizeHeight = resizeHeight;
     hasOption = true;
+  }
+  if (options.resizeWidth && options.resizeHeight) {
+    validateImageDimensions(options.resizeWidth, options.resizeHeight, maxDimension);
   }
   return hasOption ? options : null;
 }
@@ -842,8 +909,19 @@ function resolveSvgTargetDimensions(
   imageElement,
   requestedWidthPixels,
   requestedHeightPixels,
-  rawData
+  rawData,
+  maxDimension = DEFAULT_MAX_IMAGE_DIMENSION
 ) {
+  if (
+    (requestedWidthPixels !== undefined &&
+      (!Number.isFinite(requestedWidthPixels) || requestedWidthPixels < 0)) ||
+    (requestedHeightPixels !== undefined &&
+      (!Number.isFinite(requestedHeightPixels) || requestedHeightPixels < 0))
+  ) {
+    throw new Error(
+      `Invalid requested SVG dimensions: ${requestedWidthPixels}x${requestedHeightPixels}`
+    );
+  }
   const naturalWidth = imageElement.naturalWidth || imageElement.width || 0;
   const naturalHeight = imageElement.naturalHeight || imageElement.height || 0;
   const viewBoxDimensions =
@@ -851,33 +929,32 @@ function resolveSvgTargetDimensions(
   const intrinsicWidth = naturalWidth > 0 ? naturalWidth : (viewBoxDimensions?.width ?? 0);
   const intrinsicHeight = naturalHeight > 0 ? naturalHeight : (viewBoxDimensions?.height ?? 0);
 
+  let targetWidth;
+  let targetHeight;
   if (requestedWidthPixels > 0 && requestedHeightPixels > 0) {
-    return {
-      width: Math.max(1, Math.round(requestedWidthPixels)),
-      height: Math.max(1, Math.round(requestedHeightPixels)),
-    };
-  }
-  if (requestedWidthPixels > 0) {
-    const targetWidth = Math.max(1, Math.round(requestedWidthPixels));
-    const targetHeight =
+    targetWidth = Math.max(1, Math.round(requestedWidthPixels));
+    targetHeight = Math.max(1, Math.round(requestedHeightPixels));
+  } else if (requestedWidthPixels > 0) {
+    targetWidth = Math.max(1, Math.round(requestedWidthPixels));
+    targetHeight =
       intrinsicWidth > 0 && intrinsicHeight > 0
         ? Math.max(1, Math.round((targetWidth * intrinsicHeight) / intrinsicWidth))
         : targetWidth;
-    return { width: targetWidth, height: targetHeight };
-  }
-  if (requestedHeightPixels > 0) {
-    const targetHeight = Math.max(1, Math.round(requestedHeightPixels));
-    const targetWidth =
+  } else if (requestedHeightPixels > 0) {
+    targetHeight = Math.max(1, Math.round(requestedHeightPixels));
+    targetWidth =
       intrinsicWidth > 0 && intrinsicHeight > 0
         ? Math.max(1, Math.round((targetHeight * intrinsicWidth) / intrinsicHeight))
         : targetHeight;
-    return { width: targetWidth, height: targetHeight };
+  } else {
+    targetWidth =
+      intrinsicWidth > 0 ? Math.max(1, Math.round(intrinsicWidth)) : DEFAULT_SVG_WIDTH_PIXELS;
+    targetHeight =
+      intrinsicHeight > 0 ? Math.max(1, Math.round(intrinsicHeight)) : DEFAULT_SVG_HEIGHT_PIXELS;
   }
-  return {
-    width: intrinsicWidth > 0 ? Math.max(1, Math.round(intrinsicWidth)) : DEFAULT_SVG_WIDTH_PIXELS,
-    height:
-      intrinsicHeight > 0 ? Math.max(1, Math.round(intrinsicHeight)) : DEFAULT_SVG_HEIGHT_PIXELS,
-  };
+
+  validateImageDimensions(targetWidth, targetHeight, maxDimension);
+  return { width: targetWidth, height: targetHeight };
 }
 
 function loadImageFromUrl(ImageConstructor, objectUrl) {

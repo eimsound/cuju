@@ -378,3 +378,186 @@ fn windows_compiler_arguments_export_required_and_defined_optional_symbols() {
         );
     }
 }
+
+#[test]
+fn reload_dynamic_with_broken_missing_symbol_or_bad_version_so_keeps_old_app_alive() {
+    use std::fs;
+    use std::process::Command;
+
+    let temporary_directory = make_unique_temp_dir("safe_reload_order");
+    let version1_entry = write_abi_fixture_pkg(&temporary_directory.0.join("v1"), "Alive App");
+    let version1_shared_library = temporary_directory
+        .0
+        .join(dynamic_library_filename("alive_v1"));
+    compile_dynamic_library(&version1_entry, &version1_shared_library).expect("compile v1");
+
+    let mut app = CleverApp::new_dynamic(&version1_shared_library, 640, 480, 1.0, false)
+        .expect("load dynamic v1");
+    let click = click_events(20.0, 20.0);
+
+    let output1 = app.step(&click, RenderMode::GpuScene).expect("v1 frame 1");
+    assert_eq!(output1.header.frame_id, 1);
+    assert_has_title(
+        &output1.decode_platform_cmds().unwrap(),
+        "Alive App (clicks=1)",
+    );
+    let saved_state_after_click1 = app.last_good_state().to_vec();
+
+    // 1. Non-existent shared library path -> fails cleanly without unloading v1.
+    let missing_path = temporary_directory
+        .0
+        .join(dynamic_library_filename("does_not_exist"));
+    assert!(matches!(
+        app.reload_dynamic(&missing_path),
+        Err(AbiError::LibraryLoad(_))
+    ));
+
+    let c_compiler = std::env::var("CUJU_CC").unwrap_or_else(|_| String::from("clang"));
+    let target_config = DynamicLibraryTargetConfig::current();
+
+    // 2. Shared library missing required ABI symbols -> fails without unloading v1.
+    let incomplete_c = temporary_directory.0.join("incomplete.c");
+    let incomplete_so = temporary_directory
+        .0
+        .join(dynamic_library_filename("incomplete"));
+    fs::write(
+        &incomplete_c,
+        "int placeholder_only(void) { return 42; }\n",
+    )
+    .expect("write incomplete.c");
+    let mut compiler_args = Vec::new();
+    for &flag in target_config.shared_linker_flags {
+        compiler_args.push(flag.to_owned());
+    }
+    compiler_args.push(incomplete_c.to_string_lossy().into_owned());
+    compiler_args.push(String::from("-o"));
+    compiler_args.push(incomplete_so.to_string_lossy().into_owned());
+    let status = Command::new(&c_compiler)
+        .args(&compiler_args)
+        .status()
+        .expect("compile incomplete shared library");
+    assert!(status.success());
+    assert!(matches!(
+        app.reload_dynamic(&incomplete_so),
+        Err(AbiError::LibraryLoad(_))
+    ));
+
+    // 3. On Unix, a shared library with an unresolved external function reference must be
+    //    rejected eagerly at `dlopen` time via `RTLD_NOW`, leaving v1 untouched.
+    #[cfg(unix)]
+    {
+        let unresolved_c = temporary_directory.0.join("unresolved.c");
+        let unresolved_so = temporary_directory
+            .0
+            .join(dynamic_library_filename("unresolved"));
+        fs::write(
+            &unresolved_c,
+            "extern void cuju_nonexistent_external_symbol_for_rtld_now_test(void);\n\
+             void call_missing(void) { cuju_nonexistent_external_symbol_for_rtld_now_test(); }\n",
+        )
+        .expect("write unresolved.c");
+        let mut unresolved_cmd = Command::new(&c_compiler);
+        for &flag in target_config.shared_linker_flags {
+            unresolved_cmd.arg(flag);
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        unresolved_cmd.args(["-Wl,-undefined,dynamic_lookup"]);
+        unresolved_cmd
+            .arg(&unresolved_c)
+            .arg("-o")
+            .arg(&unresolved_so);
+        let unresolved_status = unresolved_cmd
+            .status()
+            .expect("compile unresolved shared library");
+        assert!(unresolved_status.success());
+        assert!(matches!(
+            app.reload_dynamic(&unresolved_so),
+            Err(AbiError::LibraryLoad(_))
+        ));
+    }
+
+    // 4. Shared library with incompatible `cuju_abi_version` -> fails without unloading v1.
+    let mismatch_dir = temporary_directory.0.join("bad_ver");
+    let mismatch_entry = write_abi_fixture_pkg(&mismatch_dir, "Bad Version");
+    let bad_source = fs::read_to_string(&mismatch_entry)
+        .expect("read fixture")
+        .replace(
+            "export fun cuju_abi_version(): U32 = 1u32",
+            "export fun cuju_abi_version(): U32 = 999u32",
+        );
+    fs::write(&mismatch_entry, bad_source).expect("write bad version fixture");
+    let mismatch_so = temporary_directory
+        .0
+        .join(dynamic_library_filename("bad_ver"));
+    compile_dynamic_library(&mismatch_entry, &mismatch_so).expect("compile bad_ver .so");
+    assert!(matches!(
+        app.reload_dynamic(&mismatch_so),
+        Err(AbiError::AbiVersionMismatch {
+            expected: _,
+            actual: 999
+        })
+    ));
+
+    // Verify the original v1 app is STILL loaded, keeps clicks=1, and advances to clicks=2!
+    assert_eq!(app.last_good_state(), saved_state_after_click1.as_slice());
+    let output2 = app
+        .step(&click, RenderMode::GpuScene)
+        .expect("v1 must stay alive and step cleanly after failed reloads");
+    assert_eq!(output2.header.frame_id, 2);
+    assert_has_title(
+        &output2.decode_platform_cmds().unwrap(),
+        "Alive App (clicks=2)",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_dynamic_library_refuses_planted_so_in_non_private_cache_dir() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary_directory = make_unique_temp_dir("refuse_planted_cache");
+    let package_dir = temporary_directory.0.join("pkg");
+    let entry = write_abi_fixture_pkg(&package_dir, "Real Compiled App");
+
+    // Pre-populate the package's `.cuju/cache/so` with mode 0700 via a real compile first so we
+    // learn the exact cache filename `app_<key>.so`.
+    let initial_out = temporary_directory
+        .0
+        .join(dynamic_library_filename("initial"));
+    compile_dynamic_library(&entry, &initial_out).expect("initial compile");
+    let cache_dir = package_dir.join(".cuju").join("cache").join("so");
+    crate::app::validate_private_directory(&cache_dir)
+        .expect("cache dir must be created with mode 0700");
+
+    let cached_files: Vec<_> = fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|item| item.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("app_"))
+        })
+        .collect();
+    assert_eq!(cached_files.len(), 1);
+    let cached_so = &cached_files[0];
+
+    // Plant garbage bytes into the cached `.so` and weaken directory permissions to 0777.
+    fs::write(cached_so, b"PLANTED-MALICIOUS-NOT-AN-ELF").expect("overwrite cached so");
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o777))
+        .expect("weaken cache dir permissions to 0777");
+
+    // Recompiling MUST refuse the planted `.so` in the 0777 directory and compile fresh valid code!
+    let verified_out = temporary_directory
+        .0
+        .join(dynamic_library_filename("verified"));
+    compile_dynamic_library(&entry, &verified_out)
+        .expect("compile_dynamic_library must bypass unsafe 0777 cache dir");
+    let mut app = CleverApp::new_dynamic(&verified_out, 320, 240, 1.0, false)
+        .expect("freshly compiled .so must load cleanly, ignoring planted bytes");
+    let frame = app.step(&[], RenderMode::GpuScene).expect("step");
+    assert_has_title(
+        &frame.decode_platform_cmds().unwrap(),
+        "Real Compiled App (clicks=0)",
+    );
+}

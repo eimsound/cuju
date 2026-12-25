@@ -28,6 +28,7 @@ const CMD_DEV: U8 = 3u8
 const CMD_TEST: U8 = 4u8
 const CMD_BUILD: U8 = 5u8
 const CMD_DOCTOR: U8 = 6u8
+const CMD_REFRESH_CODEGEN: U8 = 7u8
 
 const MAX_CLI_WIRE_BYTES: U64 = 1_048_576u64
 const MAX_CLI_ARGS: U64 = 4_096u64
@@ -496,6 +497,7 @@ private fun parseDevArgs(
   var performanceHud = false
   var disableMemo = false
   var disablePatch = false
+  var refreshCodegen = false
 
   var index = 1u64
   val argumentCount = arguments.len
@@ -538,6 +540,12 @@ private fun parseDevArgs(
         return encodeUsageErr(rejectedError)
       }
       disablePatch = true
+    } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--refresh-codegen")) {
+      val rejectedError = rejectInlineVal(wire, splitFlag)
+      if (rejectedError != null) {
+        return encodeUsageErr(rejectedError)
+      }
+      refreshCodegen = true
     } else if (sliceEqBytes(wire, splitFlag.flagStart, splitFlag.flagEnd, b"--hot-reload")) {
       val hotReloadResult = parseHotReloadVal(wire, splitFlag)
       when (hotReloadResult) {
@@ -636,6 +644,14 @@ private fun parseDevArgs(
       directorySet = true
     }
     index = index +% 1u64
+  }
+
+  if (refreshCodegen) {
+    var refreshOutput = Bytes()
+    refreshOutput.push(CLI_RES_OK)
+    refreshOutput.push(CMD_REFRESH_CODEGEN)
+    pushLpBytes(refreshOutput, projectDirectory)
+    return refreshOutput
   }
 
   var output = Bytes()
@@ -862,6 +878,41 @@ private fun parseDoctorArgs(
   output
 }
 
+private fun parseRefreshCodegenArgs(
+  wire: &Slice<U8>,
+  arguments: &Buf<Span>
+): Bytes {
+  var projectDirectory = cloneBytes(b".")
+  var directorySet = false
+
+  for (index in 1u64 until arguments.len) {
+    val span = arguments[index]
+    val splitFlag = splitFlagSpan(wire, span)
+    if (isFlagDash(wire, splitFlag.flagStart, splitFlag.flagEnd)) {
+      var message = Bytes()
+      pushBytes(message, b"unrecognized option `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju codegen`")
+      return encodeUsageErr(message)
+    }
+    if (directorySet) {
+      var message = Bytes()
+      pushBytes(message, b"unexpected extra positional argument `")
+      pushSliceRange(message, wire, splitFlag.flagStart, splitFlag.flagEnd)
+      pushBytes(message, b"` for `cuju codegen`")
+      return encodeUsageErr(message)
+    }
+    projectDirectory = copySliceRange(wire, splitFlag.flagStart, splitFlag.flagEnd)
+    directorySet = true
+  }
+
+  var output = Bytes()
+  output.push(CLI_RES_OK)
+  output.push(CMD_REFRESH_CODEGEN)
+  pushLpBytes(output, projectDirectory)
+  output
+}
+
 internal fun parseArgsWire(argumentsWire: &Slice<U8>, version: &Slice<U8>): Bytes {
   if (argumentsWire.len > MAX_CLI_WIRE_BYTES) {
     return encodeUsageErr(b"CLI arguments exceed maximum supported size")
@@ -947,6 +998,12 @@ internal fun parseArgsWire(argumentsWire: &Slice<U8>, version: &Slice<U8>): Byte
   }
   if (sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"doctor")) {
     return parseDoctorArgs(argumentsWire, arguments, version)
+  }
+  if (
+    sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"codegen") ||
+      sliceEqBytes(argumentsWire, splitFlag.flagStart, splitFlag.flagEnd, b"__refresh-codegen")
+  ) {
+    return parseRefreshCodegenArgs(argumentsWire, arguments)
   }
 
   var message = Bytes()
@@ -1093,4 +1150,27 @@ test "cli parses new, test, build, doctor, and help subcommands" {
   )
   checkEq(bytesByteAt(helpSubcommandResult, 0u64), CLI_RES_OK)
   checkEq(bytesByteAt(helpSubcommandResult, 1u64), CMD_HELP)
+
+  var refreshDevArgs = Buf<Bytes>()
+  refreshDevArgs.push(cloneBytes(b"dev"))
+  refreshDevArgs.push(cloneBytes(b"--refresh-codegen"))
+  refreshDevArgs.push(cloneBytes(b"./app"))
+  val refreshDevWire = packTestArgs(refreshDevArgs)
+  val refreshDevResult = parseArgsWire(
+    refreshDevWire.sub(0u64, refreshDevWire.len),
+    version.sub(0u64, version.len)
+  )
+  checkEq(bytesByteAt(refreshDevResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(refreshDevResult, 1u64), CMD_REFRESH_CODEGEN)
+
+  var codegenArgs = Buf<Bytes>()
+  codegenArgs.push(cloneBytes(b"codegen"))
+  codegenArgs.push(cloneBytes(b"./app"))
+  val codegenWire = packTestArgs(codegenArgs)
+  val codegenResult = parseArgsWire(
+    codegenWire.sub(0u64, codegenWire.len),
+    version.sub(0u64, version.len)
+  )
+  checkEq(bytesByteAt(codegenResult, 0u64), CLI_RES_OK)
+  checkEq(bytesByteAt(codegenResult, 1u64), CMD_REFRESH_CODEGEN)
 }
